@@ -120,11 +120,69 @@ pub const CONTAINER_RUNTIME_ENV: &[&str] = &[
     "USER",
 ];
 
+/// Non-secret GPU, accelerator, and native runtime environment variables
+/// preserved when spawning local inference engines (`llama-server`,
+/// `strata-inkling`, or backend probes). Credentials and API keys remain
+/// stripped by [`env_clear`](std::process::Command::env_clear).
+pub const GPU_ENGINE_RUNTIME_ENV: &[&str] = &[
+    // NVIDIA CUDA
+    "CUDA_PATH",
+    "CUDA_VISIBLE_DEVICES",
+    "CUDA_DEVICE_ORDER",
+    "CUDA_CACHE_PATH",
+    "CUDA_MODULE_LOADING",
+    // AMD ROCm / HIP
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "ROCM_PATH",
+    "HIP_PATH",
+    // Vulkan / Mesa / RADV / MoltenVK / LunarG SDK
+    "VULKAN_SDK",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "VK_LAYER_PATH",
+    "GGML_VK_VISIBLE_DEVICES",
+    "GGML_VK_DISABLE_F16",
+    // Apple Metal
+    "GGML_METAL_TENSOR_DISABLE",
+    "GGML_METAL_PATH_RESOURCES",
+    "MTL_SHADER_VALIDATION",
+    // llama.cpp non-secret runtime toggles (e.g. bounded SWA cache)
+    "LLAMA_ARG_SWA_FULL",
+    // Intel SYCL / oneAPI
+    "ONEAPI_ROOT",
+    "ONEAPI_DEVICE_SELECTOR",
+    "SYCL_CACHE_PERSISTENT",
+    // Dynamic library & threading controls for local inference binaries
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
 /// [`sanitize_command_env`] for synchronous spawn sites built on
 /// `std::process::Command`: clear the inherited environment and re-add only
 /// the shared non-sensitive allowlist.
 pub fn sanitize_std_command_env(cmd: &mut std::process::Command) {
     sanitize_std_command_env_preserve(cmd, &[]);
+}
+
+/// Sanitize a synchronous local-inference-engine `std::process::Command`,
+/// preserving [`GPU_ENGINE_RUNTIME_ENV`] alongside the shared safe allowlist.
+pub fn sanitize_std_command_env_for_gpu_engine(cmd: &mut std::process::Command) {
+    sanitize_std_command_env_preserve(cmd, GPU_ENGINE_RUNTIME_ENV);
+}
+
+/// Sanitize an async local-inference-engine `tokio::process::Command`,
+/// preserving [`GPU_ENGINE_RUNTIME_ENV`] alongside the shared safe allowlist.
+pub fn sanitize_command_env_for_gpu_engine(cmd: &mut tokio::process::Command) {
+    sanitize_command_env_preserve(cmd, GPU_ENGINE_RUNTIME_ENV);
 }
 
 /// Builder-chain form of the sanitize helpers, for spawn sites written as a
@@ -141,6 +199,9 @@ pub trait SanitizedEnvExt {
     fn sanitized_env(&mut self) -> &mut Self;
     /// As [`SanitizedEnvExt::sanitized_env`] plus the named parent vars.
     fn sanitized_env_preserve(&mut self, preserve: &[&str]) -> &mut Self;
+    /// As [`SanitizedEnvExt::sanitized_env`] plus [`GPU_ENGINE_RUNTIME_ENV`]
+    /// for local inference engines (CUDA/ROCm/HIP/Vulkan/Metal/SYCL).
+    fn sanitized_gpu_env(&mut self) -> &mut Self;
     /// Pin `RUSTUP_TOOLCHAIN` so a workspace `rust-toolchain.toml` (`path = "..."`)
     /// cannot redirect `rustup` proxy shims (`cargo`, `rustc`, `rustfmt`, `rust-analyzer`).
     fn pin_rustup_toolchain(&mut self) -> &mut Self;
@@ -153,6 +214,10 @@ impl SanitizedEnvExt for std::process::Command {
     }
     fn sanitized_env_preserve(&mut self, preserve: &[&str]) -> &mut Self {
         sanitize_std_command_env_preserve(self, preserve);
+        self
+    }
+    fn sanitized_gpu_env(&mut self) -> &mut Self {
+        sanitize_std_command_env_for_gpu_engine(self);
         self
     }
     fn pin_rustup_toolchain(&mut self) -> &mut Self {
@@ -168,6 +233,10 @@ impl SanitizedEnvExt for tokio::process::Command {
     }
     fn sanitized_env_preserve(&mut self, preserve: &[&str]) -> &mut Self {
         sanitize_command_env_preserve(self, preserve);
+        self
+    }
+    fn sanitized_gpu_env(&mut self) -> &mut Self {
+        sanitize_command_env_for_gpu_engine(self);
         self
     }
     fn pin_rustup_toolchain(&mut self) -> &mut Self {

@@ -513,9 +513,46 @@ impl LayoutEngine {
         ids
     }
 
-    /// Focus next pane
+    /// Get interactive pane IDs eligible for Tab / Shift+Tab focus cycling.
+    /// Skips the non-interactive `StatusBar` header when other panes exist.
+    pub fn focusable_pane_ids(&self) -> Vec<PaneId> {
+        let all = self.pane_ids();
+        let interactive: Vec<PaneId> = all
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.panes
+                    .get(id)
+                    .is_some_and(|p| p.visible && p.pane_type != PaneType::StatusBar)
+            })
+            .collect();
+        if interactive.is_empty() {
+            all
+        } else {
+            interactive
+        }
+    }
+
+    /// Find the pane whose calculated layout rectangle contains `(col, row)`.
+    pub fn pane_at(&self, area: Rect, col: u16, row: u16) -> Option<(PaneId, Rect)> {
+        let layouts = self.calculate_layout(area);
+        for id in self.pane_ids() {
+            if let Some(&rect) = layouts.get(&id) {
+                if col >= rect.x
+                    && col < rect.x.saturating_add(rect.width)
+                    && row >= rect.y
+                    && row < rect.y.saturating_add(rect.height)
+                {
+                    return Some((id, rect));
+                }
+            }
+        }
+        None
+    }
+
+    /// Focus next interactive pane
     pub fn focus_next(&mut self) {
-        let ids = self.pane_ids();
+        let ids = self.focusable_pane_ids();
         if ids.is_empty() {
             return;
         }
@@ -529,9 +566,9 @@ impl LayoutEngine {
         self.set_focus(ids[next_idx]);
     }
 
-    /// Focus previous pane
+    /// Focus previous interactive pane
     pub fn focus_prev(&mut self) {
-        let ids = self.pane_ids();
+        let ids = self.focusable_pane_ids();
         if ids.is_empty() {
             return;
         }

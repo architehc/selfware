@@ -13,28 +13,45 @@ pub mod model;
 pub mod wizard;
 
 pub use cards::{find_card, RecipeCard, CARDS};
-pub use chat::{retrieve_bundled_snippet, retrieve_snippet};
+pub use chat::{
+    build_hardware_capability_brief, build_hardware_guided_messages,
+    detect_direct_boot_chat_command, detect_installed_local_runtimes, execute_boot_chat_action,
+    find_executable_in_path, format_boot_chat_welcome_banner, infer_relevant_actions,
+    parse_functiongemma_tool_call, probe_boot_chat_environment, retrieve_bundled_snippet,
+    retrieve_snippet, BootChatAction, BootChatEnvironment, CohortTierAssessment,
+    InstalledLocalRuntimes,
+};
 pub use check::{BootCheck, BootCheckStatus};
 pub use endpoint_scout::{
     build_functiongemma_scout_prompt, candidate_endpoints_for_config,
-    ensure_functiongemma_scout_server, is_endpoint_down_error, parse_functiongemma_selected_index,
-    probe_openai_endpoint, rank_best_candidate_index, scout_and_select_endpoint,
-    EndpointScoutReport, ScoutedEndpoint,
+    classify_endpoint_privacy_tier, ensure_functiongemma_scout_server,
+    format_cross_platform_provider_commands, is_endpoint_down_error,
+    parse_functiongemma_selected_index, probe_openai_endpoint, rank_best_candidate_index,
+    scout_and_select_endpoint, EndpointScoutReport, PrivacyTier, ScoutedEndpoint,
 };
 pub use model::{
-    boot_dir, build_server_args_with_context, bundled_llama_server_candidates,
-    bundled_model_candidates, current_platform_llama_runtime_spec, ensure_background_boot_server,
-    ensure_background_boot_server_for_model, ensure_background_boot_server_for_model_with_context,
-    ensure_llama_server, ensure_model_spec, find_boot_model_spec, find_bundled_model,
-    find_llama_server, find_llama_server_in_path, is_boot_server_endpoint, is_boot_server_healthy,
+    active_boot_server_kind, boot_dir, build_server_args_with_context,
+    bundled_llama_server_candidates, bundled_model_candidates, current_platform_llama_runtime_spec,
+    detect_available_disk_mb, detect_available_disk_measured, embedded_stub_port,
+    ensure_background_boot_server, ensure_background_boot_server_for_model,
+    ensure_background_boot_server_for_model_with_context, ensure_embedded_functiongemma_server,
+    ensure_llama_server, ensure_model_spec, evaluate_model_resource_readiness_with_measurement,
+    find_boot_model_spec, find_bundled_model, find_llama_server, find_llama_server_in_path,
+    format_model_fit_survey_and_upgrade_guide, is_boot_server_endpoint, is_boot_server_healthy,
+    is_llama_health_json, is_stub_health_json, is_stub_json_value, is_stub_server_healthy,
     llama_runtime_spec_for, measure_memory_snapshot, model_path_in, pick_boot_model_for_memory,
-    resolve_boot_model_context, sha256_file, shipped_boot_model_spec,
+    resolve_boot_model_context, runtime_marker_matches, sha256_file, shipped_boot_model_spec,
     shutdown_background_boot_server, spawn_server_with_context, verify_any_boot_model_file,
     verify_model_file, verify_model_file_spec, BootMemorySnapshot, BootModelSpec,
-    LlamaServerRuntimeSpec, BOOT_MODELS, LFM3_1GB_MODEL_FILE_NAME, LFM3_1GB_MODEL_SHA256,
-    LFM3_1GB_MODEL_SIZE_BYTES, LFM3_1GB_MODEL_URL, LFM3_CTX_128K, LFM3_CTX_256K, LFM3_CTX_64K,
-    LFM3_SLQ_MODEL_FILE_NAME, LFM3_SLQ_MODEL_SHA256, LFM3_SLQ_MODEL_SIZE_BYTES, LFM3_SLQ_MODEL_URL,
-    LFM3_SUPPORTED_CONTEXTS, LLAMA_SERVER_BIN_NAME, LLAMA_SERVER_RUNTIMES, MODEL_FILE_NAME,
+    LlamaServerRuntimeSpec, BONSAI_27B_MODEL_FILE_NAME, BONSAI_27B_MODEL_ID,
+    BONSAI_27B_MODEL_SHA256, BONSAI_27B_MODEL_SIZE_BYTES, BONSAI_27B_MODEL_URL, BONSAI_CTX_16K,
+    BONSAI_CTX_32K, BONSAI_CTX_64K, BOOT_MODELS, BOOT_PORT_RANGE, INKLING_2_MINI_MODEL_FILE_NAME,
+    INKLING_2_MINI_MODEL_ID, INKLING_2_MINI_MODEL_SHA256, INKLING_2_MINI_MODEL_SIZE_BYTES,
+    INKLING_2_MINI_MODEL_URL, INKLING_CTX_128K, INKLING_CTX_32K, INKLING_CTX_64K,
+    LFM3_1GB_MODEL_FILE_NAME, LFM3_1GB_MODEL_SHA256, LFM3_1GB_MODEL_SIZE_BYTES, LFM3_1GB_MODEL_URL,
+    LFM3_CTX_128K, LFM3_CTX_256K, LFM3_CTX_64K, LFM3_SLQ_MODEL_FILE_NAME, LFM3_SLQ_MODEL_SHA256,
+    LFM3_SLQ_MODEL_SIZE_BYTES, LFM3_SLQ_MODEL_URL, LFM3_SUPPORTED_CONTEXTS,
+    LLAMA_RUNTIME_MARKER_FILE, LLAMA_SERVER_BIN_NAME, LLAMA_SERVER_RUNTIMES, MODEL_FILE_NAME,
     MODEL_SHA256, MODEL_SIZE_BYTES, MODEL_URL, SERVER_ALIAS, SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
 };
 pub use wizard::{BootIo, DetectedModel, ScriptedIo, StdinIo, WizardPlan};

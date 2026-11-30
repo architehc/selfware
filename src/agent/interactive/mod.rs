@@ -139,11 +139,11 @@ impl Agent {
             // "[qwen38-flash-next] 13.3% used" under the status bar).
             editor.set_prompt_full_context("", step, 0.0);
 
-            // Use block_in_place to prevent blocking the async runtime
-            // while waiting for blocking I/O (stdin read from reedline)
+            // Use maybe_block_in_place to prevent blocking multi-threaded workers
+            // without panicking on current_thread runtimes.
             let readline_res = {
                 let _wait_guard = crate::ReplInputWaitGuard::enter();
-                tokio::task::block_in_place(|| editor.read_line())
+                crate::maybe_block_in_place(|| editor.read_line())
             };
             let input = match readline_res {
                 Ok(ReadlineResult::Line(line)) => {
@@ -1821,7 +1821,7 @@ impl Agent {
                 // Use block_in_place to prevent blocking the async runtime
                 {
                     let _wait_guard = crate::ReplInputWaitGuard::enter();
-                    tokio::task::block_in_place(|| std::io::stdin().read_line(&mut confirm))?;
+                    crate::maybe_block_in_place(|| std::io::stdin().read_line(&mut confirm))?;
                 }
                 let confirm = confirm.trim().to_lowercase();
                 if confirm == "n" || confirm == "no" {
@@ -2758,7 +2758,7 @@ impl Agent {
             // Use block_in_place to prevent blocking the async runtime
             let bytes_read = {
                 let _wait_guard = crate::ReplInputWaitGuard::enter();
-                tokio::task::block_in_place(|| io::stdin().read_line(&mut input))?
+                crate::maybe_block_in_place(|| io::stdin().read_line(&mut input))?
             };
 
             // EOF detection: read_line returns Ok(0) on EOF
@@ -3516,7 +3516,7 @@ impl Agent {
                 // Use block_in_place to prevent blocking the async runtime
                 {
                     let _wait_guard = crate::ReplInputWaitGuard::enter();
-                    tokio::task::block_in_place(|| io::stdin().read_line(&mut confirm))?;
+                    crate::maybe_block_in_place(|| io::stdin().read_line(&mut confirm))?;
                 }
                 let confirm = confirm.trim().to_lowercase();
                 if confirm == "n" || confirm == "no" {
@@ -3784,6 +3784,16 @@ impl Agent {
         // The UI holds a clone of this handle; its cancel token is the
         // `cancelled` Arc carried over just above.
         resumed.task_control = self.task_control.clone();
+        resumed.tools.register_deferred(
+            crate::tools::clarify::ClarificationTool::with_interactive_controls(
+                resumed.config.ui.allow_clarification,
+                3,
+                std::sync::Arc::clone(&resumed.esc_paused),
+                std::sync::Arc::clone(&resumed.esc_pause_ack),
+                std::sync::Arc::clone(&resumed.cancelled),
+                resumed.task_control.clone(),
+            ),
+        );
         resumed.event_log = self.event_log.clone();
         resumed.confirmation_timeout = self.confirmation_timeout;
         resumed.learning_data_dir = self.learning_data_dir.take();

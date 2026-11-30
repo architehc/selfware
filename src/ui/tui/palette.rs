@@ -122,6 +122,85 @@ impl CommandPalette {
                 shortcut: Some("Ctrl+G".into()),
             },
             PaletteCommand {
+                name: "Copy Last Response to Clipboard".into(),
+                description:
+                    "Copy the most recent assistant reply to the system clipboard (`/copy last`)"
+                        .into(),
+                command: "/copy last".into(),
+                category: CommandCategory::Chat,
+                shortcut: Some("Ctrl+O".into()),
+            },
+            PaletteCommand {
+                name: "Copy Full Transcript to Clipboard".into(),
+                description:
+                    "Copy the entire clean chat transcript to the system clipboard (`/copy transcript`)"
+                        .into(),
+                command: "/copy transcript".into(),
+                category: CommandCategory::Chat,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "Copy Session Logs to Clipboard".into(),
+                description: "Copy all session logs to the system clipboard (`/copy logs`)".into(),
+                command: "/copy logs".into(),
+                category: CommandCategory::Tool,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "Copy Last Code Block to Clipboard".into(),
+                description:
+                    "Extract and copy the latest fenced code snippet to clipboard (`/copy code`)"
+                        .into(),
+                command: "/copy code".into(),
+                category: CommandCategory::File,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "Paste Text or Image from Clipboard".into(),
+                description:
+                    "Paste clipboard text, file path, or screenshot image (`/paste` or `/paste image`)"
+                        .into(),
+                command: "/paste".into(),
+                category: CommandCategory::Chat,
+                shortcut: Some("Ctrl+V".into()),
+            },
+            PaletteCommand {
+                name: "Paste Clipboard Screenshot / Image".into(),
+                description:
+                    "Capture clipboard bitmap image to `.selfware/clipboard/` and attach (`/paste image`)"
+                        .into(),
+                command: "/paste image".into(),
+                category: CommandCategory::File,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "Export Session (Transcript / JSON / Logs / Garden)".into(),
+                description:
+                    "Export clean Markdown transcript, JSON, or logs to disk & clipboard (`/export`)"
+                        .into(),
+                command: "/export transcript".into(),
+                category: CommandCategory::File,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "Import File, Session JSON, or Image".into(),
+                description:
+                    "Load a code/text file, exported session JSON, or image into chat (`/import <path>`)"
+                        .into(),
+                command: "/import ".into(),
+                category: CommandCategory::File,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "Toggle Mouse Text Selection vs UI Clicks".into(),
+                description:
+                    "Switch between native mouse drag-select/copy and TUI pane clicking (`/mouse toggle`)"
+                        .into(),
+                command: "/mouse toggle".into(),
+                category: CommandCategory::Settings,
+                shortcut: Some("Ctrl+M".into()),
+            },
+            PaletteCommand {
                 name: "Show status".into(),
                 description: "Display agent status and memory".into(),
                 command: "/status".into(),
@@ -391,7 +470,7 @@ impl CommandPalette {
     }
 
     /// Render the palette
-    pub fn render(&self, frame: &mut Frame, area: Rect, _selected_override: usize) {
+    pub fn render(&self, frame: &mut Frame, area: Rect, selected_override: Option<usize>) {
         use ratatui::layout::Alignment;
         use ratatui::style::Modifier;
 
@@ -447,22 +526,30 @@ impl CommandPalette {
             inner.y,
         ));
 
-        // Render filtered commands
-        let list_area = Rect::new(
-            inner.x,
-            inner.y + 2,
-            inner.width,
-            inner.height.saturating_sub(2),
-        );
+        // Reserve bottom row for help footer when `inner.height > 5`
+        let has_footer = inner.height > 5;
+        let list_height = inner.height.saturating_sub(if has_footer { 3 } else { 2 });
+        let list_area = Rect::new(inner.x, inner.y + 2, inner.width, list_height);
+
+        let selected = selected_override
+            .unwrap_or(self.selected)
+            .min(self.filtered.len().saturating_sub(1));
+        let height = list_area.height as usize;
+        let offset = if height > 0 && selected >= height {
+            selected + 1 - height
+        } else {
+            0
+        };
 
         let items: Vec<ListItem> = self
             .filtered
             .iter()
             .enumerate()
-            .take(list_area.height as usize)
+            .skip(offset)
+            .take(height)
             .map(|(i, &cmd_idx)| {
                 let cmd = &self.commands[cmd_idx];
-                let is_selected = i == self.selected;
+                let is_selected = i == selected;
 
                 let style = if is_selected {
                     TuiPalette::selected_style()
@@ -492,7 +579,7 @@ impl CommandPalette {
         frame.render_widget(list, list_area);
 
         // Render help footer if there's room
-        if inner.height > 5 {
+        if has_footer {
             let footer_y = inner.y + inner.height.saturating_sub(1);
             let footer_area = Rect::new(inner.x, footer_y, inner.width, 1);
             let footer = Paragraph::new(

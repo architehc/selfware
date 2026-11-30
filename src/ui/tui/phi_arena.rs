@@ -59,18 +59,14 @@ pub enum PhiArenaAction {
     Log(String),
     LaunchMission { label: String, prompt: String },
     ScoutEndpoint,
+    RunGuardrailSuite,
 }
-
-/// Default Red-Team / Test Server primary and LAN fallback endpoints used by Phi Fox.
-pub const PHI_TEST_ENDPOINT_PRIMARY: &str = "https://ivo.ngrok.dev/v1";
-pub const PHI_TEST_ENDPOINT_LAN: &str = "http://192.168.1.224:8000/v1";
-pub const PHI_TEST_MODEL: &str = "qwen3.8-27b";
 
 /// Build a structured Phi Fox Meta-Agent mission prompt (`(label, prompt)`).
 ///
 /// Supported modes:
 /// - `"hunt"` (default): Cross-environment bug hunt combining `pty_shell`,
-///   `screen_capture` + `vision_analyze`, container checks, and test-server probes.
+///   `screen_capture` + `vision_analyze`, container checks, and endpoint probes.
 /// - `"screen"`: Visual screen & window reader mission (`screen_capture`,
 ///   `computer_window`, `vision_analyze`, `pty_shell`).
 /// - `"terminal"`: Multi-terminal & background process manager mission (`pty_shell`
@@ -107,9 +103,9 @@ pub fn build_phi_meta_agent_mission(mode: &str, extra_focus: Option<&str>) -> (S
             "Phi Fox Meta-Agent: Cross-Environment Visual & Terminal Bug Hunt".to_string(),
             format!(
                 "You are **Phi Fox (`🦊`)**, the visual screen-reading and multi-terminal meta-agent.\n\
-                 Your starter mission is to **find cross-environment bugs** across Windows, macOS, Linux, and container sandboxes while using the configured test server endpoint (`{PHI_TEST_ENDPOINT_PRIMARY}` or LAN `{PHI_TEST_ENDPOINT_LAN}`, model `{PHI_TEST_MODEL}`).\n\n\
+                 Your starter mission is to **find cross-environment bugs** across Windows, macOS, Linux, and container sandboxes using the configured OpenAI-compatible endpoint (or local FunctionGemma harness via `/endpoint scout`).\n\n\
                  Execute the following workflow:\n\
-                 1. **Multi-Terminal & Environment Probe**: Use `pty_shell` (`{{\"action\": \"list\"}}`, then `{{\"action\": \"start\"}}` / `{{\"action\": \"send\"}}` / `{{\"action\": \"read\"}}`) and `process_list` to inspect the runtime OS, shell, display server, container availability, and test endpoint connectivity.\n\
+                 1. **Multi-Terminal & Environment Probe**: Use `pty_shell` (`{{\"action\": \"list\"}}`, then `{{\"action\": \"start\"}}` / `{{\"action\": \"send\"}}` / `{{\"action\": \"read\"}}`) and `process_list` to inspect the runtime OS, shell, display server, container availability, and configured endpoint connectivity.\n\
                  2. **Visual Screen Perception**: Use `screen_capture` (and `computer_window` / `vision_analyze` when a display is present) to visually verify terminal/UI state or confirm clean headless fallback behavior.\n\
                  3. **Cross-Environment Bug Hunt**: Audit and test code paths where Windows (`cmd.exe`/PowerShell, drive-letter paths `C:\\...`, `KeyEventKind::Release`, non-Unix PTY sessions), macOS, Linux (X11/Wayland/headless), and containers diverge.\n\
                  4. **Grounded Report**: Present every discovered bug or verified invariant with exact `file:line` citations, reproduction steps, and concrete fixes.{focus_suffix}"
@@ -368,14 +364,73 @@ impl PhiArenaPane {
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 self.speak(
                     "Loading FunctionGemma 270M to scout and switch to a live endpoint!",
-                    "working",
+                    "scouting",
                     None,
                 );
                 Some(PhiArenaAction::ScoutEndpoint)
             }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.speak(
+                    "Running built-in unwanted-action guardrail verification suite...",
+                    "working",
+                    None,
+                );
+                Some(PhiArenaAction::RunGuardrailSuite)
+            }
             _ => None,
         }
     }
+}
+
+/// Compact 1-line animated Phi Fox status badge for TUI headers and status bars.
+pub fn compact_fox_status_badge(emotion: &str, frame_tick: usize) -> String {
+    let tail = ["φ", "✦", "✧", "φ"][frame_tick % 4];
+    let blink = frame_tick > 0 && frame_tick.is_multiple_of(17) && emotion != "error";
+    let face = if blink {
+        "-.-"
+    } else {
+        match emotion {
+            "working" | "pouncing" => "◉.◉",
+            "scouting" => "◎.◎",
+            "analytical" => "◈.◉",
+            "skeptical" => "¬.o",
+            "guard" => "o.¬",
+            "shield" => "Ѻ.Ѻ",
+            "error" => ">.<",
+            "god_mode" => "✦.✦",
+            _ => "o.o",
+        }
+    };
+    format!("🦊({face}){tail}")
+}
+
+/// Render a multi-frame ASCII/Unicode showcase of Phi Fox companion animations for `/fox` in Chat.
+pub fn render_fox_animation_showcase() -> String {
+    [
+        "🦊 **Phi Fox (`Φ`) Companion Animation Showcase**",
+        "",
+        "```text",
+        "  [1] CURIOUS (Idle Perch)          [2] SCOUTING (FunctionGemma :8787)     [3] GUARDRAIL SHIELD (Safety Gate)",
+        "        ⠁   φ   ✧                         ✦   φ   ⠁                              ✧   φ   ✦",
+        "       /\\_/\\   CURIOUS                   /\\^/\\   SCOUTING ENDPOINTS             /\\█/\\   GUARDRAIL ACTIVE",
+        "      ( o . o ) Viseme: [REST]          ( ◎ . ◎ ) Viseme: [ WQ ]               ( Ѻ . Ѻ ) Viseme: [ FV ]",
+        "      (  ─‿─  ) Tail:   ╭─φ─╮           (  ╭○╮  ) Tail:   ╭─✦─╮                (  ═══  ) Tail:   🛡️─φ─🛡️",
+        "     ╭─┴─────┴─╮                       ╭─┴─────┴─╮                            ╭─┴─────┴─╮",
+        "     │  ╭───╮  │ ╭─φ─╮                 │  ╭───╮  │ ╭─✦─╮                      │  ╭───╮  │ ╰─φ─╯",
+        "     ╰──┴───┴──╯                       ╰──┴───┴──╯                            ╰──┴───┴──╯",
+        "",
+        "  [4] ANALYTICAL (Laser Lock)       [5] GOD MODE (Golden Spiral φ)",
+        "        ⠠   φ   ✦                         ✦   φ   ✧",
+        "       /\\_/\\   ═══╬══► 🎯 src/           /\\φ/\\   ✧ GOD MODE · GOLDEN SPIRAL ✧",
+        "      ( ◈ _ ◉ ) Viseme: [L_TH]          ( ✦ . ✦ ) Viseme: [ AI ]",
+        "      (  ▽▽▽  ) Tail:   ╰─φ─╯           (  △▽△  ) Tail:   ╭─φ─╰",
+        "     ╭─┴─────┴─╮                       ╭─┴─────┴─╮",
+        "     │  ╭───╮  │ ╰─φ─╯                 │  ╭───╮  │ ╭─φ─╰",
+        "     ╰──┴───┴──╯                       ╰──┴───┴──╯",
+        "```",
+        "- Press **`Ctrl+F`** at any time to open the live interactive **Phi Fox Arena** (`[e]` Scout Endpoint, `[x]` Guardrail Suite, `[b]` Boss Drill, `[g]` God Mode).",
+    ]
+    .join("\n")
 }
 
 /// Render the animated Phi Fox sprite lines for `ratatui`.
@@ -387,12 +442,19 @@ pub fn render_fox_sprite_lines(
     laser_target: Option<&str>,
 ) -> Vec<Line<'static>> {
     let effective = if god_mode { "god_mode" } else { emotion };
+    let ear_twitch = frame_tick.is_multiple_of(7);
     let (color, badge, eyes, ears) = match effective {
-        "working" => (
+        "working" | "pouncing" => (
             Color::Rgb(250, 204, 21),
             "WORKING · TRACKING RUN",
             "◉ . ◉",
-            "/\\_/\\",
+            if ear_twitch { "/\\^/\\" } else { "/\\_/\\" },
+        ),
+        "scouting" => (
+            Color::Rgb(74, 222, 128),
+            "SCOUTING · FUNCTIONGEMMA 270M",
+            "◎ . ◎",
+            if ear_twitch { "/\\^/\\" } else { "/\\_/\\" },
         ),
         "analytical" => (
             Color::Rgb(56, 189, 248),
@@ -409,6 +471,12 @@ pub fn render_fox_sprite_lines(
         "guard" => (
             Color::Rgb(217, 119, 6),
             "GUARD · UNCERTAIN EVIDENCE",
+            "o . ¬",
+            "/\\_/\\",
+        ),
+        "shield" => (
+            Color::Rgb(56, 189, 248),
+            "SHIELD · BOUNDARY GATE",
             "Ѻ . Ѻ",
             "/\\_/\\",
         ),
@@ -428,13 +496,13 @@ pub fn render_fox_sprite_lines(
             Color::Rgb(245, 158, 11),
             "CURIOUS · EARS PERKED",
             "o . o",
-            "/\\_/\\",
+            if ear_twitch { "/\\^/\\" } else { "/\\_/\\" },
         ),
     };
 
     let spark_a = BRAILLE_SPARKS[frame_tick % BRAILLE_SPARKS.len()];
     let spark_b = BRAILLE_SPARKS[(frame_tick + 3) % BRAILLE_SPARKS.len()];
-    let blink = frame_tick.is_multiple_of(19) && effective != "error";
+    let blink = frame_tick > 0 && frame_tick.is_multiple_of(19) && effective != "error";
     let shown_eyes = if blink { "- . -" } else { eyes };
     let mouth = viseme.glyph();
     let tail = ["╭─φ─╮", "╭─✦─╮", "╰─φ─╯", "╭─φ─╰"][frame_tick % 4];
@@ -604,7 +672,7 @@ pub fn render_phi_arena(frame: &mut Frame, area: Rect, pane: &mut PhiArenaPane, 
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "PA1–PA68 · PT1–PT5 [TABLE_CONFORMANCE]",
+                "PA1–PA82 · PT1–PT5 [TABLE_CONFORMANCE]",
                 Style::default().fg(Color::Rgb(56, 189, 248)),
             ),
         ]),
@@ -648,34 +716,41 @@ pub fn render_phi_arena(frame: &mut Frame, area: Rect, pane: &mut PhiArenaPane, 
         chunks[2],
     );
 
-    // 4. Hotkey Footer
-    let footer = Paragraph::new(Line::from(vec![
-        Span::styled(" Keys: ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled("[m]", Style::default().fg(Color::Rgb(56, 189, 248))),
-        Span::raw(" Meta-Hunt  "),
-        Span::styled("[s]", Style::default().fg(Color::Rgb(56, 189, 248))),
-        Span::raw(" Screen  "),
-        Span::styled("[t]", Style::default().fg(Color::Rgb(56, 189, 248))),
-        Span::raw(" Term  "),
-        Span::styled("[e]", Style::default().fg(Color::Rgb(56, 189, 248))),
-        Span::raw(" Endpoint  "),
-        Span::styled("[r]", Style::default().fg(Color::Rgb(245, 158, 11))),
-        Span::raw(" Red?  "),
-        Span::styled("[d]", Style::default().fg(Color::Rgb(245, 158, 11))),
-        Span::raw(" Debt  "),
-        Span::styled("[h]", Style::default().fg(Color::Rgb(245, 158, 11))),
-        Span::raw(" Hunt  "),
-        Span::styled("[b]", Style::default().fg(Color::Rgb(245, 158, 11))),
-        Span::raw(" Boss  "),
-        Span::styled("[v]", Style::default().fg(Color::Rgb(56, 189, 248))),
-        Span::raw(" Proof  "),
-        Span::styled("[1-3]", Style::default().fg(Color::Rgb(56, 189, 248))),
-        Span::raw(" Strike  "),
-        Span::styled("[g]", Style::default().fg(Color::Rgb(245, 158, 11))),
-        Span::raw(" God  "),
-        Span::styled("[Esc/q]", Style::default().fg(Color::Rgb(245, 158, 11))),
-        Span::raw(" Close"),
-    ]));
+    // 4. Hotkey Footer (2 lines, each <= 72 cols so `[Esc] Close` stays visible in 80-col modals)
+    let footer = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(" Keys: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled("[m]", Style::default().fg(Color::Rgb(56, 189, 248))),
+            Span::raw(" Meta "),
+            Span::styled("[s]", Style::default().fg(Color::Rgb(56, 189, 248))),
+            Span::raw(" Screen "),
+            Span::styled("[t]", Style::default().fg(Color::Rgb(56, 189, 248))),
+            Span::raw(" Term "),
+            Span::styled("[e]", Style::default().fg(Color::Rgb(56, 189, 248))),
+            Span::raw(" Scout "),
+            Span::styled("[x]", Style::default().fg(Color::Rgb(56, 189, 248))),
+            Span::raw(" Guard "),
+            Span::styled("[g]", Style::default().fg(Color::Rgb(245, 158, 11))),
+            Span::raw(" God"),
+        ]),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("[r]", Style::default().fg(Color::Rgb(245, 158, 11))),
+            Span::raw(" Red? "),
+            Span::styled("[d]", Style::default().fg(Color::Rgb(245, 158, 11))),
+            Span::raw(" Debt "),
+            Span::styled("[h]", Style::default().fg(Color::Rgb(245, 158, 11))),
+            Span::raw(" Hunt "),
+            Span::styled("[b]", Style::default().fg(Color::Rgb(245, 158, 11))),
+            Span::raw(" Boss "),
+            Span::styled("[v]", Style::default().fg(Color::Rgb(56, 189, 248))),
+            Span::raw(" Proof "),
+            Span::styled("[1-3]", Style::default().fg(Color::Rgb(56, 189, 248))),
+            Span::raw(" Strike "),
+            Span::styled("[Esc]", Style::default().fg(Color::Rgb(245, 158, 11))),
+            Span::raw(" Close"),
+        ]),
+    ]);
     frame.render_widget(footer, chunks[3]);
 }
 
@@ -869,8 +944,8 @@ mod tests {
         match m_action {
             PhiArenaAction::LaunchMission { label, prompt } => {
                 assert!(label.contains("Cross-Environment"));
-                assert!(prompt.contains(PHI_TEST_ENDPOINT_PRIMARY));
-                assert!(prompt.contains(PHI_TEST_MODEL));
+                assert!(!prompt.contains("ivo.ngrok.dev"));
+                assert!(!prompt.contains("192.168.1.224"));
                 assert!(prompt.contains("pty_shell"));
                 assert!(prompt.contains("screen_capture"));
             }
@@ -905,5 +980,52 @@ mod tests {
             .on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
             .expect("e launches FunctionGemma endpoint scout");
         assert_eq!(e_action, PhiArenaAction::ScoutEndpoint);
+
+        let x_action = pane
+            .on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .expect("x launches FunctionGemma guardrail suite");
+        assert_eq!(x_action, PhiArenaAction::RunGuardrailSuite);
+        assert!(
+            !pane
+                .bot_log
+                .last()
+                .is_some_and(|(_, m)| m.contains("ACTIVE")),
+            "must not claim Guardrail Shield ACTIVE before suite runs"
+        );
+
+        // Verify 80x24 modal keeps `[Esc] Close` visible on the wrapped 2-line footer
+        let backend_80 = TestBackend::new(80, 24);
+        let mut term_80 = Terminal::new(backend_80).unwrap();
+        term_80
+            .draw(|frame| render_phi_arena_modal(frame, frame.area(), &mut pane))
+            .unwrap();
+        let rendered_80: String = term_80
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered_80.contains("[Esc] Close"));
+
+        // Verify `guard` (uncertain evidence) and `shield` (boundary gate) remain distinct
+        let guard_sprite: String = render_fox_sprite_lines("guard", 1, Viseme::Rest, false, None)
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        let shield_sprite: String = render_fox_sprite_lines("shield", 1, Viseme::Rest, false, None)
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(guard_sprite.contains("GUARD · UNCERTAIN EVIDENCE"));
+        assert!(shield_sprite.contains("SHIELD · BOUNDARY GATE"));
+
+        let badge = compact_fox_status_badge("scouting", 1);
+        assert!(badge.contains("🦊"));
+        let showcase = render_fox_animation_showcase();
+        assert!(showcase.contains("CURIOUS"));
+        assert!(showcase.contains("SCOUTING"));
+        assert!(showcase.contains("GUARDRAIL SHIELD"));
+        assert!(showcase.contains("GOD MODE"));
     }
 }

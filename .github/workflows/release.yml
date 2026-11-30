@@ -154,22 +154,35 @@ jobs:
         if: matrix.archive == 'tar.gz'
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p dist/bin dist/models
           cp target/${{ matrix.target }}/release/selfware dist/
           cp README.md LICENSE dist/ 2>/dev/null || true
           cp selfware.example.toml dist/selfware.toml.example 2>/dev/null || true
           cp selfware.example.toml dist/selfware.example.toml 2>/dev/null || true
+          MODEL_URL="https://huggingface.co/unsloth/functiongemma-270m-it-GGUF/resolve/main/functiongemma-270m-it-UD-Q6_K_XL.gguf"
+          MODEL_SHA="906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759"
+          MODEL_DEST="dist/models/functiongemma-270m-it-UD-Q6_K_XL.gguf"
+          curl -fSL --retry 3 --retry-delay 2 "$MODEL_URL" -o "$MODEL_DEST"
+          echo "${MODEL_SHA}  ${MODEL_DEST}" | sha256sum -c -
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
-            mkdir -p dist/bin
-            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-ubuntu-x64.tar.gz"
-            LLAMA_SHA="368227edcc229be5f9bed16a2223d79b5e41d0ac2e19bcf5825e82291c060e55"
+            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-x64.tar.gz"
+            LLAMA_SHA="a004673e64cf0a3233051fecad49189ae41d4448f47d80058aed58a675e63e84"
             curl -fSL --retry 3 --retry-delay 2 "$LLAMA_URL" -o llama-linux.tar.gz
             echo "${LLAMA_SHA}  llama-linux.tar.gz" | sha256sum -c -
             tar -xzf llama-linux.tar.gz --strip-components=1 -C dist/bin
             ./dist/selfware --version
             ./dist/selfware --config dist/selfware.toml.example --validate-config
             ./dist/selfware boot --cards >/dev/null
+            ./dist/selfware engine probe --json >/dev/null
+            ./dist/selfware models list --json >/dev/null
+            ./dist/selfware models fit --json >/dev/null
             ./dist/bin/llama-server --version
+          elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz"
+            LLAMA_SHA="648f6f3b93323196db82eacd9739a323e85663f97fb5989d004589da1003477a"
+            curl -fSL --retry 3 --retry-delay 2 "$LLAMA_URL" -o llama-linux-arm64.tar.gz
+            echo "${LLAMA_SHA}  llama-linux-arm64.tar.gz" | sha256sum -c -
+            tar -xzf llama-linux-arm64.tar.gz --strip-components=1 -C dist/bin
           fi
           cd dist
           tar -czvf ../${{ matrix.name }}.tar.gz *
@@ -178,25 +191,33 @@ jobs:
         if: matrix.archive == 'zip' && matrix.os != 'windows-2022'
         run: |
           set -euo pipefail
-          mkdir -p dist/bin
+          mkdir -p dist/bin dist/models
           cp target/${{ matrix.target }}/release/selfware dist/
           cp README.md LICENSE dist/ 2>/dev/null || true
           cp selfware.example.toml dist/selfware.toml.example 2>/dev/null || true
           cp selfware.example.toml dist/selfware.example.toml 2>/dev/null || true
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-macos-arm64.tar.gz"
-            LLAMA_SHA="4f5b8de12e0b9516658ca6a5764c6ffb3d7c659c3dd538556b1413c7b4050662"
+            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-macos-arm64.tar.gz"
+            LLAMA_SHA="9b707737264d11dc6dac579734dc69549a893783a478f0e18f799dc79a4be6c4"
           else
-            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-macos-x64.tar.gz"
-            LLAMA_SHA="c8094268b6bf62f4998f0e45656fd9f5e2d4afb6b1cd0044d761db64be1dd47d"
+            LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-macos-x64.tar.gz"
+            LLAMA_SHA="57a4c7863db018f51340f5e23ec59dfc47c9faf36ba096eae7c6208d272e6799"
           fi
           curl -fSL --retry 3 --retry-delay 2 "$LLAMA_URL" -o llama-macos.tar.gz
           echo "${LLAMA_SHA}  llama-macos.tar.gz" | shasum -a 256 -c -
           tar -xzf llama-macos.tar.gz --strip-components=1 -C dist/bin
+          MODEL_URL="https://huggingface.co/unsloth/functiongemma-270m-it-GGUF/resolve/main/functiongemma-270m-it-UD-Q6_K_XL.gguf"
+          MODEL_SHA="906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759"
+          MODEL_DEST="dist/models/functiongemma-270m-it-UD-Q6_K_XL.gguf"
+          curl -fSL --retry 3 --retry-delay 2 "$MODEL_URL" -o "$MODEL_DEST"
+          echo "${MODEL_SHA}  ${MODEL_DEST}" | shasum -a 256 -c -
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
             ./dist/selfware --version
             ./dist/selfware --config dist/selfware.toml.example --validate-config
             ./dist/selfware boot --cards >/dev/null
+            ./dist/selfware engine probe --json >/dev/null
+            ./dist/selfware models list --json >/dev/null
+            ./dist/selfware models fit --json >/dev/null
             ./dist/bin/llama-server --version
           fi
           cd dist
@@ -216,9 +237,9 @@ jobs:
           Copy-Item "selfware.example.toml" -Destination "dist/selfware.toml.example" -ErrorAction SilentlyContinue
           Copy-Item "selfware.example.toml" -Destination "dist/selfware.example.toml" -ErrorAction SilentlyContinue
 
-          # Bundle llama-server.exe + CPU runtime DLLs (llama.cpp b12110)
-          $llamaUrl = "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cpu-x64.zip"
-          $llamaSha = "98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5da2"
+          # Bundle llama-server.exe + CPU runtime DLLs (llama.cpp b12859)
+          $llamaUrl = "https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-win-cpu-x64.zip"
+          $llamaSha = "d62318c961794b46b690470490a856397d242f65d1a9122ace0a1dcbc82b8cc4"
           & curl.exe -fSL --retry 3 --retry-delay 2 $llamaUrl -o "llama-win.zip"
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to download llama.cpp Windows runtime"
@@ -242,6 +263,86 @@ jobs:
             Get-ChildItem -Path "llama-extracted" -Filter $pattern -Recurse | Copy-Item -Destination "dist/bin/" -Force
           }
 
+          # Bundle Microsoft Visual C++ 2015-2022 Redistributable runtime DLLs
+          # beside both selfware.exe (dist/) and llama-server.exe (dist/bin/) so
+          # clean Windows hosts do not hit STATUS_DLL_NOT_FOUND (0xC0000135).
+          $vcRedistDirs = @()
+          $vswhere = if (${env:ProgramFiles(x86)}) {
+            Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          } else {
+            $null
+          }
+          if ($vswhere -and (Test-Path -Path $vswhere -PathType Leaf)) {
+            $vsInstalls = & $vswhere -products * -sort -property installationPath 2>$null
+            if ($LASTEXITCODE -eq 0 -and $vsInstalls) {
+              foreach ($vsRoot in $vsInstalls) {
+                if ($vsRoot) {
+                  $foundDirs = Get-Item -Path (Join-Path $vsRoot "VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT") -ErrorAction SilentlyContinue |
+                    Where-Object { $_.PSIsContainer } |
+                    Sort-Object FullName -Descending
+                  foreach ($dir in $foundDirs) {
+                    if ($dir -and $dir.FullName) {
+                      $vcRedistDirs += $dir.FullName
+                    }
+                  }
+                }
+              }
+            }
+          }
+          foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if ($pf) {
+              $foundDirs = Get-Item -Path (Join-Path $pf "Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT") -ErrorAction SilentlyContinue |
+                Where-Object { $_.PSIsContainer } |
+                Sort-Object FullName -Descending
+              foreach ($dir in $foundDirs) {
+                if ($dir -and $dir.FullName) {
+                  $vcRedistDirs += $dir.FullName
+                }
+              }
+            }
+          }
+          if ($env:VCToolsRedistDir) {
+            $foundDirs = Get-Item -Path (Join-Path $env:VCToolsRedistDir "x64\Microsoft.VC*.CRT") -ErrorAction SilentlyContinue |
+              Where-Object { $_.PSIsContainer } |
+              Sort-Object FullName -Descending
+            foreach ($dir in $foundDirs) {
+              if ($dir -and $dir.FullName) {
+                $vcRedistDirs += $dir.FullName
+              }
+            }
+          }
+          $vcSearchDirs = @($vcRedistDirs | Where-Object { $_ } | Select-Object -Unique)
+          if ($env:SystemRoot) {
+            $vcSearchDirs += (Join-Path $env:SystemRoot "System32")
+          }
+
+          $vcRuntimeDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+          foreach ($dll in $vcRuntimeDlls) {
+            $foundPath = $null
+            foreach ($dir in $vcSearchDirs) {
+              $candidate = Join-Path $dir $dll
+              if (Test-Path -Path $candidate -PathType Leaf) {
+                $foundPath = $candidate
+                break
+              }
+            }
+            if ($foundPath) {
+              Copy-Item -Path $foundPath -Destination "dist/$dll" -Force
+              Copy-Item -Path $foundPath -Destination "dist/bin/$dll" -Force
+              Write-Host "Bundled $dll from $foundPath"
+            } else {
+              Write-Warning "VC++ runtime DLL not found on runner: $dll"
+            }
+          }
+          foreach ($requiredDll in @("vcruntime140.dll", "msvcp140.dll")) {
+            foreach ($targetDir in @("dist", "dist/bin")) {
+              $destPath = Join-Path $targetDir $requiredDll
+              if (-not (Test-Path -Path $destPath -PathType Leaf)) {
+                throw "Required Microsoft Visual C++ runtime DLL missing from ${targetDir}/: $requiredDll (searched: $($vcSearchDirs -join ', '))"
+              }
+            }
+          }
+
           # Smoke-test packaged Windows executables and DLL linkage on windows-2022 before archiving
           & .\dist\selfware.exe --version
           if ($LASTEXITCODE -ne 0) { throw "selfware.exe --version failed" }
@@ -249,10 +350,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "selfware.exe --config dist\selfware.toml.example --validate-config failed" }
           & .\dist\selfware.exe boot --cards | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "selfware.exe boot --cards failed" }
+          & .\dist\selfware.exe engine probe --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "selfware.exe engine probe --json failed" }
+          & .\dist\selfware.exe engine plan ternary-bonsai-2.5-27b-ptq1 --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "selfware.exe engine plan bonsai failed" }
+          & .\dist\selfware.exe models list --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "selfware.exe models list --json failed" }
+          & .\dist\selfware.exe models fit --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "selfware.exe models fit --json failed" }
           & .\dist\bin\llama-server.exe --version
           if ($LASTEXITCODE -ne 0) { throw "llama-server.exe --version failed (missing DLL or bad binary)" }
 
-          # 1. Lightweight Windows hotpatch archive (selfware.exe + bundled llama-server LFM3 GSQ/SLQ CPU runner)
+          # 1. Lightweight Windows hotpatch archive (selfware.exe + bundled llama-server b12859 CPU runtime, without GGUF model weights)
           Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.name }}-hotpatch.zip" -Force
 
           # 2. Full Windows release archive (selfware.exe + bundled llama-server + functiongemma-270m-it-UD-Q6_K_XL.gguf support system model)

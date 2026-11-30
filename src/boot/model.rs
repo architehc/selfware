@@ -47,6 +47,34 @@ pub const LFM3_SLQ_MODEL_SHA256: &str =
 pub const LFM3_SLQ_MODEL_SIZE_BYTES: u64 = 1_587_721_664;
 pub const LFM3_SLQ_MODEL_FILE_NAME: &str = "LFM3-1.7B-GSQ-Q6_K_SLQ.gguf";
 
+/// PrismML Ternary-Bonsai-2.5-27B (`prism-ml/Ternary-Bonsai-2.5-27B-GGUF` `PTQ1_0`) —
+/// 5.58 GiB ternary (`GGML_TYPE_PTQ1_0 = 143`, group-128 + Prism Hadamard) dense
+/// 27B hybrid GDN+Attention agentic coder fitting under 8 GiB VRAM/RSS with `-np 1`.
+pub const BONSAI_27B_MODEL_URL: &str =
+    "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf";
+pub const BONSAI_27B_MODEL_SHA256: &str =
+    "929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe";
+pub const BONSAI_27B_MODEL_SIZE_BYTES: u64 = 5_993_834_848;
+pub const BONSAI_27B_MODEL_FILE_NAME: &str = "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf";
+pub const BONSAI_27B_MODEL_ID: &str = "ternary-bonsai-2.5-27b-ptq1";
+pub const BONSAI_CTX_16K: usize = 16_384;
+pub const BONSAI_CTX_32K: usize = 32_768;
+pub const BONSAI_CTX_64K: usize = 65_536;
+
+/// ISTA-DASLab Inkling-2-Mini GSQ-RCO (`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` `Q2_K_XL`) —
+/// 9.12 GiB looped sparse MoE (24->48 layers, 128E/8A, 3.00 bpw across 15 upstream GGUF
+/// quant types incl. `Q2_0`), largest flagship model in Selfware's local cohort.
+pub const INKLING_2_MINI_MODEL_URL: &str =
+    "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/main/Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf";
+pub const INKLING_2_MINI_MODEL_SHA256: &str =
+    "df264db473adf61660f1968726646a73599e295e882d6a120f675363bd8179e0";
+pub const INKLING_2_MINI_MODEL_SIZE_BYTES: u64 = 9_792_516_224;
+pub const INKLING_2_MINI_MODEL_FILE_NAME: &str = "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf";
+pub const INKLING_2_MINI_MODEL_ID: &str = "inkling-2-mini-gsq-rco-q2k-xl";
+pub const INKLING_CTX_32K: usize = 32_768;
+pub const INKLING_CTX_64K: usize = 65_536;
+pub const INKLING_CTX_128K: usize = 131_072;
+
 /// Supported context window sizes for LiquidAI LFM3-1.7B-GSQ (native `n_ctx_train = 262144`):
 /// - `65_536` (64k): ~1.49 GiB RSS (`-np 1 --no-repack -ctk q8_0 -ctv q8_0`)
 /// - `131_072` (128k): ~1.89 GiB RSS (`-np 1 --no-repack -ctk q8_0 -ctv q8_0`)
@@ -56,7 +84,7 @@ pub const LFM3_CTX_128K: usize = 131_072;
 pub const LFM3_CTX_256K: usize = 262_144;
 pub const LFM3_SUPPORTED_CONTEXTS: &[usize] = &[LFM3_CTX_64K, LFM3_CTX_128K, LFM3_CTX_256K];
 
-/// Pinned local CPU helper model specification (URL + exact byte size + SHA256).
+/// Pinned local helper/cohort model specification (URL + exact byte size + SHA256).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootModelSpec {
     pub id: &'static str,
@@ -67,7 +95,11 @@ pub struct BootModelSpec {
     pub description: &'static str,
 }
 
-/// Verified catalog of local CPU helper models supported by the bundled `llama-server` runner.
+/// Verified 4-tier catalog of local models supported by Selfware's inference engine:
+/// - Tier 1 (< 2 GiB): `boot-assistant` (`FunctionGemma 270M IT`)
+/// - Tier 2 (< 2 GiB): `lfm3-1.7b-gsq-1gb` & `lfm3-1.7b-gsq-slq`
+/// - Tier 3 (< 8 GiB): `ternary-bonsai-2.5-27b-ptq1` (`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`)
+/// - Tier 4 (12+ GiB): `inkling-2-mini-gsq-rco-q2k-xl` (`Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf`)
 pub const BOOT_MODELS: &[BootModelSpec] = &[
     BootModelSpec {
         id: "lfm3-1.7b-gsq-1gb",
@@ -93,9 +125,25 @@ pub const BOOT_MODELS: &[BootModelSpec] = &[
         size_bytes: MODEL_SIZE_BYTES,
         description: "Google FunctionGemma 270M IT (UD-Q6_K_XL, 273 MB) — ultra-lightweight 32k-ctx function-calling setup assistant",
     },
+    BootModelSpec {
+        id: BONSAI_27B_MODEL_ID,
+        file_name: BONSAI_27B_MODEL_FILE_NAME,
+        url: BONSAI_27B_MODEL_URL,
+        sha256: BONSAI_27B_MODEL_SHA256,
+        size_bytes: BONSAI_27B_MODEL_SIZE_BYTES,
+        description: "PrismML Ternary-Bonsai-2.5-27B (PTQ1_0, 5.58 GiB) — <8 GiB VRAM/RSS dense 27B agentic coder (16k/32k/64k ctx)",
+    },
+    BootModelSpec {
+        id: INKLING_2_MINI_MODEL_ID,
+        file_name: INKLING_2_MINI_MODEL_FILE_NAME,
+        url: INKLING_2_MINI_MODEL_URL,
+        sha256: INKLING_2_MINI_MODEL_SHA256,
+        size_bytes: INKLING_2_MINI_MODEL_SIZE_BYTES,
+        description: "ISTA-DASLab Inkling-2-Mini GSQ-RCO (Q2_K_XL, 9.12 GiB) — largest flagship looped MoE coder (12+ GiB VRAM / 16+ GiB unified RAM)",
+    },
 ];
 
-/// Pinned cross-platform `llama.cpp` (`b12110`) runtime archive specification.
+/// Pinned cross-platform `llama.cpp` (`b12859`) runtime archive specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlamaServerRuntimeSpec {
     pub os: &'static str,
@@ -106,40 +154,57 @@ pub struct LlamaServerRuntimeSpec {
     pub size_bytes: u64,
 }
 
-/// Official `ggml-org/llama.cpp` release `b12110` archives (with LFM3 + GSQ/SLQ support)
-/// for macOS (`aarch64` & `x86_64`), Linux (`x86_64`), and Windows (`x86_64`).
+/// Official `ggml-org/llama.cpp` release `b12859` archives (supporting `gemma3`,
+/// `lfm3`, `inkling2_loop`, and `Q2_0` + `prism.hadamard`) with verified GitHub
+/// Release SHA-256 digests across all 6 OS/arch targets.
 pub const LLAMA_SERVER_RUNTIMES: &[LlamaServerRuntimeSpec] = &[
     LlamaServerRuntimeSpec {
         os: "macos",
         arch: "aarch64",
-        archive_name: "llama-b12110-bin-macos-arm64.tar.gz",
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-macos-arm64.tar.gz",
-        sha256: "4f5b8de12e0b9516658ca6a5764c6ffb3d7c659c3dd538556b1413c7b4050662",
-        size_bytes: 16_650_691,
+        archive_name: "llama-b12859-bin-macos-arm64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-macos-arm64.tar.gz",
+        sha256: "9b707737264d11dc6dac579734dc69549a893783a478f0e18f799dc79a4be6c4",
+        size_bytes: 16_968_100,
     },
     LlamaServerRuntimeSpec {
         os: "macos",
         arch: "x86_64",
-        archive_name: "llama-b12110-bin-macos-x64.tar.gz",
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-macos-x64.tar.gz",
-        sha256: "c8094268b6bf62f4998f0e45656fd9f5e2d4afb6b1cd0044d761db64be1dd47d",
-        size_bytes: 12_388_601,
+        archive_name: "llama-b12859-bin-macos-x64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-macos-x64.tar.gz",
+        sha256: "57a4c7863db018f51340f5e23ec59dfc47c9faf36ba096eae7c6208d272e6799",
+        size_bytes: 12_700_544,
     },
     LlamaServerRuntimeSpec {
         os: "linux",
         arch: "x86_64",
-        archive_name: "llama-b12110-bin-ubuntu-x64.tar.gz",
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-ubuntu-x64.tar.gz",
-        sha256: "368227edcc229be5f9bed16a2223d79b5e41d0ac2e19bcf5825e82291c060e55",
-        size_bytes: 23_051_958,
+        archive_name: "llama-b12859-bin-ubuntu-x64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-x64.tar.gz",
+        sha256: "a004673e64cf0a3233051fecad49189ae41d4448f47d80058aed58a675e63e84",
+        size_bytes: 23_597_407,
+    },
+    LlamaServerRuntimeSpec {
+        os: "linux",
+        arch: "aarch64",
+        archive_name: "llama-b12859-bin-ubuntu-arm64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz",
+        sha256: "648f6f3b93323196db82eacd9739a323e85663f97fb5989d004589da1003477a",
+        size_bytes: 19_137_544,
     },
     LlamaServerRuntimeSpec {
         os: "windows",
         arch: "x86_64",
-        archive_name: "llama-b12110-bin-win-cpu-x64.zip",
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cpu-x64.zip",
-        sha256: "98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5da2",
-        size_bytes: 24_708_445,
+        archive_name: "llama-b12859-bin-win-cpu-x64.zip",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-win-cpu-x64.zip",
+        sha256: "d62318c961794b46b690470490a856397d242f65d1a9122ace0a1dcbc82b8cc4",
+        size_bytes: 25_420_861,
+    },
+    LlamaServerRuntimeSpec {
+        os: "windows",
+        arch: "aarch64",
+        archive_name: "llama-b12859-bin-win-cpu-arm64.zip",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-win-cpu-arm64.zip",
+        sha256: "764db5f7d44f7a3e65f499cee8b0b81f519c274ea87da2fc18ef28c78bce8bc9",
+        size_bytes: 13_445_418,
     },
 ];
 
@@ -179,6 +244,12 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
     if lower.starts_with("functiongemma") || lower.ends_with("/functiongemma-270m-it") {
         return BOOT_MODELS.iter().find(|m| m.id == "boot-assistant");
     }
+    if lower.contains("bonsai") || lower.contains("ptq1_0") || lower.contains("ptq1") {
+        return BOOT_MODELS.iter().find(|m| m.id == BONSAI_27B_MODEL_ID);
+    }
+    if lower.contains("inkling-2") || lower.contains("inkling2") || lower == "inkling" {
+        return BOOT_MODELS.iter().find(|m| m.id == INKLING_2_MINI_MODEL_ID);
+    }
     None
 }
 
@@ -188,6 +259,8 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
 /// - Context-tagged aliases (`*-64k`, `*-128k`, `*-256k`) map to `65_536`,
 ///   `131_072`, and `262_144` respectively
 /// - Other `lfm3-*` models default to `65_536` (64k)
+/// - `bonsai*` (`Ternary-Bonsai-2.5-27B-PTQ1_0`) defaults to `32_768` (32k `q8_0` KV < 8 GiB)
+/// - `inkling*` (`Inkling-2-Mini-GSQ-RCO-Q2_K_XL`) defaults to `32_768` (32k bounded SWA `LLAMA_ARG_SWA_FULL=0`)
 /// - `functiongemma*` aliases default to `32_768` (32k native context)
 /// - `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`) defaults to `8_192`
 pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option<usize>) -> usize {
@@ -207,11 +280,25 @@ pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option
             .filter(|&c| c >= LFM3_CTX_64K)
             .unwrap_or(LFM3_CTX_64K);
     }
+    if lower.ends_with("-32k") {
+        return configured_ctx
+            .filter(|&c| c >= BONSAI_CTX_16K)
+            .unwrap_or(BONSAI_CTX_32K);
+    }
+    if lower.ends_with("-16k") {
+        return configured_ctx
+            .filter(|&c| c >= BONSAI_CTX_16K)
+            .unwrap_or(BONSAI_CTX_16K);
+    }
     if let Some(ctx) = configured_ctx.filter(|&c| c > 0) {
         return ctx;
     }
     if lower.starts_with("lfm3") {
         LFM3_CTX_64K
+    } else if lower.contains("bonsai") || lower.contains("ptq1") {
+        BONSAI_CTX_32K
+    } else if lower.contains("inkling") {
+        INKLING_CTX_32K
     } else if lower.contains("functiongemma") {
         FUNCTIONGEMMA_CTX_32K
     } else {
@@ -409,29 +496,104 @@ pub fn find_llama_server() -> Option<PathBuf> {
     resolve_llama_server(env_val, path_hit)
 }
 
-/// Ensure `llama-server` is available for the current platform: returns an
-/// existing binary from [`find_llama_server`] when present, or downloads,
-/// SHA256-verifies, and extracts the pinned `ggml-org/llama.cpp` `b12110`
-/// archive for the host OS/arch (`macos-arm64`, `macos-x64`, `linux-x64`,
-/// `windows-x64`) into `dir/bin/`.
+/// Marker file recording the SHA-256 archive digest of the extracted `llama-server`
+/// runtime under `boot_dir()/bin/`, so upgrades (e.g. `b12110` -> `b12859`) refresh
+/// stale cached binaries automatically.
+pub const LLAMA_RUNTIME_MARKER_FILE: &str = ".runtime-sha256";
+
+/// Check whether `bin_dir/.runtime-sha256` matches `expected_sha256`.
+pub fn runtime_marker_matches(bin_dir: &Path, expected_sha256: &str) -> bool {
+    let marker = bin_dir.join(LLAMA_RUNTIME_MARKER_FILE);
+    std::fs::read_to_string(marker)
+        .ok()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(expected_sha256.trim()))
+}
+
+fn write_runtime_marker(bin_dir: &Path, sha256: &str) -> Result<()> {
+    let marker = bin_dir.join(LLAMA_RUNTIME_MARKER_FILE);
+    std::fs::write(&marker, format!("{}\n", sha256.trim()))
+        .with_context(|| format!("writing runtime marker {}", marker.display()))
+}
+
+/// Ensure `llama-server` is available for the current platform:
+/// 1. Honors an explicit `LLAMA_SERVER` environment override immediately.
+/// 2. Uses a release-bundled `<exe_dir>/bin/llama-server` when present.
+/// 3. Reuses `dir/bin/llama-server` ONLY when its `.runtime-sha256` marker
+///    matches the pinned `ggml-org/llama.cpp` `b12859` digest (refreshing stale
+///    cached binaries such as `b12110` automatically).
+/// 4. Falls back to `PATH` lookup if no cached binary is installed yet, or
+///    downloads, SHA-256-verifies, and extracts the pinned `b12859` archive
+///    for the host OS/arch (`macos-arm64`, `macos-x64`, `linux-x64`,
+///    `linux-arm64`, `windows-x64`, `windows-arm64`) into `dir/bin/`.
 pub async fn ensure_llama_server(dir: &Path) -> Result<PathBuf> {
-    if let Some(existing) = find_llama_server() {
-        return Ok(existing);
+    if let Ok(env_val) = std::env::var("LLAMA_SERVER") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
     }
-    let Some(spec) = current_platform_llama_runtime_spec() else {
-        bail!("{}", LLAMA_INSTALL_HINT);
-    };
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    if let Some(ref exe) = exe_dir {
+        let names: &[&str] = if cfg!(windows) {
+            &["llama-server.exe", "llama-server"]
+        } else {
+            &["llama-server", "llama-server.exe"]
+        };
+        for name in names {
+            for candidate in [exe.join("bin").join(name), exe.join(name)] {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
     let bin_dir = dir.join("bin");
     let expected_bin = bin_dir.join(LLAMA_SERVER_BIN_NAME);
+    let legacy_root_bin = dir.join(LLAMA_SERVER_BIN_NAME);
+    let spec_opt = current_platform_llama_runtime_spec();
+
     if expected_bin.is_file() {
-        return Ok(expected_bin);
+        match spec_opt {
+            Some(spec) if runtime_marker_matches(&bin_dir, spec.sha256) => {
+                return Ok(expected_bin);
+            }
+            None => {
+                return Ok(expected_bin);
+            }
+            Some(spec) => {
+                eprintln!(
+                    "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
+                    bin_dir.display(),
+                    spec.archive_name
+                );
+                let _ = std::fs::remove_file(&expected_bin);
+                let _ = std::fs::remove_file(&legacy_root_bin);
+            }
+        }
+    } else if legacy_root_bin.is_file() {
+        if spec_opt.is_some() {
+            let _ = std::fs::remove_file(&legacy_root_bin);
+        } else {
+            return Ok(legacy_root_bin);
+        }
+    } else if let Some(path_hit) = find_llama_server_in_path(std::env::var_os("PATH").as_deref()) {
+        return Ok(path_hit);
     }
+
+    let Some(spec) = spec_opt else {
+        bail!("{}", LLAMA_INSTALL_HINT);
+    };
     std::fs::create_dir_all(&bin_dir).with_context(|| format!("creating {}", bin_dir.display()))?;
     let archive_path = dir.join(spec.archive_name);
     download_verified_archive(dir, &archive_path, spec).await?;
     extract_llama_runtime_archive(&archive_path, &bin_dir, spec)?;
     let _ = std::fs::remove_file(&archive_path);
     if expected_bin.is_file() {
+        write_runtime_marker(&bin_dir, spec.sha256)?;
         return Ok(expected_bin);
     }
     bail!(
@@ -509,32 +671,12 @@ fn extract_llama_runtime_archive(
     bin_dir: &Path,
     spec: &LlamaServerRuntimeSpec,
 ) -> Result<()> {
-    use crate::safety::process_env::SanitizedEnvExt;
-
-    let status = if spec.archive_name.ends_with(".tar.gz") {
-        Command::new("tar")
-            .sanitized_env()
-            .arg("-xzf")
-            .arg(archive_path)
-            .arg("--strip-components=1")
-            .arg("-C")
-            .arg(bin_dir)
-            .status()
-            .context("extracting llama-server .tar.gz archive with tar")?
-    } else {
-        Command::new("tar")
-            .sanitized_env()
-            .arg("-xf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(bin_dir)
-            .status()
-            .context("extracting llama-server .zip archive with tar")?
-    };
-    if !status.success() {
-        bail!("extracting {} exited with {}", spec.archive_name, status);
-    }
-    Ok(())
+    crate::engine::runtime_catalog::extract_runtime_archive(
+        archive_path,
+        spec.archive_name,
+        bin_dir,
+        true,
+    )
 }
 
 /// Where to get llama.cpp when no server binary is available.
@@ -705,8 +847,45 @@ pub fn format_download_preflight_banner(
     } else {
         spec.sha256.to_string()
     };
-    let ram_badge = if readiness.ram_ok { "PASS" } else { "WARN" };
-    let disk_badge = if readiness.disk_ok { "PASS" } else { "FAIL" };
+    let ram_badge = if !readiness.ram_measured {
+        "UNMEASURED"
+    } else if readiness.ram_ok {
+        "PASS"
+    } else {
+        "WARN"
+    };
+    let disk_badge = if !readiness.disk_measured {
+        "UNMEASURED"
+    } else if readiness.disk_ok {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let ram_line = if readiness.ram_measured {
+        format!(
+            "  │ Host RAM:    [{}] {} MiB available (requires ~{} MiB RSS at {} ctx)",
+            ram_badge,
+            readiness.available_ram_mb,
+            readiness.required_ram_mb,
+            readiness.context_length
+        )
+    } else {
+        format!(
+            "  │ Host RAM:    [{}] available RAM unmeasured (requires ~{} MiB RSS at {} ctx)",
+            ram_badge, readiness.required_ram_mb, readiness.context_length
+        )
+    };
+    let disk_line = if readiness.disk_measured {
+        format!(
+            "  │ Host Disk:   [{}] {} MiB free (requires {} MiB incl. atomic buffer)",
+            disk_badge, readiness.available_disk_mb, readiness.required_disk_mb
+        )
+    } else {
+        format!(
+            "  │ Host Disk:   [{}] free disk unmeasured / mount unknown (requires {} MiB incl. atomic buffer)",
+            disk_badge, readiness.required_disk_mb
+        )
+    };
     let mut lines = vec![
         "  ┌─ Selfware Local Model Download ──────────────────────────────────────────".to_string(),
         format!("  │ Model:       {} ({})", spec.id, spec.file_name),
@@ -716,17 +895,8 @@ pub fn format_download_preflight_banner(
             size_mib, spec.size_bytes, short_sha
         ),
         format!("  │ Destination: {}", dest.display()),
-        format!(
-            "  │ Host RAM:    [{}] {} MiB available (requires ~{} MiB RSS at {} ctx)",
-            ram_badge,
-            readiness.available_ram_mb,
-            readiness.required_ram_mb,
-            readiness.context_length
-        ),
-        format!(
-            "  │ Host Disk:   [{}] {} MiB free (requires {} MiB incl. atomic buffer)",
-            disk_badge, readiness.available_disk_mb, readiness.required_disk_mb
-        ),
+        ram_line,
+        disk_line,
         format!(
             "  │ Optimal Fit: {} (ctx {})",
             readiness.recommended_model_id, readiness.recommended_context_length
@@ -741,7 +911,7 @@ pub fn format_download_preflight_banner(
                 .to_string(),
         );
         lines.push(
-            "  │              • Local LFM3-1.7B-GSQ (64k/128k/256k ctx, ~1.53–1.98 GiB RAM)"
+            "  │              • Local LFM3-1.7B-GSQ (64k/128k/256k ctx, 1,580–2,040 MiB RAM)"
                 .to_string(),
         );
         lines.push(
@@ -761,15 +931,22 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
 
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let default_ctx = resolve_boot_model_context(Some(spec.id), None);
-    let avail_ram_mb = detect_available_memory_mb();
-    let avail_disk_mb = detect_available_disk_mb(dir);
-    let readiness =
-        evaluate_model_resource_readiness(spec, default_ctx, false, avail_ram_mb, avail_disk_mb);
+    let mem = measure_memory_snapshot();
+    let (avail_disk_mb, disk_measured) = detect_available_disk_measured(dir);
+    let readiness = evaluate_model_resource_readiness_with_measurement(
+        spec,
+        default_ctx,
+        false,
+        mem.system_available_mb,
+        mem.measured,
+        avail_disk_mb,
+        disk_measured,
+    );
     println!(
         "{}",
         format_download_preflight_banner(spec, dest, &readiness)
     );
-    if !readiness.disk_ok {
+    if readiness.disk_measured && !readiness.disk_ok {
         bail!(
             "insufficient disk space in {} to download {} (need {} MiB including temporary buffer, available {} MiB) — free disk space or set SELFWARE_BOOT_MODEL to an existing GGUF path",
             dir.display(),
@@ -857,50 +1034,101 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
     Ok(())
 }
 
-/// Select the best pinned CPU helper model that fits comfortably inside
-/// `available_ram_mb` (leaving headroom for OS + `llama-server` KV cache + `selfware`):
-/// - `< 1500` MB: `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`, 273 MB weights, ~476 MB RSS)
-/// - `1500..2600` MB (2 GB RAM class): `lfm3-1.7b-gsq-1gb` (`LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`, 954 MiB weights, ~1.53 GiB RSS at 64k)
-/// - `>= 2600` MB: `lfm3-1.7b-gsq-slq` (`LFM3-1.7B-GSQ-Q6_K_SLQ.gguf`, 1.51 GiB weights, ~2.15 GiB RSS at 64k)
+/// Select the best pinned local model from [`BOOT_MODELS`] (4-tier cohort) that
+/// fits inside `available_ram_mb` using [`required_ram_mb_for_spec`] thresholds:
+/// - Tier 1 (`< 1,580` MiB): `boot-assistant` (`functiongemma-270m-it`, `520 MiB` req)
+/// - Tier 2 (`1,580..2,610` MiB): `lfm3-1.7b-gsq-1gb` (`1,580–2,040 MiB` req)
+/// - Tier 2 SLQ (`2,610..8,192` MiB): `lfm3-1.7b-gsq-slq` (`2,150–2,610 MiB` req)
+/// - Tier 3 (`8,192..12,288` MiB): `ternary-bonsai-2.5-27b-ptq1` (`7,450–7,700 MiB` req)
+/// - Tier 4 (`>= 12,288` MiB): `inkling-2-mini-gsq-rco-q2k-xl` (`10,900–11,600 MiB` req)
 pub fn pick_boot_model_for_memory(available_ram_mb: u64) -> &'static BootModelSpec {
-    if available_ram_mb < 1500 {
+    if available_ram_mb < 1580 {
         find_boot_model_spec("boot-assistant").expect("boot-assistant spec exists")
-    } else if available_ram_mb < 2600 {
+    } else if available_ram_mb < 2610 {
         find_boot_model_spec("lfm3-1.7b-gsq-1gb").expect("lfm3-1.7b-gsq-1gb spec exists")
-    } else {
+    } else if available_ram_mb < 8192 {
         find_boot_model_spec("lfm3-1.7b-gsq-slq").expect("lfm3-1.7b-gsq-slq spec exists")
-    }
-}
-
-/// Detect available system RAM in MiB via `sysinfo` (falls back to 2048 MiB on error).
-pub fn detect_available_memory_mb() -> u64 {
-    use sysinfo::System;
-    let mut sys = System::new();
-    sys.refresh_memory();
-    let avail = sys.available_memory();
-    let total = sys.total_memory();
-    let effective_bytes = if avail > 0 { avail } else { total };
-    if effective_bytes == 0 {
-        2048
+    } else if available_ram_mb < 12_288 {
+        find_boot_model_spec(BONSAI_27B_MODEL_ID).expect("ternary-bonsai-2.5-27b-ptq1 spec exists")
     } else {
-        effective_bytes / (1024 * 1024)
+        find_boot_model_spec(INKLING_2_MINI_MODEL_ID)
+            .expect("inkling-2-mini-gsq-rco-q2k-xl spec exists")
     }
 }
 
-/// Detect available disk space in MiB on the mount point containing `target_dir`
-/// via `sysinfo::Disks` (picks the longest matching mount prefix).
-pub fn detect_available_disk_mb(target_dir: &Path) -> u64 {
+/// Measure effective `(available_mb, total_mb, measured)` host RAM via `sysinfo`,
+/// clamping to Linux cgroup memory limits (`sys.cgroup_limits()`) when running
+/// inside a memory-bounded container, and never substituting `total_memory()`
+/// when `available_memory() == 0` (uses `total.saturating_sub(used)` instead).
+fn query_effective_memory_mb(sys: &sysinfo::System) -> (u64, u64, bool) {
+    let host_total = sys.total_memory();
+    let host_used = sys.used_memory();
+    let host_avail = sys.available_memory();
+
+    let mut total_bytes = host_total;
+    let mut avail_bytes = if host_avail > 0 {
+        host_avail
+    } else if host_total > 0 && host_used > 0 {
+        host_total.saturating_sub(host_used)
+    } else {
+        0
+    };
+    let mut measured = host_total > 0 && (host_avail > 0 || host_used > 0);
+
+    if let Some(cg) = sys.cgroup_limits() {
+        // Only apply cgroup ceiling when a real limit smaller than host RAM is active
+        // (unbounded cgroup v1/v2 hierarchies report u64::MAX / >= host_total).
+        if cg.total_memory > 0 && (total_bytes == 0 || cg.total_memory < total_bytes) {
+            total_bytes = cg.total_memory;
+            let cg_avail = if cg.free_memory > 0 {
+                cg.free_memory
+            } else {
+                cg.total_memory.saturating_sub(cg.rss)
+            };
+            avail_bytes = if measured {
+                avail_bytes.min(cg_avail)
+            } else {
+                cg_avail
+            };
+            measured = true;
+        }
+    }
+
+    (
+        avail_bytes / (1024 * 1024),
+        total_bytes / (1024 * 1024),
+        measured,
+    )
+}
+
+/// Detect available system RAM in MiB via `sysinfo` (honoring Linux cgroup limits;
+/// returns `0` if memory cannot be measured).
+pub fn detect_available_memory_mb() -> u64 {
+    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+    let mut sys = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+    );
+    sys.refresh_memory();
+    let (avail_mb, _, _) = query_effective_memory_mb(&sys);
+    avail_mb
+}
+
+/// Detect `(available_disk_mb, measured)` on the mount point containing
+/// `target_dir` via `sysinfo::Disks` (picks the longest matching mount prefix).
+/// Returns `(0, false)` when no mount matches `target_dir` or the mount reports
+/// zero total capacity, so callers never mistake an unknown/unmounted path for `FITS`.
+pub fn detect_available_disk_measured(target_dir: &Path) -> (u64, bool) {
     use sysinfo::Disks;
 
-    let canonical = target_dir
-        .canonicalize()
-        .or_else(|_| {
-            target_dir
-                .parent()
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
-                .and_then(Path::canonicalize)
-        })
-        .unwrap_or_else(|_| target_dir.to_path_buf());
+    let mut probe_path = target_dir.to_path_buf();
+    let canonical = loop {
+        if let Ok(canon) = probe_path.canonicalize() {
+            break canon;
+        }
+        if !probe_path.pop() {
+            break target_dir.to_path_buf();
+        }
+    };
 
     let disks = Disks::new_with_refreshed_list();
     let best_match = disks
@@ -909,16 +1137,21 @@ pub fn detect_available_disk_mb(target_dir: &Path) -> u64 {
         .filter(|d| canonical.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len());
 
-    let avail_bytes = best_match
-        .map(|d| d.available_space())
-        .or_else(|| disks.list().iter().map(|d| d.available_space()).max())
-        .unwrap_or(0);
-    avail_bytes / (1024 * 1024)
+    match best_match {
+        Some(disk) if disk.total_space() > 0 => (disk.available_space() / (1024 * 1024), true),
+        _ => (0, false),
+    }
+}
+
+/// Detect available disk space in MiB on the mount point containing `target_dir`
+/// via `sysinfo::Disks` (picks the longest matching mount prefix).
+pub fn detect_available_disk_mb(target_dir: &Path) -> u64 {
+    detect_available_disk_measured(target_dir).0
 }
 
 /// Pre-flight RAM and disk-space readiness report for a local bundled model
-/// (`LFM3-1.7B-GSQ` 64k/128k/256k or `FunctionGemma 270M` 32k), including
-/// actionable tips to help the user pick the optimal local configuration.
+/// (`LFM3-1.7B-GSQ` 64k/128k/256k, `FunctionGemma 270M` 32k, `Bonsai 27B`, or
+/// `Inkling-2-Mini`), including whether host RAM and disk were genuinely measured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelResourceReadiness {
     pub model_id: &'static str,
@@ -927,9 +1160,11 @@ pub struct ModelResourceReadiness {
     pub model_already_downloaded: bool,
     pub required_ram_mb: u64,
     pub available_ram_mb: u64,
+    pub ram_measured: bool,
     pub ram_ok: bool,
     pub required_disk_mb: u64,
     pub available_disk_mb: u64,
+    pub disk_measured: bool,
     pub disk_ok: bool,
     pub recommended_model_id: &'static str,
     pub recommended_context_length: usize,
@@ -937,14 +1172,27 @@ pub struct ModelResourceReadiness {
 }
 
 impl ModelResourceReadiness {
-    /// Whether both RAM and disk checks passed.
+    /// Whether both RAM and disk checks were measured and passed.
     pub fn is_ready(&self) -> bool {
         self.ram_ok && self.disk_ok
     }
 
     /// Concise one-line status summary for `boot --check` and `llm-doctor`.
     pub fn summary_line(&self) -> String {
-        let disk_note = if self.model_already_downloaded {
+        let ram_status = if !self.ram_measured {
+            "UNMEASURED"
+        } else if self.ram_ok {
+            "OK"
+        } else {
+            "LOW"
+        };
+        let disk_note = if !self.disk_measured {
+            if self.model_already_downloaded {
+                "cached (free disk unmeasured)".to_string()
+            } else {
+                format!("unknown / {} MiB req to download", self.required_disk_mb)
+            }
+        } else if self.model_already_downloaded {
             format!("{} MiB free (cached)", self.available_disk_mb)
         } else {
             format!(
@@ -952,22 +1200,33 @@ impl ModelResourceReadiness {
                 self.available_disk_mb, self.required_disk_mb
             )
         };
+        let disk_status = if !self.disk_measured {
+            if self.model_already_downloaded {
+                "CACHED"
+            } else {
+                "UNMEASURED"
+            }
+        } else if self.disk_ok {
+            "OK"
+        } else {
+            "LOW"
+        };
         format!(
             "{} (ctx {}): RAM {} / {} MiB req [{}], Disk {} [{}] — optimal for host: {} (ctx {})",
             self.model_id,
             self.context_length,
             self.available_ram_mb,
             self.required_ram_mb,
-            if self.ram_ok { "OK" } else { "LOW" },
+            ram_status,
             disk_note,
-            if self.disk_ok { "OK" } else { "LOW" },
+            disk_status,
             self.recommended_model_id,
             self.recommended_context_length,
         )
     }
 }
 
-/// Measured combined RSS (`llama-server` + `selfware`) required for `spec` at `ctx_size`:
+/// Measured combined RSS / VRAM required for `spec` at `ctx_size`:
 /// - `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`): `520 MiB` (measured `476 MiB` at 32k `q8_0` KV + `44 MiB` `selfware`)
 /// - `lfm3-1.7b-gsq-1gb` (`LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`):
 ///   - `<= 64k` (`65536`, `q8_0` KV): `1,580 MiB` (measured `1,530 + 46 = 1,576 MiB`)
@@ -975,6 +1234,10 @@ impl ModelResourceReadiness {
 ///   - `> 128k` (`262144`, `q4_0` KV): `2,040 MiB` (measured `1,984 + 46 = 2,030 MiB`)
 /// - `lfm3-1.7b-gsq-slq` (`LFM3-1.7B-GSQ-Q6_K_SLQ.gguf`):
 ///   - `<= 64k`: `2,150 MiB`, `<= 128k`: `2,550 MiB`, `> 128k`: `2,610 MiB`
+/// - `ternary-bonsai-2.5-27b-ptq1` (`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`, 5.58 GiB weights + 0.15 GiB GDN state + KV + ~0.6 GiB buf, `-np 1`):
+///   - `<= 16k` (F16 KV): `7,450 MiB`, `<= 32k` (`q8_0` KV): `7,600 MiB`, `> 32k` (`q4_0` KV): `7,700 MiB` (all `< 8 GiB`)
+/// - `inkling-2-mini-gsq-rco-q2k-xl` (`Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf`, 9.12 GiB weights + bounded SWA `LLAMA_ARG_SWA_FULL=0` KV + ~0.8 GiB buf, `-np 1`):
+///   - `<= 32k` (`q8_0` KV): `10,900 MiB`, `<= 64k` (`q8_0` KV): `11,450 MiB`, `> 64k` (`q4_0` KV): `11,600 MiB` (`12+ GiB` VRAM / `16+ GiB` unified RAM)
 pub fn required_ram_mb_for_spec(spec: &BootModelSpec, ctx_size: usize) -> u64 {
     match spec.id {
         "boot-assistant" => 520,
@@ -985,6 +1248,24 @@ pub fn required_ram_mb_for_spec(spec: &BootModelSpec, ctx_size: usize) -> u64 {
                 2550
             } else {
                 2150
+            }
+        }
+        BONSAI_27B_MODEL_ID => {
+            if ctx_size > BONSAI_CTX_32K {
+                7700
+            } else if ctx_size > BONSAI_CTX_16K {
+                7600
+            } else {
+                7450
+            }
+        }
+        INKLING_2_MINI_MODEL_ID => {
+            if ctx_size > INKLING_CTX_64K {
+                11_600
+            } else if ctx_size > INKLING_CTX_32K {
+                11_450
+            } else {
+                10_900
             }
         }
         _ => {
@@ -1000,12 +1281,37 @@ pub fn required_ram_mb_for_spec(spec: &BootModelSpec, ctx_size: usize) -> u64 {
 }
 
 /// Pure, deterministic evaluation of RAM + disk readiness and optimization tips.
+/// Treats `available_ram_mb == 0` or `available_disk_mb == 0` as unmeasured/insufficient
+/// rather than silently reporting `FITS` (`AGENTS.md` Rule 3).
 pub fn evaluate_model_resource_readiness(
     spec: &BootModelSpec,
     ctx_size: usize,
     model_already_downloaded: bool,
     available_ram_mb: u64,
     available_disk_mb: u64,
+) -> ModelResourceReadiness {
+    evaluate_model_resource_readiness_with_measurement(
+        spec,
+        ctx_size,
+        model_already_downloaded,
+        available_ram_mb,
+        available_ram_mb > 0,
+        available_disk_mb,
+        available_disk_mb > 0,
+    )
+}
+
+/// Pure evaluation of RAM + disk readiness with explicit `ram_measured` and
+/// `disk_measured` flags so callers can distinguish `0 MiB free on a full disk`
+/// from `mount point unmeasured`.
+pub fn evaluate_model_resource_readiness_with_measurement(
+    spec: &BootModelSpec,
+    ctx_size: usize,
+    model_already_downloaded: bool,
+    available_ram_mb: u64,
+    ram_measured: bool,
+    available_disk_mb: u64,
+    disk_measured: bool,
 ) -> ModelResourceReadiness {
     let required_ram_mb = required_ram_mb_for_spec(spec, ctx_size);
     let model_mb = spec.size_bytes.div_ceil(1024 * 1024);
@@ -1014,31 +1320,58 @@ pub fn evaluate_model_resource_readiness(
     } else {
         model_mb.saturating_add(64)
     };
-    let ram_ok = available_ram_mb >= required_ram_mb;
-    let disk_ok = available_disk_mb == 0 || available_disk_mb >= required_disk_mb;
-
-    let (recommended_model_id, recommended_context_length) = if available_ram_mb < 520 {
-        ("openrouter-free", 1_000_000)
-    } else if available_ram_mb < 1580 {
-        ("boot-assistant", FUNCTIONGEMMA_CTX_32K)
-    } else if available_ram_mb < 1980 {
-        ("lfm3-1.7b-gsq-64k", LFM3_CTX_64K)
-    } else if available_ram_mb < 2040 {
-        ("lfm3-1.7b-gsq-128k", LFM3_CTX_128K)
+    let ram_ok = ram_measured && available_ram_mb >= required_ram_mb;
+    let disk_ok = if disk_measured {
+        available_disk_mb >= required_disk_mb
     } else {
-        ("lfm3-1.7b-gsq-256k", LFM3_CTX_256K)
+        model_already_downloaded
     };
 
+    let (recommended_model_id, recommended_context_length) =
+        if !ram_measured || available_ram_mb < 520 {
+            ("openrouter-free", 1_000_000)
+        } else if available_ram_mb < 1580 {
+            ("boot-assistant", FUNCTIONGEMMA_CTX_32K)
+        } else if available_ram_mb < 1980 {
+            ("lfm3-1.7b-gsq-64k", LFM3_CTX_64K)
+        } else if available_ram_mb < 2040 {
+            ("lfm3-1.7b-gsq-128k", LFM3_CTX_128K)
+        } else if available_ram_mb < 8192 {
+            ("lfm3-1.7b-gsq-256k", LFM3_CTX_256K)
+        } else if available_ram_mb < 12_288 {
+            (BONSAI_27B_MODEL_ID, BONSAI_CTX_32K)
+        } else {
+            (INKLING_2_MINI_MODEL_ID, INKLING_CTX_32K)
+        };
+
     let mut tips = Vec::new();
-    if !ram_ok {
-        if spec.id.starts_with("lfm3") && ctx_size > LFM3_CTX_64K && available_ram_mb >= 1580 {
+    if !ram_measured {
+        tips.push(
+            "Host available RAM could not be measured: verify container/OS memory headroom or use a remote endpoint (`selfware-design` / `openrouter-free`)."
+                .to_string(),
+        );
+    } else if !ram_ok {
+        if spec.id == INKLING_2_MINI_MODEL_ID && available_ram_mb >= 7600 {
             tips.push(format!(
-                "RAM low for {} at {} ctx (need {} MiB, have {} MiB): lower `context_length = 65536` (recipe card `local-lfm3-64k`) to cut RSS to ~1,576 MiB.",
+                "RAM/VRAM low for {} (need {} MiB, have {} MiB): step down to Tier 3 `ternary-bonsai-2.5-27b-ptq1` (7,600 MiB / ~7.42 GiB at 32k q8_0 KV, <8 GiB tier).",
+                spec.id, required_ram_mb, available_ram_mb
+            ));
+        } else if (spec.id == BONSAI_27B_MODEL_ID || spec.id == INKLING_2_MINI_MODEL_ID)
+            && available_ram_mb >= 1580
+        {
+            tips.push(format!(
+                "RAM/VRAM low for {} (need {} MiB, have {} MiB): switch to Tier 2 `lfm3-1.7b-gsq-64k` (1,580 MiB / ~1.54 GiB RSS, <2 GiB tier).",
+                spec.id, required_ram_mb, available_ram_mb
+            ));
+        } else if spec.id.starts_with("lfm3") && ctx_size > LFM3_CTX_64K && available_ram_mb >= 1580
+        {
+            tips.push(format!(
+                "RAM low for {} at {} ctx (need {} MiB, have {} MiB): lower `context_length = 65536` (recipe card `local-lfm3-64k`) to cut required RSS to 1,580 MiB.",
                 spec.id, ctx_size, required_ram_mb, available_ram_mb
             ));
         } else if available_ram_mb >= 520 {
             tips.push(format!(
-                "RAM low for {} (need {} MiB, have {} MiB): switch to base `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`, recipe card `local-bundled`) which uses only ~476 MiB RSS and 273 MiB disk with a 32k context window.",
+                "RAM low for {} (need {} MiB, have {} MiB): switch to base `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`, recipe card `local-bundled`) which requires 520 MiB combined RSS (~476 MiB server) and 273 MiB disk with a 32k context window.",
                 spec.id, required_ram_mb, available_ram_mb
             ));
         } else {
@@ -1048,7 +1381,12 @@ pub fn evaluate_model_resource_readiness(
             ));
         }
     }
-    if !disk_ok {
+    if !disk_measured && !model_already_downloaded {
+        tips.push(format!(
+            "Disk space unmeasured for `{}` (need {} MiB; mount point returned 0 / unknown): verify free space or set `SELFWARE_BOOT_MODEL` to an existing GGUF path.",
+            spec.file_name, required_disk_mb
+        ));
+    } else if !disk_ok {
         tips.push(format!(
             "Disk space low (need {} MiB to store `{}`, have {} MiB): free disk space, use `boot-assistant` (`functiongemma-270m-it`, 273 MiB), or point `SELFWARE_BOOT_MODEL` to an external volume.",
             required_disk_mb, spec.file_name, available_disk_mb
@@ -1057,7 +1395,7 @@ pub fn evaluate_model_resource_readiness(
     if ram_ok && disk_ok {
         if spec.id == "boot-assistant" && available_ram_mb >= 1580 {
             tips.push(format!(
-                "Optimal tip: Your host has {} MiB available RAM — you can run the shipped `lfm3-1.7b-gsq-64k` (~1.53 GiB RSS) or `{}` (ctx {}) for higher multi-turn coding quality.",
+                "Optimal tip: Your host has {} MiB available RAM — you can run `lfm3-1.7b-gsq-64k` (1,580 MiB req) or `{}` (ctx {}) for higher multi-turn coding quality.",
                 available_ram_mb, recommended_model_id, recommended_context_length
             ));
         } else if spec.id.starts_with("lfm3")
@@ -1065,12 +1403,20 @@ pub fn evaluate_model_resource_readiness(
             && available_ram_mb >= 2040
         {
             tips.push(format!(
-                "Optimal tip: 64k context (`q8_0` KV, ~1.53 GiB RSS) gives the fastest prefill/decode; your {} MiB free RAM also supports `local-lfm3-128k` (~1.93 GiB RSS) or `local-lfm3-256k` (`q4_0` KV, ~1.98 GiB RSS).",
-                available_ram_mb
+                "Optimal tip: 64k context (`q8_0` KV, 1,580 MiB req) gives the fastest prefill/decode; your {} MiB free RAM also supports `local-lfm3-128k` (1,980 MiB), `local-lfm3-256k` (2,040 MiB), or `{}`.",
+                available_ram_mb, recommended_model_id
             ));
         } else if spec.id.starts_with("lfm3") && ctx_size >= LFM3_CTX_256K {
             tips.push(
-                "Optimal tip: 256k context uses `q4_0` KV cache (~1.98 GiB RSS) to fit in <2 GiB RAM; switch to `local-lfm3-64k` (`q8_0` KV, ~1.53 GiB RSS) if you want maximum token/s speed and lower memory.".to_string(),
+                "Optimal tip: 256k context uses `q4_0` KV cache (2,040 MiB / ~1.99 GiB req) to fit in <2 GiB RAM; switch to `local-lfm3-64k` (`q8_0` KV, 1,580 MiB req) if you want faster token/s speed and lower memory.".to_string(),
+            );
+        } else if spec.id == BONSAI_27B_MODEL_ID {
+            tips.push(
+                "Tier 3 (<8 GiB): Ternary-Bonsai-2.5-27B PTQ1_0 uses `-np 1 -fa on --min-p 0` with PrismML llama.cpp (type ID 143) to stay within 7,450–7,700 MiB (<8 GiB VRAM/RSS) across 16k–64k ctx.".to_string(),
+            );
+        } else if spec.id == INKLING_2_MINI_MODEL_ID {
+            tips.push(
+                "Tier 4 (Largest Cohort): Inkling-2-Mini GSQ-RCO Q2_K_XL enforces bounded SWA (`LLAMA_ARG_SWA_FULL=0`, `-np 1`) to fit within 10,900–11,600 MiB (12+ GiB VRAM / 16+ GiB unified RAM).".to_string(),
             );
         }
     }
@@ -1082,9 +1428,11 @@ pub fn evaluate_model_resource_readiness(
         model_already_downloaded,
         required_ram_mb,
         available_ram_mb,
+        ram_measured,
         ram_ok,
         required_disk_mb,
         available_disk_mb,
+        disk_measured,
         disk_ok,
         recommended_model_id,
         recommended_context_length,
@@ -1129,14 +1477,16 @@ pub fn check_model_resource_readiness(
     let effective_avail_ram_mb = mem
         .system_available_mb
         .saturating_add(mem.llama_server_rss_mb.unwrap_or(0));
-    let avail_disk_mb = detect_available_disk_mb(dir);
+    let (avail_disk_mb, disk_measured) = detect_available_disk_measured(dir);
 
-    evaluate_model_resource_readiness(
+    evaluate_model_resource_readiness_with_measurement(
         spec,
         effective_ctx,
         model_already_downloaded,
         effective_avail_ram_mb,
+        mem.measured,
         avail_disk_mb,
+        disk_measured,
     )
 }
 
@@ -1154,40 +1504,44 @@ pub struct BootMemorySnapshot {
     pub llama_server_ctx: Option<usize>,
     /// Combined RSS (`selfware_rss_mb + llama_server_rss_mb.unwrap_or(0)`) in MiB.
     pub combined_rss_mb: u64,
-    /// Available host RAM in MiB.
+    /// Available host/cgroup RAM in MiB.
     pub system_available_mb: u64,
-    /// Total host RAM in MiB.
+    /// Total host/cgroup RAM in MiB.
     pub system_total_mb: u64,
+    /// Whether host/cgroup memory figures were genuinely measured (`false` if OS query returned 0).
+    pub measured: bool,
 }
 
 impl BootMemorySnapshot {
     /// Human-readable one-line summary of the measured memory footprint.
     pub fn summary_line(&self) -> String {
+        let host_note = if self.measured {
+            format!(
+                "host avail: {} / {} MiB",
+                self.system_available_mb, self.system_total_mb
+            )
+        } else {
+            "host avail: unmeasured".to_string()
+        };
         match (
             self.llama_server_rss_mb,
             self.llama_server_pid,
             self.llama_server_ctx,
         ) {
             (Some(srv_mb), Some(pid), Some(ctx)) => format!(
-                "selfware {} MiB + llama-server {} MiB (PID {}, ctx {}) = {} MiB RSS (host avail: {} / {} MiB)",
-                self.selfware_rss_mb,
-                srv_mb,
-                pid,
-                ctx,
-                self.combined_rss_mb,
-                self.system_available_mb,
-                self.system_total_mb
+                "selfware {} MiB + llama-server {} MiB (PID {}, ctx {}) = {} MiB RSS ({})",
+                self.selfware_rss_mb, srv_mb, pid, ctx, self.combined_rss_mb, host_note
             ),
             _ => format!(
-                "selfware {} MiB RSS (no local llama-server child; host avail: {} / {} MiB)",
-                self.selfware_rss_mb, self.system_available_mb, self.system_total_mb
+                "selfware {} MiB RSS (no local llama-server child; {})",
+                self.selfware_rss_mb, host_note
             ),
         }
     }
 }
 
 /// Measure the live resident memory (RSS) of `selfware`, its background
-/// `llama-server` child (if active), and the host's available/total RAM.
+/// `llama-server` child (if active), and the host/cgroup available & total RAM.
 /// Refreshes only the two specific PIDs (`selfware` and `llama-server`) so
 /// measurement completes in `< 1 ms`.
 pub fn measure_memory_snapshot() -> BootMemorySnapshot {
@@ -1198,13 +1552,8 @@ pub fn measure_memory_snapshot() -> BootMemorySnapshot {
     let mut sys = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
     );
-    let system_total_mb = sys.total_memory() / (1024 * 1024);
-    let avail_bytes = sys.available_memory();
-    let system_available_mb = if avail_bytes > 0 {
-        avail_bytes / (1024 * 1024)
-    } else {
-        system_total_mb
-    };
+    sys.refresh_memory();
+    let (system_available_mb, system_total_mb, measured) = query_effective_memory_mb(&sys);
 
     let self_pid = sysinfo::get_current_pid().ok();
     let child_info = background_server_slot()
@@ -1252,6 +1601,7 @@ pub fn measure_memory_snapshot() -> BootMemorySnapshot {
         combined_rss_mb,
         system_available_mb,
         system_total_mb,
+        measured,
     }
 }
 
@@ -1344,18 +1694,49 @@ pub fn is_boot_server_endpoint(endpoint: &str) -> bool {
         .is_ok_and(|port| BOOT_PORT_RANGE.contains(&port))
 }
 
-/// Verify that a `/health` response body actually came from `llama-server`
-/// (`{"status":"ok"}`) rather than an unrelated HTTP server (e.g. a local SPA
-/// returning `200 OK` with `<!doctype html>`).
-pub(crate) fn is_llama_health_json(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.get("status")
-                .and_then(|s| s.as_str())
-                .map(|s| s.eq_ignore_ascii_case("ok"))
+/// Verify that a `/health` response body actually came from a real neural
+/// `llama-server` (`{"status":"ok"}`) rather than an unrelated HTTP server
+/// (e.g. a local SPA returning `200 OK` with `<!doctype html>`) or the
+/// non-neural `StubHarness` (`"is_stub": true` / `"neural_inference": false`).
+pub fn is_llama_health_json(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if is_stub_json_value(&v) {
+        return false;
+    }
+    v.get("status")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ok"))
+}
+
+/// Verify that a `/health` response body came from the non-neural `StubHarness`
+/// (`"status": "ok"` AND `"is_stub": true` or `"neural_inference": false`).
+pub fn is_stub_health_json(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    v.get("status")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ok"))
+        && is_stub_json_value(&v)
+}
+
+/// Return `true` when a `/health` or `/v1/models` JSON payload advertises
+/// `"is_stub": true` or `"neural_inference": false` (either top-level or inside
+/// a `data` model entry).
+pub fn is_stub_json_value(v: &serde_json::Value) -> bool {
+    if v.get("is_stub").and_then(|b| b.as_bool()) == Some(true)
+        || v.get("neural_inference").and_then(|b| b.as_bool()) == Some(false)
+    {
+        return true;
+    }
+    v.get("data").and_then(|d| d.as_array()).is_some_and(|arr| {
+        arr.iter().any(|item| {
+            item.get("is_stub").and_then(|b| b.as_bool()) == Some(true)
+                || item.get("neural_inference").and_then(|b| b.as_bool()) == Some(false)
         })
-        .unwrap_or(false)
+    })
 }
 
 /// Find the first port in [`BOOT_PORT_RANGE`] (`8787..=8797`) that can be bound
@@ -1366,7 +1747,8 @@ pub fn find_available_boot_port() -> Option<u16> {
         .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
 }
 
-/// Fast health probe against a running local `llama-server`.
+/// Fast health probe against a running local neural `llama-server`.
+/// Always returns `false` if the port is answered by `StubHarness`.
 pub async fn is_boot_server_healthy(port: u16) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
@@ -1389,11 +1771,690 @@ pub async fn is_boot_server_healthy(port: u16) -> bool {
         .unwrap_or(false)
 }
 
+/// Fast health probe specifically for the in-process non-neural `StubHarness`
+/// listener. Never treats a neural `llama-server` or HTML SPA as the stub.
+pub async fn is_stub_server_healthy(port: u16) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(500))
+        .build()
+    else {
+        return false;
+    };
+    let health = format!("http://127.0.0.1:{}/health", port);
+    let Ok(resp) = client.get(&health).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.text()
+        .await
+        .map(|body| is_stub_health_json(&body))
+        .unwrap_or(false)
+}
+
 static BACKGROUND_BOOT_SERVER: std::sync::OnceLock<std::sync::Mutex<Option<LlamaServerGuard>>> =
     std::sync::OnceLock::new();
 
+static EMBEDDED_FUNCTIONGEMMA_PORT: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(0);
+
+static EMBEDDED_SERVER_INIT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+static EMBEDDED_SERVER_SHUTDOWN: std::sync::OnceLock<
+    std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+> = std::sync::OnceLock::new();
+
+static ACTIVE_BOOT_SERVER_KIND: std::sync::OnceLock<
+    std::sync::Mutex<Option<crate::engine::EngineKind>>,
+> = std::sync::OnceLock::new();
+
+fn embedded_init_lock() -> &'static tokio::sync::Mutex<()> {
+    EMBEDDED_SERVER_INIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn embedded_shutdown_slot() -> &'static std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>> {
+    EMBEDDED_SERVER_SHUTDOWN.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Return the currently bound port of the in-process `StubHarness` listener (`0` when inactive).
+pub fn embedded_stub_port() -> u16 {
+    EMBEDDED_FUNCTIONGEMMA_PORT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn shutdown_embedded_functiongemma_server() {
+    EMBEDDED_FUNCTIONGEMMA_PORT.store(0, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut slot) = embedded_shutdown_slot().lock() {
+        if let Some(tx) = slot.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+fn active_kind_slot() -> &'static std::sync::Mutex<Option<crate::engine::EngineKind>> {
+    ACTIVE_BOOT_SERVER_KIND.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn set_active_boot_server_kind(kind: Option<crate::engine::EngineKind>) {
+    if let Ok(mut slot) = active_kind_slot().lock() {
+        *slot = kind;
+    }
+}
+
+/// Honestly report which local inference engine kind is currently backing the
+/// process-managed boot server (`None` if not started, `StubHarness` if running
+/// the non-neural offline fallback, or `ManagedLlamaUpstream` / `ManagedLlamaPrism`).
+pub fn active_boot_server_kind() -> Option<crate::engine::EngineKind> {
+    active_kind_slot().lock().ok().and_then(|s| *s)
+}
+
 fn background_server_slot() -> &'static std::sync::Mutex<Option<LlamaServerGuard>> {
     BACKGROUND_BOOT_SERVER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+const MAX_STUB_HEADER_BYTES: usize = 16 * 1024;
+const MAX_STUB_BODY_BYTES: usize = 256 * 1024;
+
+enum StubHttpReadError {
+    ClosedOrMalformed,
+    PayloadTooLarge,
+}
+
+async fn read_stub_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> std::result::Result<(String, Vec<u8>), StubHttpReadError> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end_and_sep = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break (pos, 4usize);
+        }
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            break (pos, 2usize);
+        }
+        if buf.len() >= MAX_STUB_HEADER_BYTES {
+            return Err(StubHttpReadError::PayloadTooLarge);
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| StubHttpReadError::ClosedOrMalformed)?;
+        if n == 0 {
+            return Err(StubHttpReadError::ClosedOrMalformed);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let (header_end, sep_len) = header_end_and_sep;
+    let body_offset = header_end + sep_len;
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let first_line = header_str.lines().next().unwrap_or("").trim().to_string();
+    if first_line.is_empty() {
+        return Err(StubHttpReadError::ClosedOrMalformed);
+    }
+
+    let mut content_len = 0usize;
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| StubHttpReadError::ClosedOrMalformed)?;
+                if content_len > MAX_STUB_BODY_BYTES {
+                    return Err(StubHttpReadError::PayloadTooLarge);
+                }
+            }
+        }
+    }
+
+    let required_total = body_offset + content_len;
+    while buf.len() < required_total {
+        let to_read = (required_total - buf.len()).min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(|_| StubHttpReadError::ClosedOrMalformed)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let actual_end = required_total.min(buf.len());
+    let body = if actual_end >= body_offset {
+        buf[body_offset..actual_end].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok((first_line, body))
+}
+
+fn extract_chat_message_content(content: &serde_json::Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                parts.push(s.to_string());
+            } else if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                parts.push(text.to_string());
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+async fn handle_embedded_stub_connection(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+
+    let read_res =
+        tokio::time::timeout(Duration::from_secs(5), read_stub_http_request(stream)).await;
+    let (first_line, body_bytes) = match read_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(StubHttpReadError::PayloadTooLarge)) => {
+            let err_body = r#"{"error":{"message":"Request payload exceeds 256 KiB stub limit","type":"invalid_request_error"}}"#;
+            let resp = format!(
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
+        _ => return,
+    };
+
+    if first_line.starts_with("GET /health") {
+        let body = r#"{"status":"ok","engine":"stub-harness-non-neural","model":"boot-assistant","is_stub":true,"neural_inference":false}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return;
+    }
+
+    if first_line.starts_with("GET /v1/models") || first_line.starts_with("GET /models") {
+        let body = r#"{"object":"list","is_stub":true,"neural_inference":false,"data":[{"id":"boot-assistant","object":"model","max_model_len":32768,"is_stub":true,"neural_inference":false},{"id":"functiongemma-270m-it","object":"model","max_model_len":32768,"is_stub":true,"neural_inference":false}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return;
+    }
+
+    let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
+    let is_stream = parsed
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut all_prompt_text = String::new();
+    let mut last_user_msg = String::new();
+    if let Some(arr) = parsed.get("messages").and_then(|m| m.as_array()) {
+        for msg in arr {
+            if let Some(content_val) = msg.get("content") {
+                let text = extract_chat_message_content(content_val);
+                if !text.is_empty() {
+                    if !all_prompt_text.is_empty() {
+                        all_prompt_text.push('\n');
+                    }
+                    all_prompt_text.push_str(&text);
+                }
+                if msg
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .is_some_and(|r| r == "user")
+                {
+                    last_user_msg = text;
+                }
+            }
+        }
+    }
+
+    let reply_text = build_embedded_functiongemma_reply(&last_user_msg);
+
+    if is_stream {
+        let chunk = serde_json::json!({
+            "id": "chatcmpl-stub-harness",
+            "object": "chat.completion.chunk",
+            "model": "boot-assistant",
+            "is_stub": true,
+            "neural_inference": false,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": reply_text },
+                "finish_reason": "stop"
+            }]
+        });
+        let sse_body = format!("data: {}\n\ndata: [DONE]\n\n", chunk);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    } else {
+        let prompt_tokens = crate::token_count::estimate_content_tokens(&all_prompt_text).max(1);
+        let completion_tokens = crate::token_count::estimate_content_tokens(&reply_text).max(1);
+        let total_tokens = prompt_tokens + completion_tokens;
+        let json_resp = serde_json::json!({
+            "id": "chatcmpl-stub-harness",
+            "object": "chat.completion",
+            "model": "boot-assistant",
+            "is_stub": true,
+            "neural_inference": false,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": reply_text },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens
+            }
+        });
+        let body_str = json_resp.to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_str.len(),
+            body_str
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    }
+}
+
+/// Start (or reuse) the `[NON-NEURAL OFFLINE STUB — EngineKind::StubHarness]`
+/// HTTP listener on `127.0.0.1:8787..=8797`.
+///
+/// NOTE (`AGENTS.md` Rule 3): This server executes ZERO neural weights. Both
+/// `/health` and `/v1/models` explicitly advertise `"is_stub":true,"neural_inference":false`,
+/// and [`is_llama_health_json`] / [`is_boot_server_healthy`] reject it so it is
+/// never mistaken for a live `llama-server` or persisted into `selfware.toml`.
+pub async fn ensure_embedded_functiongemma_server() -> Result<String> {
+    use std::sync::atomic::Ordering;
+
+    let _init_guard = embedded_init_lock().lock().await;
+
+    let existing_port = EMBEDDED_FUNCTIONGEMMA_PORT.load(Ordering::SeqCst);
+    if existing_port != 0 && is_stub_server_healthy(existing_port).await {
+        set_active_boot_server_kind(Some(crate::engine::EngineKind::StubHarness));
+        return Ok(format!("http://127.0.0.1:{}/v1", existing_port));
+    }
+
+    shutdown_embedded_functiongemma_server();
+
+    let listener = if let Some(port) = find_available_boot_port() {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => l,
+            Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
+        }
+    } else {
+        tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?
+    };
+    let bound_port = listener.local_addr()?.port();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut slot) = embedded_shutdown_slot().lock() {
+        *slot = Some(shutdown_tx);
+    }
+    EMBEDDED_FUNCTIONGEMMA_PORT.store(bound_port, Ordering::SeqCst);
+    set_active_boot_server_kind(Some(crate::engine::EngineKind::StubHarness));
+
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            tokio::spawn(async move {
+                handle_embedded_stub_connection(&mut stream).await;
+            });
+        }
+    });
+
+    Ok(format!("http://127.0.0.1:{}/v1", bound_port))
+}
+
+/// Build an interactive Model Fit Survey & Upgrade Guide based on measured host
+/// hardware (`crate::engine::probe_hardware()`), cgroup-aware RAM, and free disk
+/// (`AGENTS.md` Rule 3 & Rule 4: measured, not estimated; honest status when unmeasured).
+pub fn format_model_fit_survey_and_upgrade_guide(user_answer: Option<&str>) -> String {
+    let hw = crate::engine::probe_hardware();
+    let mem = measure_memory_snapshot();
+    let (disk_free_mb, disk_measured) = detect_available_disk_measured(&boot_dir());
+
+    let gemma_spec = shipped_boot_model_spec();
+    let rco_spec =
+        find_boot_model_spec("lfm3-1.7b-gsq-1gb").unwrap_or_else(shipped_boot_model_spec);
+    let bonsai_spec =
+        find_boot_model_spec(BONSAI_27B_MODEL_ID).unwrap_or_else(shipped_boot_model_spec);
+    let inkling_spec =
+        find_boot_model_spec(INKLING_2_MINI_MODEL_ID).unwrap_or_else(shipped_boot_model_spec);
+
+    let readiness_gemma = evaluate_model_resource_readiness_with_measurement(
+        gemma_spec,
+        FUNCTIONGEMMA_CTX_32K,
+        false,
+        mem.system_available_mb,
+        mem.measured,
+        disk_free_mb,
+        disk_measured,
+    );
+    let readiness_64k = evaluate_model_resource_readiness_with_measurement(
+        rco_spec,
+        LFM3_CTX_64K,
+        false,
+        mem.system_available_mb,
+        mem.measured,
+        disk_free_mb,
+        disk_measured,
+    );
+    let readiness_256k = evaluate_model_resource_readiness_with_measurement(
+        rco_spec,
+        LFM3_CTX_256K,
+        false,
+        mem.system_available_mb,
+        mem.measured,
+        disk_free_mb,
+        disk_measured,
+    );
+    let readiness_bonsai = evaluate_model_resource_readiness_with_measurement(
+        bonsai_spec,
+        BONSAI_CTX_32K,
+        false,
+        mem.system_available_mb,
+        mem.measured,
+        disk_free_mb,
+        disk_measured,
+    );
+    let readiness_inkling = evaluate_model_resource_readiness_with_measurement(
+        inkling_spec,
+        INKLING_CTX_32K,
+        false,
+        mem.system_available_mb,
+        mem.measured,
+        disk_free_mb,
+        disk_measured,
+    );
+
+    let hw_rec = hw.recommended_cohort_model_id();
+    let fully_measured = mem.measured && disk_measured;
+    let trust_badge = if fully_measured {
+        "`[TRUST: MEASURED_HARDWARE]`"
+    } else {
+        "`[TRUST: PARTIAL_UNMEASURED_HARDWARE]`"
+    };
+
+    let fit_verdict = if !fully_measured {
+        "⚠️ Hardware resources partially unmeasured (RAM or disk mount unknown) — verify free disk/RAM before downloading GGUF weights"
+    } else if (hw_rec == INKLING_2_MINI_MODEL_ID || readiness_inkling.ram_ok)
+        && readiness_inkling.disk_ok
+    {
+        "✅ FITS Tier 4 Flagship Inkling-2-Mini (32k–128k ctx, 10,900 MiB req) + Tiers 1–3"
+    } else if (matches!(hw_rec, INKLING_2_MINI_MODEL_ID | BONSAI_27B_MODEL_ID)
+        || readiness_bonsai.ram_ok)
+        && readiness_bonsai.disk_ok
+    {
+        "✅ FITS Tier 3 Ternary-Bonsai-2.5-27B (< 8 GiB, 7,600 MiB req at 32k ctx) + Tiers 1–2"
+    } else if readiness_256k.is_ready() {
+        "✅ FITS Tier 2 LFM3-1.7B Q4 RCO up to 256k context (2,040 MiB / ~1.99 GiB req)"
+    } else if readiness_64k.is_ready() {
+        "✅ FITS Tier 2 LFM3-1.7B Q4 RCO 64k context (1,580 MiB / ~1.54 GiB req)"
+    } else if readiness_gemma.is_ready() {
+        "✅ FITS Tier 1 FunctionGemma 270M Base Model (520 MiB req, 32k ctx) — RAM/disk below Tier 2"
+    } else {
+        "⚠️ Low RAM/Disk — connect a remote or LAN endpoint (`selfware-design`, `openrouter-free`, or `/endpoint scout`)"
+    };
+
+    let answer_note = match user_answer.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "basic" | "gemma" | "270m") => {
+            "\n👉 **Survey Selection (Option 1 — Basic / Minimal RAM)**: Staying on Base Model `functiongemma-270m-it-UD-Q6_K_XL.gguf` (273 MiB, 520 MiB req RSS, 32k ctx)."
+        }
+        Some("2" | "q4" | "rco" | "lfm" | "lfm3" | "1gb" | "2gb" | "64k") => {
+            "\n👉 **Survey Selection (Option 2 — Under 2 GB Q4 Upgrade)**: Selected `LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf` (`kaitchup/LFM3-1.7B-GSQ-GGUF`, 954 MiB / 1.00 GB Q4 RCO, 1,580 MiB req RSS at 64k)."
+        }
+        Some("3" | "256k" | "long") => {
+            "\n👉 **Survey Selection (Option 3 — 256k Repo Context Under 2 GB)**: Selected `LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf` with `-c 262144 -ctk q4_0 -ctv q4_0` (2,040 MiB / ~1.99 GiB req RSS)."
+        }
+        Some("4" | "bonsai" | "27b" | "8gb" | "ptq1") => {
+            "\n👉 **Survey Selection (Option 4 — Under 8 GB Tier: Ternary-Bonsai-2.5-27B)**: Selected `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` (`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`, 5.58 GiB, `-np 1 --min-p 0`, 7,600 MiB req at 32k ctx)."
+        }
+        Some("5" | "inkling" | "inkling2" | "largest" | "flagship") => {
+            "\n👉 **Survey Selection (Option 5 — Largest Cohort Flagship: Inkling-2-Mini)**: Selected `Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf` (`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`, 9.12 GiB, `-np 1` + bounded SWA `LLAMA_ARG_SWA_FULL=0`, 10,900 MiB req at 32k ctx)."
+        }
+        Some("6" | "remote" | "lan" | "hf") => {
+            "\n👉 **Survey Selection (Option 6 — External / LAN / HuggingFace Compute)**: Run `/endpoint scout` or `/endpoint providers` to connect your GPU server."
+        }
+        _ => "",
+    };
+
+    let ram_desc = if mem.measured {
+        format!(
+            "`{}` free / `{}` total MiB RAM",
+            mem.system_available_mb, mem.system_total_mb
+        )
+    } else {
+        "`unmeasured` RAM".to_string()
+    };
+    let disk_desc = if disk_measured {
+        format!("`{}` MiB free disk", disk_free_mb)
+    } else {
+        "`unmeasured` disk (mount unknown)".to_string()
+    };
+    let gpu_desc = match hw.primary_gpu() {
+        Some(g) => format!(
+            "`{}` ({} MiB{})",
+            g.name,
+            g.vram_total_mb,
+            if g.unified_memory {
+                " unified"
+            } else {
+                " VRAM"
+            }
+        ),
+        None => format!("`CPU only` ({})", hw.preferred_backend().as_str()),
+    };
+
+    // NOTE: Never emit bracketed `[1]`..`[6]` here so `parse_functiongemma_selected_index`
+    // cannot mistake survey prose for `SELECT [1]` if routed unexpectedly.
+    format!(
+        "📋 **Selfware Local Cohort Fit Survey & Upgrade Guide** ({trust_badge})\n\
+         • **Host Hardware**: {ram_desc} · {disk_desc} · Accelerator: {gpu_desc}\n\
+         • **Hardware Fit Verdict**: {fit_verdict}{answer_note}\n\n\
+         **Quick Survey — Reply `/survey 1`..`/survey 6` (or `/upgrade lfm3|bonsai|inkling`):**\n\
+         1. **Option 1 — Tier 1 Base Model (520 MiB req RSS)**:\n\
+            `functiongemma-270m-it-UD-Q6_K_XL.gguf` (`273 MiB` file · `32k` ctx) — Setup Q&A, endpoint scouting & hardware guidance.\n\
+         2. **Option 2 — Tier 2 Q4 Coding Upgrade (1,580–1,980 MiB req RSS · 64k/128k Context)**:\n\
+            **`LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`** (`954 MiB` / `1.00 GB` file · `IQ4_XS_RCO` Q4 · `1,580 MiB` req RSS at 64k)\n\
+            Source: `https://huggingface.co/kaitchup/LFM3-1.7B-GSQ-GGUF?show_file_info=LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`\n\
+         3. **Option 3 — Tier 2 Max 256k Context (2,040 MiB req RSS · 256k Context)**:\n\
+            **`LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`** with `q4_0` KV cache (`2,040 MiB` / `~1.99 GiB` req RSS).\n\
+         4. **Option 4 — Tier 3 Dense 27B Ternary Coder (7,450–7,700 MiB req · 16k/32k/64k Context)**:\n\
+            **`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`** (`5.58 GiB` · `PTQ1_0` ID 143 · `-np 1 --min-p 0`, `7,600 MiB` req at 32k)\n\
+            Source: `https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF?show_file_info=Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`\n\
+         5. **Option 5 — Tier 4 Largest Cohort Flagship (10,900–11,600 MiB req · 12+ GiB VRAM / 16+ GiB Unified)**:\n\
+            **`Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf`** (`9.12 GiB` · 24->48 looped MoE 128E/8A · `-np 1` + bounded SWA `LLAMA_ARG_SWA_FULL=0`)\n\
+            Source: `https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF?show_file_info=Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf`\n\
+         6. **Option 6 — Sovereign LAN / Cloud / HuggingFace GPU Provider**:\n\
+            Connect vLLM, SGLang, Ollama, MLX, LM Studio, or HuggingFace Router (`/endpoint scout`).\n\n\
+         **One-Step Upgrade Commands:**\n\
+         • **In Chat**: `/upgrade lfm3` · `/upgrade lfm3-256k` · `/upgrade bonsai` · `/upgrade inkling` · `/upgrade gemma`\n\
+         • **CLI Engine & Cohort**: `selfware engine probe` · `selfware models list` · `selfware models fit`\n\
+         • **Linux/macOS (`bash`/`zsh`)**: `SELFWARE_BOOT_MODEL=lfm3-1.7b-gsq-1gb selfware`\n\
+         • **Windows (`PowerShell`)**: `$env:SELFWARE_BOOT_MODEL=\"lfm3-1.7b-gsq-1gb\"; selfware`\n\
+         • **Windows (`cmd.exe`)**: `set \"SELFWARE_BOOT_MODEL=lfm3-1.7b-gsq-1gb\" && selfware`",
+    )
+}
+
+fn parse_scout_choice_token(words: &[String]) -> Option<&'static str> {
+    for w in words {
+        match w.as_str() {
+            "q4" | "rco" | "lfm" | "lfm3" | "1gb" | "2gb" | "64k" => return Some("q4"),
+            "256k" | "long" | "lfm3-256k" => return Some("256k"),
+            "bonsai" | "27b" | "8gb" | "ptq1" => return Some("bonsai"),
+            "inkling" | "inkling2" | "largest" | "flagship" => return Some("inkling"),
+            "basic" | "gemma" | "270m" => return Some("gemma"),
+            "remote" | "lan" | "hf" => return Some("remote"),
+            "1" => return Some("1"),
+            "2" => return Some("2"),
+            "3" => return Some("3"),
+            "4" => return Some("4"),
+            "5" => return Some("5"),
+            "6" => return Some("6"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn build_embedded_functiongemma_reply(user_prompt: &str) -> String {
+    // 1. Endpoint Scout selection prompt (`Verified live candidates:` or `Probed healthy endpoints:`)
+    if user_prompt.contains("Verified live candidates:")
+        || user_prompt.contains("Probed healthy endpoints:")
+    {
+        let preferred_model = user_prompt
+            .lines()
+            .find_map(|l| {
+                let t = l.trim();
+                t.strip_prefix("Preferred model:")
+                    .or_else(|| t.strip_prefix("Configured preferred model:"))
+            })
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = (0u8, 0u8, 0u8, 0usize, std::cmp::Reverse(u64::MAX));
+        for line in user_prompt.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('[') {
+                if let Some((idx_str, details)) = rest.split_once(']') {
+                    if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                        let details_lower = details.to_ascii_lowercase();
+                        let is_boot = (details_lower.contains("127.0.0.1:878")
+                            || details_lower.contains("localhost:878")
+                            || details_lower.contains("bundled functiongemma"))
+                            && (details_lower.contains("boot-assistant")
+                                || details_lower.contains("functiongemma"));
+                        let model_field = details
+                            .split("model=")
+                            .nth(1)
+                            .and_then(|s| s.split('|').next())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .or_else(|| {
+                                details
+                                    .split("models:")
+                                    .nth(1)
+                                    .and_then(|s| s.split('"').nth(1))
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                            })
+                            .unwrap_or_default();
+                        let exact_model_match =
+                            (!preferred_model.is_empty() && model_field == preferred_model) as u8;
+                        let has_profile = details.contains("provider=Profile [") as u8;
+                        let ctx = details
+                            .split("context_length=")
+                            .nth(1)
+                            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let latency_ms = details
+                            .split("latency_ms=")
+                            .nth(1)
+                            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| {
+                                details
+                                    .split("latency ")
+                                    .nth(1)
+                                    .and_then(|s| s.split("ms").next())
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                            })
+                            .unwrap_or(1_000);
+                        let score = (
+                            !is_boot as u8,
+                            exact_model_match,
+                            has_profile,
+                            ctx,
+                            std::cmp::Reverse(latency_ms),
+                        );
+                        if best_idx.is_none() || score > best_score {
+                            best_score = score;
+                            best_idx = Some(idx);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(chosen_idx) = best_idx {
+            return format!(
+                "SELECT [{chosen_idx}] {{\"selected_index\":{chosen_idx},\"is_stub\":true,\"reason\":\"Deterministic ranker selection via non-neural StubHarness.\"}}"
+            );
+        }
+    }
+
+    // 2. Standalone-word intent matching for Model Fit Survey / Upgrade request
+    // (Never substring-match `.contains("fit")` against words like "benefit", "profit", "outfit".)
+    let words: Vec<String> = user_prompt
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    let is_survey_or_upgrade = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "survey"
+                | "upgrade"
+                | "fit"
+                | "lfm"
+                | "lfm3"
+                | "lfm3-256k"
+                | "rco"
+                | "slq"
+                | "2gb"
+                | "bonsai"
+                | "ptq1"
+                | "inkling"
+                | "inkling2"
+        )
+    });
+
+    if is_survey_or_upgrade {
+        let choice = parse_scout_choice_token(&words);
+        return format!(
+            "[NON-NEURAL OFFLINE STUB — EngineKind::StubHarness]\n{}",
+            format_model_fit_survey_and_upgrade_guide(choice)
+        );
+    }
+
+    // 3. Default honest offline StubHarness response (never claims neural 270M weights ran,
+    // and never emits bracketed `[1]` tokens).
+    format!(
+        "[NON-NEURAL OFFLINE STUB — EngineKind::StubHarness]\n\
+         Local neural `llama-server` is not currently active; this reply comes from Selfware's deterministic offline setup stub (zero neural weights).\n\n\
+         • **Start Guided Setup (`selfware boot`)**: Configure a verified recipe card (`local-bundled`, `local-lfm3-64k`, `local-bonsai-27b`, `local-inkling-2-mini`, `ollama`, `selfware-design`, or `openrouter-free`).\n\
+         • **Take the Model Fit Survey (`/survey`)**: Check measured host RAM, VRAM, and disk fit across all 4 local tiers.\n\
+         • **Upgrade to Real Local Neural Inference (`/upgrade lfm3`)**: Download & launch `llama-server` (`b12859`) with `LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf` or `FunctionGemma 270M` (`/upgrade gemma`).\n\
+         • **Connect Sovereign LAN / Cloud Compute (`/endpoint scout`)**: Probe local Ollama, vLLM, SGLang, MLX, or LM Studio servers.\n\n{}",
+        format_model_fit_survey_and_upgrade_guide(None)
+    )
 }
 
 /// Ensure the bundled/boot `llama-server` on port 8787 is running in the
@@ -1410,12 +2471,15 @@ pub async fn ensure_background_boot_server_for_model(model_id: Option<&str>) -> 
     ensure_background_boot_server_for_model_with_context(model_id, None).await
 }
 
-/// Ensure the bundled/boot `llama-server` is running for the requested
-/// `model_id` and `ctx_size` (`65536` / 64k, `131072` / 128k, `262144` / 256k).
-/// If a background server owned by this process is already running with a
-/// different alias or context size, it is cleanly restarted with the requested
-/// parameters. If port `8787` is occupied by an unrelated process, automatically
-/// selects the next free port in [`BOOT_PORT_RANGE`] (`8787..=8797`).
+/// Ensure a real neural `llama-server` is running for the requested `model_id`
+/// and `ctx_size` (`65536` / 64k, `131072` / 128k, `262144` / 256k).
+///
+/// Honest failure semantics (`AGENTS.md` Rule 3): if downloading/verifying the
+/// model, fetching the runtime pack, or spawning `llama-server` fails, this
+/// function returns `Err` instead of silently masking the failure behind the
+/// non-neural `StubHarness` (unless `SELFWARE_EMBEDDED_FUNCTIONGEMMA=1` was
+/// explicitly requested). Interactive cold-start callers that want an explicit
+/// offline fallback must invoke [`ensure_embedded_functiongemma_server`] directly.
 pub async fn ensure_background_boot_server_for_model_with_context(
     model_id: Option<&str>,
     ctx_size: Option<usize>,
@@ -1445,41 +2509,124 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         return Ok(format!("http://127.0.0.1:{}/v1", SERVER_PORT));
     }
 
-    let server_bin = ensure_llama_server(&boot_dir()).await?;
-    let (model_path, spec_id) = if let Some(spec) = model_id.and_then(find_boot_model_spec) {
-        (ensure_model_spec(&boot_dir(), spec).await?, spec.id)
-    } else if let Some(bundled) = find_bundled_model() {
-        let id = verify_any_boot_model_file(&bundled)
-            .ok()
-            .flatten()
-            .map(|s| s.id)
-            .unwrap_or(SERVER_ALIAS);
-        (bundled, id)
-    } else {
-        let spec = shipped_boot_model_spec();
-        (ensure_model_spec(&boot_dir(), spec).await?, spec.id)
-    };
-    let alias = requested_alias.unwrap_or(spec_id);
-    let effective_ctx = resolve_boot_model_context(Some(alias), ctx_size);
-    let target_port = find_available_boot_port().unwrap_or(SERVER_PORT);
-    let guard =
-        spawn_server_with_context(&server_bin, &model_path, alias, target_port, effective_ctx)
-            .await?;
-    let base_url = guard.base_url();
-    if let Ok(mut slot) = background_server_slot().lock() {
-        *slot = Some(guard);
+    let force_embedded = std::env::var("SELFWARE_EMBEDDED_FUNCTIONGEMMA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+    if force_embedded {
+        return ensure_embedded_functiongemma_server().await;
     }
-    Ok(base_url)
+
+    // Free any active in-process StubHarness listener before binding real llama-server.
+    if embedded_stub_port() != 0 {
+        shutdown_embedded_functiongemma_server();
+    }
+
+    let native_result: Result<(String, crate::engine::EngineKind)> = async {
+        let (model_path, spec_id) = if let Some(spec) = model_id.and_then(find_boot_model_spec) {
+            (ensure_model_spec(&boot_dir(), spec).await?, spec.id)
+        } else if let Some(bundled) = find_bundled_model() {
+            let id = verify_any_boot_model_file(&bundled)
+                .ok()
+                .flatten()
+                .map(|s| s.id)
+                .unwrap_or(SERVER_ALIAS);
+            (bundled, id)
+        } else {
+            let spec = shipped_boot_model_spec();
+            (ensure_model_spec(&boot_dir(), spec).await?, spec.id)
+        };
+        let alias = requested_alias.unwrap_or(spec_id);
+        let effective_ctx = resolve_boot_model_context(Some(alias), ctx_size);
+        let target_port = find_available_boot_port().unwrap_or(SERVER_PORT);
+
+        // Route Tier 3 (Bonsai PTQ1_0) and Tier 4 (Inkling-2-Mini) through the
+        // hardware-aware cohort execution planner (selects PrismML fork for
+        // PTQ1_0 ID 143, enforces -np 1 --min-p 0 or bounded SWA LLAMA_ARG_SWA_FULL=0,
+        // and preserves GPU env vars safely).
+        let is_tier3_or_tier4 =
+            spec_id == BONSAI_27B_MODEL_ID || spec_id == INKLING_2_MINI_MODEL_ID;
+        let (server_bin, server_args, extra_env, engine_kind) = if is_tier3_or_tier4 {
+            let hw = crate::engine::probe_hardware();
+            let preflight = Some(crate::engine::inspect_gguf_file(&model_path)?);
+            let plan = crate::engine::plan_cohort_execution(
+                alias,
+                &model_path,
+                target_port,
+                effective_ctx,
+                &hw,
+                preflight.as_ref(),
+                false,
+            )?;
+            let bin = if let Some(pack) = plan.runtime_pack.as_ref() {
+                crate::engine::ensure_runtime_pack(&boot_dir(), pack).await?
+            } else {
+                ensure_llama_server(&boot_dir()).await?
+            };
+            let kind = match plan.family {
+                crate::engine::RuntimeFamily::LlamaPrism => {
+                    crate::engine::EngineKind::ManagedLlamaPrism
+                }
+                crate::engine::RuntimeFamily::StrataInkling => {
+                    crate::engine::EngineKind::ManagedStrataInkling
+                }
+                crate::engine::RuntimeFamily::LlamaUpstream => {
+                    crate::engine::EngineKind::ManagedLlamaUpstream
+                }
+            };
+            (bin, plan.server_args, plan.extra_env, kind)
+        } else {
+            let bin = ensure_llama_server(&boot_dir()).await?;
+            let args =
+                build_server_args_with_context(&model_path, alias, target_port, effective_ctx);
+            (
+                bin,
+                args,
+                Vec::new(),
+                crate::engine::EngineKind::ManagedLlamaUpstream,
+            )
+        };
+
+        let guard = spawn_server_with_args(
+            &server_bin,
+            alias,
+            target_port,
+            effective_ctx,
+            &server_args,
+            &extra_env,
+        )
+        .await?;
+        let base_url = guard.base_url();
+        if let Ok(mut slot) = background_server_slot().lock() {
+            *slot = Some(guard);
+        }
+        Ok((base_url, engine_kind))
+    }
+    .await;
+
+    match native_result {
+        Ok((url, kind)) => {
+            set_active_boot_server_kind(Some(kind));
+            Ok(url)
+        }
+        Err(err) => {
+            set_active_boot_server_kind(None);
+            Err(err)
+        }
+    }
 }
 
-/// Cleanly terminate the background `llama-server` child if one was started
-/// by [`ensure_background_boot_server`].
+/// Cleanly terminate both any background `llama-server` child started by
+/// [`ensure_background_boot_server`] AND any in-process `StubHarness` TCP
+/// listener started by [`ensure_embedded_functiongemma_server`], resetting
+/// `EMBEDDED_FUNCTIONGEMMA_PORT` to `0`.
 pub fn shutdown_background_boot_server() {
     if let Some(mutex) = BACKGROUND_BOOT_SERVER.get() {
         if let Ok(mut slot) = mutex.lock() {
             let _ = slot.take();
         }
     }
+    shutdown_embedded_functiongemma_server();
+    set_active_boot_server_kind(None);
 }
 
 /// Running llama-server child. Killing on drop means a Ctrl-C or early return
@@ -1505,8 +2652,8 @@ impl Drop for LlamaServerGuard {
 }
 
 /// Spawn llama-server and wait until its `/health` answers (or the boot
-/// timeout elapses). stdout/stderr are muted unless it exits early, in which
-/// case the hint points at `--check`.
+/// timeout elapses). Stderr is captured to `boot_dir()/llama-server.stderr.log`
+/// and surfaced on startup failure (`AGENTS.md` Rule 3).
 pub async fn spawn_server(binary: &Path, model: &Path, port: u16) -> Result<LlamaServerGuard> {
     spawn_server_with_alias(binary, model, SERVER_ALIAS, port).await
 }
@@ -1531,24 +2678,104 @@ pub async fn spawn_server_with_context(
     port: u16,
     ctx_size: usize,
 ) -> Result<LlamaServerGuard> {
-    use crate::safety::process_env::SanitizedEnvExt;
-
     let actual_port = if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
         port
     } else {
         find_available_boot_port().unwrap_or(port)
     };
+    let args = build_server_args_with_context(model, alias, actual_port, ctx_size);
+    spawn_server_with_args(binary, alias, actual_port, ctx_size, &args, &[]).await
+}
 
-    let mut child = Command::new(binary)
-        .sanitized_env()
-        .args(build_server_args_with_context(
-            model,
-            alias,
-            actual_port,
-            ctx_size,
-        ))
+/// Read the last `max_lines` non-empty lines from `log_path` (bounded to the
+/// trailing 64 KiB) with secrets redacted for startup error diagnostics.
+pub(crate) fn read_stderr_log_tail(log_path: &Path, max_lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let max_bytes: u64 = 64 * 1024;
+    if len > max_bytes {
+        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut raw = Vec::new();
+    file.take(max_bytes).read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let tail: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail.is_empty() {
+        None
+    } else {
+        Some(crate::safety::redact::redact_secrets(&tail.join("\n")).into_owned())
+    }
+}
+
+pub use super::check::windows_missing_dll_hint;
+
+/// Format the error message when `llama-server` exits before becoming healthy,
+/// appending the captured stderr tail and (when exit code matches Windows
+/// `STATUS_DLL_NOT_FOUND` / `0xC0000135`) an actionable VC++ Redistributable hint.
+pub(crate) fn format_llama_server_early_exit_error(
+    status_display: &str,
+    exit_code: Option<i32>,
+    stderr_log_path: &Path,
+    stderr_tail: Option<&str>,
+) -> String {
+    let stderr_note = match stderr_tail {
+        Some(tail) => format!(
+            "\nLast llama-server stderr ({}):\n{}",
+            stderr_log_path.display(),
+            tail
+        ),
+        None => format!(" (stderr log: {})", stderr_log_path.display()),
+    };
+    let dll_hint = windows_missing_dll_hint(exit_code)
+        .map(|hint| format!("\nHint: {}", hint))
+        .unwrap_or_default();
+    format!(
+        "llama-server exited during boot ({}) — run `selfware boot --check` for diagnostics{}{}",
+        status_display, stderr_note, dll_hint
+    )
+}
+
+async fn spawn_server_with_args(
+    binary: &Path,
+    alias: &str,
+    actual_port: u16,
+    ctx_size: usize,
+    args: &[String],
+    extra_env: &[(String, String)],
+) -> Result<LlamaServerGuard> {
+    use crate::safety::process_env::SanitizedEnvExt;
+
+    let log_dir = boot_dir();
+    let _ = std::fs::create_dir_all(&log_dir);
+    let stderr_log_path = log_dir.join("llama-server.stderr.log");
+    let stderr_stdio = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&stderr_log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let mut cmd = Command::new(binary);
+    cmd.sanitized_gpu_env()
+        .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr_stdio);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", binary.display()))?;
 
@@ -1561,9 +2788,15 @@ pub async fn spawn_server_with_context(
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(status) = child.try_wait()? {
+            let stderr_tail = read_stderr_log_tail(&stderr_log_path, 15);
             bail!(
-                "llama-server exited during boot ({}) — run `selfware boot --check` for diagnostics",
-                status
+                "{}",
+                format_llama_server_early_exit_error(
+                    &status.to_string(),
+                    status.code(),
+                    &stderr_log_path,
+                    stderr_tail.as_deref(),
+                )
             );
         }
         if let Ok(resp) = client.get(&health).send().await {
@@ -1583,7 +2816,18 @@ pub async fn spawn_server_with_context(
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("llama-server did not become healthy within 120s");
+            let stderr_note = match read_stderr_log_tail(&stderr_log_path, 15) {
+                Some(tail) => format!(
+                    "\nLast llama-server stderr ({}):\n{}",
+                    stderr_log_path.display(),
+                    tail
+                ),
+                None => format!(" (stderr log: {})", stderr_log_path.display()),
+            };
+            bail!(
+                "llama-server did not become healthy within 120s{}",
+                stderr_note
+            );
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

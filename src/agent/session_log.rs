@@ -101,16 +101,26 @@ impl SessionLogger {
     }
 
     async fn default_dir() -> Option<PathBuf> {
-        let dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("selfware")
-            .join("session_logs");
+        #[cfg(test)]
+        {
+            Some(
+                std::env::temp_dir()
+                    .join(format!("selfware-test-session-logs-{}", std::process::id())),
+            )
+        }
+        #[cfg(not(test))]
+        {
+            let dir = dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("selfware")
+                .join("session_logs");
 
-        tokio::fs::create_dir_all(&dir).await.unwrap_or_else(|e| {
-            warn!("Failed to create session log directory {:?}: {}", dir, e);
-        });
+            tokio::fs::create_dir_all(&dir).await.unwrap_or_else(|e| {
+                warn!("Failed to create session log directory {:?}: {}", dir, e);
+            });
 
-        Some(dir)
+            Some(dir)
+        }
     }
 
     async fn new_in(session_id: &str, dir: PathBuf) -> Option<Self> {

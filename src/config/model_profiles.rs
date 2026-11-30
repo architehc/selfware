@@ -653,7 +653,7 @@ pub const FUNCTIONGEMMA_MEASURED: &[MeasuredQuota] = &[
     MeasuredQuota {
         name: "context_length",
         value: "32768",
-        basis: "native 32K input/output context (Gemma 3 270M architecture); measured on llama-server b12110 (-np 1 --no-repack -ctk q8_0 -ctv q8_0): 469.7 MiB idle RSS, 475.8 MiB peak RSS, 238.4 tok/s decode",
+        basis: "native 32K input/output context (Gemma 3 270M architecture); measured on llama-server b12859 (-np 1 --no-repack -ctk q8_0 -ctv q8_0): 469.7 MiB idle RSS, 475.8 MiB peak RSS, 238.4 tok/s decode",
     },
     MeasuredQuota {
         name: "max_tokens",
@@ -666,6 +666,71 @@ pub const FUNCTIONGEMMA_MEASURED: &[MeasuredQuota] = &[
         basis: "single-slot (-np 1) local llama-server keeps total RSS under 500 MiB",
     },
 ];
+
+pub const BONSAI_27B_MEASURED: &[MeasuredQuota] = &[
+    MeasuredQuota {
+        name: "context_length",
+        value: "32768 (16K F16 / 32K q8_0 / 64K q4_0 all < 8 GiB VRAM/RSS with --cache-ram 0)",
+        basis: "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf (5.58 GiB weights, 48 GDN + 16 Full Attn, Prism Hadamard bs=1024, type ID 143); measured live on PrismML llama-server (-np 1 -fa on -c 32768 -ctk q8_0 -ctv q8_0 --cache-ram 0 --min-p 0): M2 Max Metal 6,981 MiB (6.82 GiB) peak RSS / 12.5 tok/s (BFCL 6/6, Guardrail 2/2, HumanEval 8/8, MMLU-CS 6/6, GSM8K 9-10/10); EPYC 9454P Linux 7,261 MiB (7.09 GiB) / 13.25 tok/s; Win2022 x64 7,144 MiB (6.98 GiB) / 8.43 tok/s",
+    },
+    MeasuredQuota {
+        name: "max_tokens",
+        value: "16384",
+        basis: "PrismML recommended output budget for default thinking mode (use reasoning_effort medium or xhigh; avoid low)",
+    },
+    MeasuredQuota {
+        name: "concurrency.max_streams",
+        value: "1",
+        basis: "single-slot (-np 1 --cache-ram 0) prevents 4x GDN recurrent state & prompt-cache checkpoint growth (~150-460 MiB/prompt) that would exceed 8 GiB",
+    },
+];
+
+pub const INKLING_2_MINI_MEASURED: &[MeasuredQuota] = &[
+    MeasuredQuota {
+        name: "context_length",
+        value: "32768 (up to 128K q8_0 on 12 GiB VRAM with bounded SWA LLAMA_ARG_SWA_FULL=0 --cache-ram 0)",
+        basis: "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf (9.12 GiB = 8.25 GiB GPU + 0.86 GiB CPU BF16 embd; 24->48 looped 128E/8A MoE, 40 SWA + 8 Global); measured live on llama-server b12859 (-np 1 -fa on -c 32768 -ctk q8_0 -ctv q8_0 --cache-ram 0, LLAMA_ARG_SWA_FULL=0): M2 Max Metal 10,334 MiB (10.09 GiB) peak RSS (BFCL 6/6, Guardrail 2/2, GSM8K 10/10, HumanEval 7/8, MMLU-CS 6/6, wire token 200049 verified); EPYC 9454P Linux 10,185 MiB (9.95 GiB) / 18.13 tok/s; Win2022 x64 10,328 MiB (10.09 GiB) / 15.91 tok/s",
+    },
+    MeasuredQuota {
+        name: "max_tokens",
+        value: "16384",
+        basis: "16k completion budget for looped MoE reasoning + tool invocation (`<|content_invoke_tool_json|>`)",
+    },
+    MeasuredQuota {
+        name: "concurrency.max_streams",
+        value: "1",
+        basis: "single-slot (-np 1, LLAMA_ARG_SWA_FULL=0) fits 12+ GiB VRAM / 16+ GiB unified RAM cleanly",
+    },
+];
+
+/// Default profile builder for common local / open-weights model families
+/// (`qwen3`, `qwen2.5`, `llama3`/`llama-3.*`, `gemma3`/`gemma4`, `devstral`,
+/// `phi4`, and `mlx-community/*`) served via Ollama, llama.cpp, vLLM, SGLang,
+/// LM Studio, or MLX.
+fn local_open_weights_profile(
+    name: &'static str,
+    pattern: &'static str,
+    temperature: f32,
+) -> ModelDefaultsProfile {
+    ModelDefaultsProfile {
+        name,
+        pattern,
+        native_function_calling: Some(true),
+        streaming: Some(true),
+        temperature: Some(temperature),
+        max_tokens: Some(8_192),
+        context_length: Some(32_768),
+        max_streams: None,
+        max_global: None,
+        max_call_secs: None,
+        context_content_ratio: None,
+        context_growth_p99_tokens: None,
+        reasoning_effort_honored: true,
+        extra_body: Value::Null,
+        workload_quotas: None,
+        measured: &[],
+    }
+}
 
 /// Where a resolved `workloads.<kind>.<field>` value came from, for display.
 fn workload_field_origin(config: &crate::config::Config, key: &str, set: bool) -> &'static str {
@@ -961,6 +1026,98 @@ pub fn builtin_profiles() -> Vec<ModelDefaultsProfile> {
             workload_quotas: None,
             measured: FUNCTIONGEMMA_MEASURED,
         },
+        // PrismML Ternary-Bonsai-2.5-27B (`prism-ml/Ternary-Bonsai-2.5-27B-GGUF` `PTQ1_0`):
+        // 5.58 GiB ternary dense 27B hybrid GDN+Attention coder (< 8 GiB VRAM/RSS with -np 1).
+        ModelDefaultsProfile {
+            name: "ternary-bonsai-27b",
+            pattern: "*bonsai*",
+            native_function_calling: Some(true),
+            streaming: Some(true),
+            temperature: Some(1.0),
+            max_tokens: Some(16_384),
+            context_length: Some(32_768),
+            max_streams: Some(1),
+            max_global: Some(4),
+            max_call_secs: Some(900),
+            context_content_ratio: None,
+            context_growth_p99_tokens: None,
+            reasoning_effort_honored: true,
+            extra_body: json!({
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+            }),
+            workload_quotas: None,
+            measured: BONSAI_27B_MEASURED,
+        },
+        // ISTA-DASLab Inkling-2-Mini GSQ-RCO (`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` `Q2_K_XL`):
+        // 9.12 GiB looped sparse MoE flagship (24->48 layers, 128E/8A, bounded SWA LLAMA_ARG_SWA_FULL=0 -np 1).
+        ModelDefaultsProfile {
+            name: "inkling-2-mini",
+            pattern: "*inkling-2*",
+            native_function_calling: Some(true),
+            streaming: Some(true),
+            temperature: Some(1.0),
+            max_tokens: Some(16_384),
+            context_length: Some(32_768),
+            max_streams: Some(1),
+            max_global: Some(4),
+            max_call_secs: Some(900),
+            context_content_ratio: None,
+            context_growth_p99_tokens: None,
+            reasoning_effort_honored: true,
+            extra_body: json!({
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            }),
+            workload_quotas: None,
+            measured: INKLING_2_MINI_MEASURED,
+        },
+        ModelDefaultsProfile {
+            name: "inkling-2-mini",
+            pattern: "*inkling2*",
+            native_function_calling: Some(true),
+            streaming: Some(true),
+            temperature: Some(1.0),
+            max_tokens: Some(16_384),
+            context_length: Some(32_768),
+            max_streams: Some(1),
+            max_global: Some(4),
+            max_call_secs: Some(900),
+            context_content_ratio: None,
+            context_growth_p99_tokens: None,
+            reasoning_effort_honored: true,
+            extra_body: json!({
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            }),
+            workload_quotas: None,
+            measured: INKLING_2_MINI_MEASURED,
+        },
+        // Local / open-weights families (`qwen3`, `qwen2.5`, `llama3`/`llama-3.*`,
+        // `gemma3`/`gemma4`, `devstral`/`mistral:*`/`codestral`, `phi4`, `mlx-community/*`).
+        // Placed after version-specific profiles (`qwen3.8`, `qwen3.6`, `qwen3.5`,
+        // `functiongemma`) so existing match precedence is preserved.
+        local_open_weights_profile("qwen3", "qwen3", 0.3),
+        local_open_weights_profile("qwen3", "qwen3:*", 0.3),
+        local_open_weights_profile("qwen2.5", "qwen2.5*", 0.2),
+        local_open_weights_profile("llama-3", "llama3*", 0.2),
+        local_open_weights_profile("llama-3", "llama-3.*", 0.2),
+        local_open_weights_profile("gemma-3", "gemma-3*", 0.2),
+        local_open_weights_profile("gemma-3", "gemma3*", 0.2),
+        local_open_weights_profile("gemma-4", "gemma-4*", 0.2),
+        local_open_weights_profile("gemma-4", "gemma4*", 0.2),
+        local_open_weights_profile("devstral", "devstral*", 0.2),
+        local_open_weights_profile("mistral", "mistral:*", 0.2),
+        local_open_weights_profile("mistral", "mistral-small*", 0.2),
+        local_open_weights_profile("mistral", "mistral-nemo*", 0.2),
+        local_open_weights_profile("ministral", "ministral*", 0.2),
+        local_open_weights_profile("codestral", "codestral*", 0.2),
+        local_open_weights_profile("phi-4", "phi-4*", 0.2),
+        local_open_weights_profile("phi-4", "phi4*", 0.2),
+        local_open_weights_profile("mlx-local", "mlx-community/*", 0.2),
     ]
 }
 

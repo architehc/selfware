@@ -177,6 +177,8 @@ pub mod profiles;
 // ============================================================================
 // Recovery/setup assistant (`selfware boot`) — recipe-card configs + tiny-model Q&A
 pub mod boot;
+// Multi-backend local inference engine (GGUF preflight, SIMD quant kernels, hardware probe, runtime packs)
+pub mod engine;
 pub mod interview;
 pub mod llm_doctor;
 pub mod memory;
@@ -246,6 +248,20 @@ pub fn request_shutdown() {
 /// Check whether a graceful shutdown has been requested.
 pub fn is_shutdown_requested() -> bool {
     SHUTDOWN_FLAG.load(Ordering::SeqCst)
+}
+
+/// Run `f` inside [`tokio::task::block_in_place`] when executing on a
+/// multi-threaded Tokio worker, or inline when executing on a `current_thread`
+/// runtime (such as `#[tokio::test]`) or outside Tokio — where bare
+/// `block_in_place` would panic.
+pub fn maybe_block_in_place<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
 }
 
 /// Set whether the REPL or interactive prompt is currently waiting for input.

@@ -160,6 +160,7 @@ impl SelfwareEditor {
         let temp_file = edit_dir.join(format!("selfware_edit_{}.tmp", std::process::id()));
 
         let mut editor = Reedline::create()
+            .use_bracketed_paste(true)
             .with_history(history)
             .with_completer(completer)
             .with_quick_completions(true)

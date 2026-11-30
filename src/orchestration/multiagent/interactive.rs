@@ -275,8 +275,7 @@ impl MultiAgentChat {
             io::stdout().flush()?;
 
             let mut input = String::new();
-            // Use block_in_place to prevent blocking the async runtime
-            let read = tokio::task::block_in_place(|| io::stdin().read_line(&mut input));
+            let read = crate::maybe_block_in_place(|| io::stdin().read_line(&mut input));
             match classify_stdin_read(&read) {
                 // EOF (Ctrl-D / closed pipe): exit cleanly instead of
                 // hot-looping on empty reads.
@@ -493,7 +492,7 @@ impl MultiAgentChat {
             io::stdout().flush()?;
 
             let mut input = String::new();
-            let read = tokio::task::block_in_place(|| io::stdin().read_line(&mut input));
+            let read = crate::maybe_block_in_place(|| io::stdin().read_line(&mut input));
             match classify_stdin_read(&read) {
                 // EOF (Ctrl-D / closed pipe): exit cleanly instead of
                 // hot-looping on empty reads.

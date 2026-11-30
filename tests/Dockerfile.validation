@@ -52,6 +52,7 @@ COPY tests ./tests
 COPY benches ./benches
 COPY examples ./examples
 COPY templates ./templates
+COPY formal ./formal
 COPY selfware-qa-schema.yaml ./selfware-qa-schema.yaml
 
 # Keep dependency caching independent of the source revision. build.rs emitted

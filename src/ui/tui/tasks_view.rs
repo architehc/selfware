@@ -1027,10 +1027,8 @@ impl TasksPane {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.nav.current.selected = self.nav.current.selected.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.nav.current.selected + 1 < count {
-                    self.nav.current.selected += 1;
-                }
+            KeyCode::Down | KeyCode::Char('j') if self.nav.current.selected + 1 < count => {
+                self.nav.current.selected += 1;
             }
             KeyCode::PageUp => {
                 self.nav.current.scroll = self.nav.current.scroll.saturating_sub(5);

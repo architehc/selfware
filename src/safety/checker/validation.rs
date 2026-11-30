@@ -1593,23 +1593,39 @@ impl SafetyChecker {
             unknown => {
                 // MCP tools are dynamically named `mcp_<server>_<tool>`; they are
                 // registered (user-configured servers), so don't hard-block them.
-                // Apply generic argument checks (all path-like and command-like keys) and allow.
+                // Apply generic argument checks (all path-like and command-like keys)
+                // and fall through to `evaluate_tool_call_guardrail` below so `mcp_*`
+                // tools cannot bypass guardrail screening.
                 if unknown.starts_with("mcp_") {
                     if let Ok(args) =
                         serde_json::from_str::<serde_json::Value>(&call.function.arguments)
                     {
                         self.check_generic_mcp_arguments(&args)?;
                     }
-                    return Ok(());
+                } else {
+                    tracing::error!(
+                        "Safety checker: unregistered tool '{}' blocked — add to checker.rs dispatch if legitimate.",
+                        unknown
+                    );
+                    return Err(SelfwareError::Safety(SafetyError::UnregisteredTool {
+                        tool: unknown.to_string(),
+                    }));
                 }
-                tracing::error!(
-                    "Safety checker: unregistered tool '{}' blocked — add to checker.rs dispatch if legitimate.",
-                    unknown
-                );
-                return Err(SelfwareError::Safety(SafetyError::UnregisteredTool {
-                    tool: unknown.to_string(),
-                }));
             }
+        }
+
+        if let crate::safety::functiongemma_guardrail::GuardrailVerdict::Block {
+            category,
+            reason,
+            ..
+        } = crate::safety::functiongemma_guardrail::evaluate_tool_call_guardrail(
+            tool_name,
+            &call.function.arguments,
+        ) {
+            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                command: tool_name.to_string(),
+                reason: format!("[{}] {}", category.code(), reason),
+            }));
         }
 
         Ok(())

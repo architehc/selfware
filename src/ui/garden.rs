@@ -4,8 +4,10 @@
 //! modules as garden beds, tests as pollinators.
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 use tracing::{debug, warn};
@@ -14,7 +16,7 @@ use walkdir::WalkDir;
 use super::style::{Glyphs, SelfwareStyle};
 
 /// A file in the garden, viewed as a plant
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GardenPlant {
     pub path: String,
     pub name: String,
@@ -27,7 +29,7 @@ pub struct GardenPlant {
 }
 
 /// Growth stages based on file maturity
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum GrowthStage {
     Seedling,    // < 50 lines, new
     Sprout,      // 50-200 lines
@@ -76,7 +78,7 @@ impl GrowthStage {
 }
 
 /// Types of plants based on file purpose
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PlantType {
     Flower,     // Main code (lib.rs, main.rs)
     Herb,       // Utilities, helpers
@@ -136,7 +138,7 @@ impl PlantType {
 }
 
 /// A garden bed (directory/module)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GardenBed {
     pub name: String,
     pub path: String,
@@ -201,17 +203,19 @@ pub fn bed_display_name(path: &str) -> String {
 }
 
 /// The complete digital garden
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigitalGarden {
     pub project_name: String,
     pub beds: HashMap<String, GardenBed>,
     pub total_plants: usize,
     pub total_lines: usize,
     pub season: Season,
+    #[serde(default)]
+    pub scan_truncated: bool,
 }
 
 /// Current "season" based on recent activity
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum Season {
     Spring, // Lots of new files
     Summer, // Active development
@@ -247,13 +251,16 @@ impl DigitalGarden {
             total_plants: 0,
             total_lines: 0,
             season: Season::Summer,
+            scan_truncated: false,
         }
     }
 
-    pub fn add_plant(&mut self, plant: GardenPlant) {
+    pub fn add_plant(&mut self, mut plant: GardenPlant) {
+        plant.path = plant.path.replace('\\', "/");
         let bed_path = Path::new(&plant.path)
             .parent()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ".".to_string());
 
         let bed = self
@@ -301,16 +308,22 @@ impl DigitalGarden {
         let established = self.count_by_stage(GrowthStage::Established)
             + self.count_by_stage(GrowthStage::Mature);
         let wilting = self.count_by_stage(GrowthStage::Wilting);
+        let cap_note = if self.scan_truncated {
+            " (capped at 2,500 files)"
+        } else {
+            ""
+        };
 
         format!(
             r#"Garden Summary:
-    {} {} plants across {} beds
+    {} {} plants across {} beds{}
     {} {} lines of carefully tended code
     {} {} healthy, {} need attention
 "#,
             Glyphs::sprout(),
             self.total_plants.to_string().emphasis(),
             self.beds.len().to_string().muted(),
+            cap_note,
             Glyphs::harvest(),
             self.total_lines.to_string().garden_healthy(),
             Glyphs::bloom(),
@@ -476,19 +489,15 @@ pub fn build_garden_from_path(path: &str) -> Result<DigitalGarden> {
         }
 
         let metadata = fs::metadata(entry.path()).ok();
-        let lines = crate::tools::file::read_to_string_capped(
-            entry.path(),
-            crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .map(|c| c.lines().count())
-        .unwrap_or_else(|err| {
-            debug!(
-                "Failed to read '{}' when computing garden metrics: {}",
-                entry.path().display(),
-                err
-            );
-            0
-        });
+        let lines = count_file_lines_capped(entry.path(), crate::tools::file::MAX_SOURCE_READ_SIZE)
+            .unwrap_or_else(|err| {
+                debug!(
+                    "Failed to read '{}' when computing garden metrics: {}",
+                    entry.path().display(),
+                    err
+                );
+                0
+            });
 
         let modified = metadata
             .as_ref()
@@ -583,6 +592,64 @@ pub fn garden_status_short(garden: &DigitalGarden) -> String {
     format!("{} {} plants", health_glyph, garden.total_plants)
 }
 
+/// Count exact logical lines (`b'\n'`-delimited, matching `str::lines().count()`)
+/// using a streaming 64 KiB buffer capped at `limit` bytes (`AGENTS.md` Rule 4).
+pub(crate) fn count_file_lines_capped(path: &Path, limit: u64) -> Result<usize> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        anyhow::bail!("refusing to read non-regular file: {}", path.display());
+    }
+    if meta.len() > limit {
+        anyhow::bail!(
+            "file {} exceeds garden line-count limit ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            limit
+        );
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file.take(limit + 1));
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read = 0u64;
+    let mut newlines = 0usize;
+    let mut last_byte = 0u8;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_read += n as u64;
+        if total_read > limit {
+            anyhow::bail!(
+                "file {} grew past garden line-count limit ({} bytes)",
+                path.display(),
+                limit
+            );
+        }
+        newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        last_byte = buf[n - 1];
+    }
+
+    if total_read == 0 {
+        Ok(0)
+    } else if last_byte == b'\n' {
+        Ok(newlines)
+    } else {
+        Ok(newlines + 1)
+    }
+}
+
 /// Scan a directory and create a DigitalGarden from its contents
 pub fn scan_directory(dir: &Path) -> DigitalGarden {
     use walkdir::WalkDir;
@@ -594,13 +661,15 @@ pub fn scan_directory(dir: &Path) -> DigitalGarden {
 
     let mut garden = DigitalGarden::new(&project_name);
 
-    // Code file extensions to include
+    // Code file extensions to include (including Windows PowerShell/batch and web/config files)
     let code_extensions = [
         "rs", "toml", "md", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "cpp", "h", "hpp",
-        "cs", "rb", "php", "swift", "kt", "scala", "sh", "bash", "zsh", "yaml", "yml", "json",
+        "cs", "rb", "php", "swift", "kt", "scala", "sh", "bash", "zsh", "ps1", "psm1", "bat",
+        "cmd", "yaml", "yml", "json", "html", "css", "scss", "sql", "xml", "ini", "cfg", "conf",
     ];
 
-    let sep = std::path::MAIN_SEPARATOR_STR;
+    const MAX_SCANNED_GARDEN_FILES: usize = 2_500;
+    let mut scanned_files = 0usize;
 
     for entry in WalkDir::new(dir)
         .max_depth(8) // Limit depth to avoid scanning too deep
@@ -611,17 +680,32 @@ pub fn scan_directory(dir: &Path) -> DigitalGarden {
         .filter(|e| e.file_type().is_file() && !e.path_is_symlink())
     {
         let path = entry.path();
-        let path_str = path.strip_prefix(dir).unwrap_or(path).display().to_string();
+        let path_str = path
+            .strip_prefix(dir)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
 
-        // Skip common non-code directories (use platform path separator)
-        if path_str.contains(&format!("{sep}target{sep}"))
-            || path_str.contains(&format!("{sep}node_modules{sep}"))
-            || path_str.contains(&format!("{sep}.git{sep}"))
-            || path_str.contains(&format!("{sep}__pycache__{sep}"))
-            || path_str.contains(&format!("{sep}vendor{sep}"))
-            || path_str.contains(&format!("{sep}dist{sep}"))
-            || path_str.contains(&format!("{sep}build{sep}"))
-        {
+        // Skip common non-code directories (normalized to '/' across Windows/macOS/Linux)
+        if [
+            "target",
+            "node_modules",
+            ".git",
+            ".selfware",
+            ".venv",
+            "venv",
+            "__pycache__",
+            "vendor",
+            "dist",
+            "build",
+            "out",
+            "coverage",
+        ]
+        .iter()
+        .any(|skip| {
+            path_str.starts_with(&format!("{skip}/")) || path_str.contains(&format!("/{skip}/"))
+        }) {
             continue;
         }
 
@@ -635,15 +719,18 @@ pub fn scan_directory(dir: &Path) -> DigitalGarden {
             continue;
         }
 
-        // Read file metadata
-        let lines = crate::tools::file::read_to_string_capped(
-            path,
-            crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .map(|s| s.lines().count())
-        .unwrap_or(0);
+        if scanned_files >= MAX_SCANNED_GARDEN_FILES {
+            garden.scan_truncated = true;
+            break;
+        }
 
-        let metadata = std::fs::metadata(path).ok();
+        let metadata = entry
+            .metadata()
+            .ok()
+            .or_else(|| std::fs::metadata(path).ok());
+        let lines =
+            count_file_lines_capped(path, crate::tools::file::MAX_SOURCE_READ_SIZE).unwrap_or(0);
+        scanned_files += 1;
         let age_days = metadata
             .as_ref()
             .and_then(|m| m.created().ok())

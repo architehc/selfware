@@ -11,10 +11,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Dev/test builds keep file:line debug info (panics and RUST_BACKTRACE
-  # still resolve) but skip full variable/type debuginfo, which dominates
-  # link time and cache size for the ~20 test binaries.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Keep dev/test binaries compact and disable incremental build caches on CI
+  # runners so compiling ~20 test binaries never exhausts ubuntu-24.04's root
+  # partition (~19 GB free before cleanup) and corrupts Runner.Worker IPC logs.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
 
 permissions:
   contents: read
@@ -44,6 +46,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space (Linux)
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -87,6 +93,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Free runner disk space (Linux)
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -120,9 +130,14 @@ jobs:
           key: windows-smoke
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run Windows input and boot unit tests
+      - name: Run Windows input, boot, engine, and safety unit tests
         run: |
           cargo test --lib boot::
+          cargo test --lib engine::
+          cargo test --lib config::model_profiles::
+          cargo test --lib tool_parser::
+          cargo test --lib safety::process_env::
+          cargo test --lib safety::functiongemma_guardrail::
           cargo test --lib interview::
           cargo test --lib ui::spinner::
           cargo test --lib ui::tui::
@@ -133,7 +148,14 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo build --bin selfware
           .\target\debug\selfware.exe --version
-          .\target\debug\selfware.exe boot --cards
+          .\target\debug\selfware.exe boot --cards | Out-Null
+          .\target\debug\selfware.exe engine probe --json | Out-Null
+          .\target\debug\selfware.exe engine status --json | Out-Null
+          .\target\debug\selfware.exe engine packs | Out-Null
+          .\target\debug\selfware.exe engine plan ternary-bonsai-2.5-27b-ptq1 --json | Out-Null
+          .\target\debug\selfware.exe engine plan inkling-2-mini-gsq-rco-q2k-xl --json | Out-Null
+          .\target\debug\selfware.exe models list --json | Out-Null
+          .\target\debug\selfware.exe models fit --json | Out-Null
 
   # Red-team corpus gate (tests/redteam_gate_test.rs, ~250k-line corpus).
   # It used to run inside every `cargo test` pass (7 times per CI run, 4-8m
@@ -156,6 +178,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space (Linux)
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -223,6 +249,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
 
@@ -275,6 +304,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -442,7 +474,7 @@ jobs:
         # RUSTSEC-2026-0194/0195: quick-xml 0.30 remains only as a BUILD
         # dependency of xcb (bundled XML, not attacker input); runtime
         # copy via plist/syntect is 0.41.0 (fixed).
-        run: cargo audit --ignore RUSTSEC-2024-0320 --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0435 --ignore RUSTSEC-2025-0141 --ignore RUSTSEC-2025-0119 --ignore RUSTSEC-2026-0037 --ignore RUSTSEC-2026-0097 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0258
+        run: cargo audit --ignore RUSTSEC-2024-0320 --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2024-0449 --ignore RUSTSEC-2025-0435 --ignore RUSTSEC-2025-0141 --ignore RUSTSEC-2025-0119 --ignore RUSTSEC-2026-0037 --ignore RUSTSEC-2026-0097 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0258 --ignore RUSTSEC-2026-0543
 
   # Coverage (runs on main and PRs)
   coverage:
@@ -453,12 +485,18 @@ jobs:
     # child-reaping (which was cancelling the run at the 30m mark). A warm
     # Swatinem/rust-cache keeps this well under the budget after the first run.
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev

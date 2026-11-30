@@ -4,6 +4,7 @@
 
 pub(crate) mod args;
 mod bench_cmd;
+mod engine_cmd;
 pub(crate) mod headless;
 #[cfg(feature = "self-improvement")]
 mod improve_cmd;
@@ -211,6 +212,8 @@ fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
                 | Commands::Agents { .. }
                 | Commands::Task { .. }
                 | Commands::Trust { .. }
+                | Commands::Engine { .. }
+                | Commands::Models { .. }
         )
     );
     if is_diagnostic {
@@ -948,6 +951,15 @@ pub async fn run() -> Result<()> {
         return run_resources_command(command.as_ref(), *zombies, *json, *all).await;
     }
 
+    // `selfware engine` and `selfware models` inspect hardware, GGUF headers,
+    // and cohort fit deterministically without requiring a valid config file.
+    if let Some(Commands::Engine { command }) = &cli.command {
+        return engine_cmd::run_engine_command(command);
+    }
+    if let Some(Commands::Models { command }) = &cli.command {
+        return engine_cmd::run_models_command(command);
+    }
+
     // Recovery must remain reachable even when the selected configuration
     // cannot be parsed or trusted. Load it only for the diagnostic branch.
     if let Some(Commands::Boot { chat, check, cards }) = &cli.command {
@@ -1032,6 +1044,25 @@ pub async fn run() -> Result<()> {
                     | Commands::Trust { .. }
             )
         );
+    let is_chat_or_dashboard = |cmd: &Option<Commands>| -> bool {
+        match cmd {
+            Some(Commands::Chat) => true,
+            #[cfg(feature = "tui")]
+            Some(Commands::Dashboard) => true,
+            _ => false,
+        }
+    };
+    let is_interactive_tui = cli.prompt.is_none()
+        && !cli.continue_flag
+        && cli.resume_session.is_none()
+        && !cli.autocontinue
+        && (cli.command.is_none() || is_chat_or_dashboard(&cli.command))
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let mut retargeted_bare_defaults = false;
+    let prev_default_endpoint = config.endpoint.clone();
+    let prev_default_model = config.model.clone();
+    let prev_default_ctx = config.context_length;
     if !skip_boot_autostart {
         if crate::boot::model::find_boot_model_spec(&config.model).is_some()
             && config.source_of("endpoint") == crate::config::ConfigSource::Default
@@ -1050,14 +1081,17 @@ pub async fn run() -> Result<()> {
             && config.source_of("endpoint") == crate::config::ConfigSource::Default
             && config.source_of("model") == crate::config::ConfigSource::Default
             && !should_skip_calibration(&cli, &config)
-            && crate::boot::model::find_llama_server().is_some()
+            && is_interactive_tui
         {
             config.endpoint = format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT);
-            config.apply_cli_model_override(crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string());
+            config.model = crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string();
             config.context_length = crate::boot::model::FUNCTIONGEMMA_CTX_32K;
             config.sync_default_model_profile();
+            retargeted_bare_defaults = true;
         }
     }
+    let mut boot_server_started = false;
+    let mut calibrated_during_boot_fallback = false;
     if !skip_boot_autostart && crate::boot::model::is_boot_server_endpoint(&config.endpoint) {
         match crate::boot::model::ensure_background_boot_server_for_model_with_context(
             Some(&config.model),
@@ -1068,13 +1102,63 @@ pub async fn run() -> Result<()> {
             Ok(base_url) => {
                 config.endpoint = base_url;
                 config.sync_default_model_profile();
+                boot_server_started = true;
             }
             Err(e) => {
-                tracing::warn!("Failed to start bundled local boot server: {e:#}");
+                tracing::warn!(
+                    "Failed to start bundled local boot server for '{}': {e:#}",
+                    config.model
+                );
+                if retargeted_bare_defaults {
+                    config.endpoint = prev_default_endpoint.clone();
+                    config.model = prev_default_model.clone();
+                    config.context_length = prev_default_ctx;
+                    config.sync_default_model_profile();
+                    if !should_skip_calibration(&cli, &config) {
+                        calibrated_during_boot_fallback = true;
+                        if let Err(cal_err) =
+                            crate::config::unpack::auto_calibrate(&mut config).await
+                        {
+                            tracing::warn!("Auto-calibration failed: {cal_err}");
+                        }
+                    }
+                }
+                let discovered_live_local =
+                    calibrated_during_boot_fallback && config.endpoint != prev_default_endpoint;
+                if is_interactive_tui && !discovered_live_local {
+                    match crate::boot::model::ensure_embedded_functiongemma_server().await {
+                        Ok(stub_url) => {
+                            tracing::warn!(
+                                "Falling back to non-neural offline StubHarness at {stub_url} \
+                                 (EngineKind::StubHarness; run `selfware boot` to configure a neural model)"
+                            );
+                            config.endpoint = stub_url;
+                            config.model = crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string();
+                            config.context_length = crate::boot::model::FUNCTIONGEMMA_CTX_32K;
+                            config.sync_default_model_profile();
+                            boot_server_started = true;
+                        }
+                        Err(stub_err) => {
+                            tracing::warn!(
+                                "Failed to start fallback offline StubHarness: {stub_err:#}"
+                            );
+                        }
+                    }
+                }
+                if !boot_server_started && !discovered_live_local && retargeted_bare_defaults {
+                    config.endpoint = prev_default_endpoint;
+                    config.model = prev_default_model;
+                    config.context_length = prev_default_ctx;
+                    config.sync_default_model_profile();
+                }
             }
         }
     }
-    config.discover_sglang_capabilities().await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        config.discover_sglang_capabilities(),
+    )
+    .await;
 
     // Tell the tokenizer which model is configured so it can pick a matching
     // HF tokenizer. It must NOT reload the config itself: a mid-session
@@ -1118,7 +1202,10 @@ pub async fn run() -> Result<()> {
     // *explicitly* opted in via `selfware autoconfig` / `selfware unpack`,
     // OR the loaded config is still on the bare defaults and the user did not
     // point at a specific config / endpoint via CLI or env.
-    if !should_skip_calibration(&cli, &config) {
+    if !boot_server_started
+        && !calibrated_during_boot_fallback
+        && !should_skip_calibration(&cli, &config)
+    {
         if let Err(e) = crate::config::unpack::auto_calibrate(&mut config).await {
             tracing::warn!("Auto-calibration failed: {}", e);
         }
@@ -1890,6 +1977,58 @@ async fn execute_container_sandbox_command(shell_cmd: &str) -> String {
     }
 }
 
+/// Map `/endpoint upgrade <arg>` short names (`gemma`, `270m`, `boot-assistant`,
+/// `lfm3`, `q4`, `rco`, `lfm3-256k`, `256k`, `slq`, `bonsai`, `27b`, `ptq1`,
+/// `inkling`, `inkling2`) to canonical [`crate::boot::model::BOOT_MODELS`] IDs
+/// and target context window sizes.
+pub fn resolve_endpoint_upgrade_target(arg: &str) -> Option<(&'static str, usize)> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "gemma"
+        | "270m"
+        | "boot-assistant"
+        | "functiongemma"
+        | "functiongemma-270m"
+        | "functiongemma-270m-it" => Some((
+            crate::boot::model::SHIPPED_BOOT_MODEL_ID,
+            crate::boot::model::FUNCTIONGEMMA_CTX_32K,
+        )),
+        "lfm3" | "lfm" | "q4" | "rco" | "1gb" | "64k" | "lfm3-64k" | "lfm3-1.7b-gsq"
+        | "lfm3-1.7b-gsq-64k" | "lfm3-1.7b-gsq-1gb" => {
+            Some(("lfm3-1.7b-gsq-1gb", crate::boot::model::LFM3_CTX_64K))
+        }
+        "128k" | "lfm3-128k" | "lfm3-1.7b-gsq-128k" => {
+            Some(("lfm3-1.7b-gsq-1gb", crate::boot::model::LFM3_CTX_128K))
+        }
+        "lfm3-256k" | "256k" | "long" | "lfm3-1.7b-gsq-256k" => {
+            Some(("lfm3-1.7b-gsq-1gb", crate::boot::model::LFM3_CTX_256K))
+        }
+        "slq" | "q6" | "lfm3-slq" | "lfm3-1.7b-gsq-slq" => {
+            Some(("lfm3-1.7b-gsq-slq", crate::boot::model::LFM3_CTX_64K))
+        }
+        "bonsai" | "27b" | "ptq1" | "ptq1_0" | "ternary-bonsai-2.5-27b-ptq1" => Some((
+            crate::boot::model::BONSAI_27B_MODEL_ID,
+            crate::boot::model::BONSAI_CTX_32K,
+        )),
+        "inkling"
+        | "inkling2"
+        | "inkling-2"
+        | "inkling-2-mini"
+        | "inkling-2-mini-gsq-rco-q2k-xl" => Some((
+            crate::boot::model::INKLING_2_MINI_MODEL_ID,
+            crate::boot::model::INKLING_CTX_32K,
+        )),
+        _ => crate::boot::model::find_boot_model_spec(trimmed).map(|spec| {
+            let ctx = crate::boot::model::resolve_boot_model_context(Some(trimmed), None);
+            (spec.id, ctx)
+        }),
+    }
+}
+
 #[cfg(feature = "tui")]
 async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     apply_interactive_default_yolo(&mut config);
@@ -1897,6 +2036,24 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     let (event_tx, event_rx) = mpsc::channel();
     let (user_input_tx, user_input_rx) = mpsc::channel();
     let (permission_tx, permission_rx) = mpsc::channel();
+    let (async_input_tx, mut async_input_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    // Forward synchronous std::sync::mpsc TUI input on the blocking pool into
+    // an async channel so tokio::select! never parks a worker in block_in_place.
+    tokio::task::spawn_blocking(move || loop {
+        if async_input_tx.is_closed() {
+            break;
+        }
+        match user_input_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(msg) => {
+                if async_input_tx.send(msg).is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    });
 
     // Keep a sender copy so the bridge can surface honest "unsupported
     // command" messages to the TUI log panel instead of dropping them.
@@ -1928,7 +2085,8 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     crate::output::set_tui_active(true);
 
     // Run TUI using spawn_blocking to properly integrate with tokio runtime
-    let tui_handle = tokio::task::spawn_blocking(move || {
+    let exit_cancel_token = cancel_token.clone();
+    let mut tui_handle = tokio::task::spawn_blocking(move || {
         crate::ui::tui::run_tui_dashboard_with_events(
             &model,
             shared_state,
@@ -1940,21 +2098,28 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
         )
     });
 
-    // Process user inputs from TUI.
-    // The recv() is blocking (std::sync::mpsc), so we use block_in_place
-    // to let tokio move other tasks off this thread while we wait.
+    // Process user inputs from TUI via the async forwarder channel so TUI exit
+    // cancels the select branch immediately without stalling in block_in_place.
     let skill_registry = crate::skills::SkillRegistry::discover();
     let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
         level: crate::ui::tui::LogLevel::Info,
         message: "type /help for commands · !cmd to run a shell command · @path to attach a file"
             .to_string(),
     });
-    loop {
-        let input = tokio::task::block_in_place(|| user_input_rx.recv());
+    let mut tui_exited_early = false;
+    tokio::select! {
+        biased;
+        _ = &mut tui_handle => {
+            tui_exited_early = true;
+            exit_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        _ = async {
+            loop {
+                let input = async_input_rx.recv().await;
 
         match input {
-            Ok(ref input) if crate::input::command_registry::is_exit_command(input.trim()) => break,
-            Ok(mut input) => {
+            Some(ref input) if crate::input::command_registry::is_exit_command(input.trim()) => break,
+            Some(mut input) => {
                 // Log helper for the slash handlers below (TUI log panel).
                 let log_line = |message: String| {
                     let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
@@ -2121,6 +2286,14 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                     }
                     continue;
                 }
+                if input == "/upgrade" || input.starts_with("/upgrade ") {
+                    let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
+                    input = if arg.is_empty() {
+                        "/endpoint upgrade".to_string()
+                    } else {
+                        format!("/endpoint upgrade {arg}")
+                    };
+                }
                 if input == "/endpoint" || input.starts_with("/endpoint ") {
                     let sub = input.strip_prefix("/endpoint").map(str::trim).unwrap_or("");
                     let sub_lower = sub.to_ascii_lowercase();
@@ -2130,12 +2303,21 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                                 crate::boot::model::SERVER_PORT,
                             )
                             .await;
+                            let srv_kind = crate::boot::model::active_boot_server_kind();
+                            let kind_note = match srv_kind {
+                                Some(crate::engine::EngineKind::StubHarness) => {
+                                    "non-neural offline stub"
+                                }
+                                Some(_) if gemma_online => "online (neural)",
+                                _ if gemma_online => "online",
+                                _ => "standby",
+                            };
                             log_line(format!(
-                                "/endpoint: {} · model: {} · ctx: {} · FunctionGemma 270M scout (:8787): {} (use `/endpoint scout` to find a live endpoint)",
+                                "/endpoint: {} · model: {} · ctx: {} · local boot (:8787): {} (use `/endpoint scout` or `/endpoint upgrade <model>`)",
                                 crate::config::redact_endpoint(&agent.config().endpoint),
                                 agent.config().model,
                                 agent.config().context_length,
-                                if gemma_online { "online" } else { "standby" }
+                                kind_note
                             ));
                         }
                         "scout" | "gemma" | "find" | "auto" | "recover" => {
@@ -2164,6 +2346,105 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                                 }
                                 Err(e) => {
                                     log_line(format!("⚠️ Endpoint Scout failed: {e}"));
+                                }
+                            }
+                        }
+                        "upgrade" => {
+                            let hw = crate::engine::probe_hardware();
+                            let rec = hw.recommended_cohort_model_id();
+                            log_line(format!(
+                                "Usage: `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` — recommended for this host ({:.1} GiB RAM, {}): `{rec}`",
+                                hw.ram_total_mb as f64 / 1024.0,
+                                hw.preferred_backend().as_str()
+                            ));
+                        }
+                        _ if sub_lower.starts_with("upgrade ") => {
+                            let raw_arg = sub
+                                .get("upgrade ".len()..)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let Some((target_model, requested_ctx)) =
+                                resolve_endpoint_upgrade_target(raw_arg)
+                            else {
+                                log_line(format!(
+                                    "⚠️ Unknown local upgrade model `{raw_arg}`. Valid options: `gemma` (`270m`), `lfm3` (`q4`, `rco`), `lfm3-256k` (`256k`), `slq`, `bonsai` (`27b`, `ptq1`), `inkling` (`inkling2`)."
+                                ));
+                                continue;
+                            };
+                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                                message: format!(
+                                    "🦊 Upgrading local neural engine to `{target_model}` (ctx {requested_ctx})…"
+                                ),
+                            });
+                            match crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                                Some(target_model),
+                                Some(requested_ctx),
+                            )
+                            .await
+                            {
+                                Ok(url) => {
+                                    if crate::boot::model::active_boot_server_kind()
+                                        == Some(crate::engine::EngineKind::StubHarness)
+                                    {
+                                        if let Ok(mut state) = bridge_shared_state.lock() {
+                                            state.connected = false;
+                                        }
+                                        log_line(format!(
+                                            "⚠️ Model upgrade to `{target_model}` failed: active server is non-neural StubHarness (neural llama-server did not start)."
+                                        ));
+                                        continue;
+                                    }
+                                    let probed =
+                                        crate::boot::endpoint_scout::probe_openai_endpoint(
+                                            &url,
+                                            "Local Harness Upgrade",
+                                            None,
+                                            Some(target_model),
+                                            Some(requested_ctx),
+                                            None,
+                                            std::time::Duration::from_millis(3000),
+                                        )
+                                        .await;
+                                    let Some(mut chosen) = probed else {
+                                        if let Ok(mut state) = bridge_shared_state.lock() {
+                                            state.connected = false;
+                                        }
+                                        log_line(format!(
+                                            "⚠️ Model upgrade to `{target_model}` started `{url}`, but `/v1/models` verification failed."
+                                        ));
+                                        continue;
+                                    };
+                                    chosen.model = target_model.to_string();
+                                    let ctx_len = chosen.context_length;
+                                    let latency_ms = chosen.latency_ms;
+                                    match agent.apply_scouted_endpoint(&chosen) {
+                                        Ok(()) => {
+                                            if let Ok(mut state) = bridge_shared_state.lock() {
+                                                state.model = target_model.to_string();
+                                                state.connected = true;
+                                            }
+                                            let summary = format!(
+                                                "✅ Upgraded local neural engine to `{target_model}` on `{url}` (ctx {ctx_len} · verified `/v1/models` in {latency_ms}ms)"
+                                            );
+                                            let _ = bridge_event_tx.send(
+                                                crate::ui::tui::TuiEvent::RunOutcome { summary },
+                                            );
+                                        }
+                                        Err(e) => {
+                                            if let Ok(mut state) = bridge_shared_state.lock() {
+                                                state.connected = false;
+                                            }
+                                            log_line(format!(
+                                                "⚠️ Model upgrade apply failed for `{target_model}`: {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut state) = bridge_shared_state.lock() {
+                                        state.connected = false;
+                                    }
+                                    log_line(format!("⚠️ Model upgrade failed: {e:#}"));
                                 }
                             }
                         }
@@ -2220,7 +2501,7 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                         }
                         _ => {
                             log_line(
-                                "Usage: `/endpoint [status | scout | gemma | <http(s)://host:port/v1>]`"
+                                "Usage: `/endpoint [status | scout | gemma | upgrade <model> | <http(s)://host:port/v1>]`"
                                     .to_string(),
                             );
                         }
@@ -2698,12 +2979,50 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
             _ => break,
         }
     }
+        } => {}
+    }
+    drop(async_input_rx);
 
+    exit_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !tui_handle.is_finished() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut tui_handle).await;
+    }
     crate::output::set_tui_active(false);
 
+    // If the TUI exited while a task was still running (its future was dropped
+    // by tokio::select! before run_task's epilogue could run), complete the
+    // interrupted lifecycle and drain task-owned resources cleanly.
+    let _ = tui_exited_early;
+    if agent
+        .task_lifecycle_state()
+        .is_some_and(|state| !state.is_terminal())
+    {
+        let cancel_result: Result<()> =
+            Err(crate::errors::AgentError::for_current_shutdown().into());
+        agent.finish_forced_cancel(&cancel_result).await;
+    }
+
     // Session end: drain what the session still owns, printed after the TUI
-    // left the alternate screen so the line survives.
-    agent.teardown_session_resources().await;
+    // left the alternate screen so the line survives. Give teardown at least
+    // 3s (or configured `teardown_deadline_secs` + 1s grace) with a clear
+    // fallback notice if it times out.
+    let teardown_budget = std::time::Duration::from_secs(
+        agent
+            .config()
+            .resources
+            .teardown_deadline_secs
+            .max(3)
+            .saturating_add(1),
+    );
+    if tokio::time::timeout(teardown_budget, agent.teardown_session_resources())
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "resources: session teardown exceeded {}s budget on TUI exit",
+            teardown_budget.as_secs()
+        );
+    }
 
     // Session-exit summary (claude prints usage on quit): the Round A run
     // summary — outcome, iterations, files changed, verification, tokens.
@@ -2724,9 +3043,6 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
         }
     }
 
-    // Cleanup: await the TUI task with a bounded timeout so a stuck
-    // TUI thread can never block shutdown indefinitely.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tui_handle).await;
     Ok(())
 }
 
@@ -4444,6 +4760,9 @@ max_recovery_attempts = 3
 
         Commands::Tasks { .. } | Commands::Task { .. } | Commands::Agents { .. } => {
             unreachable!("lifecycle views are handled before Config::load");
+        }
+        Commands::Engine { .. } | Commands::Models { .. } => {
+            unreachable!("engine and models commands are handled before Config::load");
         }
 
         Commands::Skill { command } => {

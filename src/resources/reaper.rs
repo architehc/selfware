@@ -262,10 +262,14 @@ pub async fn reap(
 /// live entries of ended sessions `Orphaned` and return one line when any
 /// zombies exist. Never stops anything.
 pub fn startup_report(registry: &ResourceRegistry, driver: &dyn ResourceDriver) -> Option<String> {
+    let unreleased = registry.unreleased();
+    if unreleased.is_empty() {
+        return None;
+    }
     let alive = alive_sessions(registry, driver);
     let mut kinds: std::collections::BTreeMap<&'static str, usize> = Default::default();
     let mut total = 0usize;
-    for resource in registry.unreleased() {
+    for resource in unreleased {
         let status = classify(&resource, &alive);
         if matches!(status, EntryStatus::Zombie(_) | EntryStatus::KeptOrphan) {
             reconcile_ended_session(registry, &resource);

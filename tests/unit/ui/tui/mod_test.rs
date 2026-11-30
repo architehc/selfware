@@ -649,6 +649,15 @@ fn permission_modal_exclamation_enables_yolo_for_session() {
 
 #[test]
 fn task_control_queues_drops_and_drains_live_messages_and_toggles_sandbox() {
+    struct ResetSandboxGuard;
+    impl Drop for ResetSandboxGuard {
+        fn drop(&mut self) {
+            crate::tools::shell_exec::set_container_sandbox_enabled(false);
+        }
+    }
+    let _state_lock = crate::test_support::CwdGuard::hold();
+    let _reset_sb = ResetSandboxGuard;
+
     let control = crate::lifecycle::control::TaskControl::new(std::sync::Arc::new(
         std::sync::atomic::AtomicBool::new(false),
     ));
@@ -657,6 +666,8 @@ fn task_control_queues_drops_and_drains_live_messages_and_toggles_sandbox() {
 
     control.set_sandbox_enabled(true);
     assert!(control.is_sandbox_enabled());
+    control.set_sandbox_enabled(false);
+    assert!(!control.is_sandbox_enabled());
 
     assert_eq!(control.enqueue_user_message("first request"), 1);
     assert_eq!(control.enqueue_user_message("second request"), 2);
@@ -851,4 +862,1171 @@ fn phi_fox_meta_agent_slash_aliases_and_cross_env_helpers_work() {
     assert!(!crate::tools::container::validate_volume_spec(
         r"C:\Users\ivo\..\secrets:/workspace"
     ));
+}
+
+#[test]
+fn deep_test_every_element_of_tui_space_windows_garden_and_disk_hygiene() {
+    use crate::safety::confirm_view::{PermissionPrompt, RiskTag};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::backend::TestBackend;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Verify disk space hygiene before & during test using a bounded tempdir
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src").join("main.rs"),
+        "fn main() {\n    println!(\"hello garden\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("deploy.ps1"),
+        "Write-Host 'Windows PowerShell script'\n",
+    )
+    .unwrap();
+
+    let free_mb = crate::boot::detect_available_disk_mb(tmp.path());
+    assert!(
+        free_mb > 100,
+        "workspace filesystem must have available disk space (measured {free_mb} MB)"
+    );
+
+    // 2. Scan temporary workspace (including Windows .ps1 script and nested src/main.rs)
+    let scanned = crate::ui::garden::scan_directory(tmp.path());
+    assert!(
+        scanned.total_plants >= 2,
+        "expected at least main.rs and deploy.ps1, got {}",
+        scanned.total_plants
+    );
+    assert!(
+        scanned.beds.contains_key(".") && scanned.beds.contains_key("src"),
+        "expected '.' and 'src' beds with forward-slash normalized paths: {:?}",
+        scanned.beds.keys().collect::<Vec<_>>()
+    );
+
+    let mut app = App::new("functiongemma-270m-it");
+    let mut layout_engine = LayoutEngine::new();
+    layout_engine.apply_preset(LayoutPreset::Dashboard);
+    let mut garden_view = GardenView::new();
+    garden_view.set_garden(scanned);
+    garden_view.ensure_any_expanded();
+
+    let mut dstate = DashboardState::new("functiongemma-270m-it");
+    dstate.refresh_memory_stats();
+    assert!(
+        dstate.disk_free_gb > 0.0,
+        "DashboardState must measure disk_free_gb"
+    );
+    dstate.process_event(TuiEvent::GardenHealthUpdate { health: 0.95 });
+    for i in 1..=15 {
+        dstate.log(LogLevel::Info, &format!("Log line #{i}"));
+    }
+    let shared_state: SharedDashboardState = Arc::new(Mutex::new(dstate));
+
+    // 3. Simulate Windows user pressing Tab in Dashboard to focus GardenView
+    layout_engine.focus_next();
+    on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
+    let focused_type = layout_engine
+        .focused()
+        .and_then(|id| layout_engine.get_pane(id))
+        .map(|p| p.pane_type);
+    assert_eq!(focused_type, Some(PaneType::GardenView));
+
+    // Move down to a file plant and press Enter -> must inspect file in Chat and focus Chat!
+    garden_view.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    if let Some(action) = garden_view.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+        apply_garden_action(
+            action,
+            tmp.path(),
+            &mut garden_view,
+            &mut layout_engine,
+            &mut app,
+            &shared_state,
+        );
+    }
+    assert!(
+        app.input.starts_with("/analyze "),
+        "pressing Enter on a file in GardenView must pre-fill /analyze <path>, got: {}",
+        app.input
+    );
+    assert!(
+        app.messages
+            .last()
+            .is_some_and(|m| m.content.contains("Garden File Inspector")),
+        "pressing Enter on a file in GardenView must display the file preview in Chat"
+    );
+
+    // 4. Simulate Windows mouse click and scroll wheel across panes
+    let term_area = Rect::new(0, 0, 100, 30);
+    let layouts = layout_engine.calculate_layout(term_area);
+    let garden_rect = layouts
+        .iter()
+        .find_map(|(id, rect)| {
+            layout_engine
+                .get_pane(*id)
+                .filter(|p| p.pane_type == PaneType::GardenView)
+                .map(|_| *rect)
+        })
+        .expect("garden pane rect");
+
+    let click_event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: garden_rect.x + 2,
+        row: garden_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_dashboard_mouse_event(
+        click_event,
+        term_area,
+        tmp.path(),
+        &mut layout_engine,
+        &mut garden_view,
+        &mut app,
+        &shared_state,
+    ));
+    assert_eq!(
+        layout_engine
+            .focused()
+            .and_then(|id| layout_engine.get_pane(id))
+            .map(|p| p.pane_type),
+        Some(PaneType::GardenView),
+        "left-clicking inside GardenView must focus GardenView"
+    );
+
+    // Scroll wheel on Logs pane: logs render newest-at-top, so ScrollDown reveals older
+    // entries below the fold (increasing `log_scroll`) and ScrollUp returns toward `0`!
+    let logs_rect = layouts
+        .iter()
+        .find_map(|(id, rect)| {
+            layout_engine
+                .get_pane(*id)
+                .filter(|p| p.pane_type == PaneType::Logs)
+                .map(|_| *rect)
+        })
+        .expect("logs pane rect");
+    let scroll_down_logs = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: logs_rect.x + 2,
+        row: logs_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_dashboard_mouse_event(
+        scroll_down_logs,
+        term_area,
+        tmp.path(),
+        &mut layout_engine,
+        &mut garden_view,
+        &mut app,
+        &shared_state,
+    ));
+    let scrolled_down = dashboard_state_snapshot(&shared_state).log_scroll;
+    assert!(
+        scrolled_down > 0,
+        "scrolling down over Logs pane must increase log_scroll to reveal older entries"
+    );
+    let scroll_up_logs = MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: logs_rect.x + 2,
+        row: logs_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_dashboard_mouse_event(
+        scroll_up_logs,
+        term_area,
+        tmp.path(),
+        &mut layout_engine,
+        &mut garden_view,
+        &mut app,
+        &shared_state,
+    ));
+    assert_eq!(
+        dashboard_state_snapshot(&shared_state).log_scroll,
+        0,
+        "scrolling up over Logs pane must move back toward newest at top (log_scroll == 0)"
+    );
+
+    // 5. Render EVERY LayoutPreset, EVERY PaneType, and EVERY modal overlay across 4 terminal sizes
+    let presets = [
+        LayoutPreset::Focus,
+        LayoutPreset::Coding,
+        LayoutPreset::Debugging,
+        LayoutPreset::Review,
+        LayoutPreset::Explore,
+        LayoutPreset::FullWorkspace,
+        LayoutPreset::Dashboard,
+    ];
+    let sizes = [(24u16, 8u16), (80, 25), (120, 30), (200, 60)];
+    let snapshot = dashboard_state_snapshot(&shared_state);
+
+    for (w, h) in sizes {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        for preset in presets {
+            layout_engine.apply_preset(preset);
+            // Cycle Tab through every focusable pane in this preset and render
+            let focus_count = layout_engine.focusable_pane_ids().len().max(1);
+            for _ in 0..focus_count {
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        let pane_layouts = layout_engine.calculate_layout(area);
+                        for (pane_id, pane_area) in &pane_layouts {
+                            if let Some(pane) = layout_engine.get_pane(*pane_id) {
+                                match pane.pane_type {
+                                    PaneType::StatusBar => {
+                                        render_status_bar(frame, *pane_area, &snapshot)
+                                    }
+                                    PaneType::Chat => {
+                                        render_chat_pane(frame, *pane_area, &app, pane.focused)
+                                    }
+                                    PaneType::GardenHealth => render_garden_health_pane(
+                                        frame,
+                                        *pane_area,
+                                        &snapshot,
+                                        pane.focused,
+                                    ),
+                                    PaneType::ActiveTools => render_active_tools_pane(
+                                        frame,
+                                        *pane_area,
+                                        &snapshot,
+                                        pane.focused,
+                                    ),
+                                    PaneType::Logs => {
+                                        render_logs_pane(frame, *pane_area, &snapshot, pane.focused)
+                                    }
+                                    PaneType::GardenView => render_garden_view(
+                                        frame,
+                                        *pane_area,
+                                        &mut garden_view,
+                                        pane.focused,
+                                    ),
+                                    PaneType::PhiArena => {
+                                        let mut arena =
+                                            phi_arena::PhiArenaPane::new(tmp.path().to_path_buf());
+                                        phi_arena::render_phi_arena(
+                                            frame,
+                                            *pane_area,
+                                            &mut arena,
+                                            pane.focused,
+                                        );
+                                    }
+                                    PaneType::Editor => render_editor_pane(frame, *pane_area, pane),
+                                    PaneType::Terminal => {
+                                        render_terminal_pane(frame, *pane_area, pane, &snapshot)
+                                    }
+                                    PaneType::Explorer => {
+                                        render_explorer_pane(frame, *pane_area, pane)
+                                    }
+                                    PaneType::Diff => {
+                                        render_diff_pane(frame, *pane_area, pane, &snapshot)
+                                    }
+                                    PaneType::Debug => {
+                                        render_debug_pane(frame, *pane_area, pane, &snapshot)
+                                    }
+                                    PaneType::Help => render_help_pane(frame, *pane_area, pane),
+                                }
+                            }
+                        }
+                    })
+                    .unwrap_or_else(|e| {
+                        panic!("failed rendering preset {preset:?} on {w}x{h}: {e}")
+                    });
+                layout_engine.focus_next();
+            }
+        }
+
+        // Also render all standalonePaneTypes (GardenHealth, Debug, Help, PhiArena) and overlays
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let debug_pane = Pane::new(PaneId::new(90), PaneType::Debug);
+                let help_pane = Pane::new(PaneId::new(91), PaneType::Help);
+                render_garden_health_pane(frame, area, &snapshot, true);
+                render_debug_pane(frame, area, &debug_pane, &snapshot);
+                render_help_pane(frame, area, &help_pane);
+                app.render_palette(frame, area);
+                render_help_overlay(frame, area);
+                render_pause_indicator(frame, area);
+                let mut arena = phi_arena::PhiArenaPane::new(tmp.path().to_path_buf());
+                phi_arena::render_phi_arena_modal(frame, area, &mut arena);
+                let tasks_inputs = tasks_view::TasksInputs::default();
+                let tasks_pane = tasks_view::TasksPane::default();
+                let tview = tasks_view::build_view(&tasks_inputs, &tasks_pane.nav);
+                tasks_view::render(frame, area, &tview, None, Some("ok"));
+                let prompt = PermissionPrompt {
+                    tool_name: "shell_exec".to_string(),
+                    risk: RiskTag::RunsCommand,
+                    reason: Some("test".to_string()),
+                    body: vec![],
+                    allow_always: true,
+                    shell_rule: None,
+                    full_view: None,
+                };
+                render_permission_overlay(frame, area, &prompt);
+            })
+            .unwrap();
+    }
+}
+
+/// Hermetic OpenAI-compatible HTTP roundtrip test (replaces the old external-network
+/// scout + optimistic `"Verified ... (local fallback)"` string per `AGENTS.md` Rules 2 & 3).
+#[tokio::test]
+async fn deep_test_tui_space_with_live_endpoint_roundtrip() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src").join("garden_demo.rs"),
+        "pub fn garden_health_check() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+
+    // 1. Bind a 100% hermetic local mock OpenAI server on `127.0.0.1:0` serving real
+    //    `/v1/models` and `/v1/chat/completions` HTTP 200 OK JSON responses.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local mock OpenAI server");
+    let port = listener.local_addr().expect("local addr").port();
+    let live_endpoint = format!("http://127.0.0.1:{port}/v1");
+
+    let server_handle = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 2048];
+            let mut header_end = None;
+            let mut expected_len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    expected_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        header_end = Some(pos + 4);
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + expected_len {
+                        break;
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&buf);
+            let first_line = req_text.lines().next().unwrap_or("");
+            let body_json = if first_line.starts_with("GET /v1/models") {
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "hermetic-garden-model",
+                        "object": "model",
+                        "max_model_len": 32768
+                    }]
+                })
+                .to_string()
+            } else if first_line.starts_with("POST /v1/chat/completions") {
+                let body_slice = header_end.map(|idx| &buf[idx..]).unwrap_or(&[]);
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body_slice).expect("valid chat completions JSON body");
+                let user_msg = parsed["messages"][0]["content"]
+                    .as_str()
+                    .expect("user message content");
+                assert!(
+                    user_msg.contains("src/garden_demo.rs"),
+                    "prompt must reference selected Garden file: {user_msg}"
+                );
+                serde_json::json!({
+                    "id": "chatcmpl-hermetic-roundtrip",
+                    "object": "chat.completion",
+                    "model": "hermetic-garden-model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Verified over HTTP: `src/garden_demo.rs` defines `garden_health_check()` and is healthy."
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 24,
+                        "completion_tokens": 12,
+                        "total_tokens": 36
+                    }
+                })
+                .to_string()
+            } else {
+                let not_found =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(not_found.as_bytes()).await;
+                continue;
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_json.len(),
+                body_json
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // 2. Verify `/v1/models` over real local TCP HTTP (no fallback!)
+    let models_resp = client
+        .get(format!("{live_endpoint}/models"))
+        .send()
+        .await
+        .expect("GET /v1/models must succeed");
+    assert_eq!(models_resp.status(), reqwest::StatusCode::OK);
+    let models_json: serde_json::Value = models_resp.json().await.expect("models JSON");
+    let live_model = models_json["data"][0]["id"]
+        .as_str()
+        .expect("model id in /v1/models")
+        .to_string();
+    assert_eq!(live_model, "hermetic-garden-model");
+
+    // 3. Initialize full TUI space with the discovered model
+    let mut app = App::new(&live_model);
+    let mut layout_engine = LayoutEngine::new();
+    layout_engine.apply_preset(LayoutPreset::Dashboard);
+    let mut garden_view = GardenView::new();
+    garden_view.set_garden(crate::ui::garden::scan_directory(tmp.path()));
+    garden_view.ensure_any_expanded();
+
+    let shared_state: SharedDashboardState = Arc::new(Mutex::new(DashboardState::new(&live_model)));
+    with_dashboard_state(&shared_state, |state| {
+        state.refresh_memory_stats();
+        if let Some(h) = garden_view.garden().and_then(|g| g.tended_fraction()) {
+            state.process_event(TuiEvent::GardenHealthUpdate { health: h });
+        }
+    });
+
+    // 4. Tab to GardenView, navigate to `src/garden_demo.rs`, and press Enter to inspect it in Chat
+    layout_engine.focus_next();
+    on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
+    garden_view.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    if let Some(action) = garden_view.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+        apply_garden_action(
+            action,
+            tmp.path(),
+            &mut garden_view,
+            &mut layout_engine,
+            &mut app,
+            &shared_state,
+        );
+    }
+    assert_eq!(app.input, "/analyze src/garden_demo.rs");
+
+    // 5. Execute real `/v1/chat/completions` HTTP POST and stream the verified response into TUI
+    let payload = serde_json::json!({
+        "model": live_model,
+        "messages": [
+            {"role": "user", "content": format!("{} — confirm health of src/garden_demo.rs", app.input)}
+        ],
+        "max_tokens": 32,
+        "temperature": 0.0
+    });
+    let chat_resp = client
+        .post(format!("{live_endpoint}/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("POST /v1/chat/completions must succeed");
+    assert_eq!(chat_resp.status(), reqwest::StatusCode::OK);
+    let chat_json: serde_json::Value = chat_resp.json().await.expect("chat completion JSON");
+    let live_reply = chat_json["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("assistant message content")
+        .to_string();
+    let prompt_tokens = chat_json["usage"]["prompt_tokens"]
+        .as_u64()
+        .expect("prompt_tokens");
+    let completion_tokens = chat_json["usage"]["completion_tokens"]
+        .as_u64()
+        .expect("completion_tokens");
+    server_handle.await.expect("mock server task clean exit");
+
+    let mut pending_perm = None;
+    for ev in [
+        TuiEvent::AgentStarted,
+        TuiEvent::ToolStarted {
+            name: "file_read".to_string(),
+        },
+        TuiEvent::ToolCompleted {
+            name: "file_read".to_string(),
+            success: true,
+            duration_ms: 12,
+        },
+        TuiEvent::AssistantDelta {
+            text: live_reply.clone(),
+        },
+        TuiEvent::TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+        },
+        TuiEvent::AgentCompleted {
+            message: live_reply.clone(),
+        },
+    ] {
+        apply_agent_event(&mut app, &mut pending_perm, &ev);
+        with_dashboard_state(&shared_state, |state| state.process_event(ev));
+    }
+
+    // 6. Verify Dashboard & Chat state and render across 80x25 and 120x30
+    let snapshot = dashboard_state_snapshot(&shared_state);
+    assert!(snapshot.connected);
+    assert_eq!(snapshot.tokens_used, 36);
+    assert!(snapshot.disk_free_gb > 0.0);
+    assert!(app
+        .messages
+        .iter()
+        .any(|m| m.content.contains("Verified over HTTP")));
+
+    for (w, h) in [(80u16, 25u16), (120, 30)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let pane_layouts = layout_engine.calculate_layout(area);
+                for (pane_id, pane_area) in &pane_layouts {
+                    if let Some(pane) = layout_engine.get_pane(*pane_id) {
+                        match pane.pane_type {
+                            PaneType::StatusBar => render_status_bar(frame, *pane_area, &snapshot),
+                            PaneType::Chat => {
+                                render_chat_pane(frame, *pane_area, &app, pane.focused)
+                            }
+                            PaneType::GardenView => render_garden_view(
+                                frame,
+                                *pane_area,
+                                &mut garden_view,
+                                pane.focused,
+                            ),
+                            PaneType::ActiveTools => {
+                                render_active_tools_pane(frame, *pane_area, &snapshot, pane.focused)
+                            }
+                            PaneType::Logs => {
+                                render_logs_pane(frame, *pane_area, &snapshot, pane.focused)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Garden View"));
+        assert!(text.contains("garden_demo.rs"));
+        assert!(text.contains("Verified over HTTP"));
+    }
+}
+
+#[test]
+fn deep_test_data_io_copy_select_paste_image_export_import() {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::backend::TestBackend;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src").join("widget.rs"),
+        "pub fn fast_copy() -> &'static str {\n    \"ok\"\n}\n",
+    )
+    .unwrap();
+    // Create a fake PNG image on disk to test image paste and image import
+    let img_path = tmp.path().join("screenshot.png");
+    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake_png_bytes").unwrap();
+
+    let mut app = App::new("functiongemma-270m-it");
+    app.add_user_message("Show me a Rust snippet.");
+    app.add_assistant_message(
+        "Here is the snippet:\n```rust\nfn main() {\n    println!(\"hello user\");\n}\n```\nDone!",
+    );
+
+    let mut layout_engine = LayoutEngine::new();
+    layout_engine.apply_preset(LayoutPreset::Dashboard);
+    let mut garden_view = GardenView::new();
+    garden_view.set_garden(crate::ui::garden::scan_directory(tmp.path()));
+    garden_view.ensure_any_expanded();
+
+    let shared_state: SharedDashboardState =
+        Arc::new(Mutex::new(DashboardState::new("functiongemma-270m-it")));
+    with_dashboard_state(&shared_state, |state| {
+        state.log(LogLevel::Info, "First log line for copy test");
+        state.log(LogLevel::Success, "Second log line verified");
+    });
+
+    // 1. Test OSC 52 clipboard encoding & mirror-only test safety (`#[cfg(test)]` never touches OS clipboard!)
+    let osc = encode_osc52_clipboard("hello world");
+    assert_eq!(osc, "\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+    assert!(is_clipboard_mirror_only());
+    assert!(
+        write_system_clipboard("hello world").is_err(),
+        "write_system_clipboard must return Err when OS clipboard is bypassed and TUI is inactive"
+    );
+
+    // 2. Test extract_last_code_block (including unclosed trailing fence resilience)
+    let code = extract_last_code_block(&app).expect("should extract rust code block");
+    assert_eq!(code, "fn main() {\n    println!(\"hello user\");\n}");
+
+    // 3. Test `/copy last`, `/copy code`, `/copy transcript`, `/copy logs`, `/copy garden`
+    //    Honest status: in test/headless mode without OS clipboard, logs Warning + mirror path!
+    let copy_last_msg =
+        copy_target_to_clipboard("last", tmp.path(), &mut app, &garden_view, &shared_state);
+    assert!(copy_last_msg.contains("**last message**"));
+    assert!(copy_last_msg.contains(".selfware/clipboard/last-clipboard.txt"));
+    let mirror =
+        std::fs::read_to_string(tmp.path().join(".selfware/exports/last-clipboard.txt")).unwrap();
+    assert!(mirror.contains("println!(\"hello user\")"));
+    assert_eq!(
+        dashboard_state_snapshot(&shared_state)
+            .logs
+            .last()
+            .unwrap()
+            .level,
+        LogLevel::Warning,
+        "headless clipboard fallback must log Warning, never fake Success"
+    );
+
+    let copy_code_msg =
+        copy_target_to_clipboard("code", tmp.path(), &mut app, &garden_view, &shared_state);
+    assert!(copy_code_msg.contains("**code block**"));
+    let mirror_code =
+        std::fs::read_to_string(tmp.path().join(".selfware/exports/last-clipboard.txt")).unwrap();
+    assert_eq!(mirror_code, "fn main() {\n    println!(\"hello user\");\n}");
+
+    let copy_logs_msg =
+        copy_target_to_clipboard("logs", tmp.path(), &mut app, &garden_view, &shared_state);
+    assert!(copy_logs_msg.contains("**session logs**"));
+    let mirror_logs =
+        std::fs::read_to_string(tmp.path().join(".selfware/exports/last-clipboard.txt")).unwrap();
+    assert!(mirror_logs.contains("First log line for copy test"));
+    assert!(mirror_logs.contains("Second log line verified"));
+
+    let copy_transcript_msg = copy_target_to_clipboard(
+        "transcript",
+        tmp.path(),
+        &mut app,
+        &garden_view,
+        &shared_state,
+    );
+    assert!(copy_transcript_msg.contains("**full transcript**"));
+    let mirror_transcript =
+        std::fs::read_to_string(tmp.path().join(".selfware/exports/last-clipboard.txt")).unwrap();
+    assert!(mirror_transcript.contains("# Selfware Chat Transcript"));
+    assert!(mirror_transcript.contains("Show me a Rust snippet."));
+
+    // 4. Test pressing `c` in GardenView copies the selected file path
+    garden_view.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let garden_copy_action = garden_view
+        .on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+        .expect("c in GardenView should return CopySelected");
+    assert_eq!(
+        garden_copy_action,
+        GardenAction::CopySelected {
+            path: "src/widget.rs".to_string()
+        }
+    );
+    apply_garden_action(
+        garden_copy_action,
+        tmp.path(),
+        &mut garden_view,
+        &mut layout_engine,
+        &mut app,
+        &shared_state,
+    );
+
+    // 5. Test Right-Click (`MouseButton::Right`) on Logs, GardenView, and Chat panes
+    let term_area = Rect::new(0, 0, 120, 30);
+    let layouts = layout_engine.calculate_layout(term_area);
+    let logs_rect = layouts
+        .iter()
+        .find(|&(&id, _)| {
+            layout_engine
+                .get_pane(id)
+                .is_some_and(|p| p.pane_type == PaneType::Logs)
+        })
+        .map(|(_, r)| *r)
+        .unwrap();
+    let right_click_logs = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: logs_rect.x + 2,
+        row: logs_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_dashboard_mouse_event(
+        right_click_logs,
+        term_area,
+        tmp.path(),
+        &mut layout_engine,
+        &mut garden_view,
+        &mut app,
+        &shared_state,
+    ));
+
+    // 6. Test Paste Image Path & Windows backslash image path detection
+    assert_eq!(
+        detect_image_path_in_text("\"C:\\Users\\ivo\\Pictures\\ui_bug.png\"", tmp.path()),
+        Some("C:/Users/ivo/Pictures/ui_bug.png".to_string())
+    );
+    app.input.clear();
+    app.cursor = 0;
+    let paste_img_msg =
+        paste_clipboard_or_image("screenshot.png", tmp.path(), &mut app, &shared_state);
+    assert!(paste_img_msg.contains("Attached image `screenshot.png`"));
+    assert_eq!(app.input, "[Image: screenshot.png] ");
+
+    // 7. Test `/export` (transcript, json, logs, garden, all)
+    let exp_md = export_session_data(
+        "transcript exported_chat.md",
+        tmp.path(),
+        &mut app,
+        &garden_view,
+        &shared_state,
+    );
+    assert!(exp_md.contains("exported_chat.md"));
+    assert!(tmp.path().join("exported_chat.md").exists());
+
+    let exp_json = export_session_data(
+        "json exported_session.json",
+        tmp.path(),
+        &mut app,
+        &garden_view,
+        &shared_state,
+    );
+    assert!(exp_json.contains("exported_session.json"));
+    assert!(tmp.path().join("exported_session.json").exists());
+
+    let exp_logs = export_session_data(
+        "logs exported_logs.log",
+        tmp.path(),
+        &mut app,
+        &garden_view,
+        &shared_state,
+    );
+    assert!(exp_logs.contains("exported_logs.log"));
+    assert!(tmp.path().join("exported_logs.log").exists());
+
+    // 8. Test `/import` (code file delivers full content via `on_enter()`, image file, and exported session JSON)
+    let import_code = import_data_into_chat("src/widget.rs", tmp.path(), &mut app, &shared_state);
+    assert!(import_code.contains("Imported `src/widget.rs`"));
+    assert!(app
+        .input
+        .contains("Analyze the imported file `src/widget.rs`"));
+    assert!(
+        app.input.contains("pub fn fast_copy()"),
+        "app.input must include imported file text so pressing Enter delivers it to the agent"
+    );
+    let submitted_import = app.on_enter().expect("Enter must submit imported payload");
+    assert!(submitted_import.contains("pub fn fast_copy()"));
+
+    app.input.clear();
+    app.cursor = 0;
+    let import_img = import_data_into_chat("screenshot.png", tmp.path(), &mut app, &shared_state);
+    assert!(import_img.contains("Imported image `screenshot.png`"));
+    assert_eq!(app.input, "[Image: screenshot.png] ");
+
+    let mut fresh_app = App::new("functiongemma-270m-it");
+    let before_len = fresh_app.messages.len();
+    let import_json = import_data_into_chat(
+        "exported_session.json",
+        tmp.path(),
+        &mut fresh_app,
+        &shared_state,
+    );
+    assert!(import_json.contains("Restored"));
+    assert!(
+        import_json.contains("agent model context was not modified"),
+        "JSON restore must state honestly that agent context was not modified: {import_json}"
+    );
+    assert!(fresh_app.messages.len() > before_len);
+
+    // 9. Test Mouse Select Mode (`mouse_capture_enabled = false`) status bar badge & forgiving aliases
+    with_dashboard_state(&shared_state, |state| {
+        state.mouse_capture_enabled = false;
+    });
+    let snap = dashboard_state_snapshot(&shared_state);
+    let backend = TestBackend::new(120, 3);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            render_status_bar(frame, frame.area(), &snap);
+        })
+        .unwrap();
+    let status_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        status_text.contains("SELECT (Ctrl+M)"),
+        "Status bar should display SELECT (Ctrl+M) when mouse_capture_enabled is false, got: {status_text}"
+    );
+
+    assert_eq!(resolve_forgiving_slash_command("/cp").0, "/copy");
+    assert_eq!(resolve_forgiving_slash_command("/yank").0, "/copy");
+    assert_eq!(resolve_forgiving_slash_command("/image").0, "/paste");
+    assert_eq!(resolve_forgiving_slash_command("/save").0, "/export");
+    assert_eq!(resolve_forgiving_slash_command("/load").0, "/import");
+    assert_eq!(resolve_forgiving_slash_command("/select").0, "/mouse");
+}
+
+#[test]
+fn test_honest_widgets_palette_scroll_clarify_survey_redaction_and_garden_fixes() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+
+    // 1. Exact streaming line count for > 64 KiB file (`scan_directory` == `build_garden_from_path`)
+    let large_line = format!("pub const BIG_TEXT: &str = \"{}\";\n", "a".repeat(120));
+    let exact_lines = 600usize; // 600 * 150 bytes = ~90 KiB > 64 KiB
+    let large_body: String = (0..exact_lines).map(|_| large_line.as_str()).collect();
+    assert!(large_body.len() > 64 * 1024);
+    std::fs::write(tmp.path().join("src").join("large.rs"), &large_body).unwrap();
+
+    let scanned = crate::ui::garden::scan_directory(tmp.path());
+    let built = crate::ui::garden::build_garden_from_path(tmp.path().to_str().unwrap()).unwrap();
+    assert_eq!(scanned.total_lines, exact_lines);
+    assert_eq!(built.total_lines, exact_lines);
+    assert!(!scanned.scan_truncated);
+
+    // 2. Clicking a collapsed Garden bed with focus transition (`Chat` -> `GardenView`) opens it cleanly!
+    let mut app = App::new("test-model");
+    let mut layout_engine = LayoutEngine::new();
+    layout_engine.apply_preset(LayoutPreset::Dashboard);
+    let mut garden_view = GardenView::new();
+    garden_view.set_garden(scanned);
+    assert_eq!(garden_view.garden().unwrap().total_plants, 1);
+
+    let shared_state: SharedDashboardState =
+        Arc::new(Mutex::new(DashboardState::new("test-model")));
+    let term_area = Rect::new(0, 0, 100, 30);
+    let garden_rect = layout_engine
+        .calculate_layout(term_area)
+        .into_iter()
+        .find_map(|(id, r)| {
+            layout_engine
+                .get_pane(id)
+                .filter(|p| p.pane_type == PaneType::GardenView)
+                .map(|_| r)
+        })
+        .unwrap();
+    // In compact mode (width=40 < 68), border=1 + 1-line header=1 -> first bed row is `garden_rect.y + 2`
+    let click_collapsed_bed = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: garden_rect.x + 3,
+        row: garden_rect.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_dashboard_mouse_event(
+        click_collapsed_bed,
+        term_area,
+        tmp.path(),
+        &mut layout_engine,
+        &mut garden_view,
+        &mut app,
+        &shared_state,
+    ));
+    // Must have expanded `src` (`src` bed + `large.rs` plant), NOT double-toggled back to collapsed!
+    garden_view.select_next();
+    assert_eq!(garden_view.selected_path(), Some("src/large.rs"));
+
+    // 3. Background garden scan generation guard ignores stale generation
+    assert!(should_accept_background_garden_scan(0, 0));
+    assert!(!should_accept_background_garden_scan(0, 1));
+
+    // 4. Command Palette (`Ctrl+P`) scrolls viewport to show the bottom command (`Exit` — Leave the workshop)
+    let mut pal_app = App::new("test-model");
+    pal_app.toggle_palette();
+    pal_app.on_up();
+    let mut pal_term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    pal_term
+        .draw(|f| pal_app.render_palette(f, f.area()))
+        .unwrap();
+    let pal_text: String = pal_term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        pal_text.contains("Leave the workshop"),
+        "Command Palette must scroll viewport so bottom commands are visible:\n{pal_text}"
+    );
+
+    // 5. Non-chat focus key isolation & `render_terminal_pane` honoring `log_scroll`
+    assert!(!should_route_key_to_chat_input(
+        false,
+        &AppState::Chatting,
+        false
+    ));
+    assert!(should_route_key_to_chat_input(
+        false,
+        &AppState::Palette,
+        false
+    ));
+    assert!(should_route_key_to_chat_input(
+        true,
+        &AppState::Chatting,
+        false
+    ));
+    assert!(!should_route_key_to_chat_input(
+        true,
+        &AppState::Chatting,
+        true
+    ));
+
+    let mut term_state = DashboardState::new("test-model");
+    for i in 1..=10 {
+        term_state.log(LogLevel::Info, &format!("term_entry_{i:02}"));
+    }
+    term_state.log_viewport_height = 3;
+    term_state.scroll_logs_down(4);
+    assert_eq!(term_state.log_scroll, 4);
+    let term_pane = Pane::new(PaneId::new(7), PaneType::Terminal);
+    let mut term_canvas = Terminal::new(TestBackend::new(60, 5)).unwrap();
+    term_canvas
+        .draw(|f| render_terminal_pane(f, f.area(), &term_pane, &term_state))
+        .unwrap();
+    let term_rendered: String = term_canvas
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        term_rendered.contains("term_entry_06"),
+        "render_terminal_pane must honor state.log_scroll:\n{term_rendered}"
+    );
+
+    // 6. `detect_image_path_in_text`, `extract_last_code_block` unclosed fence, `prune_clipboard_pngs`
+    assert_eq!(
+        detect_image_path_in_text("nonexistent_bare_icon.png", tmp.path()),
+        None,
+        "bare non-existent image token must not be treated as an image path"
+    );
+    assert_eq!(
+        detect_image_path_in_text("/tmp/explicit_shot.png", tmp.path()),
+        Some("/tmp/explicit_shot.png".to_string())
+    );
+
+    let mut fence_app = App::new("test-model");
+    fence_app.add_assistant_message(
+        "Closed snippet:\n```rust\nlet valid = 42;\n```\nProse after block!\n```python\ndef unclosed_trailing(",
+    );
+    assert_eq!(
+        extract_last_code_block(&fence_app).as_deref(),
+        Some("let valid = 42;"),
+        "trailing unclosed fence must never return prose before it"
+    );
+
+    let clip_dir = tmp.path().join(".selfware/clipboard");
+    std::fs::create_dir_all(&clip_dir).unwrap();
+    for i in 0..13 {
+        std::fs::write(clip_dir.join(format!("shot-{i:02}.png")), b"png").unwrap();
+    }
+    prune_clipboard_pngs(&clip_dir, 10);
+    let remaining_pngs = std::fs::read_dir(&clip_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+        .count();
+    assert_eq!(remaining_pngs, 10);
+
+    // 7. `/export` secret redaction, `/workflow init` path traversal rejection, and >64 KiB JSON `/import`
+    let fake_key = format!("sk-proj-{}", "A1b2C3d4E5f6".repeat(3));
+    app.add_user_message(&format!("Here is my secret key {fake_key}"));
+    export_session_data(
+        "transcript redacted_out.md",
+        tmp.path(),
+        &mut app,
+        &garden_view,
+        &shared_state,
+    );
+    let exported_md = std::fs::read_to_string(tmp.path().join("redacted_out.md")).unwrap();
+    assert!(
+        !exported_md.contains(&fake_key),
+        "/export transcript must redact secrets"
+    );
+    export_session_data(
+        "json big_session.json",
+        tmp.path(),
+        &mut app,
+        &garden_view,
+        &shared_state,
+    );
+    let exported_json = std::fs::read_to_string(tmp.path().join("big_session.json")).unwrap();
+    assert!(
+        !exported_json.contains(&fake_key),
+        "/export json must redact secrets"
+    );
+
+    // Write a > 64 KiB exported session JSON and verify `/import` restores it cleanly
+    let big_msg = "x".repeat(80 * 1024);
+    let big_doc = serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "Assistant", "timestamp": "12:00", "content": big_msg}]
+    });
+    std::fs::write(
+        tmp.path().join("large_session.json"),
+        serde_json::to_string(&big_doc).unwrap(),
+    )
+    .unwrap();
+    let mut big_import_app = App::new("test-model");
+    let big_res = import_data_into_chat(
+        "large_session.json",
+        tmp.path(),
+        &mut big_import_app,
+        &shared_state,
+    );
+    assert!(big_res.contains("Restored **1** UI display message(s)"));
+
+    assert!(validate_workflow_init_name("../escape").is_err());
+    assert!(validate_workflow_init_name("sub/flow").is_err());
+    assert_eq!(
+        validate_workflow_init_name("ci_audit.swl").unwrap(),
+        "ci_audit"
+    );
+
+    // 8. `/survey`, `/upgrade`, Tier 3 (`bonsai`), Tier 4 (`inkling`), and `/select` empty arg
+    assert_eq!(resolve_survey_upgrade_target("/survey", "1").0, None);
+    assert_eq!(
+        resolve_survey_upgrade_target("/upgrade", "gemma").0,
+        Some("functiongemma-270m-it")
+    );
+    assert_eq!(
+        resolve_survey_upgrade_target("/survey", "4").0,
+        Some("ternary-bonsai-2.5-27b-ptq1")
+    );
+    assert_eq!(
+        resolve_survey_upgrade_target("/bonsai", "").0,
+        Some("ternary-bonsai-2.5-27b-ptq1")
+    );
+    assert_eq!(
+        resolve_survey_upgrade_target("/survey", "5").0,
+        Some("inkling-2-mini-gsq-rco-q2k-xl")
+    );
+    assert_eq!(
+        resolve_survey_upgrade_target("/inkling", "").0,
+        Some("inkling-2-mini-gsq-rco-q2k-xl")
+    );
+    assert_eq!(
+        resolve_survey_upgrade_target("/lfm3", "").0,
+        Some("lfm3-1.7b-gsq-1gb")
+    );
+    assert!(!next_mouse_capture_for_command("/select", "", true));
+    assert!(!next_mouse_capture_for_command("/select", "", false));
+    assert!(!next_mouse_capture_for_command("/mouse", "", true));
+    assert!(next_mouse_capture_for_command("/mouse", "", false));
+
+    // 9. `TaskControl` TUI clarification polling & answer routing (including `/etc/hosts` path answers)
+    let tc = crate::lifecycle::control::TaskControl::new(Arc::new(
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    tc.set_tui_clarification_enabled(true);
+    assert!(tc.is_tui_clarification_enabled());
+    tc.request_clarification("Which config file should I inspect?");
+    let mut clar_app = App::new("test-model");
+    assert!(poll_tui_clarification(&tc, &mut clar_app, &shared_state));
+    assert!(!poll_tui_clarification(&tc, &mut clar_app, &shared_state));
+    assert!(clar_app.messages.last().unwrap().content.contains(
+        "❓ Agent asks: Which config file should I inspect? (reply in chat or type skip)"
+    ));
+    assert!(!is_known_tui_slash_command("/etc/hosts", None));
+    assert!(is_known_tui_slash_command("/help", None));
+    assert!(tc.has_pending_clarification());
+    assert!(tc.submit_clarification_answer("/etc/hosts"));
+    assert!(!tc.has_pending_clarification());
+    assert_eq!(
+        tc.take_clarification_answer().as_deref(),
+        Some("/etc/hosts")
+    );
+
+    // 10. Status bar `< 10.0` GiB `{:.1}GB` formatting, honest idle ActiveTools, and 24-row Help overlay
+    let mut low_disk_state = DashboardState::new("test-model");
+    low_disk_state.disk_free_gb = 1.6;
+    low_disk_state.status_message = "Agent working...".to_string();
+    let mut sb_term = Terminal::new(TestBackend::new(120, 3)).unwrap();
+    sb_term
+        .draw(|f| render_status_bar(f, f.area(), &low_disk_state))
+        .unwrap();
+    let sb_rendered: String = sb_term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        sb_rendered.contains("1.6GB"),
+        "1.6 GiB free disk must render as 1.6GB, never rounded to 2GB: {sb_rendered}"
+    );
+    assert!(
+        sb_rendered.contains("◉.◉"),
+        "Agent working... must trigger working fox eyes: {sb_rendered}"
+    );
+
+    let mut tools_term = Terminal::new(TestBackend::new(80, 5)).unwrap();
+    tools_term
+        .draw(|f| render_active_tools_pane(f, f.area(), &low_disk_state, true))
+        .unwrap();
+    let tools_rendered: String = tools_term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(!tools_rendered.contains("FunctionGemma 270M Ready"));
+    assert!(tools_rendered.contains("Idle — /fox"));
+
+    let mut help_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    help_term
+        .draw(|f| render_help_overlay(f, f.area()))
+        .unwrap();
+    let help_rendered: String = help_term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        help_rendered.contains("q / Ctrl+C"),
+        "24-row terminal help overlay must fit the bottom Quit row: {help_rendered}"
+    );
 }

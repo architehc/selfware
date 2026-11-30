@@ -784,6 +784,93 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: TaskCommands,
     },
+
+    /// Inspect hardware, preflight GGUFs, and plan local multi-backend inference engines
+    #[command(display_order = 32)]
+    Engine {
+        #[command(subcommand)]
+        command: EngineCommands,
+    },
+
+    /// List, fit-check, and inspect local 4-tier cohort GGUF models
+    #[command(display_order = 33)]
+    Models {
+        #[command(subcommand)]
+        command: ModelsCommands,
+    },
+}
+
+/// Subcommands of `selfware engine`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum EngineCommands {
+    /// Probe host ARM64/x86_64 SIMD, RAM, Apple Metal, NVIDIA CUDA, AMD ROCm/HIP, and Vulkan
+    Probe {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report honest status of the active local inference engine (never masks StubHarness)
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect any GGUF v3 file in constant memory and compute measured RAM/VRAM budgets
+    Preflight {
+        /// Path to the GGUF model file
+        path: std::path::PathBuf,
+        /// Context window length to budget (default: 32768)
+        #[arg(long, default_value_t = 32_768)]
+        ctx: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the verified SHA-256 runtime pack matrix (llama.cpp b12859, PrismML, Strata)
+    Packs {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Plan runtime family, backend, and exact safe flags for a cohort model id
+    Plan {
+        /// Cohort model ID or alias (e.g. `ternary-bonsai-2.5-27b-ptq1`, `inkling-2-mini-gsq-rco-q2k-xl`)
+        model: String,
+        /// Optional context window override
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Prefer MIT Strata `strata-inkling --serve` IPC when available
+        #[arg(long)]
+        prefer_strata: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands of `selfware models`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum ModelsCommands {
+    /// List all pinned 4-tier local cohort models (<2GB, <8GB, 12GB+ flagship)
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate every cohort model against measured host RAM/VRAM and disk space
+    Fit {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a local GGUF file header and check engine compatibility
+    Inspect {
+        /// Path to the GGUF model file
+        path: std::path::PathBuf,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Subcommands of `selfware task`.

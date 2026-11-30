@@ -284,3 +284,81 @@ fn test_dashboard_layout_calculation() {
         assert!(rect.height > 0);
     }
 }
+
+#[test]
+fn test_dashboard_tab_cycle_skips_status_bar_and_hits_all_interactive_panes() {
+    let mut engine = LayoutEngine::new();
+    engine.apply_preset(LayoutPreset::Dashboard);
+
+    // Focusable panes in Dashboard: Chat, GardenView, ActiveTools, Logs (4 panes; StatusBar skipped)
+    let focusable = engine.focusable_pane_ids();
+    assert_eq!(focusable.len(), 4);
+    for id in &focusable {
+        let pt = engine.get_pane(*id).unwrap().pane_type;
+        assert_ne!(
+            pt,
+            PaneType::StatusBar,
+            "StatusBar must not steal Tab focus"
+        );
+    }
+
+    // Starting focus is Chat
+    let start_type = engine
+        .focused()
+        .and_then(|id| engine.get_pane(id))
+        .unwrap()
+        .pane_type;
+    assert_eq!(start_type, PaneType::Chat);
+
+    // Tab 1 -> GardenView
+    engine.focus_next();
+    assert_eq!(
+        engine
+            .focused()
+            .and_then(|id| engine.get_pane(id))
+            .unwrap()
+            .pane_type,
+        PaneType::GardenView
+    );
+
+    // Tab 2 -> ActiveTools
+    engine.focus_next();
+    assert_eq!(
+        engine
+            .focused()
+            .and_then(|id| engine.get_pane(id))
+            .unwrap()
+            .pane_type,
+        PaneType::ActiveTools
+    );
+
+    // Tab 3 -> Logs
+    engine.focus_next();
+    assert_eq!(
+        engine
+            .focused()
+            .and_then(|id| engine.get_pane(id))
+            .unwrap()
+            .pane_type,
+        PaneType::Logs
+    );
+
+    // Tab 4 -> wraps directly back to Chat (never landing on StatusBar)
+    engine.focus_next();
+    assert_eq!(
+        engine
+            .focused()
+            .and_then(|id| engine.get_pane(id))
+            .unwrap()
+            .pane_type,
+        PaneType::Chat
+    );
+
+    // Hit-testing with pane_at finds every pane in a 120x30 terminal
+    let area = Rect::new(0, 0, 120, 30);
+    let layouts = engine.calculate_layout(area);
+    for (id, rect) in &layouts {
+        let hit = engine.pane_at(area, rect.x + 1, rect.y + 1);
+        assert_eq!(hit.map(|(hid, _)| hid), Some(*id));
+    }
+}

@@ -98,20 +98,31 @@ pub const CARDS: &[RecipeCard] = &[
         model: "deepseek-v4.1-flash",
         max_tokens: 65_536,
         context_length: 1_048_576,
-        native_function_calling: true,
-        temperature: 0.7,
+        native_function_calling: false,
+        temperature: 0.6,
         notes: "Official Selfware Cloud endpoint (deepseek-v4.1-flash, 1M context window).",
         hint: "Verify network access to https://llm.selfware.design/v1/models with `selfware llm-doctor`.",
+    },
+    RecipeCard {
+        name: "local-mlx",
+        endpoint: "http://127.0.0.1:8080/v1",
+        model: "",
+        max_tokens: 8_192,
+        context_length: 32_768,
+        native_function_calling: true,
+        temperature: 0.7,
+        notes: "Local Apple Silicon MLX server (`mlx_lm.server --model <hf-repo> --port 8080`). `model` is detected from `/v1/models`.",
+        hint: "Start `mlx_lm.server --model mlx-community/Qwen3-8B-4bit --port 8080` and verify `curl http://127.0.0.1:8080/v1/models`.",
     },
     RecipeCard {
         name: "local-bundled",
         endpoint: "http://127.0.0.1:8787/v1",
         model: "boot-assistant",
-        max_tokens: 2_048,
-        context_length: 8_192,
+        max_tokens: 4_096,
+        context_length: 32_768,
         native_function_calling: false,
         temperature: 0.7,
-        notes: "Bundled ultra-light local inference engine (llama-server + functiongemma-270m-it-UD-Q6_K_XL.gguf on 127.0.0.1:8787, ~476 MiB RSS, 273 MB weights) for instant offline setup and function calling.",
+        notes: "Bundled ultra-light local inference engine (llama-server + functiongemma-270m-it-UD-Q6_K_XL.gguf on 127.0.0.1:8787, ~476 MiB RSS, 273 MB weights, 32k context) for instant offline setup and function calling.",
         hint: "Ensure `bin/llama-server` (or `llama-server` on PATH) is available and run `selfware boot --check`.",
     },
     RecipeCard {
@@ -123,7 +134,7 @@ pub const CARDS: &[RecipeCard] = &[
         native_function_calling: false,
         temperature: 0.1,
         notes: "Google FunctionGemma 270M IT (unsloth/functiongemma-270m-it-GGUF functiongemma-270m-it-UD-Q6_K_XL.gguf, 273 MB, 32k context, ~476 MiB RSS) on 127.0.0.1:8787.",
-        hint: "Ensure `bin/llama-server` (b12110+) is available and run `selfware boot --check`.",
+        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-1gb",
@@ -156,7 +167,7 @@ pub const CARDS: &[RecipeCard] = &[
         native_function_calling: true,
         temperature: 0.1,
         notes: "LFM3-1.7B-GSQ 1GB with 64k (65,536) context window (~1.49 GiB RSS with q8_0 KV cache on macOS/Linux/Windows).",
-        hint: "Ensure `bin/llama-server` (b12110+) is available and run `selfware boot --check`.",
+        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-128k",
@@ -167,7 +178,7 @@ pub const CARDS: &[RecipeCard] = &[
         native_function_calling: true,
         temperature: 0.1,
         notes: "LFM3-1.7B-GSQ 1GB with 128k (131,072) context window (~1.89 GiB RSS with q8_0 KV cache on macOS/Linux/Windows).",
-        hint: "Ensure `bin/llama-server` (b12110+) is available and run `selfware boot --check`.",
+        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-256k",
@@ -178,7 +189,29 @@ pub const CARDS: &[RecipeCard] = &[
         native_function_calling: true,
         temperature: 0.1,
         notes: "LFM3-1.7B-GSQ 1GB with full 256k (262,144) native context window (~1.95 GiB RSS with q4_0 KV cache on macOS/Linux/Windows).",
-        hint: "Ensure `bin/llama-server` (b12110+) is available and run `selfware boot --check`.",
+        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
+    },
+    RecipeCard {
+        name: "local-bonsai-27b",
+        endpoint: "http://127.0.0.1:8787/v1",
+        model: "ternary-bonsai-2.5-27b-ptq1",
+        max_tokens: 16_384,
+        context_length: 32_768,
+        native_function_calling: true,
+        temperature: 1.0,
+        notes: "PrismML Ternary-Bonsai-2.5-27B (PTQ1_0, 5.58 GiB) — <8 GiB VRAM/RSS dense 27B agentic coder (-np 1 --min-p 0, q8_0 KV at 32k).",
+        hint: "Requires PrismML llama.cpp (auto-fetched on first run; inspect via `selfware engine plan ternary-bonsai-2.5-27b-ptq1`) and >= 8 GiB VRAM or >= 12 GiB unified RAM.",
+    },
+    RecipeCard {
+        name: "local-inkling-2-mini",
+        endpoint: "http://127.0.0.1:8787/v1",
+        model: "inkling-2-mini-gsq-rco-q2k-xl",
+        max_tokens: 16_384,
+        context_length: 32_768,
+        native_function_calling: true,
+        temperature: 1.0,
+        notes: "ISTA-DASLab Inkling-2-Mini GSQ-RCO (Q2_K_XL, 9.12 GiB) — largest cohort looped MoE flagship (-np 1, bounded SWA LLAMA_ARG_SWA_FULL=0, 12+ GiB VRAM / 16+ GiB unified RAM).",
+        hint: "Requires llama.cpp b12859+ or Strata strata-inkling and >= 12 GiB VRAM or >= 16 GiB unified RAM; run `selfware engine plan inkling-2-mini-gsq-rco-q2k-xl`.",
     },
 ];
 
@@ -192,6 +225,13 @@ impl RecipeCard {
     /// rather than the card itself.
     pub fn needs_model_detection(&self) -> bool {
         self.model.is_empty()
+    }
+
+    /// Whether this card omits hardcoded `temperature` and
+    /// `agent.native_function_calling` TOML keys so `Config::load` applies the
+    /// built-in `model_profiles` defaults with `[profile: ...]` provenance.
+    pub fn delegates_sampling_to_model_profile(&self) -> bool {
+        self.name == "selfware-design"
     }
 
     /// Render the config body for this card. `model_override` /
@@ -214,6 +254,30 @@ impl RecipeCard {
             );
         }
         let context_length = context_override.unwrap_or(self.context_length);
+        if self.delegates_sampling_to_model_profile() {
+            return Ok(format!(
+                r#"# Selfware configuration — written by `selfware boot`
+# Recipe card: {name}
+# {notes}
+# Troubleshooting: {hint}
+
+endpoint = {endpoint}
+model = {model}
+max_tokens = {max_tokens}
+context_length = {context_length}
+
+[safety]
+allowed_paths = ["./**"]
+"#,
+                name = self.name,
+                notes = self.notes,
+                hint = self.hint,
+                endpoint = toml_quote(self.endpoint),
+                model = toml_quote(model.trim()),
+                max_tokens = self.max_tokens,
+                context_length = context_length,
+            ));
+        }
         Ok(format!(
             r#"# Selfware configuration — written by `selfware boot`
 # Recipe card: {name}

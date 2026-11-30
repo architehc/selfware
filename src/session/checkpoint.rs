@@ -1385,9 +1385,7 @@ impl FileLock {
     }
 
     /// Acquire the exclusive advisory lock without blocking; errors
-    /// immediately (EWOULDBLOCK) when another writer holds it. Test-only
-    /// seam for proving mutual exclusion (no non-test caller yet).
-    #[allow(dead_code)] // test seam — used by checkpoint/chat_store tests only
+    /// immediately (`WouldBlock`) when another writer holds it.
     pub(crate) fn try_acquire(target: &std::path::Path) -> Result<Self> {
         Self::acquire_with(target, true)
     }
@@ -2468,6 +2466,38 @@ impl CheckpointManager {
                         bak_path,
                         e
                     );
+                }
+            }
+
+            // Only remove the advisory `.json.lock` sibling when all checkpoint
+            // artifacts are absent AND acquiring a non-blocking exclusive lock
+            // succeeds — never unlink a lock inode another writer may hold.
+            let lock_path = lock_sibling_path(path);
+            if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_file())
+                && fs::symlink_metadata(path).is_err()
+                && fs::symlink_metadata(&delta_path).is_err()
+                && fs::symlink_metadata(&bak_path).is_err()
+            {
+                if let Ok(lock) = FileLock::try_acquire(path) {
+                    let still_absent = lock.held
+                        && fs::symlink_metadata(path).is_err()
+                        && fs::symlink_metadata(&delta_path).is_err()
+                        && fs::symlink_metadata(&bak_path).is_err();
+                    if still_absent {
+                        match fs::remove_file(&lock_path) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            #[cfg(windows)]
+                            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    "prune_old_checkpoints: failed to delete lock {:?}: {}",
+                                    lock_path,
+                                    e
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

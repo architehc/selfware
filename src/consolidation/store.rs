@@ -174,31 +174,32 @@ impl LongTermStore {
             return Ok(records);
         }
 
-        let mut json_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&self.storage_dir)?
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .filter(|p| {
-                p.extension().and_then(|e| e.to_str()) == Some("json")
-                    && std::fs::symlink_metadata(p)
-                        .map(|m| m.is_file() && !m.file_type().is_symlink())
-                        .unwrap_or(false)
-            })
-            .collect();
+        let mut json_entries: Vec<(std::path::PathBuf, std::time::SystemTime)> =
+            std::fs::read_dir(&self.storage_dir)?
+                .filter_map(|e| e.ok())
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        return None;
+                    }
+                    let meta = entry.metadata().ok()?;
+                    if !meta.is_file() || meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((path, mtime))
+                })
+                .collect();
 
-        if json_paths.len() > Self::MAX_LOADED_FILES {
-            json_paths.sort_by(|a, b| {
-                let ma = std::fs::metadata(a)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                let mb = std::fs::metadata(b)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                ma.cmp(&mb).then_with(|| a.cmp(b))
-            });
-            let drop_count = json_paths.len() - Self::MAX_LOADED_FILES;
-            json_paths.drain(..drop_count);
+        if json_entries.len() > Self::MAX_LOADED_FILES {
+            // Keep only the `MAX_LOADED_FILES` most recently modified records in
+            // memory; never delete user long-term memory files on disk during a
+            // read-only `load_all()`.
+            json_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            json_entries.truncate(Self::MAX_LOADED_FILES);
         }
 
-        for path in json_paths {
+        for (path, _) in json_entries {
             let content = match crate::tools::file::read_to_string_capped(
                 &path,
                 crate::tools::file::MAX_SOURCE_READ_SIZE,

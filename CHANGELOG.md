@@ -7,6 +7,133 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.15] - 2026-11-30
+
+0.9.15 consolidates the `0.9.10`–`0.9.15` release train: it ships a zero-key
+hardware-guided bootstrap (`selfware boot`, `selfware engine`, `selfware models`)
+across a 4-tier SHA-256-verified local GGUF cohort, an 8-infrastructure simulation
+and evaluation matrix (`SELFWARE_SIMULATE_HARDWARE_JSON` & `scripts/eval_local_models.py`),
+Wave 21 Lean 4 ↔ Rust formal bisimulation (`PA1–PA82`, `402` rows in
+`formal/phi_arena_trust_table.json` and `1,063` total rows across `11` `.lean`
+specs), and end-to-end honesty, safety, Windows, and interactive TUI improvements.
+
+### Added
+- **FunctionGemma 270M hardware-guided bootstrap & 4-tier local GGUF cohort (`selfware boot`, `selfware models`).**
+  `selfware boot` (`--chat`, `--check`, `--cards`) pairs deterministic recipe cards
+  (`local-bundled`, `local-functiongemma-270m`, `local-lfm3-1gb`, `local-lfm3-64k`,
+  `local-lfm3-128k`, `local-lfm3-256k`, `local-lfm3-slq`, `local-bonsai-27b`,
+  `local-inkling-2-mini`, `local-mlx`, `ollama`, `vllm`, `lmstudio`, `openrouter-free`,
+  `openrouter-inkling`, `selfware-design`) with SHA-256-verified runtime packs and
+  4 local model tiers:
+  - Tier 1 (`< 1 GiB`): Google FunctionGemma 270M IT (`functiongemma-270m-it-UD-Q6_K_XL.gguf`,
+    273 MB, ~476–520 MiB RAM budget, `32k` ctx) for offline setup Q&A (`boot --chat`),
+    endpoint scouting, and single-tool routing (explicitly scoped out of multi-file
+    autonomous coding).
+  - Tier 2 (`< 2 GiB`): LiquidAI LFM3 1.7B GSQ (`LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`
+    1.00 GB and `LFM3-1.7B-GSQ-Q6_K_SLQ.gguf` 1.59 GB) with native `64k`/`128k`
+    (`q8_0` KV) and `256k` (`q4_0` KV, ~1.95 GiB RSS) context windows.
+  - Tier 3 (`< 8 GiB`): PrismML Ternary-Bonsai-2.5-27B (`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`,
+    5.58 GiB ternary `PTQ1_0`, 7,450–7,700 MiB budget at `32k` `q8_0` KV with
+    `-np 1 --min-p 0`) via the auto-fetched `PrismML-Eng/llama.cpp` runtime pack.
+  - Tier 4 (`12+ GiB` discrete VRAM / `16+ GiB` unified RAM): ISTA-DASLab
+    Inkling-2-Mini GSQ-RCO (`Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf`, 9.12 GiB looped
+    sparse MoE `128E/8A`, 10,900–11,600 MiB budget at `32k`–`128k` with `-np 1`
+    and bounded sliding-window attention `LLAMA_ARG_SWA_FULL=0`).
+- **Cross-vendor hardware capability probe & engine planner (`selfware engine`, `src/engine/`).**
+  Added `selfware engine <probe|status|preflight|packs|plan>` and
+  `selfware models <list|fit|inspect>`, dispatched before config loading so
+  offline or broken-TOML hosts can inspect CPU SIMD ISA (`AVX2+FMA`, `AVX-512 VNNI`,
+  `ARM64 NEON`/`DotProd`/`I8MM`), Linux cgroup v1/v2 memory limits, Apple Metal
+  `iogpu.wired_limit_mb` working set (plus M5 `GGML_METAL_TENSOR_DISABLE=1`),
+  NVIDIA NVML CUDA, AMD ROCm KFD/DRM sysfs, hardware Vulkan ICDs, constant-memory
+  GGUF v3 header budgets (`Model Weights + KV Cache + Compute Headroom`), and
+  realistic speed/context/task expectations.
+- **Pure-Rust Strata-inspired quantization & MoE residency kernels (`src/engine/quant_kernels.rs`, `src/engine/moe_residency.rs`).**
+  Implemented portable runtime-SIMD-dispatched (`SELFWARE_FORCE_ISA`) kernels for
+  IEEE-754 binary16 round-to-nearest-even `f32_to_f16`, `ggml`-compatible `Q2_0`,
+  PrismML `PTQ1_0` (`GGML_TYPE_PTQ1_0 = 143`) + normalized Sylvester Walsh-Hadamard
+  (`prism.hadamard`), FWHT-rotated `Q4_0` KV-cache compression, and 3-tier MoE
+  expert residency planning (`GPU VRAM` / `Host RAM` / `NVMe mmap`).
+- **Multi-model, multi-infrastructure verification suite (`scripts/eval_local_models.py`).**
+  Added `SELFWARE_SIMULATE_HARDWARE_JSON` (marking `hardware.simulated = true`)
+  and `python3 scripts/eval_local_models.py --hardware-matrix-check <selfware-bin>`
+  verifying zero contradictions between `engine probe` and `models fit` across 8
+  canonical infrastructures (`512 MiB` VPS, `2 GiB` ARM64 cgroup container,
+  `6 GiB` RTX 3050 Windows, `8 GiB` Apple M1, `12 GiB` RTX 3060 + `7 GiB` host RAM,
+  `16 GiB` CPU laptop, `16 GiB` RX 9070 XT ROCm, and `96 GiB` Apple M2 Max),
+  alongside live cohort evaluation on GSM8K, HumanEval (isolated scrubbed temp
+  dirs), BFCL, MMLU-CS, hard RSS+VRAM ceilings, and degenerate reasoning-loop guards.
+- **Lean 4 formal verification Wave 21 (`PA79–PA82`, `402` rows in `phi_arena_trust_table.json`, `1,063` total rows).**
+  `formal/PhiArenaAndTrustBounds.lean` (`10,224` lines, `442` theorems) adds
+  sections `PA79`–`PA82`, bringing the 11 `.lean` specifications in `formal/` to
+  `14,940` lines, `680` theorems, and `1,063` JSON decision-table rows with zero
+  `sorry`/`admit`/`axiom`.
+- **Endpoint scout failover, Phi Fox meta-agent & TUI Garden View (`0.9.10`–`0.9.14`).**
+  Added headless `llm_doctor::preflight_endpoint` (`0.9.10`), the Phi Fox
+  visual/multi-terminal meta-agent (`0.9.13`), `/endpoint scout` &
+  `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>`, TUI chat tips
+  playbook, and interactive Garden View with right-click clipboard copy (`0.9.14`).
+
+### Changed
+- **Strict non-neural `StubHarness` & `StandbyNoServer` separation (`AGENTS.md` Rule 3).**
+  `EngineKind::StandbyNoServer` and deterministic offline `EngineKind::StubHarness`
+  always report `neural_inference: false`. `boot::model::is_llama_health_json`
+  rejects `"is_stub": true` and `"neural_inference": false`; `engine status` never
+  reports a live neural engine from an on-disk binary without a verified non-stub
+  `/health` response; HuggingFace Router scouting requires both a pinned model ID
+  and an HF token, and `StubHarness` fallback never sets `functiongemma_used = true`.
+- **Local GGUF context clamping & dynamic system-prompt rebuild.**
+  Local `.gguf` / `-gguf` models clamp away from the 1M cloud context default in
+  both `Config::load` and runtime `--model` / `/model` overrides (`0.9.10`), and
+  `Agent::install_config` rebuilds the system prompt whenever `native_function_calling`
+  changes (`PA80`).
+- **String-balanced Inkling & FunctionGemma tool parsing (`src/tool_parser.rs`).**
+  Added balanced JSON object extraction and truncation detection for Inkling
+  `<|content_invoke_tool_json|>` (`args` verified as a JSON object) and RFC-8259
+  container translation, `<escape>...<escape>` payload masking, and back-to-back
+  stutter deduplication for FunctionGemma `<start_function_call>call:...<end_function_call>`.
+
+### Security
+- **Quote-masked, pipeline-stage-aware safety guardrails & `mcp_*` screening (`src/safety/functiongemma_guardrail.rs`).**
+  Router-scoped FunctionGemma 270M invocations are restricted to
+  `select_endpoint`, `screen_action`, `diagnose_compute`, and `recommend_model`.
+  General tool screening inspects structured command, URL, and path fields across
+  `shell_exec`, `mcp_*` tools, URL fetchers, and all file-mutation tools
+  (`file_write`, `file_edit`, `file_fim_edit`, `file_multi_edit`, `file_delete`,
+  `directory_delete`, `patch_apply`) — blocking governance-path tampering, cloud
+  metadata SSRF, and pipe-to-shell RCE (`curl | sh`, `iwr | iex`) while sparing
+  quoted prose, file bodies, search queries, and checksum/text pipes (`curl | sha256sum`).
+  The built-in validation suite emits `TRUST: DETERMINISTIC_GUARDRAIL` (never
+  neural-attributed) only when every check passes (`passed == total && total > 0`).
+- **URL-host-parsed endpoint privacy classification (`src/boot/endpoint_scout.rs`).**
+  `classify_endpoint_privacy_tier` parses `url.host()` strictly so spoofed
+  lookalike domains (`localhost.attacker.example`), public `172.x` outside
+  `172.16.0.0/12`, and public `100.x` outside Tailscale CGNAT `100.64.0.0/10`
+  are classified as `ExternalCloud` rather than local or LAN compute.
+- **Scrubbed subprocess environments with Windows Winsock preservation.**
+  `src/safety/process_env.rs` and `scripts/eval_local_models.py` strip ambient
+  credentials while preserving `SystemRoot`/`WINDIR` required for Windows Winsock
+  TLS resolution (`0.9.11`–`0.9.15`).
+
+### Fixed
+- **Advisory `flock`-safe checkpoint lock pruning & non-destructive memory loading.**
+  `CheckpointManager` unlinks `.json.lock` during cleanup only when `.json`, `.bak`,
+  and `.delta` are all absent and non-blocking `FileLock::try_acquire` succeeds;
+  `LongTermStore::load_all()` retains the `MAX_LOADED_FILES` most recent records
+  in memory without deleting user files on disk.
+- **Cgroup-clamped RAM, zero-available-RAM guard & discrete VRAM fit coherence.**
+  `HardwareProfile` clamps host memory to active Linux cgroup limits, derives free
+  RAM from `total - used` (or `0` with `ram_available_measured = false`) when the
+  OS reports `available_memory == 0`, aligns discrete free VRAM (`usable_discrete_vram_mb`)
+  with host RAM across `engine probe` and `models fit`, and fails GGUF preflight
+  closed when any tensor uses an unknown `ggml_type`.
+- **TUI `CALL_TIME_CAP` recovery, Garden streaming line counts, Windows input & `ask_user` polling.**
+  Fixed `CALL_TIME_CAP` TUI freezes (`0.9.13`), Windows direct `selfware.exe`
+  launch and double-keystroke input (`0.9.10`–`0.9.12`), enabled Reedline bracketed
+  paste, switched `DigitalGarden` line counting to streaming 64 KiB `O_NOFOLLOW`
+  reads, and serialized `ask_user` on a readiness-polled `stdin` reader so
+  cancellations or timeouts never leave a background thread holding `StdinLock`.
+
 ## [0.9.9] - 2026-10-23
 
 0.9.9 expands the Lean 4 ↔ Rust formal bisimulation suite to 1,056 proved decision-table

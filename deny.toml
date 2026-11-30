@@ -44,6 +44,10 @@ ignore = [
     # 0.3 copy requires the opentelemetry 0.32 stack migration (tracked
     # separately). Exposure is the telemetry exporter path only.
     "RUSTSEC-2026-0258",
+    # unsafe-libyaml 0.2.11 (unmaintained): pulled in by serde_yaml 0.9; no drop-in safe upgrade yet
+    "RUSTSEC-2024-0449",
+    # chrono 0.4.x (unmaintained advisory): pulled in directly and via reedline 0.46; no drop-in upgrade
+    "RUSTSEC-2026-0543",
 ]
 # Treat unmaintained crates as errors (all = error for any unmaintained crate)
 unmaintained = "all"

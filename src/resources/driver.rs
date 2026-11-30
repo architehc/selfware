@@ -99,10 +99,14 @@ enum PidStatus {
 }
 
 fn pid_status(pid: u32) -> PidStatus {
-    use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, RefreshKind, System};
     let target = Pid::from_u32(pid);
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::Some(&[target]), true);
+    let mut sys = System::new_with_specifics(RefreshKind::nothing());
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
     match sys.process(target) {
         None => PidStatus::Absent,
         Some(p) if matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead) => {

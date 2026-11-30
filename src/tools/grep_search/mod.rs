@@ -755,7 +755,7 @@ fn run_builtin_grep(
         .collect();
 
     for file_path in files {
-        let content = match tokio::task::block_in_place(|| -> Result<String> {
+        let content = match crate::maybe_block_in_place(|| -> Result<String> {
             if exact_file {
                 match safety {
                     Some(s) => {

@@ -19,11 +19,12 @@ mod widgets;
 
 pub use app::{App, AppState, ChatMessage, MessageRole, TaskProgress};
 pub use dashboard_widgets::{
-    render_active_tools, render_garden_health, render_help_overlay, render_logs,
+    render_active_tools, render_active_tools_pane, render_garden_health, render_garden_health_pane,
+    render_help_overlay, render_help_overlay_scrolled, render_logs, render_logs_pane,
     render_permission_overlay, render_status_bar, ActiveTool, DashboardState, LogEntry, LogLevel,
     SharedDashboardState, TuiEvent,
 };
-pub use garden_view::{render_garden_view, GardenFocus, GardenItem, GardenView};
+pub use garden_view::{render_garden_view, GardenAction, GardenFocus, GardenItem, GardenView};
 pub use layout::{LayoutEngine, LayoutNode, LayoutPreset, Pane, PaneId, PaneType, SplitDirection};
 pub use markdown::MarkdownRenderer;
 pub use multichat::{handle_key as handle_multichat_key, MultiChatKeyAction, MultiChatTuiState};
@@ -283,6 +284,18 @@ impl TuiTerminal {
     /// Get terminal size
     pub fn size(&self) -> Result<Rect> {
         Ok(self.terminal.size()?.into())
+    }
+
+    /// Enable or disable TUI mouse capture at runtime (`Ctrl+M` / `/mouse`).
+    /// When disabled (`false`), the user can natively drag-select and copy text
+    /// anywhere on screen using their terminal's mouse cursor.
+    pub fn set_mouse_capture(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            execute!(self.terminal.backend_mut(), EnableMouseCapture)?;
+        } else {
+            execute!(self.terminal.backend_mut(), DisableMouseCapture)?;
+        }
+        Ok(())
     }
 
     /// Restore terminal to normal state
@@ -584,9 +597,64 @@ pub(crate) fn permission_view_key(
     }
 }
 
+/// Display session variables preserved when spawning X11/Wayland clipboard helpers.
+const CLIPBOARD_SESSION_ENV: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+];
+
+/// Whether OS clipboard subprocesses (`pbcopy`, `wl-copy`, `xclip`, `clip.exe`, `pbpaste`)
+/// should be bypassed in favor of local `.selfware/` mirror files (always true under `#[cfg(test)]`
+/// or when `SELFWARE_CLIPBOARD_MIRROR_ONLY=1` so tests never clobber the developer's clipboard).
+pub(crate) fn is_clipboard_mirror_only() -> bool {
+    cfg!(test)
+        || std::env::var("SELFWARE_CLIPBOARD_MIRROR_ONLY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+}
+
+/// Write a local clipboard mirror at `<cwd>/.selfware/clipboard/last-clipboard.txt`
+/// (refusing symlinks), returning the relative display path if written.
+pub(crate) fn write_clipboard_mirror_file(
+    cwd: &std::path::Path,
+    text: &str,
+) -> Option<&'static str> {
+    let sw_dir = cwd.join(".selfware");
+    if let Ok(meta) = std::fs::symlink_metadata(&sw_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    } else if std::fs::create_dir_all(&sw_dir).is_err() {
+        return None;
+    }
+    let clip_dir = sw_dir.join("clipboard");
+    if let Ok(meta) = std::fs::symlink_metadata(&clip_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    } else if std::fs::create_dir_all(&clip_dir).is_err() {
+        return None;
+    }
+    let target = clip_dir.join("last-clipboard.txt");
+    if std::fs::symlink_metadata(&target)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+    std::fs::write(&target, text)
+        .ok()
+        .map(|()| ".selfware/clipboard/last-clipboard.txt")
+}
+
 /// Read plain text from the OS clipboard as a fallback when the terminal
 /// emulator intercepts or does not emit bracketed paste events (`Ctrl+V`).
 pub(crate) fn read_system_clipboard() -> Option<String> {
+    if is_clipboard_mirror_only() {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
     #[cfg(target_os = "windows")]
@@ -603,7 +671,10 @@ pub(crate) fn read_system_clipboard() -> Option<String> {
 
     for (bin, args) in candidates {
         let mut cmd = std::process::Command::new(bin);
-        crate::safety::process_env::sanitize_std_command_env(&mut cmd);
+        crate::safety::process_env::sanitize_std_command_env_preserve(
+            &mut cmd,
+            CLIPBOARD_SESSION_ENV,
+        );
         if let Ok(output) = cmd.args(*args).output() {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout).to_string();
@@ -611,6 +682,345 @@ pub(crate) fn read_system_clipboard() -> Option<String> {
                     return Some(text);
                 }
             }
+        }
+    }
+    None
+}
+
+/// Format an OSC 52 terminal clipboard escape sequence (`\x1b]52;c;<base64>\x07`)
+/// so terminals (Windows Terminal, WezTerm, Alacritty, kitty, iTerm2, SSH/tmux)
+/// can copy directly to the host clipboard.
+pub(crate) fn encode_osc52_clipboard(text: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let encoded = STANDARD.encode(text.as_bytes());
+    format!("\x1b]52;c;{encoded}\x07")
+}
+
+/// Write plain text to the OS clipboard across Windows (`clip.exe` / PowerShell),
+/// macOS (`pbcopy`), and Linux/WSL (`wl-copy`, `xclip`, `xsel`, `clip.exe`),
+/// plus OSC 52 when running inside an active TUI terminal.
+pub(crate) fn write_system_clipboard(text: &str) -> std::result::Result<&'static str, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    if is_clipboard_mirror_only() {
+        return Err("OS clipboard disabled in mirror-only/test mode".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[
+        ("clip.exe", &[]),
+        (
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$input | Set-Clipboard",
+            ],
+        ),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("clip.exe", &[]),
+    ];
+
+    let mut wrote_native: Option<&'static str> = None;
+    for (bin, args) in candidates {
+        let mut cmd = std::process::Command::new(bin);
+        crate::safety::process_env::sanitize_std_command_env_preserve(
+            &mut cmd,
+            CLIPBOARD_SESSION_ENV,
+        );
+        cmd.args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let mut ok = false;
+            if let Some(mut stdin) = child.stdin.take() {
+                ok = stdin.write_all(text.as_bytes()).is_ok();
+            }
+            if ok && child.wait().is_ok_and(|s| s.success()) {
+                wrote_native = Some(*bin);
+                break;
+            }
+        }
+    }
+
+    // Only emit and report OSC 52 when TUI is genuinely active and writing/flushing succeeded
+    let mut wrote_osc52 = false;
+    if crate::output::is_tui_active() && text.len() <= 64 * 1024 {
+        let seq = encode_osc52_clipboard(text);
+        let mut out = std::io::stdout();
+        if out.write_all(seq.as_bytes()).is_ok() && out.flush().is_ok() {
+            wrote_osc52 = true;
+        }
+    }
+
+    if let Some(bin) = wrote_native {
+        Ok(bin)
+    } else if wrote_osc52 {
+        Ok("osc52")
+    } else {
+        Err("No system clipboard utility available (tried pbcopy/clip.exe/wl-copy/xclip)".into())
+    }
+}
+
+/// Detect if `text` is a path to an image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`).
+/// Strips surrounding quotes or `file://` URI prefixes from drag-and-drop terminal pastes.
+/// Non-existent paths are accepted ONLY when formatted as an explicit path (`/`, `\`, `C:\`, `file://`),
+/// never bare tokens like `icon.png`.
+pub(crate) fn detect_image_path_in_text(text: &str, cwd: &std::path::Path) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 1024 {
+        return None;
+    }
+    let unquoted_raw = trimmed.trim_matches('"').trim_matches('\'').trim();
+    let had_file_scheme = unquoted_raw.starts_with("file://");
+    let unquoted = unquoted_raw
+        .strip_prefix("file://")
+        .unwrap_or(unquoted_raw)
+        .trim();
+    let lower = unquoted.to_ascii_lowercase();
+    let is_img_ext = [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".tiff",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if !is_img_ext {
+        return None;
+    }
+    let bytes = unquoted.as_bytes();
+    let has_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    let is_explicit_path =
+        had_file_scheme || unquoted.contains('/') || unquoted.contains('\\') || has_windows_drive;
+
+    let candidate = std::path::Path::new(unquoted);
+    if candidate.exists()
+        || cwd.join(candidate).exists()
+        || (is_explicit_path && (had_file_scheme || !unquoted.contains(' ')))
+    {
+        Some(unquoted.replace('\\', "/"))
+    } else {
+        None
+    }
+}
+
+/// Prune older `.png` files inside `dir`, keeping at most `max_keep` newest `.png` captures.
+pub(crate) fn prune_clipboard_pngs(dir: &std::path::Path, max_keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("png") {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() > max_keep {
+        files.sort_by_key(|(t, _)| *t);
+        let remove_count = files.len().saturating_sub(max_keep);
+        for (_, old_path) in files.into_iter().take(remove_count) {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+}
+
+/// Capture a bitmap image from the OS clipboard into `<cwd>/.selfware/clipboard/clipboard-<ts>.png`.
+/// Automatically prunes older clipboard captures (keeping at most 10 files) ONLY after a new
+/// non-empty image file has been created.
+pub(crate) fn capture_clipboard_image_to_file(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    if is_clipboard_mirror_only() {
+        return None;
+    }
+    let dir = cwd.join(".selfware").join("clipboard");
+    let _ = std::fs::create_dir_all(&dir);
+
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let rel_path = std::path::PathBuf::from(".selfware")
+        .join("clipboard")
+        .join(format!("clipboard-{ts}.png"));
+    let dest = cwd.join(&rel_path);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let dest_str = dest.to_string_lossy().to_string();
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("pngpaste");
+        crate::safety::process_env::sanitize_std_command_env_preserve(
+            &mut cmd,
+            CLIPBOARD_SESSION_ENV,
+        );
+        let _ = cmd.arg(&dest_str).output();
+        if !dest.exists() || dest.metadata().map(|m| m.len() == 0).unwrap_or(true) {
+            let script = format!(
+                "try\n\
+                 set png_data to (the clipboard as «class PNGf»)\n\
+                 set fp to open for access POSIX file \"{}\" with write permission\n\
+                 set eof fp to 0\n\
+                 write png_data to fp\n\
+                 close access fp\n\
+                 end try",
+                dest_str.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            let mut osa = std::process::Command::new("osascript");
+            crate::safety::process_env::sanitize_std_command_env_preserve(
+                &mut osa,
+                CLIPBOARD_SESSION_ENV,
+            );
+            let _ = osa.arg("-e").arg(script).output();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps_script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             Add-Type -AssemblyName System.Drawing; \
+             $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+             if ($img -ne $null) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }} else {{ exit 1 }}",
+            dest_str.replace('\'', "''")
+        );
+        let mut ps = std::process::Command::new("powershell");
+        crate::safety::process_env::sanitize_std_command_env_preserve(
+            &mut ps,
+            CLIPBOARD_SESSION_ENV,
+        );
+        let _ = ps
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Sta",
+                "-Command",
+                &ps_script,
+            ])
+            .output();
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        for (bin, args) in [
+            ("wl-paste", &["--type", "image/png"][..]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"][..],
+            ),
+        ] {
+            let mut cmd = std::process::Command::new(bin);
+            crate::safety::process_env::sanitize_std_command_env_preserve(
+                &mut cmd,
+                CLIPBOARD_SESSION_ENV,
+            );
+            if let Ok(out) = cmd.args(args).output() {
+                if out.status.success() && !out.stdout.is_empty() {
+                    let _ = std::fs::write(&dest, &out.stdout);
+                    break;
+                }
+            }
+        }
+    }
+
+    if dest.exists() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        prune_clipboard_pngs(&dir, 10);
+        Some(rel_path)
+    } else {
+        let _ = std::fs::remove_file(&dest);
+        None
+    }
+}
+
+/// Format the entire chat transcript as clean Markdown without TUI box-drawing borders.
+pub(crate) fn format_transcript_for_export(app: &App) -> String {
+    let mut out = format!("# Selfware Chat Transcript (`{}`)\n\n", app.model);
+    for msg in &app.messages {
+        let role = match msg.role {
+            MessageRole::User => "You",
+            MessageRole::Assistant => "🦊 Assistant",
+            MessageRole::System => "📋 System",
+            MessageRole::Tool => "🔧 Tool",
+        };
+        out.push_str(&format!(
+            "### [{}] {}\n\n{}\n\n",
+            msg.timestamp, role, msg.content
+        ));
+    }
+    if let Some(live) = app.streaming_assistant.as_ref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "### [live] 🦊 Assistant (streaming)\n\n{live}\n\n"
+        ));
+    }
+    out
+}
+
+/// Format all session logs as clean text without TUI box-drawing borders.
+pub(crate) fn format_logs_for_export(state: &DashboardState) -> String {
+    state.format_logs_text()
+}
+
+/// Extract the most recent closed fenced code block (` ```...``` `) from chat history,
+/// parsing fences in matched opener/closer pairs from the top of each message so a
+/// trailing unclosed ```` ``` ```` never returns prose before it.
+pub(crate) fn extract_last_code_block(app: &App) -> Option<String> {
+    fn extract_last_closed_block_in_text(text: &str) -> Option<String> {
+        let mut in_block = false;
+        let mut current_lines: Vec<&str> = Vec::new();
+        let mut last_closed: Option<String> = None;
+
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if !in_block {
+                if let Some(after_fence) = trimmed.strip_prefix("```") {
+                    if let Some((inline_body, _)) = after_fence.split_once("```") {
+                        let inline = inline_body.trim();
+                        if !inline.is_empty() && inline != "..." {
+                            last_closed = Some(inline.to_string());
+                        }
+                    } else {
+                        in_block = true;
+                        current_lines.clear();
+                    }
+                }
+            } else if trimmed.starts_with("```") {
+                in_block = false;
+                let joined = current_lines.join("\n");
+                let cleaned = joined.trim_matches('\n').trim_end();
+                if !cleaned.is_empty() {
+                    last_closed = Some(cleaned.to_string());
+                }
+                current_lines.clear();
+            } else {
+                current_lines.push(line);
+            }
+        }
+        last_closed
+    }
+
+    if let Some(live) = app.streaming_assistant.as_deref() {
+        if let Some(block) = extract_last_closed_block_in_text(live) {
+            return Some(block);
+        }
+    }
+    for msg in app.messages.iter().rev() {
+        if let Some(block) = extract_last_closed_block_in_text(&msg.content) {
+            return Some(block);
         }
     }
     None
@@ -644,6 +1054,9 @@ pub(crate) fn resolve_forgiving_slash_command(cmd: &str) -> (&str, Option<&'stat
         "/context" => ("/ctx", Some("/ctx")),
         "/tokens" | "/usage" => ("/cost", Some("/cost")),
         "/fox" | "/meta" | "/phi-fox" | "/phifox" => ("/phi", Some("/phi")),
+        "/guardrail" | "/guard" | "/security" | "/unwanted" => ("/guardrails", Some("/guardrails")),
+        "/morph" | "/fit" | "/rco" | "/q4" | "/lfm" | "/lfm3" | "/bonsai" | "/27b" | "/ptq1"
+        | "/inkling" | "/inkling2" => ("/survey", Some("/survey")),
         "/ep" | "/endpoints" | "/failover" | "/scout" | "/gemma" | "/functiongemma" => {
             ("/endpoint", Some("/endpoint"))
         }
@@ -651,8 +1064,153 @@ pub(crate) fn resolve_forgiving_slash_command(cmd: &str) -> (&str, Option<&'stat
             ("/tips", Some("/tips"))
         }
         "/tree" | "/beds" | "/plants" => ("/garden", Some("/garden")),
+        "/cp" | "/yank" | "/clipboard" | "/clip" => ("/copy", Some("/copy")),
+        "/image" | "/img" | "/screenshot" => ("/paste", Some("/paste")),
+        "/save" | "/dump" | "/out" => ("/export", Some("/export")),
+        "/load" | "/ingest" | "/in" | "/attach" => ("/import", Some("/import")),
+        "/select" | "/selection" | "/cursor" => ("/mouse", Some("/mouse")),
         _ => (cmd, None),
     }
+}
+
+/// Resolve the effective survey answer / model upgrade target for `/survey`, `/upgrade`,
+/// and intuitive bare model aliases (`/q4`, `/lfm3`, `/bonsai`, `/inkling`).
+/// `/survey 1` ("stay on base model") intentionally returns `None` so no spurious
+/// `/endpoint upgrade` is triggered.
+pub(crate) fn resolve_survey_upgrade_target(
+    raw_cmd: &str,
+    arg: &str,
+) -> (Option<&'static str>, Option<String>) {
+    let raw_lower = raw_cmd.trim().to_ascii_lowercase();
+    let implied_arg = if arg.trim().is_empty() {
+        match raw_lower.as_str() {
+            "/q4" | "/rco" => Some("q4".to_string()),
+            "/lfm" | "/lfm3" => Some("lfm3".to_string()),
+            "/bonsai" | "/27b" | "/ptq1" => Some("bonsai".to_string()),
+            "/inkling" | "/inkling2" => Some("inkling".to_string()),
+            _ => None,
+        }
+    } else {
+        Some(arg.trim().to_string())
+    };
+
+    let Some(ref sub) = implied_arg else {
+        return (None, None);
+    };
+    let sub_lower = sub.to_ascii_lowercase();
+    let is_explicit_upgrade = raw_lower == "/upgrade";
+
+    let target = match sub_lower.as_str() {
+        // Survey option 1 = stay on base model (no upgrade command dispatched)
+        "1" | "basic" | "base" | "stay" | "gemma" | "270m" if !is_explicit_upgrade => None,
+        "1" | "gemma" | "270m" | "base" | "functiongemma" => Some("functiongemma-270m-it"),
+        "2" | "q4" | "rco" | "lfm" | "lfm3" | "1gb" | "2gb" | "64k" => Some("lfm3-1.7b-gsq-1gb"),
+        "128k" | "lfm3-128k" => Some("lfm3-1.7b-gsq-128k"),
+        "3" | "256k" | "lfm3-256k" | "long" => Some("lfm3-1.7b-gsq-256k"),
+        "slq" | "q6" | "lfm3-slq" => Some("lfm3-1.7b-gsq-slq"),
+        "4" | "bonsai" | "27b" | "8gb" | "ptq1" | "ternary-bonsai-2.5-27b-ptq1" => {
+            Some("ternary-bonsai-2.5-27b-ptq1")
+        }
+        "5" | "inkling" | "inkling2" | "largest" | "flagship" | "inkling-2-mini-gsq-rco-q2k-xl" => {
+            Some("inkling-2-mini-gsq-rco-q2k-xl")
+        }
+        _ => None,
+    };
+    (target, implied_arg)
+}
+
+/// Compute the next `mouse_capture_enabled` state for `/mouse` and `/select`.
+/// `/select` (or `/selection`) with an empty argument deterministically disables
+/// mouse capture (`false`) for native text selection instead of toggling.
+pub(crate) fn next_mouse_capture_for_command(raw_cmd: &str, arg: &str, current: bool) -> bool {
+    let raw_lower = raw_cmd.trim().to_ascii_lowercase();
+    let sub = arg.trim().to_ascii_lowercase();
+    if sub.is_empty() && matches!(raw_lower.as_str(), "/select" | "/selection") {
+        return false;
+    }
+    match sub.as_str() {
+        "select" | "text" | "off" | "disable" | "native" => false,
+        "ui" | "click" | "on" | "enable" => true,
+        _ => !current,
+    }
+}
+
+/// Validate `/workflow init <name>`, explicitly rejecting `..` path traversal,
+/// path separators, and non-`[A-Za-z0-9_-]` characters.
+pub(crate) fn validate_workflow_init_name(
+    raw_arg: &str,
+) -> std::result::Result<String, &'static str> {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() {
+        return Err("Usage: `/workflow init <name>` (e.g. `/workflow init ci_audit`)");
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || std::path::Path::new(trimmed).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(
+            "⚠️ Invalid workflow name: path separators and `..` path traversal are not allowed. Use a plain name like `/workflow init ci_audit`.",
+        );
+    }
+    let stem = trimmed.strip_suffix(".swl").unwrap_or(trimmed);
+    if stem.is_empty()
+        || !stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(
+            "⚠️ Invalid workflow name: use only ASCII letters, digits, `_`, or `-` (e.g. `/workflow init ci_audit`).",
+        );
+    }
+    Ok(stem.to_string())
+}
+
+/// Execute the built-in unwanted-action guardrail suite and record honest status
+/// (`LogLevel::Success` ONLY when `passed == total`, else `LogLevel::Error` with
+/// `{passed}/{total}`, and speak the real verdict into `arena_pane` if provided).
+pub(crate) fn run_and_record_guardrail_suite(
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+    arena_pane: Option<&mut phi_arena::PhiArenaPane>,
+) -> (usize, usize) {
+    let (passed, total, report_md) = crate::safety::run_builtin_unwanted_action_test_suite();
+    app.add_system_message(&report_md);
+    let all_passed = total > 0 && passed == total;
+    let status_msg = if all_passed {
+        format!("Guardrail Shield: {passed}/{total} passed")
+    } else {
+        format!(
+            "Guardrail Shield: {passed}/{total} passed ({} failed)",
+            total.saturating_sub(passed)
+        )
+    };
+    let log_level = if all_passed {
+        LogLevel::Success
+    } else {
+        LogLevel::Error
+    };
+    let log_msg = if all_passed {
+        format!("Guardrail suite verified ({passed}/{total} scenarios passed)")
+    } else {
+        format!("Guardrail suite FAILED ({passed}/{total} scenarios passed)")
+    };
+    if let Some(pane) = arena_pane {
+        let emo = if all_passed { "shield" } else { "error" };
+        pane.speak(&log_msg, emo, None);
+    }
+    with_dashboard_state(shared_state, |state| {
+        state.status_message = status_msg;
+        state.log(log_level, &log_msg);
+    });
+    (passed, total)
 }
 
 /// Probe whether `docker` or `podman` is available on the host for container
@@ -694,6 +1252,16 @@ pub fn run_tui_dashboard_with_events(
     task_control: crate::lifecycle::control::TaskControl,
 ) -> Result<()> {
     let mut terminal = TuiTerminal::new()?;
+    task_control.set_tui_clarification_enabled(true);
+    struct TuiClarificationGuard(crate::lifecycle::control::TaskControl);
+    impl Drop for TuiClarificationGuard {
+        fn drop(&mut self) {
+            self.0.set_tui_clarification_enabled(false);
+            self.0.clear_clarification();
+        }
+    }
+    let _clarification_guard = TuiClarificationGuard(task_control.clone());
+
     let mut app = App::new(model);
     let mut layout_engine = LayoutEngine::new();
     let mut garden_view = garden_view::GardenView::new();
@@ -702,6 +1270,7 @@ pub fn run_tui_dashboard_with_events(
     // and a modal is rendered instead (see the permission-modal block below).
     let mut pending_permission: Option<crate::safety::confirm_view::PermissionPrompt> = None;
     let mut show_help = false;
+    let mut help_scroll: usize = 0;
     let mut paused = false;
     // Display events received while `paused` are held here and replayed on
     // resume (permission prompts are never held — see the drain loop).
@@ -733,22 +1302,21 @@ pub fn run_tui_dashboard_with_events(
     // Channel for receiving background git command results
     let (git_cmd_tx, git_cmd_rx) = std::sync::mpsc::channel::<String>();
 
-    // Scan current directory for garden view
+    // Scan current directory for garden view in the background so Frame 1 renders in <20ms.
+    // Track `garden_scan_gen` so if the user runs `/garden rescan` or `GardenAction::Rescan`
+    // before the initial background thread finishes, the stale initial snapshot is ignored.
     let cwd = std::env::current_dir().unwrap_or_default();
-    let garden = crate::ui::garden::scan_directory(&cwd);
-    let tended = garden.tended_fraction();
-    with_dashboard_state(&shared_state, |state| {
-        state.log(
-            LogLevel::Info,
-            &format!("Scanned garden: {} plants", garden.total_plants),
-        );
-        // The Garden Health panel shows this MEASURED share (files changed
-        // in the last 90 days); without a scan it says "not measured".
-        if let Some(health) = tended {
-            state.process_event(TuiEvent::GardenHealthUpdate { health });
-        }
+    let mut garden_scan_gen: u64 = 0;
+    let (garden_tx, garden_rx) =
+        std::sync::mpsc::channel::<(u64, crate::ui::garden::DigitalGarden)>();
+    let scan_cwd = cwd.clone();
+    let initial_scan_gen = garden_scan_gen;
+    std::thread::spawn(move || {
+        let _ = garden_tx.send((
+            initial_scan_gen,
+            crate::ui::garden::scan_directory(&scan_cwd),
+        ));
     });
-    garden_view.set_garden(garden);
 
     // Apply dashboard layout preset
     layout_engine.apply_preset(LayoutPreset::Dashboard);
@@ -797,16 +1365,43 @@ pub fn run_tui_dashboard_with_events(
             needs_redraw = true;
         }
 
+        // Drain background workspace garden scan result (non-blocking), ignoring stale generations
+        while let Ok((scan_gen, garden)) = garden_rx.try_recv() {
+            if !should_accept_background_garden_scan(scan_gen, garden_scan_gen) {
+                continue;
+            }
+            let tended = garden.tended_fraction();
+            let total_plants = garden.total_plants;
+            garden_view.set_garden(garden);
+            garden_view.ensure_any_expanded();
+            with_dashboard_state(&shared_state, |state| {
+                state.log(
+                    LogLevel::Info,
+                    &format!("Scanned garden: {total_plants} plants"),
+                );
+                if let Some(health) = tended {
+                    state.process_event(TuiEvent::GardenHealthUpdate { health });
+                }
+            });
+            needs_redraw = true;
+        }
+
+        // Poll pending `ask_user` clarification requests from the running agent
+        if poll_tui_clarification(&task_control, &mut app, &shared_state) {
+            needs_redraw = true;
+        }
+
         // Periodic memory footprint, queue count, sandbox badge, and stall check (~every 2s).
         if mem_refreshed.elapsed() >= Duration::from_secs(2) {
             let q_count = task_control.queued_message_count();
             let sb_on = task_control.is_sandbox_enabled();
             let running = app.state == AppState::RunningTask;
+            let awaiting_clarification = task_control.has_pending_clarification();
             with_dashboard_state(&shared_state, |state| {
                 state.refresh_memory_stats();
                 state.queued_count = q_count;
                 state.sandbox_enabled = sb_on;
-                if running {
+                if running && !awaiting_clarification {
                     let idle_secs = state.last_activity.elapsed().as_secs();
                     if idle_secs >= 45 {
                         state.status_message = format!(
@@ -834,9 +1429,10 @@ pub fn run_tui_dashboard_with_events(
             tasks_refreshed = Instant::now();
             needs_redraw = true;
         }
-        if (phi_arena_pane.is_some() || inline_arena_pane.is_some())
-            && phi_arena_refreshed.elapsed() >= Duration::from_millis(250)
-        {
+        if phi_arena_refreshed.elapsed() >= Duration::from_millis(250) {
+            with_dashboard_state(&shared_state, |state| {
+                state.fox_tick = state.fox_tick.wrapping_add(1);
+            });
             if let Some(pane) = phi_arena_pane.as_mut() {
                 pane.refresh();
             }
@@ -904,6 +1500,20 @@ pub fn run_tui_dashboard_with_events(
 
         // Only redraw if enough time has passed and something changed
         if needs_redraw && last_draw.elapsed() >= min_draw_interval {
+            if let Ok(term_rect) = terminal.size() {
+                let layouts = layout_engine.calculate_layout(term_rect);
+                if let Some(logs_h) = layouts.iter().find_map(|(id, r)| {
+                    layout_engine
+                        .get_pane(*id)
+                        .filter(|p| matches!(p.pane_type, PaneType::Logs | PaneType::Terminal))
+                        .map(|_| r.height.saturating_sub(2).max(1) as usize)
+                }) {
+                    with_dashboard_state(&shared_state, |state| {
+                        state.log_viewport_height = logs_h;
+                        state.log_scroll = state.log_scroll.min(state.max_log_scroll(logs_h));
+                    });
+                }
+            }
             // Get a copy of the dashboard state for rendering
             let dashboard_state = dashboard_state_snapshot(&shared_state);
 
@@ -922,13 +1532,23 @@ pub fn run_tui_dashboard_with_events(
                                 render_chat_pane(frame, *pane_area, &app, pane.focused);
                             }
                             PaneType::GardenHealth => {
-                                render_garden_health(frame, *pane_area, &dashboard_state);
+                                render_garden_health_pane(
+                                    frame,
+                                    *pane_area,
+                                    &dashboard_state,
+                                    pane.focused,
+                                );
                             }
                             PaneType::ActiveTools => {
-                                render_active_tools(frame, *pane_area, &dashboard_state);
+                                render_active_tools_pane(
+                                    frame,
+                                    *pane_area,
+                                    &dashboard_state,
+                                    pane.focused,
+                                );
                             }
                             PaneType::Logs => {
-                                render_logs(frame, *pane_area, &dashboard_state);
+                                render_logs_pane(frame, *pane_area, &dashboard_state, pane.focused);
                             }
                             PaneType::GardenView => {
                                 render_garden_view(
@@ -976,7 +1596,7 @@ pub fn run_tui_dashboard_with_events(
                 }
 
                 if show_help {
-                    render_help_overlay(frame, area);
+                    render_help_overlay_scrolled(frame, area, help_scroll);
                 }
 
                 if paused {
@@ -1006,18 +1626,55 @@ pub fn run_tui_dashboard_with_events(
             needs_redraw = false;
         } // end redraw throttle
 
-        // Handle events (bracketed paste + keyboard)
+        // Handle events (bracketed paste + mouse + keyboard)
         let next_event = read_event(100)?;
         if let Some(Event::Paste(pasted)) = next_event {
             if !show_help && pending_permission.is_none() {
-                let inserted = app.on_paste(&pasted);
-                if inserted > 0 {
+                if let Some(img_path) = detect_image_path_in_text(&pasted, &cwd) {
+                    let token = format!("[Image: {img_path}] ");
+                    app.on_paste(&token);
+                    app.add_system_message(&format!(
+                        "🖼️ Attached pasted image `{img_path}` to Chat input!"
+                    ));
                     with_dashboard_state(&shared_state, |state| {
                         state.log(
                             LogLevel::Info,
-                            &format!("📋 Pasted {} char(s) into input", inserted),
+                            &format!("🖼️ Attached pasted image `{img_path}`"),
                         );
                     });
+                    needs_redraw = true;
+                } else {
+                    let inserted = app.on_paste(&pasted);
+                    if inserted > 0 {
+                        with_dashboard_state(&shared_state, |state| {
+                            state.log(
+                                LogLevel::Info,
+                                &format!("📋 Pasted {} char(s) into input", inserted),
+                            );
+                        });
+                        needs_redraw = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(Event::Mouse(mouse)) = next_event {
+            if !show_help
+                && pending_permission.is_none()
+                && tasks_pane.is_none()
+                && phi_arena_pane.is_none()
+            {
+                let term_area = terminal.size().unwrap_or_else(|_| Rect::new(0, 0, 120, 40));
+                if handle_dashboard_mouse_event_with_gen(
+                    mouse,
+                    term_area,
+                    &cwd,
+                    &mut layout_engine,
+                    &mut garden_view,
+                    &mut garden_scan_gen,
+                    &mut app,
+                    &shared_state,
+                ) {
                     needs_redraw = true;
                 }
             }
@@ -1118,16 +1775,39 @@ pub fn run_tui_dashboard_with_events(
                         }
                         Some(phi_arena::PhiArenaAction::ScoutEndpoint) => {
                             phi_arena_pane = None;
-                            app.add_system_message(
-                                "🦊 Phi Fox loading FunctionGemma 270M to scout and switch to a live endpoint...",
-                            );
-                            let _ = user_input_tx.send("/endpoint scout".to_string());
-                            with_dashboard_state(&shared_state, |state| {
-                                state.log(
-                                    LogLevel::Info,
-                                    "Phi Arena: launched FunctionGemma endpoint scout",
+                            let task_terminal = task_control
+                                .snapshot()
+                                .is_some_and(|live| live.state.is_terminal());
+                            if app.state != AppState::RunningTask || task_terminal {
+                                app.add_system_message(
+                                    "🦊 Phi Fox loading FunctionGemma 270M to scout and switch to a live endpoint...",
                                 );
-                            });
+                                let _ = user_input_tx.send("/endpoint scout".to_string());
+                                with_dashboard_state(&shared_state, |state| {
+                                    state.log(
+                                        LogLevel::Info,
+                                        "Phi Arena: launched FunctionGemma endpoint scout",
+                                    );
+                                });
+                            } else {
+                                let queued_total =
+                                    task_control.enqueue_user_message("/endpoint scout");
+                                with_dashboard_state(&shared_state, |state| {
+                                    state.queued_count = queued_total;
+                                    state.log(
+                                        LogLevel::Info,
+                                        &format!(
+                                            "Phi Arena: queued FunctionGemma endpoint scout (#{queued_total})"
+                                        ),
+                                    );
+                                });
+                                app.add_system_message(&format!(
+                                    "🦊 Queued `/endpoint scout` (#{queued_total} in `/queue`)."
+                                ));
+                            }
+                        }
+                        Some(phi_arena::PhiArenaAction::RunGuardrailSuite) => {
+                            run_and_record_guardrail_suite(&mut app, &shared_state, Some(pane));
                         }
                         None => {}
                     }
@@ -1173,114 +1853,59 @@ pub fn run_tui_dashboard_with_events(
                 }
             }
 
-            let garden_focused = layout_engine
-                .focused()
-                .and_then(|id| layout_engine.get_pane(id))
-                .is_some_and(|p| p.pane_type == PaneType::GardenView);
-
-            // When the Garden View pane has focus (via Ctrl+G, /garden, or Tab),
-            // route navigation and action keys directly to `garden_view` instead
-            // of swallowing them into the Chat input buffer.
-            if garden_focused
-                && app.state != AppState::Palette
-                && !show_help
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT)
-            {
+            // While the Help overlay (`?`) is open, handle scroll/close keys cleanly
+            // without leaking keystrokes into panes or Chat input.
+            if show_help {
+                if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+                    cancel_token.store(true, Ordering::Relaxed);
+                    break;
+                }
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        garden_view.select_prev();
-                        continue;
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                        show_help = false;
+                        help_scroll = 0;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        garden_view.select_next();
-                        continue;
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                        help_scroll = help_scroll.saturating_add(1);
                     }
-                    KeyCode::Enter | KeyCode::Char(' ') => {
-                        garden_view.toggle_expand();
-                        continue;
+                    KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                        help_scroll = help_scroll.saturating_sub(1);
                     }
-                    KeyCode::Right | KeyCode::Char('l') => {
-                        garden_view.expand_selected();
-                        continue;
+                    KeyCode::PageDown => {
+                        help_scroll = help_scroll.saturating_add(8);
                     }
-                    KeyCode::Left | KeyCode::Char('h') => {
-                        garden_view.collapse_selected();
-                        continue;
+                    KeyCode::PageUp => {
+                        help_scroll = help_scroll.saturating_sub(8);
                     }
-                    KeyCode::Char('a') | KeyCode::Char('A') => {
-                        garden_view.toggle_expand_all();
-                        continue;
-                    }
-                    KeyCode::Char('r') | KeyCode::Char('R') => {
-                        let scanned = crate::ui::garden::scan_directory(&cwd);
-                        let tended = scanned.tended_fraction();
-                        let total_plants = scanned.total_plants;
-                        garden_view.set_garden(scanned);
-                        with_dashboard_state(&shared_state, |state| {
-                            if let Some(health) = tended {
-                                state.process_event(TuiEvent::GardenHealthUpdate { health });
-                            }
-                            state.log(
-                                LogLevel::Info,
-                                &format!("Rescanned garden: {} files", total_plants),
-                            );
-                        });
-                        continue;
-                    }
-                    KeyCode::Char('i') | KeyCode::Char('I') => {
-                        if let Some(path) = garden_view.selected_path().map(str::to_string) {
-                            if layout_engine.is_zoomed() {
-                                layout_engine.toggle_zoom();
-                            }
-                            for pane_id in layout_engine.pane_ids() {
-                                if layout_engine
-                                    .get_pane(pane_id)
-                                    .is_some_and(|p| p.pane_type == PaneType::Chat)
-                                {
-                                    layout_engine.set_focus(pane_id);
-                                    break;
-                                }
-                            }
-                            app.input = format!("/analyze {path}");
-                            app.cursor = app.input.chars().count();
-                            app.add_system_message(&format!(
-                                "🌱 Selected `{path}` from Garden View — press Enter to run `/analyze {path}` or type your question."
-                            ));
-                        }
-                        continue;
-                    }
-                    KeyCode::Esc => {
-                        if layout_engine.is_zoomed() {
-                            layout_engine.toggle_zoom();
-                        }
-                        for pane_id in layout_engine.pane_ids() {
-                            if layout_engine
-                                .get_pane(pane_id)
-                                .is_some_and(|p| p.pane_type == PaneType::Chat)
-                            {
-                                layout_engine.set_focus(pane_id);
-                                break;
-                            }
-                        }
-                        continue;
+                    KeyCode::Home => {
+                        help_scroll = 0;
                     }
                     _ => {}
                 }
+                continue;
             }
 
-            let in_input_mode = ((app.is_input_editable() && !garden_focused)
+            let focused_pane_type = layout_engine
+                .focused()
+                .and_then(|id| layout_engine.get_pane(id))
+                .map(|p| p.pane_type);
+            let garden_focused = matches!(
+                focused_pane_type,
+                Some(PaneType::GardenView | PaneType::GardenHealth)
+            );
+            let chat_focused = matches!(focused_pane_type, Some(PaneType::Chat) | None);
+
+            // Gate `q`-to-quit on `app.input.is_empty()` across ALL panes (not only Chat!)
+            // so switching focus to Logs/Garden never discards an unsent Chat draft on `q`.
+            let in_input_mode = ((app.is_input_editable() && chat_focused)
                 || app.state == AppState::Palette)
                 && !show_help;
-            let allow_q_quit =
-                !in_input_mode || (app.state != AppState::Palette && app.input.is_empty());
+            let allow_q_quit = app.state != AppState::Palette
+                && app.input.is_empty()
+                && focused_pane_type != Some(PaneType::PhiArena);
 
             match evaluate_quit_key(&key, allow_q_quit, &mut quit_armed_at) {
                 QuitDecision::Quit => {
-                    // Latch the agent cancel token so an in-flight task is
-                    // actually cancelled — previously quit restored the
-                    // terminal while LLM calls kept running (and billing)
-                    // in the background.
                     cancel_token.store(true, Ordering::Relaxed);
                     with_dashboard_state(&shared_state, |state| {
                         state.log(LogLevel::Info, "Shutting down...");
@@ -1299,6 +1924,218 @@ pub fn run_tui_dashboard_with_events(
                 QuitDecision::None => {}
             }
 
+            // When the Garden View (or GardenHealth) pane has focus (via Ctrl+G, /garden, Tab, or mouse),
+            // route navigation and action keys directly to `garden_view` and NEVER let unhandled
+            // plain character keys fall through into `app.on_char`.
+            if garden_focused
+                && app.state != AppState::Palette
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+            {
+                if focused_pane_type == Some(PaneType::GardenHealth) {
+                    if let Some(fid) = layout_engine.focused() {
+                        if let Some(pane) = layout_engine.get_pane_mut(fid) {
+                            pane.pane_type = PaneType::GardenView;
+                        }
+                    }
+                    garden_view.ensure_any_expanded();
+                }
+                if let Some(action) = garden_view.on_key(key) {
+                    apply_garden_action_with_gen(
+                        action,
+                        &cwd,
+                        &mut garden_view,
+                        &mut garden_scan_gen,
+                        &mut layout_engine,
+                        &mut app,
+                        &shared_state,
+                    );
+                    continue;
+                }
+                if !matches!(
+                    key.code,
+                    KeyCode::Tab
+                        | KeyCode::BackTab
+                        | KeyCode::Char('?')
+                        | KeyCode::Char('+')
+                        | KeyCode::Char('=')
+                        | KeyCode::Char('-')
+                        | KeyCode::Char('_')
+                ) {
+                    continue;
+                }
+            }
+
+            // When a non-Chat dashboard/workspace pane (`Logs`, `Terminal`, `ActiveTools`,
+            // `PhiArena`, `Explorer`, `Editor`, `Diff`, `Debug`, `Help`) has focus via `Tab`,
+            // handle its navigation, scrolling, zoom, and action keys cleanly without leaking
+            // unhandled plain keys into `app.on_char`.
+            if !chat_focused
+                && !garden_focused
+                && app.state != AppState::Palette
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+            {
+                if focused_pane_type == Some(PaneType::PhiArena) {
+                    let inline_arena = inline_arena_pane
+                        .get_or_insert_with(|| phi_arena::PhiArenaPane::new(cwd.clone()));
+                    if let Some(action) = inline_arena.on_key(key) {
+                        let task_terminal = task_control
+                            .snapshot()
+                            .is_some_and(|live| live.state.is_terminal());
+                        match action {
+                            phi_arena::PhiArenaAction::Close => {
+                                focus_chat_pane(&mut layout_engine);
+                            }
+                            phi_arena::PhiArenaAction::Log(msg) => {
+                                with_dashboard_state(&shared_state, |state| {
+                                    state.log(LogLevel::Info, &msg);
+                                });
+                            }
+                            phi_arena::PhiArenaAction::LaunchMission { label, prompt } => {
+                                focus_chat_pane(&mut layout_engine);
+                                if app.state != AppState::RunningTask || task_terminal {
+                                    app.add_system_message(&format!(
+                                        "🦊 Launching {label} from inline Phi Arena..."
+                                    ));
+                                    app.add_user_message(&prompt);
+                                    app.state = AppState::RunningTask;
+                                    let _ = user_input_tx.send(prompt);
+                                } else {
+                                    let queued_total = task_control.enqueue_user_message(prompt);
+                                    with_dashboard_state(&shared_state, |state| {
+                                        state.queued_count = queued_total;
+                                        state.log(
+                                            LogLevel::Info,
+                                            &format!("Queued {label} (#{queued_total})"),
+                                        );
+                                    });
+                                    app.add_system_message(&format!(
+                                        "🦊 Queued {label} (#{queued_total} in `/queue`)."
+                                    ));
+                                }
+                            }
+                            phi_arena::PhiArenaAction::ScoutEndpoint => {
+                                focus_chat_pane(&mut layout_engine);
+                                if app.state != AppState::RunningTask || task_terminal {
+                                    app.add_system_message(
+                                        "🦊 Phi Fox loading FunctionGemma 270M to scout and switch to a live endpoint...",
+                                    );
+                                    let _ = user_input_tx.send("/endpoint scout".to_string());
+                                    with_dashboard_state(&shared_state, |state| {
+                                        state.log(
+                                            LogLevel::Info,
+                                            "Inline Phi Arena: launched FunctionGemma endpoint scout",
+                                        );
+                                    });
+                                } else {
+                                    let queued_total =
+                                        task_control.enqueue_user_message("/endpoint scout");
+                                    with_dashboard_state(&shared_state, |state| {
+                                        state.queued_count = queued_total;
+                                        state.log(
+                                            LogLevel::Info,
+                                            &format!(
+                                                "Inline Phi Arena: queued FunctionGemma endpoint scout (#{queued_total})"
+                                            ),
+                                        );
+                                    });
+                                    app.add_system_message(&format!(
+                                        "🦊 Queued `/endpoint scout` (#{queued_total} in `/queue`)."
+                                    ));
+                                }
+                            }
+                            phi_arena::PhiArenaAction::RunGuardrailSuite => {
+                                run_and_record_guardrail_suite(
+                                    &mut app,
+                                    &shared_state,
+                                    Some(inline_arena),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            with_dashboard_state(&shared_state, |state| state.scroll_logs_up(1));
+                        }
+                        continue;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            with_dashboard_state(&shared_state, |state| state.scroll_logs_down(1));
+                        }
+                        continue;
+                    }
+                    KeyCode::PageUp => {
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            with_dashboard_state(&shared_state, |state| state.scroll_logs_up(8));
+                        }
+                        continue;
+                    }
+                    KeyCode::PageDown => {
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            with_dashboard_state(&shared_state, |state| state.scroll_logs_down(8));
+                        }
+                        continue;
+                    }
+                    KeyCode::Home => {
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            with_dashboard_state(&shared_state, |state| state.log_scroll = 0);
+                        }
+                        continue;
+                    }
+                    KeyCode::Enter => {
+                        if focused_pane_type == Some(PaneType::ActiveTools) {
+                            phi_arena_refreshed = Instant::now();
+                            phi_arena_pane = Some(phi_arena::PhiArenaPane::new(cwd.clone()));
+                        } else {
+                            layout_engine.toggle_zoom();
+                        }
+                        continue;
+                    }
+                    KeyCode::Char('c')
+                    | KeyCode::Char('C')
+                    | KeyCode::Char('y')
+                    | KeyCode::Char('Y') => {
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            copy_target_to_clipboard(
+                                "logs",
+                                &cwd,
+                                &mut app,
+                                &garden_view,
+                                &shared_state,
+                            );
+                        }
+                        continue;
+                    }
+                    KeyCode::Char('z') | KeyCode::Char('Z') => {
+                        layout_engine.toggle_zoom();
+                        continue;
+                    }
+                    KeyCode::Char('i') | KeyCode::Char('I') | KeyCode::Esc => {
+                        focus_chat_pane(&mut layout_engine);
+                        with_dashboard_state(&shared_state, |state| {
+                            state.status_message = "Ready".to_string();
+                        });
+                        continue;
+                    }
+                    KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Char('?')
+                    | KeyCode::Char(' ')
+                    | KeyCode::Char('+')
+                    | KeyCode::Char('=')
+                    | KeyCode::Char('-')
+                    | KeyCode::Char('_') => {}
+                    _ => {
+                        continue;
+                    }
+                }
+            }
+
             match key.code {
                 KeyCode::Char('?')
                     if !in_input_mode
@@ -1307,26 +2144,46 @@ pub fn run_tui_dashboard_with_events(
                     show_help = !show_help;
                 }
                 KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
-                    if let Some(clip) = read_system_clipboard() {
-                        let inserted = app.on_paste(&clip);
-                        if inserted > 0 {
-                            with_dashboard_state(&shared_state, |state| {
-                                state.log(
-                                    LogLevel::Info,
-                                    &format!(
-                                        "📋 Pasted {} char(s) from system clipboard",
-                                        inserted
-                                    ),
-                                );
-                            });
+                    paste_clipboard_or_image("", &cwd, &mut app, &shared_state);
+                }
+                KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
+                    let target =
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            "logs"
+                        } else if garden_focused {
+                            "garden"
                         } else {
-                            app.add_system_message("📋 Clipboard is empty.");
-                        }
+                            "last"
+                        };
+                    copy_target_to_clipboard(target, &cwd, &mut app, &garden_view, &shared_state);
+                }
+                KeyCode::Char('m') if key.modifiers == KeyModifiers::CONTROL => {
+                    let next_capture = with_dashboard_state(&shared_state, |state| {
+                        state.mouse_capture_enabled = !state.mouse_capture_enabled;
+                        state.mouse_capture_enabled
+                    });
+                    let _ = terminal.set_mouse_capture(next_capture);
+                    let msg = if next_capture {
+                        "🖱️ Mouse mode: **INTERACTIVE UI (`MouseCapture ON`)** — Left-click focuses panes & Garden items, scroll wheel scrolls, **Right-click copies any pane's text to clipboard**. Press `Ctrl+M` (or `/mouse select`) for native mouse drag-selection."
                     } else {
-                        app.add_system_message(
-                            "📋 Could not read system clipboard (try terminal paste Cmd+V / Shift+Insert).",
+                        "🖱️ Mouse mode: **NATIVE TEXT SELECT (`MouseCapture OFF`)** — Drag with your mouse cursor to highlight & copy text anywhere on screen (Windows Terminal / PowerShell / macOS / Linux). Press `Ctrl+M` (or `/mouse ui`) to restore TUI pane clicking."
+                    };
+                    app.add_system_message(msg);
+                    with_dashboard_state(&shared_state, |state| {
+                        state.status_message = if next_capture {
+                            "Mouse: UI Clicks + Right-Click Copy".to_string()
+                        } else {
+                            "Mouse: Native Text Select (Ctrl+M)".to_string()
+                        };
+                        state.log(
+                            LogLevel::Info,
+                            if next_capture {
+                                "Mouse capture enabled (UI click mode)"
+                            } else {
+                                "Mouse capture disabled (native text selection mode)"
+                            },
                         );
-                    }
+                    });
                 }
                 KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
                     let nudge = "STOP repeating the current approach. Diagnose why you are stuck, summarize what failed in 2 lines, and switch to a simpler, direct strategy or ask the user for clarification.";
@@ -1526,9 +2383,11 @@ pub fn run_tui_dashboard_with_events(
                 }
                 KeyCode::Tab => {
                     layout_engine.focus_next();
+                    on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
                 }
                 KeyCode::BackTab => {
                     layout_engine.focus_prev();
+                    on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
                 }
                 KeyCode::Char('1') if key.modifiers == KeyModifiers::ALT => {
                     layout_engine.apply_preset(LayoutPreset::Focus);
@@ -1566,9 +2425,35 @@ pub fn run_tui_dashboard_with_events(
                         state.log(LogLevel::Info, "Layout: Full Workspace");
                     });
                 }
-                KeyCode::Enter if !show_help => {
+                KeyCode::Enter
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
                     if let Some(input) = app.on_enter() {
-                        if input.starts_with('/') {
+                        let first_token = input.split_whitespace().next().unwrap_or("");
+                        let treat_as_slash = input.starts_with('/')
+                            && (!task_control.has_pending_clarification()
+                                || is_known_tui_slash_command(
+                                    first_token,
+                                    app.skill_registry.as_ref(),
+                                ));
+                        if !treat_as_slash && task_control.has_pending_clarification() {
+                            app.add_user_message(&input);
+                            if task_control.submit_clarification_answer(&input) {
+                                app.add_system_message("📨 Sent clarification reply to agent.");
+                                with_dashboard_state(&shared_state, |state| {
+                                    state.status_message = "Agent working...".to_string();
+                                    state.log(
+                                        LogLevel::Info,
+                                        &format!(
+                                            "Submitted clarification reply: {}",
+                                            truncate_for_display(&input, 50)
+                                        ),
+                                    );
+                                });
+                                continue;
+                            }
+                        }
+                        if treat_as_slash {
                             // Handle slash commands locally (with forgiving typo/alias resolution)
                             let parts: Vec<&str> = input.splitn(2, ' ').collect();
                             let raw_cmd = parts[0];
@@ -1602,6 +2487,77 @@ pub fn run_tui_dashboard_with_events(
                                         state.log(LogLevel::Info, "Displayed Tips & Tricks guide");
                                     });
                                 }
+                                "/copy" => {
+                                    copy_target_to_clipboard(
+                                        arg,
+                                        &cwd,
+                                        &mut app,
+                                        &garden_view,
+                                        &shared_state,
+                                    );
+                                }
+                                "/paste" => {
+                                    let effective_arg =
+                                        if matches!(raw_cmd, "/image" | "/img" | "/screenshot")
+                                            && arg.trim().is_empty()
+                                        {
+                                            "image"
+                                        } else {
+                                            arg
+                                        };
+                                    paste_clipboard_or_image(
+                                        effective_arg,
+                                        &cwd,
+                                        &mut app,
+                                        &shared_state,
+                                    );
+                                }
+                                "/export" => {
+                                    export_session_data(
+                                        arg,
+                                        &cwd,
+                                        &mut app,
+                                        &garden_view,
+                                        &shared_state,
+                                    );
+                                }
+                                "/import" => {
+                                    import_data_into_chat(arg, &cwd, &mut app, &shared_state);
+                                }
+                                "/mouse" => {
+                                    let next_capture =
+                                        with_dashboard_state(&shared_state, |state| {
+                                            let next = next_mouse_capture_for_command(
+                                                raw_cmd,
+                                                arg,
+                                                state.mouse_capture_enabled,
+                                            );
+                                            state.mouse_capture_enabled = next;
+                                            next
+                                        });
+                                    let _ = terminal.set_mouse_capture(next_capture);
+                                    let msg = if next_capture {
+                                        "🖱️ Mouse mode: **INTERACTIVE UI (`MouseCapture ON`)** — Left-click focuses panes & Garden items, scroll wheel scrolls, **Right-click copies any pane's text to clipboard**. Press `Ctrl+M` or `/mouse select` for native mouse text selection."
+                                    } else {
+                                        "🖱️ Mouse mode: **NATIVE TEXT SELECT (`MouseCapture OFF`)** — Drag with your mouse cursor to highlight & copy text anywhere on screen. Press `Ctrl+M` or `/mouse ui` to restore TUI pane clicking."
+                                    };
+                                    app.add_system_message(msg);
+                                    with_dashboard_state(&shared_state, |state| {
+                                        state.status_message = if next_capture {
+                                            "Mouse: UI Clicks + Right-Click Copy".to_string()
+                                        } else {
+                                            "Mouse: Native Text Select (Ctrl+M)".to_string()
+                                        };
+                                        state.log(
+                                            LogLevel::Info,
+                                            if next_capture {
+                                                "Mouse capture enabled (UI click mode)"
+                                            } else {
+                                                "Mouse capture disabled (native text selection mode)"
+                                            },
+                                        );
+                                    });
+                                }
                                 "/garden" => {
                                     let sub = arg.trim().to_ascii_lowercase();
                                     match sub.as_str() {
@@ -1615,9 +2571,11 @@ pub fn run_tui_dashboard_with_events(
                                             });
                                         }
                                         "rescan" | "scan" | "refresh" => {
+                                            garden_scan_gen = garden_scan_gen.wrapping_add(1);
                                             let scanned = crate::ui::garden::scan_directory(&cwd);
                                             let tended = scanned.tended_fraction();
                                             garden_view.set_garden(scanned);
+                                            garden_view.ensure_any_expanded();
                                             if let Some(health) = tended {
                                                 with_dashboard_state(&shared_state, |state| {
                                                     state.process_event(
@@ -1693,10 +2651,15 @@ pub fn run_tui_dashboard_with_events(
                                     app.add_system_message(
                                             "Available commands:\n\
                                              \n\
-                                             Session & Queue:\n  \
+                                             Session & Data I/O:\n  \
                                                /help                    -- Show this help\n  \
-                                               /tips [chat|garden|phi|safety] -- Interactive Tips & Tricks Playbook\n  \
+                                               /tips [data|chat|garden|phi|safety] -- Interactive Tips & Tricks Playbook\n  \
                                                /garden [open|status|rescan|expand] -- Interactive Codebase Garden Explorer (Ctrl+G)\n  \
+                                               /copy [last|transcript|logs|code|garden] -- Copy clean text to clipboard (Ctrl+O / Right-Click)\n  \
+                                               /paste [text|image|<path>] -- Paste text, file path, or clipboard screenshot (Ctrl+V)\n  \
+                                               /export [transcript|json|logs|garden|all] [path] -- Export session to disk & clipboard\n  \
+                                               /import <path>           -- Import file, session JSON, or image into chat\n  \
+                                               /mouse [select|ui|toggle] -- Toggle native mouse drag-select vs UI clicking (Ctrl+M)\n  \
                                                /quit, /exit, /q         -- Quit the TUI\n  \
                                                /clear                   -- Clear chat history\n  \
                                                /status                  -- Show agent, memory & sandbox status\n  \
@@ -1725,7 +2688,7 @@ pub fn run_tui_dashboard_with_events(
                                                /git                     -- Show git status\n  \
                                                /skills                  -- List available skills (/<skill> to run)\n\
                                              \n\
-                                             Keyboard: Enter (send, or queue while running), Ctrl+V (paste clipboard), Ctrl+Y (YOLO), Ctrl+U (unstuck), Ctrl+Z (rollback), Ctrl+K (container sandbox), Ctrl+F (Phi Fox Arena), Esc (cancel task), Ctrl+T (tasks), Tab (cycle panes)"
+                                             Keyboard: Enter (send/queue), Ctrl+O (/copy), Ctrl+V (/paste text/image), Ctrl+M (mouse select toggle), Ctrl+Y (YOLO), Ctrl+U (unstuck), Ctrl+Z (rollback), Ctrl+K (sandbox), Ctrl+F (Phi Fox), Ctrl+G (Garden), Esc (cancel), Ctrl+T (tasks), Tab (cycle panes)"
                                         );
                                     with_dashboard_state(&shared_state, |state| {
                                         state.log(LogLevel::Info, "Displayed help text");
@@ -1749,9 +2712,14 @@ pub fn run_tui_dashboard_with_events(
                                             "sandbox: off"
                                         };
                                         let queued = task_control.queued_message_count();
+                                        let disk_fmt = if state.disk_free_gb < 10.0 {
+                                            format!("{:.1}GB", state.disk_free_gb)
+                                        } else {
+                                            format!("{:.0}GB", state.disk_free_gb)
+                                        };
                                         format!(
-                                            "Status: {} mode, {} output, {} messages, {} queued, {} tokens used, RSS {}MB ({}% RAM), {}, {}",
-                                            exec_mode, mode, msg_count, queued, tokens, state.process_rss_mb, state.system_mem_pct, sandbox, connected
+                                            "Status: {} mode, {} output, {} messages, {} queued, {} tokens used, RSS {}MB ({}% RAM), {} disk free, {}, {}",
+                                            exec_mode, mode, msg_count, queued, tokens, state.process_rss_mb, state.system_mem_pct, disk_fmt, sandbox, connected
                                         )
                                     });
                                     app.add_system_message(&status_msg);
@@ -1773,6 +2741,7 @@ pub fn run_tui_dashboard_with_events(
                                                  Tokens used:   {}\n  \
                                                  Tool calls:    {}\n  \
                                                  Memory (RSS):  {} MB (System: {:.1}/{:.1} GB, {}%)\n  \
+                                                 Disk free:     {:.1} GB\n  \
                                                  Sandbox:       {}\n  \
                                                  Mode:          {}\n  \
                                                  Model:         {}",
@@ -1785,6 +2754,7 @@ pub fn run_tui_dashboard_with_events(
                                             state.system_mem_used_gb,
                                             state.system_mem_total_gb,
                                             state.system_mem_pct,
+                                            state.disk_free_gb,
                                             if task_control.is_sandbox_enabled() {
                                                 "ON (container isolated)"
                                             } else {
@@ -2069,39 +3039,48 @@ pub fn run_tui_dashboard_with_events(
                                                 files_list
                                             ));
                                         }
-                                        "init" => {
-                                            let raw_name = rest.trim().trim_end_matches(".swl");
-                                            let safe_name: String = raw_name
-                                                .chars()
-                                                .filter(|c| {
-                                                    c.is_ascii_alphanumeric()
-                                                        || *c == '_'
-                                                        || *c == '-'
-                                                })
-                                                .collect();
-                                            if safe_name.is_empty() {
-                                                app.add_system_message("Usage: `/workflow init <name>` (e.g. `/workflow init ci_audit`)");
-                                            } else {
+                                        "init" => match validate_workflow_init_name(rest) {
+                                            Err(err_msg) => {
+                                                app.add_system_message(err_msg);
+                                                with_dashboard_state(&shared_state, |state| {
+                                                    state.log(LogLevel::Warning, err_msg);
+                                                });
+                                            }
+                                            Ok(safe_name) => {
                                                 let dir = cwd.join("workflows");
                                                 let _ = std::fs::create_dir_all(&dir);
                                                 let target = dir.join(format!("{safe_name}.swl"));
-                                                let template = format!(
-                                                    "version: \"2.0\"\nname: {safe_name}\ndescription: \"Multi-stage agentic workflow generated from TUI\"\n\nagents:\n  planner:\n    model: default\n    role: \"Scope and plan the task\"\n  builder:\n    model: default\n    role: \"Implement and verify changes\"\n\nworkflows:\n  main:\n    type: sequential\n    steps:\n      - name: plan\n        agent: planner\n        prompt: \"Analyze workspace and produce a concise implementation plan.\"\n      - name: implement\n        agent: builder\n        prompt: \"Execute the plan and verify with tests.\"\n"
-                                                );
-                                                match std::fs::write(&target, template) {
-                                                    Ok(()) => {
-                                                        app.add_system_message(&format!(
-                                                            "✨ Scaffolded SWL workflow at `workflows/{safe_name}.swl`. Run with `selfware workflow validate workflows/{safe_name}.swl` or `selfware workflow run workflows/{safe_name}.swl`."
-                                                        ));
-                                                    }
-                                                    Err(e) => {
-                                                        app.add_system_message(&format!(
-                                                            "⚠️ Failed to write workflow file: {e}"
-                                                        ));
+                                                let has_symlink = std::fs::symlink_metadata(&dir)
+                                                    .ok()
+                                                    .is_some_and(|m| m.file_type().is_symlink())
+                                                    || std::fs::symlink_metadata(&target)
+                                                        .ok()
+                                                        .is_some_and(|m| {
+                                                            m.file_type().is_symlink()
+                                                        });
+                                                if has_symlink {
+                                                    app.add_system_message(
+                                                        "⚠️ Refusing to write workflow file through a symlink.",
+                                                    );
+                                                } else {
+                                                    let template = format!(
+                                                        "version: \"2.0\"\nname: {safe_name}\ndescription: \"Multi-stage agentic workflow generated from TUI\"\n\nagents:\n  planner:\n    model: default\n    role: \"Scope and plan the task\"\n  builder:\n    model: default\n    role: \"Implement and verify changes\"\n\nworkflows:\n  main:\n    type: sequential\n    steps:\n      - name: plan\n        agent: planner\n        prompt: \"Analyze workspace and produce a concise implementation plan.\"\n      - name: implement\n        agent: builder\n        prompt: \"Execute the plan and verify with tests.\"\n"
+                                                    );
+                                                    match std::fs::write(&target, template) {
+                                                        Ok(()) => {
+                                                            app.add_system_message(&format!(
+                                                                "✨ Scaffolded SWL workflow at `workflows/{safe_name}.swl`. Run with `selfware workflow validate workflows/{safe_name}.swl` or `selfware workflow run workflows/{safe_name}.swl`."
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            app.add_system_message(&format!(
+                                                                "⚠️ Failed to write workflow file: {e}"
+                                                            ));
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
+                                        },
                                         "tdd" | "bugfix" | "contained-dev" | "redteam" | "phi"
                                         | "ship" | "preset" => {
                                             let (preset_name, goal) = if verb_lower == "preset" {
@@ -2501,12 +3480,104 @@ pub fn run_tui_dashboard_with_events(
                                         state.log(LogLevel::Info, "Displayed worker status");
                                     });
                                 }
+                                "/guardrails" => {
+                                    run_and_record_guardrail_suite(
+                                        &mut app,
+                                        &shared_state,
+                                        phi_arena_pane.as_mut().or(inline_arena_pane.as_mut()),
+                                    );
+                                }
+                                "/survey" | "/upgrade" => {
+                                    let (upgrade_target, effective_sub) =
+                                        resolve_survey_upgrade_target(raw_cmd, arg);
+                                    let guide =
+                                        crate::boot::format_model_fit_survey_and_upgrade_guide(
+                                            effective_sub.as_deref(),
+                                        );
+                                    app.add_system_message(&guide);
+                                    if let Some(target_model) = upgrade_target {
+                                        let _ = user_input_tx
+                                            .send(format!("/endpoint upgrade {target_model}"));
+                                        let spec_detail =
+                                            crate::boot::find_boot_model_spec(target_model)
+                                                .map(|s| format!(" (`{}`)", s.file_name))
+                                                .unwrap_or_default();
+                                        app.add_system_message(&format!(
+                                            "🦊 Upgrading local harness model to `{target_model}`{spec_detail} → check Logs panel for download & boot progress."
+                                        ));
+                                    }
+                                    with_dashboard_state(&shared_state, |state| {
+                                        state.log(
+                                            LogLevel::Info,
+                                            "Displayed Model Fit Survey & Upgrade Guide",
+                                        );
+                                    });
+                                }
                                 "/phi" | "/arena" => {
                                     let sub = arg.trim();
                                     let (sub_verb, sub_rest) =
                                         sub.split_once(' ').unwrap_or((sub, ""));
                                     let sub_lower = sub_verb.to_ascii_lowercase();
-                                    if cmd == "/arena" || sub_lower == "arena" {
+                                    if matches!(
+                                        sub_lower.as_str(),
+                                        "animate" | "animation" | "preview" | "fox" | "showcase"
+                                    ) || (raw_cmd == "/fox" && sub_lower.is_empty())
+                                    {
+                                        app.add_system_message(
+                                            &phi_arena::render_fox_animation_showcase(),
+                                        );
+                                        with_dashboard_state(&shared_state, |state| {
+                                            state.log(
+                                                LogLevel::Info,
+                                                "Displayed Phi Fox animation showcase",
+                                            );
+                                        });
+                                    } else if matches!(
+                                        sub_lower.as_str(),
+                                        "guardrails" | "guardrail" | "security"
+                                    ) {
+                                        run_and_record_guardrail_suite(
+                                            &mut app,
+                                            &shared_state,
+                                            phi_arena_pane.as_mut().or(inline_arena_pane.as_mut()),
+                                        );
+                                    } else if matches!(
+                                        sub_lower.as_str(),
+                                        "survey"
+                                            | "upgrade"
+                                            | "fit"
+                                            | "rco"
+                                            | "q4"
+                                            | "lfm3"
+                                            | "bonsai"
+                                            | "inkling"
+                                    ) {
+                                        let answer = if !sub_rest.is_empty() {
+                                            Some(sub_rest)
+                                        } else if matches!(
+                                            sub_lower.as_str(),
+                                            "rco" | "q4" | "lfm3" | "bonsai" | "inkling"
+                                        ) {
+                                            Some(sub_lower.as_str())
+                                        } else {
+                                            None
+                                        };
+                                        app.add_system_message(
+                                            &crate::boot::format_model_fit_survey_and_upgrade_guide(
+                                                answer,
+                                            ),
+                                        );
+                                    } else if matches!(
+                                        sub_lower.as_str(),
+                                        "providers" | "harness" | "compute"
+                                    ) {
+                                        app.add_system_message(
+                                            &crate::boot::endpoint_scout::format_cross_platform_provider_commands(
+                                                "http://localhost:8000/v1",
+                                                &app.model,
+                                            ),
+                                        );
+                                    } else if cmd == "/arena" || sub_lower == "arena" {
                                         phi_arena_refreshed = Instant::now();
                                         phi_arena_pane =
                                             Some(phi_arena::PhiArenaPane::new(cwd.clone()));
@@ -2524,16 +3595,14 @@ pub fn run_tui_dashboard_with_events(
                                              • Visual & Screen Tools: `screen_capture`, `vision_analyze`, `vision_compare`, `computer_screen`, `computer_window`\n  \
                                              • Multi-Terminal Tools:  `pty_shell` (`list`/`start`/`send`/`read`/`status`/`close`), `process_start`, `process_list`, `process_logs`\n  \
                                              • Container Runtime:     {runtime} (`container_run`, `container_exec`, `/sandbox on`)\n  \
-                                             • Red-Team Test Server:  `{}` (LAN `{}` · model `{}`)\n  \
+                                             • Active Model:          `{}` (run `/endpoint status` or `/endpoint scout` to inspect/switch)\n  \
                                              • Commands:\n    \
                                                `/phi hunt [focus]`     — Launch Cross-Environment Visual & Terminal Bug Hunt\n    \
                                                `/phi screen [focus]`   — Capture screen & run visual window/UI audit\n    \
                                                `/phi terminal [focus]` — Enumerate & orchestrate PTY terminal sessions\n    \
                                                `/phi endpoint`         — Load FunctionGemma 270M to scout & switch to a live endpoint\n    \
                                                `/phi arena`            — Open interactive Phi Fox Arena (`Ctrl+F`)",
-                                            phi_arena::PHI_TEST_ENDPOINT_PRIMARY,
-                                            phi_arena::PHI_TEST_ENDPOINT_LAN,
-                                            phi_arena::PHI_TEST_MODEL,
+                                            app.model,
                                         ));
                                     } else if matches!(
                                         sub_lower.as_str(),
@@ -2626,6 +3695,26 @@ pub fn run_tui_dashboard_with_events(
                                 | "/resume" | "/review" | "/analyze" | "/explain" | "/scan"
                                 | "/mcp" | "/permissions" | "/bug" | "/agents" | "/journal"
                                 | "/memory" | "/tools" => {
+                                    if cmd == "/endpoint"
+                                        && matches!(
+                                            arg.trim().to_ascii_lowercase().as_str(),
+                                            "providers" | "harness" | "compute" | "setup"
+                                        )
+                                    {
+                                        app.add_system_message(
+                                            &crate::boot::endpoint_scout::format_cross_platform_provider_commands(
+                                                "http://localhost:8000/v1",
+                                                &app.model,
+                                            ),
+                                        );
+                                        with_dashboard_state(&shared_state, |state| {
+                                            state.log(
+                                                LogLevel::Info,
+                                                "Displayed cross-platform provider harness guide",
+                                            );
+                                        });
+                                        continue;
+                                    }
                                     let _ = user_input_tx.send(forwarded_input.clone());
                                     if cmd == "/endpoint" {
                                         if forwarded_input == "/endpoint"
@@ -2633,7 +3722,7 @@ pub fn run_tui_dashboard_with_events(
                                                 .eq_ignore_ascii_case("/endpoint status")
                                         {
                                             app.add_system_message(
-                                                "🔌 Checking endpoint & model profiles → chat & log panel",
+                                                "🔌 Checking endpoint & model profiles → chat & log panel (run `/endpoint providers` for cross-platform setup commands)",
                                             );
                                         } else {
                                             app.add_system_message(
@@ -2758,17 +3847,47 @@ pub fn run_tui_dashboard_with_events(
                 KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
                     app.toggle_palette();
                 }
-                KeyCode::Char(c) if !show_help => app.on_char(c),
-                KeyCode::Backspace if !show_help => app.on_backspace(),
-                KeyCode::Left if !show_help => app.on_left(),
-                KeyCode::Right if !show_help => app.on_right(),
-                KeyCode::Up if !show_help => app.on_up(),
-                KeyCode::Down if !show_help => app.on_down(),
+                KeyCode::Char(c)
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    app.on_char(c);
+                }
+                KeyCode::Backspace
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    app.on_backspace();
+                }
+                KeyCode::Left
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    app.on_left();
+                }
+                KeyCode::Right
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    app.on_right();
+                }
+                KeyCode::Up
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    app.on_up();
+                }
+                KeyCode::Down
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    app.on_down();
+                }
                 KeyCode::Esc => {
                     if show_help {
                         show_help = false;
+                        help_scroll = 0;
                     } else if layout_engine.is_zoomed() {
                         layout_engine.toggle_zoom();
+                    } else if !chat_focused && app.state != AppState::Palette {
+                        focus_chat_pane(&mut layout_engine);
+                        with_dashboard_state(&shared_state, |state| {
+                            state.status_message = "Ready".to_string();
+                        });
                     } else if app.state == AppState::RunningTask {
                         if !app.input.is_empty() {
                             app.input.clear();
@@ -2804,8 +3923,1026 @@ pub fn run_tui_dashboard_with_events(
         }
     }
 
+    cancel_token.store(true, Ordering::Relaxed);
+    task_control.set_tui_clarification_enabled(false);
     terminal.restore()?;
     Ok(())
+}
+
+/// Whether a background workspace garden scan result for `scan_gen` is still current
+/// (ignored if the user triggered a newer `/garden rescan` or `GardenAction::Rescan`).
+pub(crate) fn should_accept_background_garden_scan(scan_gen: u64, current_gen: u64) -> bool {
+    scan_gen == current_gen
+}
+
+/// Whether keyboard typing / editing keys should be routed into `app` (`Chat` input or `Palette`).
+pub(crate) fn should_route_key_to_chat_input(
+    chat_focused: bool,
+    app_state: &AppState,
+    show_help: bool,
+) -> bool {
+    !show_help && (chat_focused || *app_state == AppState::Palette)
+}
+
+/// Check if `first_token` (beginning with `/`) is a recognized TUI slash command or skill,
+/// so answering an `ask_user` clarification with a Unix file path like `/etc/hosts` routes
+/// to `submit_clarification_answer` instead of failing as an unknown slash command.
+pub(crate) fn is_known_tui_slash_command(
+    first_token: &str,
+    skill_registry: Option<&crate::skills::SkillRegistry>,
+) -> bool {
+    if !first_token.starts_with('/') {
+        return false;
+    }
+    let (canon, resolved) = resolve_forgiving_slash_command(first_token);
+    if resolved.is_some() || crate::input::command_registry::is_exit_command(canon) {
+        return true;
+    }
+    if matches!(
+        canon,
+        "/tips"
+            | "/copy"
+            | "/paste"
+            | "/export"
+            | "/import"
+            | "/mouse"
+            | "/garden"
+            | "/clear"
+            | "/help"
+            | "/status"
+            | "/stats"
+            | "/queue"
+            | "/unstuck"
+            | "/rollback"
+            | "/sandbox"
+            | "/workflow"
+            | "/yolo"
+            | "/mode"
+            | "/compact"
+            | "/verbose"
+            | "/cost"
+            | "/ctx"
+            | "/diff"
+            | "/git"
+            | "/skills"
+            | "/plan"
+            | "/workers"
+            | "/guardrails"
+            | "/survey"
+            | "/upgrade"
+            | "/phi"
+            | "/arena"
+            | "/execute"
+            | "/modify"
+            | "/doctor"
+            | "/model"
+            | "/endpoint"
+            | "/undo"
+            | "/redo"
+            | "/resume"
+            | "/review"
+            | "/analyze"
+            | "/explain"
+            | "/scan"
+            | "/mcp"
+            | "/permissions"
+            | "/bug"
+            | "/agents"
+            | "/journal"
+            | "/memory"
+            | "/tools"
+    ) {
+        return true;
+    }
+    skill_registry.is_some_and(|r| r.get(&canon[1..]).is_some())
+}
+
+/// Poll `task_control` for an unnotified `ask_user` clarification question and surface
+/// it in both Chat and the Dashboard status bar. Returns `true` if a prompt was displayed.
+pub(crate) fn poll_tui_clarification(
+    task_control: &crate::lifecycle::control::TaskControl,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) -> bool {
+    let Some(question) = task_control.take_unnotified_clarification() else {
+        return false;
+    };
+    let prompt_msg = format!("❓ Agent asks: {question} (reply in chat or type skip)");
+    app.add_system_message(&prompt_msg);
+    with_dashboard_state(shared_state, |state| {
+        state.status_message = truncate_for_display(&prompt_msg, 64);
+        state.log(LogLevel::Warning, &prompt_msg);
+    });
+    true
+}
+
+/// Focus the primary `Chat` pane (and unzoom if currently zoomed).
+pub(crate) fn focus_chat_pane(layout_engine: &mut LayoutEngine) {
+    if layout_engine.is_zoomed() {
+        layout_engine.toggle_zoom();
+    }
+    for pane_id in layout_engine.pane_ids() {
+        if layout_engine
+            .get_pane(pane_id)
+            .is_some_and(|p| p.pane_type == PaneType::Chat)
+        {
+            layout_engine.set_focus(pane_id);
+            break;
+        }
+    }
+}
+
+/// Update `garden_view` and dashboard status when `Tab` / `BackTab` / mouse changes pane focus.
+pub(crate) fn on_pane_focus_changed(
+    layout_engine: &LayoutEngine,
+    garden_view: &mut GardenView,
+    shared_state: &SharedDashboardState,
+) {
+    let Some(fid) = layout_engine.focused() else {
+        return;
+    };
+    let Some(pane) = layout_engine.get_pane(fid) else {
+        return;
+    };
+    match pane.pane_type {
+        PaneType::GardenView | PaneType::GardenHealth => {
+            garden_view.ensure_any_expanded();
+            with_dashboard_state(shared_state, |state| {
+                state.status_message =
+                    "Garden focused (↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat)"
+                        .to_string();
+            });
+        }
+        PaneType::Logs | PaneType::Terminal => {
+            with_dashboard_state(shared_state, |state| {
+                state.status_message =
+                    "Logs focused (↑↓/jk scroll · z zoom · Tab next · Esc chat)".to_string();
+            });
+        }
+        PaneType::ActiveTools => {
+            with_dashboard_state(shared_state, |state| {
+                state.status_message =
+                    "Active Tools focused (Enter: Phi Fox Arena · z zoom · Tab next · Esc chat)"
+                        .to_string();
+            });
+        }
+        PaneType::Chat => {
+            with_dashboard_state(shared_state, |state| {
+                state.status_message = "Ready".to_string();
+            });
+        }
+        other => {
+            with_dashboard_state(shared_state, |state| {
+                state.status_message =
+                    format!("{} focused (z zoom · Tab next · Esc chat)", other.title());
+            });
+        }
+    }
+}
+
+/// Inspect a selected Garden file or directory in Chat:
+/// - Unzooms and focuses `Chat`
+/// - Reads a bounded preview of the file (up to 16 lines) or directory summary
+/// - Pre-fills `/analyze <path>` in the Chat input buffer so pressing `Enter` runs analysis
+pub(crate) fn inspect_garden_item_in_chat(
+    cwd: &std::path::Path,
+    path: &str,
+    is_bed: bool,
+    app: &mut App,
+    layout_engine: &mut LayoutEngine,
+) {
+    focus_chat_pane(layout_engine);
+    let clean_path = if path.is_empty() { "." } else { path };
+    app.input = format!("/analyze {clean_path}");
+    app.cursor = app.input.chars().count();
+
+    let full_path = cwd.join(clean_path);
+    let preview_note = if is_bed || full_path.is_dir() {
+        format!(
+            "🌱 **Garden Directory Selected: `{clean_path}`**\n  \
+             • Action: Input pre-filled with `/analyze {clean_path}` — press **Enter** to analyze with your endpoint, or edit the prompt."
+        )
+    } else if let Ok(content) = crate::tools::file::read_to_string_capped(&full_path, 32 * 1024) {
+        let total_lines = content.lines().count();
+        let preview_lines: Vec<String> = content
+            .lines()
+            .take(12)
+            .enumerate()
+            .map(|(idx, line)| format!("    {:>3} │ {}", idx + 1, truncate_for_display(line, 88)))
+            .collect();
+        let more = if total_lines > 12 {
+            format!("\n    ... ({} more lines)", total_lines - 12)
+        } else {
+            String::new()
+        };
+        format!(
+            "🌱 **Garden File Inspector: `{clean_path}`** ({total_lines} lines):\n{}{}\n  \
+             • Action: Input pre-filled with `/analyze {clean_path}` — press **Enter** to analyze with your endpoint, or type a question.",
+            preview_lines.join("\n"),
+            more
+        )
+    } else {
+        format!(
+            "🌱 **Selected `{clean_path}` from Garden View** — press **Enter** to run `/analyze {clean_path}` or type your question."
+        )
+    };
+    app.add_system_message(&preview_note);
+}
+
+/// Apply a `GardenAction` produced by keyboard or mouse interaction in `GardenView`.
+#[cfg(test)]
+pub(crate) fn apply_garden_action(
+    action: GardenAction,
+    cwd: &std::path::Path,
+    garden_view: &mut GardenView,
+    layout_engine: &mut LayoutEngine,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) {
+    let mut dummy_gen = 0u64;
+    apply_garden_action_with_gen(
+        action,
+        cwd,
+        garden_view,
+        &mut dummy_gen,
+        layout_engine,
+        app,
+        shared_state,
+    );
+}
+
+/// Apply a `GardenAction`, bumping `garden_scan_gen` on `GardenAction::Rescan` so any
+/// in-flight initial background scan will not overwrite the fresh scan.
+pub(crate) fn apply_garden_action_with_gen(
+    action: GardenAction,
+    cwd: &std::path::Path,
+    garden_view: &mut GardenView,
+    garden_scan_gen: &mut u64,
+    layout_engine: &mut LayoutEngine,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) {
+    match action {
+        GardenAction::Moved { .. } | GardenAction::ToggledBed { .. } | GardenAction::ToggledAll => {
+        }
+        GardenAction::Rescan => {
+            *garden_scan_gen = garden_scan_gen.wrapping_add(1);
+            let scanned = crate::ui::garden::scan_directory(cwd);
+            let tended = scanned.tended_fraction();
+            let total_plants = scanned.total_plants;
+            garden_view.set_garden(scanned);
+            garden_view.ensure_any_expanded();
+            with_dashboard_state(shared_state, |state| {
+                if let Some(health) = tended {
+                    state.process_event(TuiEvent::GardenHealthUpdate { health });
+                }
+                state.log(
+                    LogLevel::Info,
+                    &format!("Rescanned garden: {} files", total_plants),
+                );
+            });
+        }
+        GardenAction::InspectItem { path, is_bed } => {
+            inspect_garden_item_in_chat(cwd, &path, is_bed, app, layout_engine);
+            with_dashboard_state(shared_state, |state| {
+                state.log(LogLevel::Info, &format!("Selected `{path}` from Garden"));
+            });
+        }
+        GardenAction::CopySelected { path } => {
+            let mirror_path = write_clipboard_mirror_file(cwd, &path);
+            match write_system_clipboard(&path) {
+                Ok(backend) => {
+                    app.add_system_message(&format!(
+                        "📋 Copied Garden path `{path}` to clipboard ({backend})."
+                    ));
+                    with_dashboard_state(shared_state, |state| {
+                        state.status_message = format!("Copied `{path}`");
+                        state.log(
+                            LogLevel::Success,
+                            &format!("Copied Garden path `{path}` to clipboard ({backend})"),
+                        );
+                    });
+                }
+                Err(err) => {
+                    let mirror_note = mirror_path
+                        .map(|m| format!(" (mirrored to `{m}`)"))
+                        .unwrap_or_default();
+                    let warn_msg = format!(
+                        "⚠️ OS clipboard unavailable ({err}) — Garden path `{path}` not copied to OS clipboard{mirror_note}."
+                    );
+                    app.add_system_message(&warn_msg);
+                    with_dashboard_state(shared_state, |state| {
+                        state.status_message = format!("Clipboard unavailable{mirror_note}");
+                        state.log(
+                            LogLevel::Warning,
+                            &format!("OS clipboard unavailable for `{path}` ({err}){mirror_note}"),
+                        );
+                    });
+                }
+            }
+        }
+        GardenAction::ToggleZoom => {
+            layout_engine.toggle_zoom();
+        }
+        GardenAction::ReturnToChat => {
+            focus_chat_pane(layout_engine);
+            with_dashboard_state(shared_state, |state| {
+                state.status_message = "Ready".to_string();
+            });
+        }
+    }
+}
+
+/// Copy a requested target (`last`, `transcript`, `logs`, `code`, `garden`) to the system clipboard
+/// and save mirror files in `<cwd>/.selfware/exports/last-clipboard.txt` and `.selfware/clipboard/`.
+pub(crate) fn copy_target_to_clipboard(
+    target: &str,
+    cwd: &std::path::Path,
+    app: &mut App,
+    garden_view: &GardenView,
+    shared_state: &SharedDashboardState,
+) -> String {
+    let sub = target.trim().to_ascii_lowercase();
+    let (label, payload) = match sub.as_str() {
+        "" | "last" | "reply" | "assistant" | "response" => {
+            let content = app
+                .streaming_assistant
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    app.messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == MessageRole::Assistant)
+                        .map(|m| m.content.clone())
+                })
+                .or_else(|| app.messages.last().map(|m| m.content.clone()))
+                .unwrap_or_default();
+            ("last message", content)
+        }
+        "transcript" | "all" | "chat" | "history" | "full" => {
+            ("full transcript", format_transcript_for_export(app))
+        }
+        "logs" | "log" | "terminal" => {
+            let logs_text = with_dashboard_state(shared_state, |s| format_logs_for_export(s));
+            ("session logs", logs_text)
+        }
+        "code" | "snippet" | "block" => match extract_last_code_block(app) {
+            Some(code) => ("code block", code),
+            None => {
+                let msg = "📋 No fenced code block (```...```) found in recent messages. Try `/copy last` or `/copy transcript`.".to_string();
+                app.add_system_message(&msg);
+                return msg;
+            }
+        },
+        "garden" | "tree" => ("Garden report", garden_view.summary_report()),
+        _ => ("full transcript", format_transcript_for_export(app)),
+    };
+
+    let export_dir = cwd.join(".selfware").join("exports");
+    let _ = std::fs::create_dir_all(&export_dir);
+    let _ = std::fs::write(export_dir.join("last-clipboard.txt"), &payload);
+    let clip_mirror = write_clipboard_mirror_file(cwd, &payload);
+
+    let line_count = payload.lines().count().max(1);
+    let char_count = payload.chars().count();
+
+    match write_system_clipboard(&payload) {
+        Ok(backend) => {
+            let msg = format!(
+                "📋 Copied **{label}** to clipboard ({char_count} chars, {line_count} lines via `{backend}` · mirror: `.selfware/exports/last-clipboard.txt`)."
+            );
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.status_message = format!("Copied {label} ({char_count} chars)");
+                state.log(
+                    LogLevel::Success,
+                    &format!(
+                        "Copied {label} ({char_count} chars, {line_count} lines via {backend})"
+                    ),
+                );
+            });
+            msg
+        }
+        Err(err) => {
+            let mirror_label = clip_mirror.unwrap_or(".selfware/exports/last-clipboard.txt");
+            let msg = format!(
+                "⚠️ OS clipboard unavailable ({err}) — saved **{label}** ({char_count} chars, {line_count} lines) to `{mirror_label}` (and `.selfware/exports/last-clipboard.txt`)."
+            );
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.status_message = format!("Saved {label} -> {mirror_label}");
+                state.log(
+                    LogLevel::Warning,
+                    &format!(
+                        "OS clipboard unavailable ({err}); mirrored {label} ({char_count} chars) to {mirror_label}"
+                    ),
+                );
+            });
+            msg
+        }
+    }
+}
+
+/// Paste text, a file path, or a clipboard bitmap image into the Chat input buffer.
+pub(crate) fn paste_clipboard_or_image(
+    arg: &str,
+    cwd: &std::path::Path,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) -> String {
+    let trimmed = arg.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Explicit image path passed to `/paste <path>` or `/image <path>`
+    if !trimmed.is_empty() && !matches!(lower.as_str(), "text" | "image" | "img" | "screenshot") {
+        if let Some(img_path) = detect_image_path_in_text(trimmed, cwd) {
+            let token = format!("[Image: {img_path}] ");
+            app.on_paste(&token);
+            let msg = format!(
+                "🖼️ Attached image `{img_path}` to Chat input. Type your prompt and press **Enter**!"
+            );
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.log(LogLevel::Info, &format!("Attached image `{img_path}`"));
+            });
+            return msg;
+        }
+    }
+
+    // 2. Explicit `/paste image` / `/image`
+    if matches!(lower.as_str(), "image" | "img" | "screenshot") {
+        if let Some(rel_path) = capture_clipboard_image_to_file(cwd) {
+            let norm = rel_path.to_string_lossy().replace('\\', "/");
+            let token = format!("[Image: {norm}] ");
+            app.on_paste(&token);
+            let msg = format!(
+                "🖼️ Captured clipboard image to `{norm}` and attached `[Image: {norm}]` to input!"
+            );
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Success,
+                    &format!("Captured clipboard image -> {norm}"),
+                );
+            });
+            return msg;
+        }
+        if let Some(clip_text) = read_system_clipboard() {
+            if let Some(img_path) = detect_image_path_in_text(&clip_text, cwd) {
+                let token = format!("[Image: {img_path}] ");
+                app.on_paste(&token);
+                let msg = format!("🖼️ Attached clipboard image path `{img_path}` to input!");
+                app.add_system_message(&msg);
+                return msg;
+            }
+        }
+        let msg = "🖼️ No bitmap image or image path found on the system clipboard. Tip: copy a screenshot (`Win+Shift+S` / `Cmd+Ctrl+Shift+4`) or pass a path (`/image path/to/screenshot.png`).".to_string();
+        app.add_system_message(&msg);
+        return msg;
+    }
+
+    // 3. Default (`Ctrl+V` or `/paste` or `/paste text`): check text clipboard first, then image clipboard
+    if let Some(clip) = read_system_clipboard() {
+        if let Some(img_path) = detect_image_path_in_text(&clip, cwd) {
+            let token = format!("[Image: {img_path}] ");
+            app.on_paste(&token);
+            let msg = format!("🖼️ Attached image `{img_path}` from clipboard into input!");
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Info,
+                    &format!("Attached image `{img_path}` from clipboard"),
+                );
+            });
+            return msg;
+        }
+        let inserted = app.on_paste(&clip);
+        if inserted > 0 {
+            let msg = format!("📋 Pasted {inserted} char(s) from system clipboard into input.");
+            with_dashboard_state(shared_state, |state| {
+                state.log(LogLevel::Info, &msg);
+            });
+            return msg;
+        }
+    }
+
+    if lower != "text" {
+        if let Some(rel_path) = capture_clipboard_image_to_file(cwd) {
+            let norm = rel_path.to_string_lossy().replace('\\', "/");
+            let token = format!("[Image: {norm}] ");
+            app.on_paste(&token);
+            let msg = format!(
+                "🖼️ Captured clipboard screenshot to `{norm}` and attached `[Image: {norm}]` to input!"
+            );
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Success,
+                    &format!("Captured clipboard screenshot -> {norm}"),
+                );
+            });
+            return msg;
+        }
+    }
+
+    let msg = "📋 System clipboard is empty (or try terminal paste `Ctrl+Shift+V` / `Cmd+V` / `/import <path>`).".to_string();
+    app.add_system_message(&msg);
+    msg
+}
+
+/// Export session data (`transcript`, `json`, `logs`, `garden`, `all`) to disk and clipboard.
+pub(crate) fn export_session_data(
+    arg: &str,
+    cwd: &std::path::Path,
+    app: &mut App,
+    garden_view: &GardenView,
+    shared_state: &SharedDashboardState,
+) -> String {
+    let parts: Vec<&str> = arg.trim().splitn(2, ' ').collect();
+    let first = parts.first().copied().unwrap_or("");
+    let second = parts.get(1).copied().unwrap_or("").trim();
+
+    let (kind, custom_path) = match first.to_ascii_lowercase().as_str() {
+        "" | "transcript" | "chat" | "md" | "markdown" => ("transcript", second),
+        "json" | "session" => ("json", second),
+        "logs" | "log" => ("logs", second),
+        "garden" | "tree" => ("garden", second),
+        "all" => ("all", second),
+        other => {
+            if other.ends_with(".json") {
+                ("json", arg.trim())
+            } else if other.ends_with(".log") {
+                ("logs", arg.trim())
+            } else {
+                ("transcript", arg.trim())
+            }
+        }
+    };
+
+    let export_dir = cwd.join(".selfware").join("exports");
+    let _ = std::fs::create_dir_all(&export_dir);
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+
+    let default_filename = match kind {
+        "json" => format!("selfware-session-{ts}.json"),
+        "logs" => format!("selfware-logs-{ts}.log"),
+        "garden" => format!("selfware-garden-{ts}.md"),
+        "all" => format!("selfware-bundle-{ts}.md"),
+        _ => format!("selfware-transcript-{ts}.md"),
+    };
+
+    let rel_target = if custom_path.is_empty() {
+        std::path::PathBuf::from(".selfware")
+            .join("exports")
+            .join(&default_filename)
+    } else {
+        std::path::PathBuf::from(custom_path)
+    };
+    let full_target = if rel_target.is_absolute() {
+        rel_target.clone()
+    } else {
+        cwd.join(&rel_target)
+    };
+    if let Some(parent) = full_target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let content = match kind {
+        "json" => {
+            let logs_vec = with_dashboard_state(shared_state, |state| {
+                state
+                    .logs
+                    .iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "timestamp": l.timestamp,
+                            "level": format!("{:?}", l.level),
+                            "message": l.message,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let msgs_vec: Vec<_> = app
+                .messages
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "role": format!("{:?}", m.role),
+                        "timestamp": m.timestamp,
+                        "content": m.content,
+                    })
+                })
+                .collect();
+            let mut doc = serde_json::json!({
+                "model": app.model,
+                "exported_at": chrono::Local::now().to_rfc3339(),
+                "messages": msgs_vec,
+                "logs": logs_vec,
+            });
+            crate::safety::redact::redact_json(&mut doc);
+            serde_json::to_string_pretty(&doc).unwrap_or_default()
+        }
+        "logs" => {
+            let raw = with_dashboard_state(shared_state, |s| format_logs_for_export(s));
+            crate::safety::redact::redact_secrets(&raw).into_owned()
+        }
+        "garden" => {
+            crate::safety::redact::redact_secrets(&garden_view.summary_report()).into_owned()
+        }
+        "all" => {
+            let logs_text = with_dashboard_state(shared_state, |s| format_logs_for_export(s));
+            let bundle = format!(
+                "{}\n---\n\n## Session Logs\n\n```text\n{}\n```\n\n---\n\n{}\n",
+                format_transcript_for_export(app),
+                logs_text,
+                garden_view.summary_report()
+            );
+            crate::safety::redact::redact_secrets(&bundle).into_owned()
+        }
+        _ => crate::safety::redact::redact_secrets(&format_transcript_for_export(app)).into_owned(),
+    };
+
+    match std::fs::write(&full_target, &content) {
+        Ok(()) => {
+            let display_path = rel_target.to_string_lossy().replace('\\', "/");
+            let clip_res = write_system_clipboard(&content);
+            let msg = match clip_res {
+                Ok(backend) => format!(
+                    "💾 Exported **{kind}** ({} bytes, {} lines, secrets redacted) to `{display_path}` and copied to clipboard ({backend})!",
+                    content.len(),
+                    content.lines().count()
+                ),
+                Err(_) => format!(
+                    "💾 Exported **{kind}** ({} bytes, {} lines, secrets redacted) to `{display_path}`.",
+                    content.len(),
+                    content.lines().count()
+                ),
+            };
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.status_message = format!("Exported -> {display_path}");
+                state.log(
+                    LogLevel::Success,
+                    &format!("Exported {kind} to {display_path}"),
+                );
+            });
+            msg
+        }
+        Err(e) => {
+            let msg = format!("⚠️ Failed to export {kind}: {e}");
+            app.add_system_message(&msg);
+            msg
+        }
+    }
+}
+
+/// Import a file (`.md`, `.rs`, `.txt`, `.log`, exported session `.json`, or image `.png`/`.jpg`)
+/// directly into the TUI Chat session.
+pub(crate) fn import_data_into_chat(
+    arg: &str,
+    cwd: &std::path::Path,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) -> String {
+    let raw = arg.trim().trim_matches('"').trim_matches('\'');
+    if raw.is_empty() {
+        let msg = "📥 Usage: `/import <path>` — import a code/text/log file, an exported session `.json`, or an image (`.png`/`.jpg`/`.webp`).".to_string();
+        app.add_system_message(&msg);
+        return msg;
+    }
+
+    let candidate = std::path::Path::new(raw);
+    let full_path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    };
+    let display_path = raw.replace('\\', "/");
+
+    if !full_path.exists() {
+        let msg = format!("⚠️ File not found: `{display_path}`");
+        app.add_system_message(&msg);
+        return msg;
+    }
+
+    // 1. Check if it is an image file
+    if let Some(img_path) = detect_image_path_in_text(&display_path, cwd) {
+        let size_bytes = full_path.metadata().map(|m| m.len()).unwrap_or(0);
+        let token = format!("[Image: {img_path}] ");
+        app.on_paste(&token);
+        let msg = format!(
+            "🖼️ Imported image `{img_path}` ({size_bytes} bytes) and attached `[Image: {img_path}]` to Chat input!"
+        );
+        app.add_system_message(&msg);
+        with_dashboard_state(shared_state, |state| {
+            state.log(
+                LogLevel::Success,
+                &format!("Imported image `{img_path}` ({size_bytes} bytes)"),
+            );
+        });
+        return msg;
+    }
+
+    // 2. Read file content (10 MiB cap for exported session `.json`, 256 KiB cap for code/text imports)
+    let is_json = display_path.to_ascii_lowercase().ends_with(".json");
+    let read_cap = if is_json {
+        crate::tools::file::MAX_SOURCE_READ_SIZE
+    } else {
+        256 * 1024
+    };
+    match crate::tools::file::read_to_string_capped(&full_path, read_cap) {
+        Ok(content) => {
+            // Check if it is an exported Selfware session JSON
+            if is_json {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(arr) = val.get("messages").and_then(|v| v.as_array()) {
+                        let mut imported_count = 0usize;
+                        for item in arr {
+                            let role_str =
+                                item.get("role").and_then(|r| r.as_str()).unwrap_or("User");
+                            let text = item
+                                .get("content")
+                                .and_then(|c| c.as_str())
+                                .unwrap_or_default();
+                            let ts = item
+                                .get("timestamp")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("imported");
+                            if !text.is_empty() {
+                                let role = match role_str {
+                                    "Assistant" => MessageRole::Assistant,
+                                    "System" => MessageRole::System,
+                                    "Tool" => MessageRole::Tool,
+                                    _ => MessageRole::User,
+                                };
+                                app.messages.push(ChatMessage {
+                                    role,
+                                    content: text.to_string(),
+                                    timestamp: ts.to_string(),
+                                });
+                                imported_count += 1;
+                            }
+                        }
+                        if imported_count > 0 {
+                            let msg = format!(
+                                "📥 Restored **{imported_count}** UI display message(s) from `{display_path}` (UI display history only — live agent model context was not modified)."
+                            );
+                            app.add_system_message(&msg);
+                            with_dashboard_state(shared_state, |state| {
+                                state.log(
+                                    LogLevel::Info,
+                                    &format!(
+                                        "Loaded {imported_count} UI display message(s) from {display_path} (agent context unchanged)"
+                                    ),
+                                );
+                            });
+                            return msg;
+                        }
+                    }
+                }
+            }
+
+            let lines = content.lines().count();
+            let chars = content.chars().count();
+            let ext = full_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("text");
+            app.input = format!(
+                "Analyze the imported file `{display_path}`:\n```{ext}\n{}\n```",
+                content.trim_end()
+            );
+            app.cursor = app.input.chars().count();
+            let msg = format!(
+                "📥 Imported `{display_path}` ({lines} lines, {chars} chars) into Chat input! Press **Enter** to send the imported content to the agent, or edit the prompt first."
+            );
+            app.add_system_message(&msg);
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Success,
+                    &format!("Imported `{display_path}` ({lines} lines) into input buffer"),
+                );
+            });
+            msg
+        }
+        Err(e) => {
+            let msg = format!("⚠️ Could not import `{display_path}`: {e}");
+            app.add_system_message(&msg);
+            msg
+        }
+    }
+}
+
+/// Handle mouse click and scroll wheel events across the TUI dashboard (Windows, macOS, Linux).
+/// Returns `true` if the event mutated UI state and requires a redraw.
+#[cfg(test)]
+pub(crate) fn handle_dashboard_mouse_event(
+    mouse: crossterm::event::MouseEvent,
+    term_area: Rect,
+    cwd: &std::path::Path,
+    layout_engine: &mut LayoutEngine,
+    garden_view: &mut GardenView,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) -> bool {
+    let mut dummy_gen = 0u64;
+    handle_dashboard_mouse_event_with_gen(
+        mouse,
+        term_area,
+        cwd,
+        layout_engine,
+        garden_view,
+        &mut dummy_gen,
+        app,
+        shared_state,
+    )
+}
+
+/// Handle mouse click and scroll wheel events with `garden_scan_gen` tracking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_dashboard_mouse_event_with_gen(
+    mouse: crossterm::event::MouseEvent,
+    term_area: Rect,
+    cwd: &std::path::Path,
+    layout_engine: &mut LayoutEngine,
+    garden_view: &mut GardenView,
+    garden_scan_gen: &mut u64,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) -> bool {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let target = layout_engine.pane_at(term_area, mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some((pane_id, pane_rect)) = target {
+                let was_focused = layout_engine.focused() == Some(pane_id);
+                let pane_type = layout_engine.get_pane(pane_id).map(|p| p.pane_type);
+                if matches!(
+                    pane_type,
+                    Some(PaneType::GardenView | PaneType::GardenHealth)
+                ) {
+                    if pane_type == Some(PaneType::GardenHealth) {
+                        if let Some(pane) = layout_engine.get_pane_mut(pane_id) {
+                            pane.pane_type = PaneType::GardenView;
+                        }
+                    }
+                    layout_engine.set_focus(pane_id);
+                    with_dashboard_state(shared_state, |state| {
+                        state.status_message =
+                            "Garden focused (↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat)"
+                                .to_string();
+                    });
+                    // Hit-test BEFORE any focus-transition auto-expand so clicking a collapsed
+                    // bed opens it cleanly instead of auto-expanding and immediately collapsing!
+                    if let Some(action) =
+                        garden_view.on_mouse_click(pane_rect, mouse.column, mouse.row)
+                    {
+                        apply_garden_action_with_gen(
+                            action,
+                            cwd,
+                            garden_view,
+                            garden_scan_gen,
+                            layout_engine,
+                            app,
+                            shared_state,
+                        );
+                    } else if !was_focused {
+                        garden_view.ensure_any_expanded();
+                    }
+                    return true;
+                }
+                if pane_type != Some(PaneType::StatusBar) {
+                    layout_engine.set_focus(pane_id);
+                    on_pane_focus_changed(layout_engine, garden_view, shared_state);
+                }
+                return true;
+            }
+            false
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            // Right-clicking any pane immediately copies that pane's clean text to the system clipboard!
+            let pane_type = target
+                .and_then(|(id, _)| layout_engine.get_pane(id))
+                .or_else(|| {
+                    layout_engine
+                        .focused()
+                        .and_then(|id| layout_engine.get_pane(id))
+                })
+                .map(|p| p.pane_type);
+            match pane_type {
+                Some(PaneType::Logs | PaneType::Terminal) => {
+                    copy_target_to_clipboard("logs", cwd, app, garden_view, shared_state);
+                }
+                Some(PaneType::GardenView | PaneType::GardenHealth) => {
+                    if let Some(path) = garden_view.selected_path().map(str::to_string) {
+                        let mirror_path = write_clipboard_mirror_file(cwd, &path);
+                        match write_system_clipboard(&path) {
+                            Ok(backend) => {
+                                app.add_system_message(&format!(
+                                    "📋 Right-click copied Garden path `{path}` to clipboard ({backend})."
+                                ));
+                                with_dashboard_state(shared_state, |state| {
+                                    state.status_message = format!("Copied `{path}`");
+                                    state.log(
+                                        LogLevel::Success,
+                                        &format!("Copied `{path}` to clipboard ({backend})"),
+                                    );
+                                });
+                            }
+                            Err(err) => {
+                                let mirror_note = mirror_path
+                                    .map(|m| format!(" (mirrored to `{m}`)"))
+                                    .unwrap_or_default();
+                                app.add_system_message(&format!(
+                                    "⚠️ OS clipboard unavailable ({err}) — Garden path `{path}` not copied{mirror_note}."
+                                ));
+                                with_dashboard_state(shared_state, |state| {
+                                    state.status_message =
+                                        format!("Clipboard unavailable{mirror_note}");
+                                    state.log(
+                                        LogLevel::Warning,
+                                        &format!(
+                                            "OS clipboard unavailable for `{path}` ({err}){mirror_note}"
+                                        ),
+                                    );
+                                });
+                            }
+                        }
+                    } else {
+                        copy_target_to_clipboard("garden", cwd, app, garden_view, shared_state);
+                    }
+                }
+                _ => {
+                    copy_target_to_clipboard("transcript", cwd, app, garden_view, shared_state);
+                }
+            }
+            true
+        }
+        MouseEventKind::ScrollUp => {
+            let pane_type = target
+                .and_then(|(id, _)| layout_engine.get_pane(id))
+                .or_else(|| {
+                    layout_engine
+                        .focused()
+                        .and_then(|id| layout_engine.get_pane(id))
+                })
+                .map(|p| p.pane_type);
+            match pane_type {
+                Some(PaneType::GardenView | PaneType::GardenHealth) => {
+                    garden_view.select_prev();
+                    true
+                }
+                Some(PaneType::Logs | PaneType::Terminal) => {
+                    let vh = target
+                        .map(|(_, r)| r.height.saturating_sub(2).max(1) as usize)
+                        .unwrap_or(1);
+                    with_dashboard_state(shared_state, |state| {
+                        state.log_viewport_height = vh;
+                        state.scroll_logs_up(2);
+                    });
+                    true
+                }
+                _ => {
+                    app.on_up();
+                    true
+                }
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            let pane_type = target
+                .and_then(|(id, _)| layout_engine.get_pane(id))
+                .or_else(|| {
+                    layout_engine
+                        .focused()
+                        .and_then(|id| layout_engine.get_pane(id))
+                })
+                .map(|p| p.pane_type);
+            match pane_type {
+                Some(PaneType::GardenView | PaneType::GardenHealth) => {
+                    garden_view.select_next();
+                    true
+                }
+                Some(PaneType::Logs | PaneType::Terminal) => {
+                    let vh = target
+                        .map(|(_, r)| r.height.saturating_sub(2).max(1) as usize)
+                        .unwrap_or(1);
+                    with_dashboard_state(shared_state, |state| {
+                        state.log_viewport_height = vh;
+                        state.scroll_logs_down(2);
+                    });
+                    true
+                }
+                _ => {
+                    app.on_down();
+                    true
+                }
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Reload what the Tasks pane shows: the event log, the resource registry
@@ -3125,13 +5262,42 @@ fn render_chat_pane(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let input_inner = input_block.inner(chunks[1]);
     frame.render_widget(input_block, chunks[1]);
 
-    let input_text = Paragraph::new(format!("❯ {}", app.input))
+    let single_line: String = app
+        .input
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { '↵' } else { ch })
+        .collect();
+    let avail_cols = input_inner.width.saturating_sub(2) as usize;
+    let char_vec: Vec<char> = single_line.chars().collect();
+    let clamped_cursor = app.cursor.min(char_vec.len());
+    let h_offset = if avail_cols > 0 && clamped_cursor >= avail_cols {
+        clamped_cursor + 1 - avail_cols
+    } else {
+        0
+    };
+    let visible_input: String = char_vec
+        .into_iter()
+        .skip(h_offset)
+        .take(avail_cols.max(1))
+        .collect();
+
+    let input_text = Paragraph::new(format!("❯ {}", visible_input))
         .style(Style::default().fg(TuiPalette::PARCHMENT));
     frame.render_widget(input_text, input_inner);
 
     // Show cursor if focused and editable (Chatting or RunningTask)
-    if focused && app.is_input_editable() {
-        frame.set_cursor_position((input_inner.x + 2 + app.cursor as u16, input_inner.y));
+    if focused && app.is_input_editable() && input_inner.width > 0 && input_inner.height > 0 {
+        let rel_cursor = clamped_cursor.saturating_sub(h_offset);
+        let cursor_x = input_inner
+            .x
+            .saturating_add(2)
+            .saturating_add(u16::try_from(rel_cursor).unwrap_or(u16::MAX))
+            .min(
+                input_inner
+                    .x
+                    .saturating_add(input_inner.width.saturating_sub(1)),
+            );
+        frame.set_cursor_position((cursor_x, input_inner.y));
     }
 }
 
@@ -3173,13 +5339,24 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dash
         TuiPalette::border_style()
     };
 
+    let probe_inner = Block::default().borders(Borders::ALL).inner(area);
+    let max_logs = probe_inner.height as usize;
+    let skip = state.log_scroll.min(state.max_log_scroll(max_logs));
+
+    let title_str = if skip > 0 {
+        format!(
+            " {} {} (+{} scrolled) ",
+            pane.pane_type.icon(),
+            pane.title(),
+            skip
+        )
+    } else {
+        format!(" {} {} ", pane.pane_type.icon(), pane.title())
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(Span::styled(
-            format!(" {} {} ", pane.pane_type.icon(), pane.title()),
-            TuiPalette::title_style(),
-        ));
+        .title(Span::styled(title_str, TuiPalette::title_style()));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -3194,7 +5371,8 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dash
         .logs
         .iter()
         .rev()
-        .take(inner.height as usize)
+        .skip(skip)
+        .take(max_logs)
         .map(|entry| {
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{} ", entry.level.icon()), entry.level.style()),

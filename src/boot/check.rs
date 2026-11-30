@@ -102,6 +102,26 @@ pub fn check_model_file(dir: &Path) -> BootCheck {
     }
 }
 
+/// Windows NTSTATUS `STATUS_DLL_NOT_FOUND` (`0xC0000135` = `-1073741515i32`).
+const WINDOWS_STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135u32 as i32;
+
+/// Return an actionable hint when a child process (such as `llama-server.exe`)
+/// exits with Windows `STATUS_DLL_NOT_FOUND` (`0xC0000135` / `-1073741515`),
+/// which indicates missing Microsoft Visual C++ 2015-2022 Redistributable
+/// runtime DLLs (`VCRUNTIME140.dll` / `MSVCP140.dll`).
+///
+/// The returned hint directs the user to the official Microsoft Visual C++
+/// 2015-2022 Redistributable installer
+/// (`https://aka.ms/vs/17/release/vc_redist.x64.exe`).
+pub fn windows_missing_dll_hint(exit_code: Option<i32>) -> Option<&'static str> {
+    match exit_code {
+        Some(code) if code == WINDOWS_STATUS_DLL_NOT_FOUND => Some(
+            "Windows STATUS_DLL_NOT_FOUND (0xC0000135): missing VCRUNTIME140.dll / MSVCP140.dll. Install the Microsoft Visual C++ 2015-2022 Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe (or keep the bundled vcruntime140.dll, vcruntime140_1.dll, and msvcp140.dll beside llama-server.exe).",
+        ),
+        _ => None,
+    }
+}
+
 /// Check 2: llama-server discoverable via LLAMA_SERVER, bundled bin/, or PATH.
 pub fn check_llama_server() -> BootCheck {
     match model::find_llama_server() {
@@ -212,7 +232,7 @@ async fn check_current_config(config: &Config) -> BootCheck {
         && model::find_llama_server().is_some()
     {
         effective_config.endpoint = format!("http://127.0.0.1:{}/v1", model::SERVER_PORT);
-        effective_config.apply_cli_model_override(model::SHIPPED_BOOT_MODEL_ID.to_string());
+        effective_config.model = model::SHIPPED_BOOT_MODEL_ID.to_string();
         effective_config.context_length = model::FUNCTIONGEMMA_CTX_32K;
         effective_config.sync_default_model_profile();
     }
@@ -224,6 +244,15 @@ async fn check_current_config(config: &Config) -> BootCheck {
         .await
         {
             Ok(base_url) => {
+                if model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness)
+                {
+                    return BootCheck::fail(
+                        "current config llm-doctor",
+                        format!(
+                            "local endpoint {base_url} fell back to non-neural StubHarness — install llama-server or verify model integrity"
+                        ),
+                    );
+                }
                 effective_config.endpoint = base_url;
                 effective_config.sync_default_model_profile();
             }

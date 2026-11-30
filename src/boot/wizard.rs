@@ -157,6 +157,12 @@ pub fn interview(
             io.say("  [7] LFM3-1.7B GSQ 64k  (65,536 ctx, ~1.49 GiB RAM)");
             io.say("  [8] LFM3-1.7B GSQ 128k (131,072 ctx, ~1.89 GiB RAM)");
             io.say("  [9] LFM3-1.7B GSQ 256k (262,144 ctx, ~1.95 GiB RAM)");
+            io.say("  [10] Ternary-Bonsai-2.5-27B (<8 GiB tier — PTQ1_0 5.58 GiB on http://127.0.0.1:8787/v1, 32k ctx)");
+            io.say("  [11] Inkling-2-Mini GSQ-RCO (12+ GiB VRAM / 16+ GiB unified flagship MoE on http://127.0.0.1:8787/v1, 32k ctx)");
+            io.say(
+                "  [12] FunctionGemma 270M IT (explicit 32k GGUF card on http://127.0.0.1:8787/v1)",
+            );
+            io.say("  [13] Apple Silicon MLX server (mlx_lm.server on http://127.0.0.1:8080/v1)");
             let pick = io.ask("  > ")?;
             match pick.trim() {
                 "4" => (find_card("local-bundled").unwrap(), None, None, None),
@@ -181,10 +187,19 @@ pub fn interview(
                 "7" => (find_card("local-lfm3-64k").unwrap(), None, None, None),
                 "8" => (find_card("local-lfm3-128k").unwrap(), None, None, None),
                 "9" => (find_card("local-lfm3-256k").unwrap(), None, None, None),
+                "10" => (find_card("local-bonsai-27b").unwrap(), None, None, None),
+                "11" => (find_card("local-inkling-2-mini").unwrap(), None, None, None),
+                "12" => (
+                    find_card("local-functiongemma-270m").unwrap(),
+                    None,
+                    None,
+                    None,
+                ),
                 _ => {
                     let card = match pick.trim() {
                         "2" => find_card("vllm").unwrap(),
                         "3" => find_card("lmstudio").unwrap(),
+                        "13" => find_card("local-mlx").unwrap(),
                         _ => find_card("ollama").unwrap(),
                     };
                     if card.needs_model_detection() {
@@ -222,19 +237,63 @@ pub fn interview(
         }
         "4" => (find_card("selfware-design").unwrap(), None, None, None),
         _ => {
+            let hw = crate::engine::probe_hardware();
+            let boot_dir = crate::boot::model::boot_dir();
+            let rec_model_id = hw.recommended_cohort_model_id();
+            let readiness = crate::boot::model::check_model_resource_readiness(
+                Some(rec_model_id),
+                None,
+                &boot_dir,
+            );
+            let local_card_name = if readiness.is_ready() {
+                match rec_model_id {
+                    crate::boot::model::INKLING_2_MINI_MODEL_ID => "local-inkling-2-mini",
+                    crate::boot::model::BONSAI_27B_MODEL_ID => "local-bonsai-27b",
+                    "lfm3-1.7b-gsq-slq" => "local-lfm3-slq",
+                    "lfm3-1.7b-gsq-1gb" => "local-lfm3-64k",
+                    _ => "local-bundled",
+                }
+            } else {
+                "local-bundled"
+            };
             io.say("");
-            io.say("No server and no key: the cheapest working setup is OpenRouter's free tier —");
-            io.say("create a key at https://openrouter.ai/keys and selfware points at it.");
-            let go = io.ask("  Set up the openrouter-free recipe now? [y/N]: ")?;
-            if !go.eq_ignore_ascii_case("y") {
-                io.say("  No problem. Re-run `selfware boot` any time; `selfware boot --check` self-tests.");
-                return Ok(None);
-            }
-            let key = io.ask(
-                "  Paste your OpenRouter API key (stored in your OS keyring, blank to skip): ",
+            io.say(&format!(
+                "Measured hardware fit: {:.1} GiB total RAM ({} MiB free), backend {}, {} MiB free disk → recommended zero-key local card: `{}` (`{}`).",
+                hw.ram_total_mb as f64 / 1024.0,
+                readiness.available_ram_mb,
+                hw.preferred_backend().as_str(),
+                readiness.available_disk_mb,
+                local_card_name,
+                rec_model_id
+            ));
+            io.say("No server and no key yet — three quick options:");
+            io.say("  • [y] OpenRouter free tier (`openrouter-free`) — create a free key at https://openrouter.ai/keys");
+            io.say(&format!(
+                "  • [l] Zero-key local bundled engine (`{local_card_name}` on http://127.0.0.1:8787/v1)"
+            ));
+            io.say("  • [c] Selfware Cloud (`selfware-design` — https://llm.selfware.design/v1, deepseek-v4.1-flash, 1M ctx)");
+            let go = io.ask(
+                "  Set up openrouter-free [y], zero-key local [l], selfware-design [c], or cancel [N]: ",
             )?;
-            let api_key = (!key.is_empty()).then_some(key);
-            (find_card("openrouter-free").unwrap(), None, None, api_key)
+            match go.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" | "openrouter" => {
+                    let key = io.ask(
+                        "  Paste your OpenRouter API key (stored in your OS keyring, blank to skip): ",
+                    )?;
+                    let api_key = (!key.is_empty()).then_some(key);
+                    (find_card("openrouter-free").unwrap(), None, None, api_key)
+                }
+                "l" | "local" | "bundled" => {
+                    (find_card(local_card_name).unwrap(), None, None, None)
+                }
+                "c" | "cloud" | "selfware" | "selfware-design" => {
+                    (find_card("selfware-design").unwrap(), None, None, None)
+                }
+                _ => {
+                    io.say("  No problem. Re-run `selfware boot` any time; `selfware boot --check` self-tests.");
+                    return Ok(None);
+                }
+            }
         }
     };
 
@@ -385,7 +444,13 @@ fn detect_model_at(endpoint: &str) -> Option<DetectedModel> {
         .ok()?
         .json()
         .ok()?;
+    if crate::boot::model::is_stub_json_value(&body) {
+        return None;
+    }
     let model = body.get("data")?.as_array()?.first()?;
+    if crate::boot::model::is_stub_json_value(model) {
+        return None;
+    }
     let id = model.get("id")?.as_str()?.to_string();
     Some(DetectedModel {
         id,
@@ -432,6 +497,16 @@ async fn doctor_for_path(path: &Path) -> Result<DoctorOutcome> {
         .await
         {
             Ok(base_url) => {
+                if crate::boot::model::active_boot_server_kind()
+                    == Some(crate::engine::EngineKind::StubHarness)
+                {
+                    return Ok(DoctorOutcome {
+                        ok: false,
+                        failing_checks: vec![
+                            "local-bundled server: active listener is non-neural StubHarness (EngineKind::StubHarness), not a neural llama-server".to_string(),
+                        ],
+                    });
+                }
                 config.endpoint = base_url;
             }
             Err(e) => {

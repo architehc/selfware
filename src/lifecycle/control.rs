@@ -193,6 +193,17 @@ struct Inner {
     queued_messages: std::collections::VecDeque<String>,
     /// Whether container sandbox isolation is enabled for shell commands.
     sandbox_enabled: bool,
+    /// Whether interactive TUI `ask_user` clarification routing is enabled.
+    tui_clarification_enabled: bool,
+    /// Monotonic generation stamp for `ask_user` clarification prompts so stale
+    /// timeouts or cancelled futures never clear a newer prompt.
+    clarification_gen: u64,
+    /// Pending `ask_user` question waiting for an operator reply.
+    pending_clarification: Option<String>,
+    /// Whether the UI has already displayed the current `pending_clarification`.
+    clarification_notified: bool,
+    /// Operator answer submitted for the active `pending_clarification`.
+    clarification_answer: Option<String>,
 }
 
 /// Shared handle; cheap to clone.
@@ -317,6 +328,10 @@ impl TaskControl {
         inner.resume = false;
         inner.cancel = false;
         inner.edit = None;
+        inner.clarification_gen = inner.clarification_gen.wrapping_add(1);
+        inner.pending_clarification = None;
+        inner.clarification_notified = false;
+        inner.clarification_answer = None;
     }
 
     /// Whether a pause (or an edit, which pauses) is requested.
@@ -401,6 +416,106 @@ impl TaskControl {
     /// Drain all queued operator messages in FIFO order.
     pub fn take_queued_messages(&self) -> Vec<String> {
         self.lock().queued_messages.drain(..).collect()
+    }
+
+    /// Pop the next queued operator message in FIFO order, if any.
+    pub fn pop_queued_message(&self) -> Option<String> {
+        self.lock().queued_messages.pop_front()
+    }
+
+    /// Enable or disable interactive TUI routing for `ask_user` clarification prompts.
+    pub fn set_tui_clarification_enabled(&self, enabled: bool) {
+        self.lock().tui_clarification_enabled = enabled;
+    }
+
+    /// Whether interactive TUI routing for `ask_user` is enabled.
+    pub fn is_tui_clarification_enabled(&self) -> bool {
+        self.lock().tui_clarification_enabled
+    }
+
+    /// Publish a pending `ask_user` question so the TUI or simulated user agent can answer it.
+    pub fn request_clarification(&self, question: impl Into<String>) {
+        let _ = self.request_clarification_gen(question);
+    }
+
+    /// Publish a generation-stamped pending `ask_user` question and return its generation id.
+    pub fn request_clarification_gen(&self, question: impl Into<String>) -> u64 {
+        let mut inner = self.lock();
+        inner.clarification_gen = inner.clarification_gen.wrapping_add(1);
+        let generation = inner.clarification_gen;
+        inner.pending_clarification = Some(question.into());
+        inner.clarification_notified = false;
+        inner.clarification_answer = None;
+        generation
+    }
+
+    /// Return the pending `ask_user` question once for UI display.
+    pub fn take_unnotified_clarification(&self) -> Option<String> {
+        let mut inner = self.lock();
+        if inner.clarification_notified {
+            return None;
+        }
+        let q = inner.pending_clarification.clone()?;
+        inner.clarification_notified = true;
+        Some(q)
+    }
+
+    /// Current pending `ask_user` question, if one is waiting for a reply.
+    pub fn pending_clarification(&self) -> Option<String> {
+        self.lock().pending_clarification.clone()
+    }
+
+    /// Whether an `ask_user` question is currently waiting for a reply.
+    pub fn has_pending_clarification(&self) -> bool {
+        self.lock().pending_clarification.is_some()
+    }
+
+    /// Submit the operator's answer to the pending `ask_user` question.
+    /// Returns `true` if a pending question was waiting and received the answer.
+    pub fn submit_clarification_answer(&self, answer: impl Into<String>) -> bool {
+        let mut inner = self.lock();
+        if inner.pending_clarification.is_some() {
+            inner.clarification_answer = Some(answer.into());
+            inner.pending_clarification = None;
+            inner.clarification_notified = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take the submitted `ask_user` answer, if one has arrived.
+    pub fn take_clarification_answer(&self) -> Option<String> {
+        self.lock().clarification_answer.take()
+    }
+
+    /// Take the submitted `ask_user` answer only if it belongs to `generation`.
+    pub fn take_clarification_answer_for(&self, generation: u64) -> Option<String> {
+        let mut inner = self.lock();
+        if inner.clarification_gen == generation {
+            inner.clarification_answer.take()
+        } else {
+            None
+        }
+    }
+
+    /// Clear any pending `ask_user` question and answer state.
+    pub fn clear_clarification(&self) {
+        let mut inner = self.lock();
+        inner.clarification_gen = inner.clarification_gen.wrapping_add(1);
+        inner.pending_clarification = None;
+        inner.clarification_notified = false;
+        inner.clarification_answer = None;
+    }
+
+    /// Clear pending `ask_user` state only if `generation` is still the active request.
+    pub fn clear_clarification_for(&self, generation: u64) {
+        let mut inner = self.lock();
+        if inner.clarification_gen == generation {
+            inner.pending_clarification = None;
+            inner.clarification_notified = false;
+            inner.clarification_answer = None;
+        }
     }
 
     /// Enable or disable container sandbox isolation for shell execution.

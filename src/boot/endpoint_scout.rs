@@ -17,10 +17,194 @@
 use std::time::{Duration, Instant};
 
 use super::model::{
-    boot_dir, ensure_background_boot_server_for_model_with_context, find_bundled_model,
-    find_llama_server, is_boot_server_healthy, model_path_in, verify_model_file,
-    FUNCTIONGEMMA_CTX_32K, SERVER_ALIAS, SERVER_PORT,
+    active_boot_server_kind, boot_dir, ensure_background_boot_server_for_model, find_bundled_model,
+    find_llama_server, is_boot_server_endpoint, is_boot_server_healthy, is_stub_json_value,
+    is_stub_server_healthy, model_path_in, verify_model_file, FUNCTIONGEMMA_CTX_32K, SERVER_ALIAS,
+    SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
 };
+
+/// Physical control & privacy classification of an LLM compute endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyTier {
+    /// On-device loopback (`127.0.0.1`, `[::1]`, exact `localhost`) — 100% physical control, zero network egress.
+    SovereignLoopback,
+    /// Private LAN / Tailscale physical compute (RFC1918 `10.0.0.0/8`, `172.16.0.0/12`,
+    /// `192.168.0.0/16`, CGNAT `100.64.0.0/10`, `.local`, `.lan`, `.ts.net`).
+    PrivateLanCompute,
+    /// Tunneled user compute (`ngrok.dev`, `ngrok-free.app`, `ngrok.io`, `trycloudflare.com`).
+    TunneledCompute,
+    /// HuggingFace Inference / Router or GGUF model hub (`huggingface.co`, `hf.space`).
+    HuggingFaceProvider,
+    /// Third-party hosted cloud provider (`openrouter.ai`, `api.openai.com`, etc.).
+    ExternalCloud,
+}
+
+impl PrivacyTier {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::SovereignLoopback => "🔒 SOVEREIGN_LOOPBACK (On-Device Physical Control)",
+            Self::PrivateLanCompute => "🏠 PRIVATE_LAN_COMPUTE (Local Network Physical Control)",
+            Self::TunneledCompute => "🌉 TUNNELED_COMPUTE (Remote Tunnel to Compute)",
+            Self::HuggingFaceProvider => "🤗 HUGGINGFACE_PROVIDER (HF Hub / Router)",
+            Self::ExternalCloud => "☁️ EXTERNAL_CLOUD (Hosted Provider)",
+        }
+    }
+}
+
+fn is_private_or_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn domain_matches_registrable(host: &str, registrable: &str) -> bool {
+    host == registrable
+        || (host.len() > registrable.len()
+            && host.ends_with(registrable)
+            && host.as_bytes()[host.len() - registrable.len() - 1] == b'.')
+}
+
+fn domain_has_suffix_label(host: &str, suffix_with_dot: &str) -> bool {
+    host.len() > suffix_with_dot.len() && host.ends_with(suffix_with_dot)
+}
+
+/// Classify an endpoint URL by its physical control and privacy tier.
+///
+/// Uses strict [`url::Url::parse`] inspection of `url.host()` ONLY (ignoring
+/// path, query parameters, fragments, and rejecting embedded `user:pass@`
+/// userinfo) so spoofed URLs like `https://localhost.evil.com/v1`,
+/// `http://127.0.0.1.attacker.example/v1`, `https://api.openai.com/v1?next=192.168.0.1`,
+/// `http://172.217.0.1/v1`, `http://100.1.1.1/v1`, and `https://evilhuggingface.co/v1`
+/// are always classified as [`PrivacyTier::ExternalCloud`].
+pub fn classify_endpoint_privacy_tier(endpoint: &str) -> PrivacyTier {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return PrivacyTier::ExternalCloud;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return PrivacyTier::ExternalCloud;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return PrivacyTier::ExternalCloud;
+    }
+
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if ip.is_loopback() {
+                PrivacyTier::SovereignLoopback
+            } else if is_private_or_cgnat_ipv4(ip) {
+                PrivacyTier::PrivateLanCompute
+            } else {
+                PrivacyTier::ExternalCloud
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if ip.is_loopback() {
+                PrivacyTier::SovereignLoopback
+            } else if let Some(v4) = ip.to_ipv4_mapped() {
+                if v4.is_loopback() {
+                    PrivacyTier::SovereignLoopback
+                } else if is_private_or_cgnat_ipv4(v4) {
+                    PrivacyTier::PrivateLanCompute
+                } else {
+                    PrivacyTier::ExternalCloud
+                }
+            } else if (ip.segments()[0] & 0xfe00) == 0xfc00 {
+                PrivacyTier::PrivateLanCompute
+            } else {
+                PrivacyTier::ExternalCloud
+            }
+        }
+        Some(url::Host::Domain(raw_domain)) => {
+            let host = raw_domain.trim_end_matches('.').to_ascii_lowercase();
+            if host == "localhost" {
+                PrivacyTier::SovereignLoopback
+            } else if domain_has_suffix_label(&host, ".local")
+                || domain_has_suffix_label(&host, ".lan")
+                || domain_has_suffix_label(&host, ".ts.net")
+            {
+                PrivacyTier::PrivateLanCompute
+            } else if domain_matches_registrable(&host, "huggingface.co")
+                || domain_matches_registrable(&host, "hf.space")
+            {
+                PrivacyTier::HuggingFaceProvider
+            } else if domain_matches_registrable(&host, "ngrok.dev")
+                || domain_matches_registrable(&host, "ngrok-free.app")
+                || domain_matches_registrable(&host, "ngrok.io")
+                || domain_matches_registrable(&host, "trycloudflare.com")
+            {
+                PrivacyTier::TunneledCompute
+            } else {
+                PrivacyTier::ExternalCloud
+            }
+        }
+        None => PrivacyTier::ExternalCloud,
+    }
+}
+
+fn posix_single_quote(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    format!("'{}'", clean.replace('\'', "'\\''"))
+}
+
+fn powershell_single_quote(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    format!("'{}'", clean.replace('\'', "''"))
+}
+
+fn cmd_quoted_set_assignment(var_name: &str, raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '"' => {}
+            '%' => sanitized.push_str("%%"),
+            '!' => sanitized.push_str("^!"),
+            _ => sanitized.push(ch),
+        }
+    }
+    format!("set \"{var_name}={sanitized}\"")
+}
+
+/// Generate cross-platform setup and diagnostic commands for Linux/macOS (`bash`/`zsh`),
+/// Windows (`PowerShell`), and Windows (`cmd.exe`) to connect `selfware` to `endpoint` and `model`.
+pub fn format_cross_platform_provider_commands(endpoint: &str, model: &str) -> String {
+    let safe_ep = crate::config::redact_endpoint(endpoint);
+    let was_redacted = crate::config::endpoint_has_userinfo(endpoint) || safe_ep != endpoint;
+    let tier = classify_endpoint_privacy_tier(endpoint);
+    let models_url = format!("{}/models", safe_ep.trim_end_matches('/'));
+
+    let posix_ep = posix_single_quote(&safe_ep);
+    let posix_model = posix_single_quote(model);
+    let posix_models_url = posix_single_quote(&models_url);
+
+    let ps_ep = powershell_single_quote(&safe_ep);
+    let ps_model = powershell_single_quote(model);
+    let ps_models_url = powershell_single_quote(&models_url);
+
+    let cmd_set_ep = cmd_quoted_set_assignment("SELFWARE_ENDPOINT", &safe_ep);
+    let cmd_set_model = cmd_quoted_set_assignment("SELFWARE_MODEL", model);
+
+    let redaction_note = if was_redacted {
+        "\n• **Security Note**: Embedded URL credentials or query parameters were redacted above — store API keys in your OS keyring (`selfware config set-key`) or `SELFWARE_API_KEY`, never inside the endpoint URL."
+    } else {
+        ""
+    };
+
+    format!(
+        "🧭 **Cross-Platform Provider Harness (`{safe_ep}` · `{model}`)**\n\
+         • **Privacy Tier**: {}{redaction_note}\n\
+         • **Linux / macOS (`bash` / `zsh`)**:\n\
+           `SELFWARE_ENDPOINT={posix_ep} SELFWARE_MODEL={posix_model} selfware`\n\
+           `curl -sS {posix_models_url}`\n\
+         • **Windows (`PowerShell` / `pwsh`)**:\n\
+           `$env:SELFWARE_ENDPOINT={ps_ep}; $env:SELFWARE_MODEL={ps_model}; selfware`\n\
+           `Invoke-RestMethod -Uri {ps_models_url}`\n\
+         • **Windows (`cmd.exe`)**:\n\
+           `{cmd_set_ep} && {cmd_set_model} && selfware`",
+        tier.badge()
+    )
+}
 
 /// A candidate endpoint that passed a live `/v1/models` reachability probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,19 +348,34 @@ pub fn candidate_endpoints_for_config(
         );
     }
 
-    // 2. Explicit environment fallback overrides
+    // 2. Explicit environment fallback overrides (`SELFWARE_FALLBACK_ENDPOINT`,
+    //    `SELFWARE_LOCAL_ENDPOINT`, and comma-separated `SELFWARE_SCOUT_ENDPOINTS`).
+    let model_override = std::env::var("SELFWARE_LOCAL_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     for env_key in ["SELFWARE_FALLBACK_ENDPOINT", "SELFWARE_LOCAL_ENDPOINT"] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                let model_override = std::env::var("SELFWARE_LOCAL_MODEL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
                 push_unique(
                     format!("Env ({env_key})"),
                     trimmed.to_string(),
-                    model_override,
+                    model_override.clone(),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+    if let Ok(raw_list) = std::env::var("SELFWARE_SCOUT_ENDPOINTS") {
+        for entry in raw_list.split(',') {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                push_unique(
+                    "Env (SELFWARE_SCOUT_ENDPOINTS)".to_string(),
+                    trimmed.to_string(),
+                    model_override.clone(),
                     None,
                     None,
                 );
@@ -184,26 +383,7 @@ pub fn candidate_endpoints_for_config(
         }
     }
 
-    // 3. Known paired test-server sibling (`https://ivo.ngrok.dev/v1` <-> `http://192.168.1.224:8000/v1`)
-    if current_norm.contains("ivo.ngrok.dev") {
-        push_unique(
-            "LAN Test Server (192.168.1.224)".to_string(),
-            "http://192.168.1.224:8000/v1".to_string(),
-            Some(config.model.clone()),
-            Some(config.context_length),
-            None,
-        );
-    } else if current_norm.contains("192.168.1.224") {
-        push_unique(
-            "Ngrok Test Tunnel (ivo.ngrok.dev)".to_string(),
-            "https://ivo.ngrok.dev/v1".to_string(),
-            Some(config.model.clone()),
-            Some(config.context_length),
-            None,
-        );
-    }
-
-    // 4. Standard local LLM servers
+    // 3. Standard local LLM servers
     push_unique(
         "Local vLLM / SGLang (:8000)".to_string(),
         "http://localhost:8000/v1".to_string(),
@@ -226,24 +406,77 @@ pub fn candidate_endpoints_for_config(
         None,
     );
     push_unique(
-        "Local llama.cpp (:8080)".to_string(),
+        "Local llama.cpp / MLX (:8080)".to_string(),
         "http://localhost:8080/v1".to_string(),
         None,
         None,
         None,
     );
     push_unique(
-        "Bundled FunctionGemma 270M (:8787)".to_string(),
-        format!("http://127.0.0.1:{}/v1", SERVER_PORT),
-        Some("functiongemma-270m-it".to_string()),
-        Some(FUNCTIONGEMMA_CTX_32K),
+        "Local SGLang (:30000)".to_string(),
+        "http://127.0.0.1:30000/v1".to_string(),
+        None,
+        None,
         None,
     );
+
+    // 4. HuggingFace Router — only included when BOTH `SELFWARE_HF_MODEL` and
+    //    `HF_TOKEN` / `HUGGINGFACE_API_KEY` are explicitly configured.
+    let hf_model = std::env::var("SELFWARE_HF_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_hf_token = std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGINGFACE_API_KEY"))
+        .is_ok_and(|k| !k.trim().is_empty());
+    if let (Some(hf_m), true) = (hf_model, has_hf_token) {
+        push_unique(
+            "HuggingFace Router (router.huggingface.co)".to_string(),
+            "https://router.huggingface.co/v1".to_string(),
+            Some(hf_m),
+            Some(32_768),
+            None,
+        );
+    }
+
+    // 5. Local neural FunctionGemma 270M (:8787) — only include when not actively
+    //    occupied by the non-neural StubHarness (`probe_openai_endpoint` also rejects stubs).
+    if active_boot_server_kind() != Some(crate::engine::EngineKind::StubHarness) {
+        push_unique(
+            "Bundled FunctionGemma 270M (:8787)".to_string(),
+            format!("http://127.0.0.1:{}/v1", SERVER_PORT),
+            Some("functiongemma-270m-it".to_string()),
+            Some(FUNCTIONGEMMA_CTX_32K),
+            None,
+        );
+    }
 
     out
 }
 
+pub(crate) fn is_exact_hf_router_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|h| {
+            h.trim_end_matches('.')
+                .eq_ignore_ascii_case("router.huggingface.co")
+        })
+}
+
+fn boot_endpoint_port(endpoint: &str) -> Option<u16> {
+    if !is_boot_server_endpoint(endpoint) {
+        return None;
+    }
+    url::Url::parse(endpoint.trim()).ok().and_then(|u| u.port())
+}
+
 /// Probe a single OpenAI-compatible `/v1/models` endpoint with a short timeout.
+/// Strictly rejects any endpoint advertising `"is_stub": true` / `"neural_inference": false`
+/// (`EngineKind::StubHarness`) so live tasks never failover onto the non-neural stub.
 pub async fn probe_openai_endpoint(
     endpoint: &str,
     provider: &str,
@@ -255,6 +488,11 @@ pub async fn probe_openai_endpoint(
 ) -> Option<ScoutedEndpoint> {
     if crate::config::endpoint_has_userinfo(endpoint) {
         return None;
+    }
+    if let Some(port) = boot_endpoint_port(endpoint) {
+        if is_stub_server_healthy(port).await {
+            return None;
+        }
     }
     let mut builder = reqwest::Client::builder().timeout(timeout);
     if crate::config::is_local_endpoint(endpoint) {
@@ -274,6 +512,9 @@ pub async fn probe_openai_endpoint(
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
+    if is_stub_json_value(&body) {
+        return None;
+    }
     let latency_ms = start.elapsed().as_millis() as u64;
 
     let models = body.get("data").and_then(|d| d.as_array())?;
@@ -281,15 +522,26 @@ pub async fn probe_openai_endpoint(
         return None;
     }
 
-    let chosen_entry = preferred_model
-        .and_then(|pref| {
-            models.iter().find(|m| {
-                m.get("id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| id.eq_ignore_ascii_case(pref))
+    let chosen_entry = if is_exact_hf_router_endpoint(endpoint) {
+        // Never pick an arbitrary first catalog item on router.huggingface.co:
+        // require the explicitly requested `preferred_model` (`SELFWARE_HF_MODEL`).
+        let pref = preferred_model?;
+        models.iter().find(|m| {
+            m.get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| id.eq_ignore_ascii_case(pref))
+        })?
+    } else {
+        preferred_model
+            .and_then(|pref| {
+                models.iter().find(|m| {
+                    m.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| id.eq_ignore_ascii_case(pref))
+                })
             })
-        })
-        .or_else(|| models.first())?;
+            .or_else(|| models.first())?
+    };
 
     let model_id = chosen_entry.get("id")?.as_str()?.to_string();
     let reported_ctx = chosen_entry
@@ -343,8 +595,8 @@ pub fn build_functiongemma_scout_prompt(
     let system = "You are FunctionGemma 270M, Selfware's local endpoint recovery assistant.\n\
         The primary LLM endpoint is down. You must choose the best verified reachable fallback endpoint from the numbered candidate list.\n\
         Selection rules:\n\
-        1. Prefer an external/LAN server with a larger coding model (e.g. qwen, deepseek, llama, lfm3) and larger context_length over the tiny boot-assistant model.\n\
-        2. Among equals, prefer lower latency_ms.\n\
+        1. Prefer a local/LAN server or configured profile with a coding model (e.g. qwen, deepseek, llama, lfm3, bonsai, inkling) over the tiny boot-assistant model.\n\
+        2. Among equals, prefer larger context_length and lower latency_ms.\n\
         3. Respond ONLY with `SELECT [<index>]` followed by a one-sentence reason.";
 
     let user = format!(
@@ -371,7 +623,10 @@ pub fn build_functiongemma_scout_prompt(
 
 /// Parse FunctionGemma's reply and extract a valid index `< candidate_count`.
 pub fn parse_functiongemma_selected_index(reply: &str, candidate_count: usize) -> Option<usize> {
-    if candidate_count == 0 {
+    if candidate_count == 0
+        || reply.contains("[NON-NEURAL OFFLINE STUB")
+        || reply.contains("\"is_stub\":true")
+    {
         return None;
     }
     // 1. Look for bracketed `[N]` first
@@ -402,8 +657,9 @@ pub fn parse_functiongemma_selected_index(reply: &str, candidate_count: usize) -
 }
 
 /// Deterministic fallback ranking when FunctionGemma is unavailable or its output
-/// is ambiguous: prefers non-boot coding models with larger context windows and
-/// lower latency, falling back to the local FunctionGemma boot server last.
+/// is ambiguous: prefers non-boot coding models, exact `preferred_model` matches,
+/// configured `[models.<name>]` profiles, and local/LAN endpoints before external
+/// catalogs, falling back to the local FunctionGemma boot server last.
 pub fn rank_best_candidate_index(
     candidates: &[ScoutedEndpoint],
     preferred_model: &str,
@@ -415,15 +671,21 @@ pub fn rank_best_candidate_index(
         .iter()
         .enumerate()
         .max_by_key(|(_, c)| {
-            let is_boot = crate::boot::model::is_boot_server_endpoint(&c.endpoint)
+            let is_boot = is_boot_server_endpoint(&c.endpoint)
                 && (c.model.eq_ignore_ascii_case(SERVER_ALIAS)
                     || c.model.to_ascii_lowercase().contains("functiongemma"));
             let exact_model_match = c.model.eq_ignore_ascii_case(preferred_model);
             let has_profile = c.profile_name.is_some();
+            let locality_rank: u8 = match classify_endpoint_privacy_tier(&c.endpoint) {
+                PrivacyTier::SovereignLoopback | PrivacyTier::PrivateLanCompute => 2,
+                PrivacyTier::TunneledCompute => 1,
+                PrivacyTier::HuggingFaceProvider | PrivacyTier::ExternalCloud => 0,
+            };
             (
                 !is_boot as u8,
                 exact_model_match as u8,
                 has_profile as u8,
+                locality_rank,
                 c.context_length,
                 std::cmp::Reverse(c.latency_ms),
             )
@@ -431,30 +693,36 @@ pub fn rank_best_candidate_index(
         .map(|(idx, _)| idx)
 }
 
-/// Try to ensure the local FunctionGemma 270M (`boot-assistant`) server on port
-/// `8787` is running if its binary and model are already present on disk (or if
-/// `allow_download` is true).
+/// Try to ensure a REAL neural FunctionGemma 270M (`boot-assistant`) `llama-server`
+/// is running on `127.0.0.1:8787..=8797`.
+///
+/// Honest status (`AGENTS.md` Rule 3): NEVER spawns `StubHarness` — returns `None`
+/// when no neural FunctionGemma server can be started so callers fall back cleanly
+/// to [`rank_best_candidate_index`] with `functiongemma_used = false`.
 pub async fn ensure_functiongemma_scout_server(allow_download: bool) -> Option<String> {
     if is_boot_server_healthy(SERVER_PORT).await {
         return Some(format!("http://127.0.0.1:{}/v1", SERVER_PORT));
     }
-    let has_local_assets = find_llama_server().is_some()
-        && (verify_model_file(&model_path_in(&boot_dir())).unwrap_or(false)
-            || find_bundled_model().is_some());
-    if !has_local_assets && !allow_download {
+    if !allow_download {
+        let has_bin = find_llama_server().is_some();
+        let has_model = verify_model_file(&model_path_in(&boot_dir())).unwrap_or(false)
+            || find_bundled_model().is_some();
+        if !has_bin || !has_model {
+            return None;
+        }
+    }
+    let url = ensure_background_boot_server_for_model(Some(SHIPPED_BOOT_MODEL_ID))
+        .await
+        .ok()?;
+    if active_boot_server_kind().is_some_and(|k| !k.is_neural()) {
         return None;
     }
-    ensure_background_boot_server_for_model_with_context(
-        Some("functiongemma-270m-it"),
-        Some(FUNCTIONGEMMA_CTX_32K),
-    )
-    .await
-    .ok()
+    Some(url)
 }
 
-/// Ask a live FunctionGemma 270M server at `gemma_base_url` to choose the best
-/// candidate index from `reachable`. Returns `Some((index, raw_reply))` when
-/// FunctionGemma responds with a valid index `< reachable.len()`.
+/// Ask a live neural FunctionGemma 270M server at `gemma_base_url` to choose the
+/// best candidate index from `reachable`. Returns `Some((index, raw_reply))` ONLY
+/// when a real neural server responds (rejecting `StubHarness`).
 pub async fn select_candidate_with_functiongemma(
     gemma_base_url: &str,
     failed_endpoint: &str,
@@ -464,21 +732,40 @@ pub async fn select_candidate_with_functiongemma(
     if reachable.is_empty() {
         return None;
     }
+    if let Some(port) = boot_endpoint_port(gemma_base_url) {
+        if is_stub_server_healthy(port).await {
+            return None;
+        }
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
         .ok()?;
     let body = build_functiongemma_scout_prompt(failed_endpoint, preferred_model, reachable);
-    let reply = super::chat::ask_once(&client, gemma_base_url, &body)
-        .await
-        .ok()?;
+    let url = format!("{}/chat/completions", gemma_base_url.trim_end_matches('/'));
+    let resp = client.post(&url).json(&body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    if is_stub_json_value(&json) {
+        return None;
+    }
+    let reply = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|msg| msg.get("content"))
+        .and_then(|c| c.as_str())
+        .map(|s| s.trim().to_string())?;
     let idx = parse_functiongemma_selected_index(&reply, reachable.len())?;
     Some((idx, reply))
 }
 
 /// Run the full FunctionGemma Endpoint Scout:
-/// 1. Optionally boot/connect to local FunctionGemma 270M IT (`127.0.0.1:8787`).
+/// 1. Optionally boot/connect to local neural FunctionGemma 270M IT (`127.0.0.1:8787`).
 /// 2. Probe all candidate endpoints for `config` concurrently with a fast timeout.
 /// 3. Ask FunctionGemma 270M to select the best live endpoint (with deterministic
 ///    fallback ranking if FunctionGemma is not installed or returns no index).
@@ -522,13 +809,20 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
             .into_iter()
             .map(|(provider, endpoint, pref_model, ctx_hint, profile_name)| {
                 // Never leak the primary endpoint's API key to an unrelated server.
-                // Only use a profile's own key or SELFWARE_LOCAL_API_KEY for local endpoints.
+                // Attach profile key ONLY to its profile, HF_TOKEN ONLY to exact
+                // `https://router.huggingface.co`, or `SELFWARE_LOCAL_API_KEY` to local loopback.
                 let candidate_key: Option<String> = profile_name
                     .as_deref()
                     .and_then(|name| config.models.get(name))
                     .and_then(|p| p.api_key.as_ref().map(|k| k.expose().to_string()))
                     .or_else(|| {
-                        if crate::config::is_local_endpoint(&endpoint) {
+                        if is_exact_hf_router_endpoint(&endpoint) {
+                            std::env::var("HF_TOKEN")
+                                .or_else(|_| std::env::var("HUGGINGFACE_API_KEY"))
+                                .ok()
+                                .map(|k| k.trim().to_string())
+                                .filter(|k| !k.is_empty())
+                        } else if crate::config::is_local_endpoint(&endpoint) {
                             std::env::var("SELFWARE_LOCAL_API_KEY")
                                 .ok()
                                 .filter(|k| !k.is_empty())
@@ -557,9 +851,8 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         .flatten()
         .collect();
 
-    // If FunctionGemma is running on a dynamic boot port (8787..=8797) and wasn't
-    // already in `reachable`, probe it via `/models` before including it as the
-    // last-resort offline fallback (honest status + measured latency).
+    // If real neural FunctionGemma is running on a dynamic boot port (8787..=8797)
+    // and wasn't already in `reachable`, probe it via `/models` (which rejects stubs).
     if let Some(ref url) = gemma_url {
         let norm = url.trim_end_matches('/');
         if !reachable
@@ -569,7 +862,7 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
                 .endpoint
                 .trim_end_matches('/')
                 .eq_ignore_ascii_case(norm)
-            && crate::boot::model::is_boot_server_endpoint(norm)
+            && is_boot_server_endpoint(norm)
         {
             if let Some(hit) = probe_openai_endpoint(
                 url,
@@ -597,7 +890,7 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         };
     }
 
-    // Consult FunctionGemma 270M IT when online!
+    // Consult neural FunctionGemma 270M IT when online!
     let mut functiongemma_used = false;
     let mut functiongemma_rationale = None;
     let mut selected_index = None;
@@ -640,7 +933,7 @@ mod tests {
     #[test]
     fn test_is_endpoint_down_error_detects_tunnel_and_network_outages() {
         assert!(is_endpoint_down_error(
-            "HTTP 404: The endpoint ivo.ngrok.dev is offline. ERR_NGROK_3200"
+            "HTTP 404: The endpoint my-tunnel.ngrok.dev is offline. ERR_NGROK_3200"
         ));
         assert!(is_endpoint_down_error("ERR_NGROK_8012: upstream refused"));
         assert!(is_endpoint_down_error("502 Bad Gateway from cloudflare"));
@@ -658,9 +951,9 @@ mod tests {
     }
 
     #[test]
-    fn test_candidate_endpoints_for_config_includes_profiles_and_sibling_test_server() {
+    fn test_candidate_endpoints_for_config_uses_profiles_without_hardcoded_personal_hosts() {
         let mut config = Config {
-            endpoint: "https://ivo.ngrok.dev/v1".to_string(),
+            endpoint: "https://dead-primary.ngrok.dev/v1".to_string(),
             model: "qwen3.8-27b".to_string(),
             context_length: 524288,
             ..Config::default()
@@ -668,7 +961,7 @@ mod tests {
         config.models.insert(
             "lan".to_string(),
             ModelProfile {
-                endpoint: "http://192.168.1.224:8000/v1".to_string(),
+                endpoint: "http://192.168.10.50:8000/v1".to_string(),
                 model: "qwen3.8-27b".to_string(),
                 api_key: None,
                 max_tokens: 262144,
@@ -680,24 +973,16 @@ mod tests {
         );
 
         let candidates = candidate_endpoints_for_config(&config);
-        // Should not include the failed primary endpoint itself
         assert!(!candidates
             .iter()
-            .any(|(_, ep, _, _, _)| ep.contains("ivo.ngrok.dev")));
-        // First candidate should be the configured `[models.lan]` profile, deduplicated with the sibling
-        assert_eq!(candidates[0].1, "http://192.168.1.224:8000/v1");
-        assert_eq!(candidates[0].4.as_deref(), Some("lan"));
-        assert_eq!(
-            candidates
-                .iter()
-                .filter(|(_, ep, _, _, _)| ep.contains("192.168.1.224"))
-                .count(),
-            1
-        );
-        // Should also include bundled FunctionGemma `:8787`
-        assert!(candidates
+            .any(|(_, ep, _, _, _)| ep.contains("dead-primary.ngrok.dev")));
+        // Hardcoded personal test endpoints must never appear unconfigured
+        assert!(!candidates
             .iter()
-            .any(|(_, ep, _, _, _)| ep.contains("127.0.0.1:8787")));
+            .any(|(_, ep, _, _, _)| ep.contains("ivo.ngrok.dev") || ep.contains("192.168.1.224")));
+        // First candidate is the configured `[models.lan]` profile
+        assert_eq!(candidates[0].1, "http://192.168.10.50:8000/v1");
+        assert_eq!(candidates[0].4.as_deref(), Some("lan"));
     }
 
     #[test]
@@ -713,9 +998,16 @@ mod tests {
             parse_functiongemma_selected_index("Candidate 2 is fastest", 3),
             Some(2)
         );
-        // Out-of-bounds index is rejected
+        // Out-of-bounds index and non-neural stub prose are rejected
         assert_eq!(parse_functiongemma_selected_index("SELECT [9]", 3), None);
         assert_eq!(parse_functiongemma_selected_index("SELECT [0]", 0), None);
+        assert_eq!(
+            parse_functiongemma_selected_index(
+                "[NON-NEURAL OFFLINE STUB — EngineKind::StubHarness]\nOption 1",
+                3
+            ),
+            None
+        );
 
         let candidates = vec![
             ScoutedEndpoint {
@@ -727,24 +1019,69 @@ mod tests {
                 profile_name: None,
             },
             ScoutedEndpoint {
-                provider: "LAN Test Server".to_string(),
-                endpoint: "http://192.168.1.224:8000/v1".to_string(),
-                model: "qwen3.8-27b".to_string(),
-                context_length: 524288,
-                latency_ms: 15,
-                profile_name: Some("lan".to_string()),
+                provider: "External Catalog".to_string(),
+                endpoint: "https://router.huggingface.co/v1".to_string(),
+                model: "some-random-catalog-model".to_string(),
+                context_length: 1_000_000,
+                latency_ms: 80,
+                profile_name: None,
+            },
+            ScoutedEndpoint {
+                provider: "Local Ollama".to_string(),
+                endpoint: "http://localhost:11434/v1".to_string(),
+                model: "qwen3:8b".to_string(),
+                context_length: 32768,
+                latency_ms: 8,
+                profile_name: None,
             },
         ];
-        // Deterministic ranker prefers the coding model (`qwen3.8-27b`) over `boot-assistant`
+        // Healthy local coding server outranks unprofiled external catalog & boot-assistant
         assert_eq!(
-            rank_best_candidate_index(&candidates, "qwen3.8-27b"),
-            Some(1)
+            rank_best_candidate_index(&candidates, "deepseek-v4.1-flash"),
+            Some(2)
         );
     }
 
     #[tokio::test]
-    async fn test_scout_and_select_endpoint_with_mock_functiongemma_and_fallback_server() {
-        // 1. Spawn a mock live fallback OpenAI server serving `qwen3.8-27b`
+    async fn test_probe_openai_endpoint_rejects_stub_harness_and_scout_selects_neural() {
+        // 1. Spawn a mock StubHarness server advertising `"is_stub": true`
+        let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stub_addr = stub_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = stub_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"object":"list","is_stub":true,"neural_inference":false,"data":[{"id":"boot-assistant","is_stub":true}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let stub_ep = format!("http://{}/v1", stub_addr);
+        assert!(
+            probe_openai_endpoint(
+                &stub_ep,
+                "Stub",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(2)
+            )
+            .await
+            .is_none(),
+            "probe_openai_endpoint must reject StubHarness endpoints"
+        );
+
+        // 2. Spawn a mock live fallback OpenAI server serving `qwen3.8-27b`
         let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fallback_addr = fallback_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -766,7 +1103,7 @@ mod tests {
             }
         });
 
-        // 2. Spawn a mock FunctionGemma 270M server that replies `SELECT [0]`
+        // 3. Spawn a mock neural FunctionGemma 270M server that replies `SELECT [0]`
         let gemma_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gemma_addr = gemma_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -792,7 +1129,7 @@ mod tests {
         let gemma_endpoint = format!("http://{}/v1", gemma_addr);
 
         let mut config = Config {
-            endpoint: "http://127.0.0.1:9/v1".to_string(), // Dead primary endpoint
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
             model: "qwen3.8-27b".to_string(),
             api_key: Some(RedactedString::new("sk-hosted-secret-must-not-leak")),
             ..Config::default()
@@ -824,5 +1161,103 @@ mod tests {
         assert!(report
             .summary_line()
             .contains("via FunctionGemma 270M scout"));
+    }
+
+    #[test]
+    fn test_privacy_tiers_reject_host_spoofing_and_escape_shell_commands() {
+        // Legitimate loopback, RFC1918, CGNAT, mDNS, tunnel, HF, and cloud URLs
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://127.0.0.1:8787/v1"),
+            PrivacyTier::SovereignLoopback
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://[::1]:8080/v1"),
+            PrivacyTier::SovereignLoopback
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://localhost:11434/v1"),
+            PrivacyTier::SovereignLoopback
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://192.168.10.20:8000/v1"),
+            PrivacyTier::PrivateLanCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://10.0.4.12:8000/v1"),
+            PrivacyTier::PrivateLanCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://172.16.5.4:8000/v1"),
+            PrivacyTier::PrivateLanCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://100.100.1.2:8000/v1"),
+            PrivacyTier::PrivateLanCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("http://myhost.local/v1"),
+            PrivacyTier::PrivateLanCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("https://box.tailnet.ts.net/v1"),
+            PrivacyTier::PrivateLanCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("https://demo.ngrok.dev/v1"),
+            PrivacyTier::TunneledCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("https://demo.ngrok-free.app/v1"),
+            PrivacyTier::TunneledCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("https://demo.ngrok.io/v1"),
+            PrivacyTier::TunneledCompute
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("https://router.huggingface.co/v1"),
+            PrivacyTier::HuggingFaceProvider
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("https://my-app.hf.space/v1"),
+            PrivacyTier::HuggingFaceProvider
+        );
+        assert_eq!(
+            classify_endpoint_privacy_tier("https://api.openai.com/v1"),
+            PrivacyTier::ExternalCloud
+        );
+
+        // Adversarial / spoofed / public non-RFC1918 URLs MUST be ExternalCloud
+        for adversarial in [
+            "https://localhost.evil.com/v1",
+            "http://127.0.0.1.attacker.example/v1",
+            "https://api.openai.com/v1?next=192.168.0.1",
+            "http://172.217.0.1/v1",
+            "http://100.1.1.1/v1",
+            "https://evilhuggingface.co/v1",
+            "http://localhost@attacker.example/v1",
+        ] {
+            assert_eq!(
+                classify_endpoint_privacy_tier(adversarial),
+                PrivacyTier::ExternalCloud,
+                "spoofed or public IP endpoint must be ExternalCloud: {adversarial}"
+            );
+        }
+
+        let guide =
+            format_cross_platform_provider_commands("http://192.168.10.20:8000/v1", "qwen3.8-27b");
+        assert!(guide.contains("Linux / macOS (`bash` / `zsh`)"));
+        assert!(guide.contains("Windows (`PowerShell` / `pwsh`)"));
+        assert!(guide.contains("Windows (`cmd.exe`)"));
+        assert!(guide.contains("set \"SELFWARE_ENDPOINT=http://192.168.10.20:8000/v1\""));
+
+        let redacted_guide = format_cross_platform_provider_commands(
+            "https://user:secret@api.example.com/v1?api_key=leak",
+            "model's\"name&calc",
+        );
+        assert!(!redacted_guide.contains("secret"));
+        assert!(!redacted_guide.contains("leak"));
+        assert!(redacted_guide.contains("Security Note"));
+        assert!(redacted_guide.contains("set \"SELFWARE_MODEL=model'sname&calc\""));
     }
 }

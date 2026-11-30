@@ -8,6 +8,7 @@
 pub mod audit;
 pub mod checker;
 pub mod confirm_view;
+pub mod functiongemma_guardrail;
 pub mod git_exec;
 pub mod killswitch;
 pub mod path_validator;
@@ -35,6 +36,12 @@ pub use checker::validation::{
 pub use checker::SafetyChecker;
 pub use confirm_view::{
     classify_risk, classify_shell_risk, FullDiffView, PermissionAnswer, PermissionPrompt, RiskTag,
+};
+pub use functiongemma_guardrail::{
+    evaluate_command_or_payload_guardrail, evaluate_tool_call_guardrail,
+    run_builtin_unwanted_action_test_suite, validate_functiongemma_model_tool_call,
+    GuardrailScenarioCase, GuardrailVerdict, UnwantedActionCategory, BUILTIN_GUARDRAIL_SCENARIOS,
+    FUNCTIONGEMMA_ALLOWED_TOOLS,
 };
 pub use git_exec::{git_command, git_command_async, GitScope, HardenedGitEnv, SanitizedGitExt};
 pub use killswitch::{check_killswitch, is_killswitch_active, KillswitchError, KillswitchStatus};

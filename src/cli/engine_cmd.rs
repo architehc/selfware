@@ -1,0 +1,662 @@
+//! Handlers for `selfware engine` and `selfware models` subcommands.
+//!
+//! Dispatched before configuration loading (just like `selfware boot` and
+//! `selfware resources`) so hardware probing, GGUF header preflight, cohort
+//! readiness checks, and runtime pack planning work cleanly on any machine,
+//! even offline or with a missing/broken `selfware.toml`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use serde_json::json;
+
+use crate::boot::model::{
+    active_boot_server_kind, boot_dir, bundled_model_candidates, find_boot_model_spec,
+    find_llama_server, measure_memory_snapshot, required_ram_mb_for_spec,
+    resolve_boot_model_context, BONSAI_27B_MODEL_ID, BOOT_MODELS, BOOT_PORT_RANGE,
+    INKLING_2_MINI_MODEL_ID, LFM3_CTX_128K, LFM3_CTX_256K, LFM3_CTX_64K,
+};
+use crate::cli::args::{EngineCommands, ModelsCommands};
+use crate::engine::{
+    inspect_gguf_file, plan_cohort_execution, probe_hardware, probe_local_engine_status,
+    HardwareProfile, KvCacheDtype, RUNTIME_PACKS,
+};
+
+/// Execute `selfware engine <subcommand>`.
+pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
+    match cmd {
+        EngineCommands::Probe { json: as_json } => {
+            let hw = probe_hardware();
+            if *as_json {
+                let payload = json!({
+                    "hardware": hw,
+                    "preferred_backend": hw.preferred_backend(),
+                    "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
+                    "recommended_cohort_model_id": hw.recommended_cohort_model_id(),
+                    "recommendation_rationale": hw.recommendation_rationale(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("Selfware Inference Engine Hardware Probe");
+                println!("  {}", hw.summary_line());
+                println!(
+                    "  Effective accelerator memory : {} MiB",
+                    hw.effective_accelerator_memory_mb()
+                );
+                println!("  Vulkan ICD available         : {}", hw.vulkan_available);
+                if hw.metal_tensor_disable_quirk {
+                    println!(
+                        "  Apple M5 macOS quirk         : GGML_METAL_TENSOR_DISABLE=1 auto-applied"
+                    );
+                }
+                println!(
+                    "  Recommended cohort model     : {}",
+                    hw.recommended_cohort_model_id()
+                );
+                println!(
+                    "  Why                          : {}",
+                    hw.recommendation_rationale()
+                );
+            }
+            Ok(())
+        }
+        EngineCommands::Status { json: as_json } => {
+            let hw = probe_hardware();
+            let llama_bin = find_llama_server();
+            let report = probe_local_engine_status(
+                &hw,
+                BOOT_PORT_RANGE,
+                active_boot_server_kind(),
+                llama_bin.as_deref(),
+                Duration::from_millis(250),
+            );
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Selfware Local Engine Status");
+                println!("  Engine kind      : {}", report.kind.as_str());
+                println!("  Neural inference : {}", report.neural_inference);
+                println!("  Backend          : {}", report.backend.as_str());
+                println!(
+                    "  Endpoint         : {}",
+                    report
+                        .endpoint
+                        .as_deref()
+                        .unwrap_or("none (no server listening)")
+                );
+                if let Some(model_id) = &report.model_id {
+                    println!("  Active model     : {model_id}");
+                }
+                println!("  Detail           : {}", report.detail);
+            }
+            Ok(())
+        }
+        EngineCommands::Preflight {
+            path,
+            ctx,
+            json: as_json,
+        } => {
+            let pf = inspect_gguf_file(path)?;
+            let swa_full = !pf.is_inkling2_loop();
+            let budget_f16 = pf.estimate_memory_budget(*ctx, KvCacheDtype::F16, 1, swa_full, 512);
+            let budget_q8 = pf.estimate_memory_budget(*ctx, KvCacheDtype::Q8_0, 1, swa_full, 512);
+            let budget_q4 = pf.estimate_memory_budget(*ctx, KvCacheDtype::Q4_0, 1, swa_full, 512);
+            if *as_json {
+                let payload = json!({
+                    "preflight": pf,
+                    "requires_prism_runtime": pf.requires_prism_runtime(),
+                    "uses_prism_hadamard": pf.uses_prism_hadamard(),
+                    "logical_layers": pf.logical_layer_count(),
+                    "budgets": {
+                        "f16_kv": budget_f16,
+                        "q8_0_kv": budget_q8,
+                        "q4_0_kv": budget_q4,
+                    }
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("GGUF v{} Preflight: {}", pf.version, path.display());
+                println!(
+                    "  Architecture : {} ({} tensors, {} params)",
+                    pf.architecture, pf.tensor_count, pf.total_params
+                );
+                println!(
+                    "  Layers       : {} physical ({} logical) | Emb: {} | Ctx train: {}",
+                    pf.block_count,
+                    pf.logical_layer_count(),
+                    pf.embedding_length,
+                    pf.context_length
+                );
+                println!(
+                    "  Weights      : {:.2} GiB total ({:.2} GiB non-embd + {:.2} GiB token_embd)",
+                    pf.total_tensor_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    pf.non_embd_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    pf.token_embd_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+                println!(
+                    "  Prism PTQ1_0 : {} | Hadamard: {}",
+                    pf.requires_prism_runtime(),
+                    pf.uses_prism_hadamard()
+                );
+                println!(
+                    "  Budget @{ctx} (np=1, swa_full={swa_full}, defaults_used={}): F16={} MiB | Q8_0={} MiB | Q4_0={} MiB (GPU VRAM Q8_0={} MiB)",
+                    budget_q8.defaults_used,
+                    budget_f16.total_mib(),
+                    budget_q8.total_mib(),
+                    budget_q4.total_mib(),
+                    budget_q8.gpu_vram_mib(),
+                );
+            }
+            Ok(())
+        }
+        EngineCommands::Packs { json: as_json } => {
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(RUNTIME_PACKS)?);
+            } else {
+                println!(
+                    "{:<16} {:<18} {:<10} {:<9} {:<15} {:>8}  ARCHIVE",
+                    "FAMILY", "VERSION", "OS", "ARCH", "BACKEND", "SIZE MiB"
+                );
+                for p in RUNTIME_PACKS {
+                    println!(
+                        "{:<16} {:<18} {:<10} {:<9} {:<15} {:>8.1}  {}",
+                        p.family.as_str(),
+                        p.version,
+                        p.os,
+                        p.arch,
+                        p.backend.as_str(),
+                        p.size_bytes as f64 / (1024.0 * 1024.0),
+                        p.archive_name
+                    );
+                }
+            }
+            Ok(())
+        }
+        EngineCommands::Plan {
+            model,
+            ctx,
+            prefer_strata,
+            json: as_json,
+        } => {
+            let Some(spec) = find_boot_model_spec(model) else {
+                bail!(
+                    "unknown cohort model `{model}`; run `selfware models list` to view supported IDs"
+                );
+            };
+            let hw = probe_hardware();
+            let resolved_ctx = resolve_boot_model_context(Some(model), *ctx);
+            let model_path = boot_dir().join(spec.file_name);
+            let preflight = if model_path.exists() {
+                Some(inspect_gguf_file(&model_path)?)
+            } else {
+                None
+            };
+            let mut plan = plan_cohort_execution(
+                spec.id,
+                &model_path,
+                crate::boot::SERVER_PORT,
+                resolved_ctx,
+                &hw,
+                preflight.as_ref(),
+                *prefer_strata,
+            )?;
+            if preflight.is_none() {
+                plan.notes.push(
+                    "GGUF not yet downloaded locally; planned from catalog specification".into(),
+                );
+            }
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                println!("Execution Plan for `{}` ({})", spec.id, spec.file_name);
+                println!("  Runtime family : {}", plan.family.as_str());
+                println!("  Backend        : {}", plan.backend.as_str());
+                println!(
+                    "  Context / KV   : {} ({})",
+                    plan.context_length,
+                    plan.kv_dtype.as_llama_flag()
+                );
+                println!(
+                    "  GPU layers     : {} | swa_full={}",
+                    plan.gpu_layers, plan.swa_full
+                );
+                if let Some(pack) = &plan.runtime_pack {
+                    println!(
+                        "  Runtime pack   : {} ({:.1} MiB, sha256={}...)",
+                        pack.archive_name,
+                        pack.size_bytes as f64 / (1024.0 * 1024.0),
+                        &pack.sha256[..12]
+                    );
+                }
+                if !plan.extra_env.is_empty() {
+                    let env_str: Vec<String> = plan
+                        .extra_env
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    println!("  Env            : {}", env_str.join(" "));
+                }
+                println!("  Args           : {}", plan.server_args.join(" "));
+                for note in &plan.notes {
+                    println!("  Note           : {note}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Find an executable in `PATH` without spawning a subprocess.
+fn find_executable_in_path(candidates: &[&str]) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        for &name in candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn detect_installed_external_runtimes() -> Vec<serde_json::Value> {
+    let llama_hit = find_llama_server();
+    let ollama_hit = if cfg!(windows) {
+        find_executable_in_path(&["ollama.exe", "ollama"])
+    } else {
+        find_executable_in_path(&["ollama"])
+    };
+    let mlx_hit = find_executable_in_path(&["mlx_lm.server", "mlx_lm"]);
+    let vllm_hit = if cfg!(windows) {
+        find_executable_in_path(&["vllm.exe", "vllm"])
+    } else {
+        find_executable_in_path(&["vllm"])
+    };
+
+    [
+        ("llama-server", llama_hit),
+        ("ollama", ollama_hit),
+        ("mlx_lm.server", mlx_hit),
+        ("vllm", vllm_hit),
+    ]
+    .into_iter()
+    .map(|(name, hit)| {
+        json!({
+            "name": name,
+            "installed": hit.is_some(),
+            "path": hit.map(|p| p.display().to_string()),
+        })
+    })
+    .collect()
+}
+
+fn describe_model_fit_reason(
+    hw: &HardwareProfile,
+    model_id: &str,
+    req_mb: u64,
+    memory_ok: bool,
+    disk_ok: bool,
+    required_disk_mb: u64,
+    avail_disk_mb: u64,
+) -> String {
+    let accel_mb = hw.effective_accelerator_memory_mb();
+    let backend = hw.preferred_backend();
+    let has_unified = hw.primary_gpu().is_some_and(|g| g.unified_memory);
+    let discrete_vram = if backend.is_gpu() && !has_unified {
+        hw.usable_discrete_vram_mb()
+    } else {
+        0
+    };
+
+    if !disk_ok {
+        return format!(
+            "Insufficient free disk space ({avail_disk_mb} MiB free < {required_disk_mb} MiB needed including atomic download buffer)."
+        );
+    }
+
+    if memory_ok {
+        if discrete_vram >= req_mb {
+            format!(
+                "Fits in discrete GPU VRAM ({discrete_vram} MiB usable >= {req_mb} MiB required on `{}`).",
+                backend.as_str()
+            )
+        } else if has_unified {
+            format!(
+                "Fits in unified working set ({accel_mb} MiB usable >= {req_mb} MiB required on `{}`).",
+                backend.as_str()
+            )
+        } else {
+            format!(
+                "Fits in host RAM ({} MiB free >= {req_mb} MiB required across {} `{}` cores).",
+                hw.ram_available_mb,
+                hw.cpu_cores,
+                hw.cpu_isa.label()
+            )
+        }
+    } else if (model_id == INKLING_2_MINI_MODEL_ID || model_id == BONSAI_27B_MODEL_ID)
+        && discrete_vram == 0
+        && !has_unified
+        && hw.ram_available_mb >= req_mb
+    {
+        let cpu_floor = if model_id == INKLING_2_MINI_MODEL_ID {
+            16_384
+        } else {
+            12_288
+        };
+        if hw.cpu_cores < 8 {
+            format!(
+                "CPU-only host has {} cores (< 8 cores needed for responsive 27B/MoE prefill).",
+                hw.cpu_cores
+            )
+        } else {
+            format!(
+                "CPU-only host has {} MiB free RAM (< {cpu_floor} MiB safe CPU floor including OS/scratch headroom).",
+                hw.ram_available_mb
+            )
+        }
+    } else if discrete_vram > 0 {
+        format!(
+            "Needs {req_mb} MiB VRAM (have {discrete_vram} MiB usable discrete VRAM and {} MiB free host RAM).",
+            hw.ram_available_mb
+        )
+    } else if has_unified {
+        format!(
+            "Needs {req_mb} MiB unified working set (have {accel_mb} MiB usable working set / {} MiB free RAM).",
+            hw.ram_available_mb
+        )
+    } else {
+        format!(
+            "Needs {req_mb} MiB free RAM (have {} MiB free RAM).",
+            hw.ram_available_mb
+        )
+    }
+}
+
+fn build_realistic_expectations(hw: &HardwareProfile, recommended_id: &str) -> serde_json::Value {
+    let is_gpu = hw.preferred_backend().is_gpu();
+    let (speed_class, max_ctx, workflow_scope) = match recommended_id {
+        INKLING_2_MINI_MODEL_ID => {
+            let speed = if is_gpu {
+                "fast-gpu (45–130+ tok/s sparse MoE decode)"
+            } else {
+                "moderate-cpu-moe (12–30 tok/s sparse 8-of-128 active experts)"
+            };
+            let max_ctx = if hw.can_fit_cohort_model(INKLING_2_MINI_MODEL_ID, 131_072) {
+                131_072
+            } else if hw.can_fit_cohort_model(INKLING_2_MINI_MODEL_ID, 65_536) {
+                65_536
+            } else {
+                32_768
+            };
+            (
+                speed,
+                max_ctx,
+                "Full multi-file repository engineering, multi-step tool chains, test-driven debugging, and cross-module refactoring.",
+            )
+        }
+        BONSAI_27B_MODEL_ID => {
+            let speed = if is_gpu {
+                "moderate-gpu (20–55 tok/s dense 27B PTQ1_0 decode)"
+            } else {
+                "slow-cpu-dense (4–12 tok/s dense 27B CPU decode)"
+            };
+            let max_ctx = if hw.can_fit_cohort_model(BONSAI_27B_MODEL_ID, 65_536) {
+                65_536
+            } else {
+                32_768
+            };
+            (
+                speed,
+                max_ctx,
+                "Multi-file repository edits, grounded code reviews, tool-assisted debugging, and medium-horizon coding tasks.",
+            )
+        }
+        "lfm3-1.7b-gsq-1gb" => {
+            let speed = if is_gpu {
+                "very-fast-gpu (90–220+ tok/s 1.7B hybrid decode)"
+            } else {
+                "fast-cpu (25–85 tok/s 1.7B hybrid ShortConv+GQA decode)"
+            };
+            let max_ctx = if hw.can_fit_cohort_model("lfm3-1.7b-gsq-1gb", LFM3_CTX_256K) {
+                LFM3_CTX_256K
+            } else if hw.can_fit_cohort_model("lfm3-1.7b-gsq-1gb", LFM3_CTX_128K) {
+                LFM3_CTX_128K
+            } else {
+                LFM3_CTX_64K
+            };
+            (
+                speed,
+                max_ctx,
+                "Fast single-file edits, focused bug fixes, shell/git tool routing, and long-context repo Q&A (not deep multi-file architectural refactors).",
+            )
+        }
+        "boot-assistant" => (
+            "ultra-fast-lightweight (80–240+ tok/s 270M setup & routing)",
+            32_768usize,
+            "Setup wizard guidance, endpoint scouting, guardrail checks, and single-tool dispatch (too small for autonomous multi-file coding; pair with a LAN/cloud endpoint for repo engineering).",
+        ),
+        _ => (
+            "remote-endpoint-required (< 520 MiB free local RAM)",
+            1_000_000usize,
+            "Local neural inference is unsafe below 520 MiB free RAM; connect an OpenRouter, Ollama LAN, vLLM, or Selfware Design endpoint for full multi-file repository engineering.",
+        ),
+    };
+
+    json!({
+        "speed_class": speed_class,
+        "max_recommended_context": max_ctx,
+        "workflow_scope": workflow_scope,
+    })
+}
+
+fn recommended_next_command(recommended_id: &str) -> String {
+    if recommended_id == "openrouter-free" {
+        "selfware boot".to_string()
+    } else if cfg!(windows) {
+        format!("$env:SELFWARE_BOOT_MODEL=\"{recommended_id}\"; selfware")
+    } else {
+        format!("SELFWARE_BOOT_MODEL={recommended_id} selfware")
+    }
+}
+
+/// Execute `selfware models <subcommand>`.
+pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
+    match cmd {
+        ModelsCommands::List { json: as_json } => {
+            if *as_json {
+                let items: Vec<_> = BOOT_MODELS
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "file_name": m.file_name,
+                            "size_bytes": m.size_bytes,
+                            "size_gib": (m.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                            "sha256": m.sha256,
+                            "url": m.url,
+                            "description": m.description,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                println!("{:<32} {:>9}  DESCRIPTION", "MODEL ID", "SIZE GiB");
+                for m in BOOT_MODELS {
+                    println!(
+                        "{:<32} {:>9.2}  {}",
+                        m.id,
+                        (m.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                        m.description
+                    );
+                }
+            }
+            Ok(())
+        }
+        ModelsCommands::Fit { json: as_json } => {
+            let mut hw = probe_hardware();
+            if !hw.simulated {
+                let mem = measure_memory_snapshot();
+                if let Some(child_rss) = mem.llama_server_rss_mb {
+                    hw.ram_available_mb = hw
+                        .ram_available_mb
+                        .saturating_add(child_rss)
+                        .min(hw.ram_total_mb);
+                }
+            }
+            let dir = boot_dir();
+            let (avail_disk_mb, disk_measured, simulated_disk_omitted) = if hw.simulated {
+                match hw.disk_available_mb {
+                    Some(mb) => (mb, true, false),
+                    None => (0, false, true),
+                }
+            } else {
+                let (mb, measured) = crate::boot::detect_available_disk_measured(&dir);
+                (mb, measured, false)
+            };
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let env_model = std::env::var("SELFWARE_BOOT_MODEL").ok();
+
+            let mut rows = Vec::new();
+            for spec in BOOT_MODELS {
+                let ctx = resolve_boot_model_context(Some(spec.id), None);
+                let has_sized_file = |p: &Path| {
+                    std::fs::symlink_metadata(p)
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && m.file_type().is_file()
+                                && m.len() == spec.size_bytes
+                        })
+                        .unwrap_or(false)
+                };
+                let downloaded = !hw.simulated
+                    && (has_sized_file(&dir.join(spec.file_name))
+                        || bundled_model_candidates(exe_dir.as_deref(), env_model.as_deref())
+                            .into_iter()
+                            .any(|p| has_sized_file(&p)));
+                let req_ram_mb = required_ram_mb_for_spec(spec, ctx);
+                let model_mb = spec.size_bytes.div_ceil(1024 * 1024);
+                let req_disk_mb = if downloaded {
+                    64
+                } else {
+                    model_mb.saturating_add(64)
+                };
+                let memory_ok = hw.can_fit_cohort_model(spec.id, ctx);
+                let disk_ok = if simulated_disk_omitted {
+                    true
+                } else if downloaded {
+                    !disk_measured || avail_disk_mb >= req_disk_mb
+                } else {
+                    disk_measured && avail_disk_mb >= req_disk_mb
+                };
+                let ready = memory_ok && disk_ok;
+                let fit_reason = describe_model_fit_reason(
+                    &hw,
+                    spec.id,
+                    req_ram_mb,
+                    memory_ok,
+                    disk_ok,
+                    req_disk_mb,
+                    avail_disk_mb,
+                );
+
+                rows.push(json!({
+                    "id": spec.id,
+                    "file_name": spec.file_name,
+                    "context_length": ctx,
+                    "required_ram_mb": req_ram_mb,
+                    "available_ram_mb": hw.ram_available_mb,
+                    "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
+                    "memory_ok": memory_ok,
+                    "ram_ok": memory_ok,
+                    "disk_ok": disk_ok,
+                    "ready": ready,
+                    "downloaded": downloaded,
+                    "fit_reason": fit_reason,
+                }));
+            }
+
+            let recommended_id = hw.recommended_cohort_model_id();
+            let hardware_explanation = hw.recommendation_rationale();
+            let realistic_expectations = build_realistic_expectations(&hw, recommended_id);
+            let external_runtimes = detect_installed_external_runtimes();
+            let next_cmd = recommended_next_command(recommended_id);
+
+            if *as_json {
+                let payload = json!({
+                    "hardware": hw,
+                    "recommended_model_id": recommended_id,
+                    "hardware_explanation": hardware_explanation,
+                    "realistic_expectations": realistic_expectations,
+                    "detected_external_runtimes": external_runtimes,
+                    "next_command": next_cmd,
+                    "cohort": rows,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("Cohort Fit Check — {}", hw.summary_line());
+                println!("  Recommended model : {recommended_id}");
+                println!("  Why               : {hardware_explanation}");
+                println!(
+                    "  Expected speed    : {}",
+                    realistic_expectations["speed_class"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  Max rec. context  : {} tokens",
+                    realistic_expectations["max_recommended_context"]
+                        .as_u64()
+                        .unwrap_or(0)
+                );
+                println!(
+                    "  Realistic scope   : {}\n",
+                    realistic_expectations["workflow_scope"]
+                        .as_str()
+                        .unwrap_or("")
+                );
+                for row in &rows {
+                    let ok = if row["ready"].as_bool().unwrap_or(false) {
+                        "FIT"
+                    } else {
+                        "LOW"
+                    };
+                    let cached = if row["downloaded"].as_bool().unwrap_or(false) {
+                        "cached"
+                    } else {
+                        "remote"
+                    };
+                    println!(
+                        "  [{ok:<3}] {:<30} ctx={:<7} req={:<6} MiB ({cached}) — {}",
+                        row["id"].as_str().unwrap_or(""),
+                        row["context_length"].as_u64().unwrap_or(0),
+                        row["required_ram_mb"].as_u64().unwrap_or(0),
+                        row["fit_reason"].as_str().unwrap_or(""),
+                    );
+                }
+                let installed_names: Vec<&str> = external_runtimes
+                    .iter()
+                    .filter(|r| r["installed"].as_bool().unwrap_or(false))
+                    .filter_map(|r| r["name"].as_str())
+                    .collect();
+                let rt_summary = if installed_names.is_empty() {
+                    "none in PATH (`selfware` auto-downloads verified llama-server/PrismML packs on demand)".to_string()
+                } else {
+                    installed_names.join(", ")
+                };
+                println!("\n  Detected runtimes : {rt_summary}");
+                println!("  Next command      : {next_cmd}");
+            }
+            Ok(())
+        }
+        ModelsCommands::Inspect {
+            path,
+            json: as_json,
+        } => run_engine_command(&EngineCommands::Preflight {
+            path: path.clone(),
+            ctx: 32_768,
+            json: *as_json,
+        }),
+    }
+}

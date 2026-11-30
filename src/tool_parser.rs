@@ -70,24 +70,6 @@ static KIMI_ARG_REGEX: OnceLock<Regex> = OnceLock::new();
 static DEEPSEEK_CALL_REGEX: OnceLock<Regex> = OnceLock::new();
 static DEEPSEEK_DSML_CALL_REGEX: OnceLock<Regex> = OnceLock::new();
 static DEEPSEEK_DSML_PARAM_REGEX: OnceLock<Regex> = OnceLock::new();
-static FUNCTIONGEMMA_CALL_REGEX: OnceLock<Regex> = OnceLock::new();
-static FUNCTIONGEMMA_ARG_REGEX: OnceLock<Regex> = OnceLock::new();
-
-fn functiongemma_call_regex() -> &'static Regex {
-    FUNCTIONGEMMA_CALL_REGEX.get_or_init(|| {
-        Regex::new(
-            r"(?s)(?:<start_function_call>\s*)?call:([a-zA-Z_][a-zA-Z0-9_]*)\{([\s\S]*?)\}\s*<end_function_call>",
-        )
-        .expect("Invalid FunctionGemma call regex")
-    })
-}
-
-fn functiongemma_arg_regex() -> &'static Regex {
-    FUNCTIONGEMMA_ARG_REGEX.get_or_init(|| {
-        Regex::new(r"(?s)([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(?:<escape>([\s\S]*?)<escape>|([^,}]+))")
-            .expect("Invalid FunctionGemma arg regex")
-    })
-}
 
 fn kimi_call_regex() -> &'static Regex {
     KIMI_CALL_REGEX.get_or_init(|| {
@@ -477,6 +459,19 @@ fn payload_values(text: &str) -> Vec<std::ops::Range<usize>> {
             }
         }
     }
+    // FunctionGemma `<escape>...<escape>` string spans can contain multi-line
+    // file payloads quoting other tool syntaxes; mark matched pairs as payload.
+    const FG_ESC: &str = "<escape>";
+    let mut esc_cursor = 0usize;
+    while let Some(open_rel) = text[esc_cursor..].find(FG_ESC) {
+        let val_start = esc_cursor + open_rel + FG_ESC.len();
+        let Some(close_rel) = text[val_start..].find(FG_ESC) else {
+            break;
+        };
+        let val_end = val_start + close_rel;
+        values.push(val_start..val_end);
+        esc_cursor = val_end + FG_ESC.len();
+    }
     values
 }
 
@@ -711,11 +706,12 @@ fn collect_candidates(content: &str) -> Vec<Candidate> {
         (11, try_parse_kimi_tools(content, &code)),
         (12, try_parse_deepseek_tools(content, &code)),
         (13, try_parse_functiongemma_tools(content, &code)),
+        (14, try_parse_inkling2_tools(content, &code)),
         // Fenced JSON blocks are code by construction (not filtered by
         // `code`): `[^`]*` already stops a match at the next fence, so one
         // block cannot swallow another.
-        (14, try_parse_json_blocks(content)),
-        (15, try_parse_plain_function_calls(content, &code)),
+        (15, try_parse_json_blocks(content)),
+        (16, try_parse_plain_function_calls(content, &code)),
     ] {
         for (result, span) in found.unwrap_or_default() {
             all.push(Candidate {
@@ -730,6 +726,8 @@ fn collect_candidates(content: &str) -> Vec<Candidate> {
 
 /// Family number of the generic-wrapper family (`generic_wrapper_element_regex`).
 const GENERIC_WRAPPER_FAMILY: usize = 8;
+/// Family number of Google FunctionGemma (`<start_function_call>call:...<end_function_call>`).
+const FUNCTIONGEMMA_FAMILY: usize = 13;
 
 /// Resolve overlapping candidates: every piece of text is claimed by at most
 /// one call. Higher-priority families claim first (on overlap the family that
@@ -935,6 +933,7 @@ const TOOL_CALL_OPENERS: &[&str] = &[
     "<｜DSML｜invoke",
     "<|DSML|invoke",
     "<start_function_call>",
+    "<|content_invoke_tool_json|>",
 ];
 
 /// Whether streamed text has started a tool call in ANY supported syntax
@@ -949,11 +948,14 @@ pub(crate) fn text_opens_tool_call(text: &str) -> bool {
         || text.contains("<|tool_calls_begin|>")
         || text.contains("<｜DSML｜function_calls>")
         || text.contains("<|DSML|function_calls>")
+        || text.contains("<start_function_call>")
+        || text.contains("<|content_invoke_tool_json|>")
         || TOOL_CALL_OPENERS.iter().any(|o| text.contains(o))
 }
 
 /// Wrapper tokens that carry no call on their own (a stray `</tool_call>`
-/// after a parsed call, a `<tool_call>` directly around a parsed call).
+/// after a parsed call, a `<tool_call>` directly around a parsed call, or
+/// Inkling's `<|message_model|>` / `<|end_message|>` turn framing).
 const TOOL_CALL_WRAPPERS: &[&str] = &[
     "<tool_call>",
     "</tool_call>",
@@ -970,6 +972,8 @@ const TOOL_CALL_WRAPPERS: &[&str] = &[
     "</｜DSML｜function_calls>",
     "<|DSML|function_calls>",
     "</|DSML|function_calls>",
+    "<|message_model|>",
+    "<|end_message|>",
 ];
 
 fn strip_wrappers(text: &str) -> String {
@@ -985,13 +989,13 @@ fn guess_rejected_tool_name(region: &str) -> Option<String> {
     static NAME_REGEX: OnceLock<Regex> = OnceLock::new();
     let re = NAME_REGEX.get_or_init(|| {
         Regex::new(
-            r#"<function=([A-Za-z_][A-Za-z0-9_]*)|<name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</name>|<parameter=name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</parameter>|call\s+tool="([^"]+)"|(?:<｜tool▁call▁begin｜>|<\|tool_call_begin\|>|<｜tool▁sep｜>|<\|tool_sep\|>)\s*([A-Za-z_][A-Za-z0-9_]*)|(?:<｜DSML｜|<\|DSML\|)invoke\s+name="([^"]+)""#,
+            r#"<function=([A-Za-z_][A-Za-z0-9_]*)|<name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</name>|<parameter=name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</parameter>|call\s+tool="([^"]+)"|(?:<｜tool▁call▁begin｜>|<\|tool_call_begin\|>|<｜tool▁sep｜>|<\|tool_sep\|>)\s*([A-Za-z_][A-Za-z0-9_]*)|(?:<｜DSML｜|<\|DSML\|)invoke\s+name="([^"]+)"|<start_function_call>\s*call:([A-Za-z_][A-Za-z0-9_.-]*)|<\|content_invoke_tool_json\|>\s*\{[\s\S]*?"name"\s*:\s*"([^"]+)""#,
         )
         .expect("Invalid rejected-name regex")
     });
     let mut generic = None;
     for cap in re.captures_iter(region) {
-        let name = (1..=6)
+        let name = (1..=8)
             .find_map(|i| cap.get(i))
             .map(|m| m.as_str().to_string())?;
         if GENERIC_WRAPPER_NAMES.contains(&name.as_str()) {
@@ -1027,6 +1031,22 @@ fn rejection_tail_preview(raw: &str) -> String {
     }
 }
 
+fn is_truncated_inkling2_region(trimmed: &str) -> bool {
+    const MARKER: &str = "<|content_invoke_tool_json|>";
+    let Some(idx) = trimmed.rfind(MARKER) else {
+        return false;
+    };
+    let after = trimmed[idx + MARKER.len()..].trim_start();
+    if after.is_empty() {
+        return true;
+    }
+    if after.starts_with('{') {
+        extract_json_balanced(after).is_none()
+    } else {
+        !after.contains("<|end_message|>")
+    }
+}
+
 /// True when an unparsed tool-call region opens a call tag whose matching
 /// closing tag never appeared before the end of the region (e.g. when the
 /// upstream server cuts the stream mid-call on a repetition stop sequence or
@@ -1047,6 +1067,8 @@ fn is_truncated_tool_call_region(raw: &str) -> bool {
         || ((trimmed.contains("<｜DSML｜invoke") || trimmed.contains("<|DSML|invoke"))
             && !trimmed.contains("</｜DSML｜invoke")
             && !trimmed.contains("</|DSML|invoke"))
+        || (trimmed.contains("<start_function_call>") && !trimmed.contains("<end_function_call>"))
+        || is_truncated_inkling2_region(trimmed)
 }
 
 /// Regions outside every claimed span that open like a tool call (a
@@ -1102,7 +1124,10 @@ fn find_unparsed_regions(
             .collect();
         for p in inner {
             if !strip_wrappers(&content[start..p]).is_empty()
-                && (content[p..].starts_with("<tool_call>") || content[p..].starts_with("<tool>"))
+                && (content[p..].starts_with("<tool_call>")
+                    || content[p..].starts_with("<tool>")
+                    || content[p..].starts_with("<start_function_call>")
+                    || content[p..].starts_with("<|content_invoke_tool_json|>"))
             {
                 split.push(start..p);
                 start = p;
@@ -1170,9 +1195,10 @@ pub fn parse_tool_calls(content: &str) -> ParseResult {
             Ok(call) => {
                 let call = unwrap_generic_wrapper(call);
                 removed.push(candidate.span.clone());
-                // The same call restated in another syntax runs once.
+                // The same call restated in another syntax (or stuttered back-to-back
+                // by FunctionGemma) runs once while still claiming its text span.
                 let duplicate = seen.iter().any(|(family, name, args)| {
-                    *family != candidate.family
+                    (*family != candidate.family || candidate.family == FUNCTIONGEMMA_FAMILY)
                         && *name == call.tool_name
                         && *args == call.arguments
                 });
@@ -1286,6 +1312,11 @@ pub fn parse_tool_calls(content: &str) -> ParseResult {
             "<|DSML|function_calls>",
             "</|DSML|function_calls>",
         ] {
+            text = text.replace(token, "");
+        }
+    }
+    if content.contains("<|content_invoke_tool_json|>") {
+        for token in ["<|message_model|>", "<|end_message|>"] {
             text = text.replace(token, "");
         }
     }
@@ -1508,6 +1539,204 @@ fn try_parse_kimi_tools(
     }
 }
 
+/// Translate FunctionGemma's `<escape>...<escape>` and unquoted-key object body
+/// (`key:<escape>val<escape>,nested:[{k:1,ok:true}]`) into RFC-8259 JSON so
+/// nested arrays, objects, booleans, numbers, and strings containing quotes,
+/// braces, or `<end_function_call>` parse cleanly.
+fn translate_functiongemma_body_to_json(body: &str) -> Result<String> {
+    #[derive(Clone, Copy)]
+    enum FgContainer {
+        Object { at_member_start: bool },
+        Array,
+    }
+
+    const ESC: &str = "<escape>";
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok("{}".to_string());
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    out.push('{');
+    let mut stack = vec![FgContainer::Object {
+        at_member_start: true,
+    }];
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let rest = &trimmed[i..];
+        if rest.starts_with(ESC) {
+            let val_start = i + ESC.len();
+            let Some(esc_rel_end) = trimmed[val_start..].find(ESC) else {
+                anyhow::bail!("Unclosed <escape> delimiter in FunctionGemma arguments");
+            };
+            let raw_val = &trimmed[val_start..val_start + esc_rel_end];
+            out.push_str(&serde_json::to_string(raw_val)?);
+            i = val_start + esc_rel_end + ESC.len();
+            if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                *at_member_start = false;
+            }
+            continue;
+        }
+
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    let ch = trimmed[i..].chars().next().expect("valid utf-8");
+                    i += ch.len_utf8();
+                    out.push(ch);
+                    if ch == '\\' && i < bytes.len() {
+                        let next_ch = trimmed[i..].chars().next().expect("valid utf-8");
+                        i += next_ch.len_utf8();
+                        out.push(next_ch);
+                    } else if ch == '"' {
+                        break;
+                    }
+                }
+                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                    *at_member_start = false;
+                }
+            }
+            b'{' => {
+                out.push('{');
+                stack.push(FgContainer::Object {
+                    at_member_start: true,
+                });
+                i += 1;
+            }
+            b'[' => {
+                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                    *at_member_start = false;
+                }
+                out.push('[');
+                stack.push(FgContainer::Array);
+                i += 1;
+            }
+            b'}' | b']' => {
+                out.push(b as char);
+                let _ = stack.pop();
+                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                    *at_member_start = false;
+                }
+                i += 1;
+            }
+            b',' => {
+                out.push(',');
+                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                    *at_member_start = true;
+                }
+                i += 1;
+            }
+            b':' => {
+                out.push(':');
+                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                    *at_member_start = false;
+                }
+                i += 1;
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.'))
+                {
+                    i += 1;
+                }
+                let ident = &trimmed[start..i];
+                let after_ws = trimmed[i..].trim_start();
+                let is_key = matches!(
+                    stack.last(),
+                    Some(FgContainer::Object {
+                        at_member_start: true
+                    })
+                ) && after_ws.starts_with(':');
+
+                if is_key {
+                    out.push_str(&serde_json::to_string(ident)?);
+                } else {
+                    match ident {
+                        "true" | "True" => out.push_str("true"),
+                        "false" | "False" => out.push_str("false"),
+                        "null" | "None" => out.push_str("null"),
+                        _ => out.push_str(&serde_json::to_string(ident)?),
+                    }
+                    if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                        *at_member_start = false;
+                    }
+                }
+            }
+            _ => {
+                let ch = trimmed[i..].chars().next().expect("valid utf-8");
+                out.push(ch);
+                i += ch.len_utf8();
+                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
+                    *at_member_start = false;
+                }
+            }
+        }
+    }
+
+    out.push('}');
+    Ok(out)
+}
+
+/// Scan `s` starting at `{` for its matching closing `}`, skipping braces and
+/// tags that appear inside FunctionGemma `<escape>...<escape>` or `"..."` strings.
+fn extract_functiongemma_braces(s: &str) -> Option<(&str, usize)> {
+    const ESC: &str = "<escape>";
+    if !s.starts_with('{') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_json_str = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_json_str {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_json_str = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if s[i..].starts_with(ESC) {
+            let after_open = i + ESC.len();
+            let close_rel = s[after_open..].find(ESC)?;
+            i = after_open + close_rel + ESC.len();
+            continue;
+        }
+
+        match bytes[i] {
+            b'"' => in_json_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[1..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Try to parse Google FunctionGemma (`google/functiongemma-270m-it` / `unsloth/functiongemma-270m-it-GGUF`)
 /// delimiter-style tool calls:
 /// `<start_function_call>call:func_name{key:<escape>val<escape>,num:42}<end_function_call>`
@@ -1515,62 +1744,227 @@ fn try_parse_functiongemma_tools(
     content: &str,
     code: &[std::ops::Range<usize>],
 ) -> Option<Vec<SpannedCall>> {
-    if !content.contains("<end_function_call>") && !content.contains("<start_function_call>") {
+    const START_TAG: &str = "<start_function_call>";
+    const END_TAG: &str = "<end_function_call>";
+    if !content.contains(END_TAG) && !content.contains(START_TAG) {
         return None;
     }
-    let regex = functiongemma_call_regex();
-    let arg_regex = functiongemma_arg_regex();
+
     let mut results = Vec::new();
-    let mut seen_fg: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut cursor = 0usize;
 
-    for cap in live_matches(content, regex, code) {
-        let whole = cap.get(0).expect("regex group 0 always matches");
-        let raw = whole.as_str().to_string();
-        let span = whole.range();
-        let tool_name = cap[1].trim().to_string();
-        let body = cap[2].trim();
+    while cursor < content.len() {
+        let rest = &content[cursor..];
+        let next_start_tag = rest.find(START_TAG);
+        let next_bare_call = rest.find("call:");
 
-        let parsed_args = if body.is_empty() {
-            Ok(serde_json::json!({}))
-        } else if let Ok(json_obj @ serde_json::Value::Object(_)) =
-            parse_json_lenient(&format!("{{{body}}}"))
-        {
-            Ok(json_obj)
-        } else {
-            let mut map = serde_json::Map::new();
-            for acap in arg_regex.captures_iter(body) {
-                let key = acap[1].trim().to_string();
-                let val = if let Some(escaped) = acap.get(2) {
-                    serde_json::Value::String(escaped.as_str().to_string())
-                } else if let Some(primitive) = acap.get(3) {
-                    let p = primitive.as_str().trim();
-                    parse_json_lenient(p)
-                        .unwrap_or_else(|_| serde_json::Value::String(p.to_string()))
+        let (span_start, call_kw_pos) = match (next_start_tag, next_bare_call) {
+            (Some(st), _) => {
+                let tag_abs = cursor + st;
+                let after_tag = &content[tag_abs + START_TAG.len()..];
+                let ws = after_tag.len() - after_tag.trim_start().len();
+                if after_tag[ws..].starts_with("call:") {
+                    (tag_abs, tag_abs + START_TAG.len() + ws)
                 } else {
-                    serde_json::Value::Null
-                };
-                map.insert(key, val);
+                    cursor = tag_abs + START_TAG.len();
+                    continue;
+                }
             }
-            Ok(serde_json::Value::Object(map))
+            (None, Some(bc)) => {
+                let call_abs = cursor + bc;
+                if call_abs > 0 {
+                    let prev = content[..call_abs].chars().next_back().unwrap_or(' ');
+                    if prev.is_ascii_alphanumeric() || prev == '_' {
+                        cursor = call_abs + "call:".len();
+                        continue;
+                    }
+                }
+                (call_abs, call_abs)
+            }
+            (None, None) => break,
         };
 
-        if let Ok(ref args) = parsed_args {
-            if seen_fg
-                .iter()
-                .any(|(prev_name, prev_args)| *prev_name == tool_name && prev_args == args)
-            {
-                continue;
-            }
-            seen_fg.push((tool_name.clone(), args.clone()));
+        if in_spans(span_start, code) {
+            cursor = call_kw_pos + "call:".len();
+            continue;
         }
 
+        let after_call = &content[call_kw_pos + "call:".len()..];
+        let name_len = after_call
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        let tool_name = &after_call[..name_len];
+        let valid_name = !tool_name.is_empty()
+            && (tool_name.as_bytes()[0].is_ascii_alphabetic() || tool_name.as_bytes()[0] == b'_');
+        if !valid_name {
+            cursor = call_kw_pos + "call:".len();
+            continue;
+        }
+
+        let brace_pos = call_kw_pos + "call:".len() + name_len;
+        let Some((body, rel_after_brace)) = extract_functiongemma_braces(&content[brace_pos..])
+        else {
+            // Truncated or unclosed `{` — advance past opener so later calls parse
+            // and `find_unparsed_regions` reports the truncation.
+            cursor = brace_pos;
+            continue;
+        };
+
+        let after_brace_pos = brace_pos + rel_after_brace;
+        let tail = &content[after_brace_pos..];
+        let ws_after = tail.len() - tail.trim_start().len();
+        if !tail[ws_after..].starts_with(END_TAG) {
+            cursor = brace_pos + 1;
+            continue;
+        }
+
+        let span_end = after_brace_pos + ws_after + END_TAG.len();
+        cursor = span_end;
+        let raw = content[span_start..span_end].to_string();
+
+        let parsed_args = translate_functiongemma_body_to_json(body).and_then(|json_str| {
+            let val = parse_json_lenient(&json_str).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid arguments in FunctionGemma tool call '{}': {}",
+                    tool_name,
+                    e
+                )
+            })?;
+            if !val.is_object() {
+                anyhow::bail!(
+                    "FunctionGemma tool call '{}' arguments must be an object",
+                    tool_name
+                );
+            }
+            Ok(val)
+        });
+
         let call_res = parsed_args.map(|arguments| ParsedToolCall {
-            tool_name,
+            tool_name: tool_name.to_string(),
             arguments,
             raw_text: raw,
             parse_method: ParseMethod::Xml,
         });
-        results.push((call_res, span));
+        results.push((call_res, span_start..span_end));
+    }
+
+    if results.is_empty() {
+        None
+    } else {
+        Some(results)
+    }
+}
+
+/// Try to parse Thinking Machines Inkling-2-Mini native tool-call tokens:
+/// `<|content_invoke_tool_json|>{"name":"file_read","args":{"path":"src/lib.rs"}}<|end_message|>`
+/// (also accepts `"arguments"` as an alias for `"args"`).
+///
+/// Uses string-aware balanced brace extraction (`extract_json_balanced`) rather
+/// than slicing at `<|end_message|>` so `<|end_message|>` inside a `file_write`
+/// or `file_edit` string argument never truncates the JSON payload.
+fn try_parse_inkling2_tools(
+    content: &str,
+    code: &[std::ops::Range<usize>],
+) -> Option<Vec<SpannedCall>> {
+    const MARKER: &str = "<|content_invoke_tool_json|>";
+    const END_MSG: &str = "<|end_message|>";
+    if !content.contains(MARKER) {
+        return None;
+    }
+
+    let mut results = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = content[cursor..].find(MARKER) {
+        let marker_start = cursor + rel;
+        let json_start = marker_start + MARKER.len();
+
+        if in_spans(marker_start, code) {
+            cursor = json_start;
+            continue;
+        }
+
+        let after_marker = &content[json_start..];
+        let ws_len = after_marker.len() - after_marker.trim_start().len();
+        let body_start = json_start + ws_len;
+        let body = &content[body_start..];
+
+        // Require the payload immediately after `<|content_invoke_tool_json|>` to open a
+        // JSON object `{...}` so we never jump across a broken/truncated frame into a
+        // later `<|content_invoke_tool_json|>` call in the same message.
+        if !body.starts_with('{') {
+            cursor = json_start;
+            continue;
+        }
+
+        let Some((json_str, obj_rel_end)) = extract_json_balanced(body) else {
+            // Unbalanced braces: if an explicit `<|end_message|>` closes this broken frame
+            // before any subsequent `<|content_invoke_tool_json|>`, claim and reject just
+            // this frame; otherwise leave unclaimed so `find_unparsed_regions` reports
+            // mid-stream truncation while advancing `cursor` past only `MARKER`.
+            let next_marker = body.find(MARKER);
+            let next_end = body.find(END_MSG);
+            if let (Some(end_rel), Some(next_m)) = (next_end, next_marker) {
+                if end_rel < next_m {
+                    let span_end = body_start + end_rel + END_MSG.len();
+                    results.push((
+                        Err(anyhow::anyhow!(
+                            "Malformed or unclosed JSON object in Inkling-2 tool call"
+                        )),
+                        marker_start..span_end,
+                    ));
+                    cursor = span_end;
+                    continue;
+                }
+            }
+            cursor = json_start;
+            continue;
+        };
+
+        let obj_end = body_start + obj_rel_end;
+        let rest_after = &content[obj_end..];
+        let ws_after = rest_after.len() - rest_after.trim_start().len();
+        let span_end = if rest_after[ws_after..].starts_with(END_MSG) {
+            obj_end + ws_after + END_MSG.len()
+        } else {
+            obj_end
+        };
+        cursor = span_end;
+
+        let parsed = parse_json_lenient(json_str)
+            .map_err(|e| anyhow::anyhow!("Invalid JSON in Inkling-2 tool call: {e}"))
+            .and_then(|val| {
+                let Some(top_obj) = val.as_object() else {
+                    anyhow::bail!("Inkling-2 tool call payload must be a JSON object");
+                };
+                let name = top_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Inkling-2 tool call missing string `name`"))?
+                    .to_string();
+                let raw_args = top_obj
+                    .get("args")
+                    .or_else(|| top_obj.get("arguments"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Inkling-2 tool call '{name}' missing required `args` JSON object"
+                        )
+                    })?;
+                if !raw_args.is_object() {
+                    anyhow::bail!(
+                        "Inkling-2 tool call '{name}' `args` must be a JSON object, got {raw_args}"
+                    );
+                }
+                Ok(ParsedToolCall {
+                    tool_name: name,
+                    arguments: raw_args.clone(),
+                    raw_text: content[marker_start..span_end].to_string(),
+                    parse_method: ParseMethod::Json,
+                })
+            });
+        results.push((parsed, marker_start..span_end));
     }
 
     if results.is_empty() {
@@ -2262,3 +2656,112 @@ pub fn extract_text_only(content: &str) -> String {
 #[cfg(test)]
 #[path = "../tests/unit/tool_parser/tool_parser_tests_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cohort_dialect_tests {
+    use super::*;
+
+    #[test]
+    fn inkling2_preserves_end_message_token_inside_string_arguments() {
+        let raw = r#"<|message_model|><|content_invoke_tool_json|>{"name":"file_write","args":{"path":"tests/fixture.txt","content":"prefix <|end_message|> suffix with } brace"}}<|end_message|>"#;
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0].tool_name, "file_write");
+        assert_eq!(res.tool_calls[0].arguments["path"], "tests/fixture.txt");
+        assert_eq!(
+            res.tool_calls[0].arguments["content"],
+            "prefix <|end_message|> suffix with } brace"
+        );
+        assert!(res.text_content.is_empty(), "got: {:?}", res.text_content);
+    }
+
+    #[test]
+    fn inkling2_multiple_calls_and_non_object_args_rejection_recovery() {
+        // First call has invalid non-object `args` (array), second and third calls are valid.
+        let raw = concat!(
+            "<|message_model|><|content_invoke_tool_json|>{\"name\":\"file_read\",\"args\":[\"not\",\"an\",\"object\"]}<|end_message|>\n",
+            "<|content_invoke_tool_json|>{\"name\":\"file_read\",\"args\":{\"path\":\"src/lib.rs\"}}<|end_message|>\n",
+            "<|content_invoke_tool_json|>{\"name\":\"git_status\",\"arguments\":{}}"
+        );
+        let res = parse_tool_calls(raw);
+        assert_eq!(res.tool_calls.len(), 2, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "file_read");
+        assert_eq!(res.tool_calls[0].arguments["path"], "src/lib.rs");
+        assert_eq!(res.tool_calls[1].tool_name, "git_status");
+        assert_eq!(res.rejections.len(), 1, "{res:?}");
+        assert_eq!(res.rejections[0].tool_name.as_deref(), Some("file_read"));
+        assert!(res.rejections[0].reason.contains("must be a JSON object"));
+    }
+
+    #[test]
+    fn truncated_inkling2_and_functiongemma_calls_detected_by_sweep_helpers() {
+        assert!(text_opens_tool_call(
+            "<|message_model|><|content_invoke_tool_json|>{\"name\":\"file_write\""
+        ));
+        assert!(text_opens_tool_call(
+            "<start_function_call>call:file_write{path:<escape>a.rs"
+        ));
+
+        let trunc_ink = r#"<|message_model|><|content_invoke_tool_json|>{"name":"file_write","args":{"path":"src/main.rs","content":"fn main() { <|end_message|> "#;
+        let res_ink = parse_tool_calls(trunc_ink);
+        assert!(res_ink.tool_calls.is_empty());
+        assert_eq!(res_ink.rejections.len(), 1, "{res_ink:?}");
+        assert_eq!(
+            res_ink.rejections[0].tool_name.as_deref(),
+            Some("file_write")
+        );
+        assert!(
+            res_ink.rejections[0]
+                .reason
+                .contains("truncated mid-stream"),
+            "got: {}",
+            res_ink.rejections[0].reason
+        );
+
+        let trunc_fg =
+            "<start_function_call>call:grep_search{pattern:<escape>ensure_model<escape>,path:<escape>src/";
+        let res_fg = parse_tool_calls(trunc_fg);
+        assert!(res_fg.tool_calls.is_empty());
+        assert_eq!(res_fg.rejections.len(), 1, "{res_fg:?}");
+        assert_eq!(
+            res_fg.rejections[0].tool_name.as_deref(),
+            Some("grep_search")
+        );
+        assert!(
+            res_fg.rejections[0].reason.contains("truncated mid-stream"),
+            "got: {}",
+            res_fg.rejections[0].reason
+        );
+    }
+
+    #[test]
+    fn functiongemma_nested_objects_arrays_and_escaped_delimiters_parse() {
+        let raw = concat!(
+            "<start_function_call>call:file_multi_edit{",
+            "path:<escape>src/engine/mod.rs<escape>,",
+            "edits:[",
+            "{old_str:<escape>fn a() { }<escape>,new_str:<escape>fn a() { /* <end_function_call> */ }<escape>,line:10},",
+            "{old_str:<escape>\"quoted\"<escape>,new_str:<escape>ok<escape>,line:25}",
+            "],",
+            "dry_run:false,",
+            "options:{create:True,retries:2}",
+            "}<end_function_call>"
+        );
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1, "{res:?}");
+        let call = &res.tool_calls[0];
+        assert_eq!(call.tool_name, "file_multi_edit");
+        assert_eq!(call.arguments["path"], "src/engine/mod.rs");
+        assert_eq!(call.arguments["dry_run"], false);
+        assert_eq!(call.arguments["options"]["create"], true);
+        assert_eq!(call.arguments["options"]["retries"], 2);
+        assert_eq!(call.arguments["edits"][0]["line"], 10);
+        assert_eq!(
+            call.arguments["edits"][0]["new_str"],
+            "fn a() { /* <end_function_call> */ }"
+        );
+        assert_eq!(call.arguments["edits"][1]["old_str"], "\"quoted\"");
+    }
+}

@@ -108,24 +108,42 @@ impl App {
     /// Build the interactive Tips & Tricks guide for `/tips [topic]` in TUI Chat.
     pub fn format_tips_guide(topic: &str) -> String {
         match topic.trim().to_ascii_lowercase().as_str() {
+            "data" | "copy" | "paste" | "export" | "import" | "mouse" | "select" | "image"
+            | "clipboard" => {
+                "📋 **Data In / Data Out — Copy, Select, Paste, Image, Export & Import**:\n  \
+                 • **Mouse Drag-Select (`Ctrl+M` or `/mouse`)**: Press `Ctrl+M` to toggle `🖱️ SELECT` mode (disables TUI mouse capture so you can natively highlight & copy any text with your mouse cursor in Windows Terminal, PowerShell, macOS, or Linux). In UI mode, **Right-Click** any pane (`Chat`, `Logs`, `Garden`) to copy its clean text to your clipboard!\n  \
+                 • **Fast Copy (`/copy` | `/cp` | `/yank` | `Ctrl+O`)**:\n    \
+                   - `/copy` or `Ctrl+O` — Copy the last assistant reply (or press `c`/`y` inside focused `Logs` or `Garden View`)\n    \
+                   - `/copy transcript` — Copy the entire clean Chat transcript (no TUI box borders!)\n    \
+                   - `/copy logs`       — Copy all session logs to the system clipboard\n    \
+                   - `/copy code`       — Extract & copy the latest fenced code block (` ```...``` `)\n    \
+                   - `/copy garden`     — Copy the Digital Garden codebase report\n  \
+                 • **Fast Paste & Image Paste (`Ctrl+V` | `/paste` | `/image`)**:\n    \
+                   - `Ctrl+V` or `/paste` — Paste clipboard text, file paths, or (if an image is on your clipboard) auto-save the screenshot to `.selfware/clipboard/` and attach `[Image: <path>]`!\n    \
+                   - `/paste image` or `/image [<path>]` — Explicitly capture a clipboard screenshot or attach an image file (`.png`, `.jpg`, `.webp`, `.gif`).\n  \
+                 • **Fast Export & Import (`/export` | `/save` & `/import` | `/load`)**:\n    \
+                   - `/export [transcript|json|logs|garden|all] [path]` — Save clean `.md`, `.json`, or `.log` to `.selfware/exports/` (and copy to clipboard).\n    \
+                   - `/import <path>` — Load any text/code/log file, exported session `.json`, or image directly into Chat."
+                    .to_string()
+            }
             "garden" | "tree" | "explorer" => {
                 "🌳 **Garden View Tips & Tricks (`/garden` | `Ctrl+G`)**:\n  \
-                 • **Open / Zoom**: Press `Ctrl+G` (or run `/garden`) to focus and zoom the interactive Garden Explorer full-screen.\n  \
-                 • **Navigate**: Use `↑`/`↓` or `j`/`k` to move through directories (beds) and files (plants).\n  \
-                 • **Expand / Collapse**: Press `Enter` or `Space` (or `→`/`l` and `←`/`h`) to expand or collapse a directory bed.\n  \
+                 • **Open / Zoom**: Press `Ctrl+G` (or run `/garden`) to focus and zoom the interactive Garden Explorer full-screen (`Tab` / `Shift+Tab` cycle panes).\n  \
+                 • **Navigate**: Use `↑`/`↓` or `j`/`k` (or `PgUp`/`PgDn`, mouse wheel, or left-click) to move through directories (beds) and files (plants).\n  \
+                 • **Preview File or Expand Bed (`Enter` / `i`)**: Press `Enter` on a directory bed to expand/collapse it, or press `Enter` or `i` on a file to preview it in Chat and pre-fill `/analyze <path>` ready to send with `Enter`!\n  \
+                 • **Copy Path (`c` / `y` / Right-Click)**: Press `c`, `y`, or right-click inside Garden View to copy the selected path.\n  \
                  • **Expand All**: Press `a` inside Garden View (or run `/garden expand`) to expand or collapse all beds at once.\n  \
-                 • **Inspect in Chat**: Press `i` on any selected file or directory to jump back to Chat and analyze it.\n  \
                  • **Rescan & Status**: Press `r` (or run `/garden rescan`) to refresh file metrics; run `/garden status` for a text summary in chat.\n  \
-                 • **Return to Chat**: Press `Esc`, `Ctrl+G`, or `Tab` to return focus to the Chat input."
+                 • **Return to Chat**: Press `Esc` to return focus directly to Chat (`Ctrl+G` toggles zoom back to Chat; `Tab` / `Shift+Tab` cycle panes)."
                     .to_string()
             }
             "chat" | "queue" | "input" => {
                 "💬 **Chat & Live Steering Tips**:\n  \
                  • **Type & Queue Anytime**: You never have to wait for a run to finish! Type a follow-up instruction while the agent is working and press `Enter` to queue it (`📨 /queue list`, `/queue clear`).\n  \
-                 • **Clipboard Paste**: Press `Ctrl+V` (or terminal paste) to paste multi-line snippets or stack traces.\n  \
-                 • **Scroll Chat History**: Use `↑`/`↓` when Chat is focused to scroll through earlier messages.\n  \
-                 • **Command Palette**: Press `Ctrl+P` to fuzzy-search all slash commands and actions.\n  \
-                 • **Context & Memory**: Use `/ctx`, `/memory`, `/cost`, `/compact` (to compress long history), or `/clear` (to start fresh)."
+                 • **Copy & Select (`Ctrl+O`, `Ctrl+M`, `/copy`)**: Press `Ctrl+O` to copy the last reply, `/copy transcript` for the whole chat, `/copy logs` for logs, `/copy code` for code, or `Ctrl+M` to toggle native mouse text selection.\n  \
+                 • **Paste Text & Images (`Ctrl+V`, `/paste`, `/image`)**: Press `Ctrl+V` (or `/paste image`) to paste multi-line text, file paths, or clipboard screenshots.\n  \
+                 • **Export & Import (`/export`, `/import`)**: Save transcripts/logs/JSON with `/export` or load files/sessions/images with `/import <path>`.\n  \
+                 • **Command Palette**: Press `Ctrl+P` to fuzzy-search all slash commands and actions."
                     .to_string()
             }
             "phi" | "fox" | "endpoint" | "gemma" | "failover" => {
@@ -145,26 +163,28 @@ impl App {
                     .to_string()
             }
             _ => {
-                "💡 **Selfware UI Chat — Tips & Tricks Playbook** (`/tips [chat|garden|phi|safety]`):\n\
+                "💡 **Selfware UI Chat — Tips & Tricks Playbook** (`/tips [data|chat|garden|phi|safety]`):\n\
                  \n\
-                 1. 💬 **Chat & Live Steering**:\n  \
+                 1. 📋 **Fast Data In & Out (Copy, Select, Paste, Image, Export, Import)**:\n  \
+                    • **Copy**: `Ctrl+O` or `/copy [last|transcript|logs|code|garden]` (or Right-Click any pane, or press `c`/`y` in focused `Logs`/`Garden`).\n  \
+                    • **Mouse Text Select**: Press `Ctrl+M` (or `/mouse`) to toggle native mouse drag-select vs UI clicking.\n  \
+                    • **Paste & Images**: `Ctrl+V` or `/paste [text|image|<path>]` (auto-captures clipboard screenshots to `.selfware/clipboard/`!).\n  \
+                    • **Export / Import**: `/export [transcript|json|logs|garden|all] [path]` and `/import <path>`.\n\
+                 \n\
+                 2. 💬 **Chat & Live Steering**:\n  \
                     • Type a prompt and press `Enter`. While a task is running, keep typing and press `Enter` to **queue/steer** follow-up instructions (`📨 /queue`).\n  \
-                    • Press `Ctrl+P` to open the fuzzy **Command Palette**, or `Ctrl+V` to paste from the system clipboard.\n\
+                    • Press `Ctrl+P` to open the fuzzy **Command Palette**.\n\
                  \n\
-                 2. 🌳 **Interactive Garden View (`Ctrl+G` or `/garden`)**:\n  \
-                    • Press `Ctrl+G` (or run `/garden`) to zoom the codebase **Garden Explorer**.\n  \
-                    • Inside Garden View: `↑/↓` or `j/k` to navigate · `Enter`/`Space` to expand/collapse a directory bed · `a` to expand/collapse all · `i` to inspect the selected file/bed in Chat · `r` to rescan · `Esc`/`Ctrl+G` to return to Chat.\n  \
-                    • Run `/garden status` for a quick codebase health & directory table right in Chat.\n\
+                 3. 🌳 **Interactive Garden View (`Ctrl+G`, `Tab`, or `/garden`)**:\n  \
+                    • `Tab` / `Shift+Tab` cycle panes; `Ctrl+G` (or `/garden`) opens and zooms the codebase **Garden Explorer** (auto-expands top directory).\n  \
+                    • Inside Garden View: `↑/↓` or `j/k` to move · `Enter` on a folder to expand/collapse · `Enter` or `i` on a file to preview it in Chat and pre-fill `/analyze <path>` ready to send with `Enter` · `c`/`y` to copy path · `a` to expand all · `z` to zoom · `Esc` to return to Chat.\n\
                  \n\
-                 3. 🦊 **Phi Fox & FunctionGemma Endpoint Failover (`Ctrl+F`, `/phi`, `/endpoint`)**:\n  \
+                 4. 🦊 **Phi Fox & FunctionGemma Endpoint Failover (`Ctrl+F`, `/phi`, `/endpoint`)**:\n  \
                     • Press `Ctrl+F` (or `/phi`) for the **Phi Fox Arena**: `[m]` Bug Hunt · `[s]` Screen Audit · `[t]` Multi-Terminal · `[e]` Endpoint Scout.\n  \
                     • Endpoint down? Run `/endpoint scout` (or `/gemma`) to load local **FunctionGemma 270M** and automatically switch to a verified live LAN/local endpoint.\n\
                  \n\
-                 4. 🛡️ **Recovery, Undo & Container Isolation**:\n  \
-                    • `Ctrl+Y` (`/yolo`) toggle auto-approval · `Ctrl+K` (`/sandbox`) toggle container isolation · `Ctrl+U` (`/unstuck`) nudge stalled task · `Ctrl+Z` (`/rollback`) undo last edit · `Esc` cancel run.\n\
-                 \n\
-                 5. 📐 **Layouts & Panes**:\n  \
-                    • `Tab` / `Shift+Tab` cycle focus between panes · `z` zoom focused pane · `Ctrl+D` toggle Dashboard/Focus chat · `Ctrl+T` Tasks manager · `?` keyboard shortcuts."
+                 5. 🛡️ **Recovery, Undo & Container Isolation**:\n  \
+                    • `Ctrl+Y` (`/yolo`) toggle auto-approval · `Ctrl+K` (`/sandbox`) toggle container isolation · `Ctrl+U` (`/unstuck`) nudge stalled task · `Ctrl+Z` (`/rollback`) undo last edit · `Esc` cancel run."
                     .to_string()
             }
         }
@@ -178,8 +198,9 @@ impl App {
                 role: MessageRole::System,
                 content: "Welcome to your Selfware workshop! 🦊🌱\n\
                           • Quick Start: Type any coding task and press Enter (while running, press Enter to queue follow-ups).\n\
+                          • Data I/O:    Ctrl+O /copy (last/transcript/logs/code) · Ctrl+M Mouse Select · Ctrl+V /paste (text/image) · /export · /import\n\
                           • Power Keys:  Ctrl+P Palette · Ctrl+G Garden Explorer · Ctrl+F Phi Fox Arena · Ctrl+Y YOLO · Ctrl+K Sandbox · ? Help\n\
-                          • Commands:    /tips (Tips & Tricks) · /garden (Codebase Tree) · /endpoint scout (FunctionGemma Failover) · /phi hunt · /workflow"
+                          • Commands:    /tips (Playbook) · /garden (Codebase Tree) · /endpoint scout (FunctionGemma Failover) · /phi hunt · /workflow"
                     .into(),
                 timestamp: chrono::Local::now().format("%H:%M").to_string(),
             }],
@@ -514,8 +535,27 @@ impl App {
         let inner = input_block.inner(area);
         frame.render_widget(input_block, area);
 
+        let single_line: String = self
+            .input
+            .chars()
+            .map(|ch| if ch == '\n' || ch == '\r' { '↵' } else { ch })
+            .collect();
+        let avail_cols = inner.width.saturating_sub(2) as usize;
+        let char_vec: Vec<char> = single_line.chars().collect();
+        let clamped_cursor = self.cursor.min(char_vec.len());
+        let h_offset = if avail_cols > 0 && clamped_cursor >= avail_cols {
+            clamped_cursor + 1 - avail_cols
+        } else {
+            0
+        };
+        let visible_input: String = char_vec
+            .into_iter()
+            .skip(h_offset)
+            .take(avail_cols.max(1))
+            .collect();
+
         let input_text = if is_focused {
-            Paragraph::new(format!("❯ {}", self.input))
+            Paragraph::new(format!("❯ {}", visible_input))
                 .style(Style::default().fg(TuiPalette::PARCHMENT))
         } else {
             Paragraph::new(" — ".to_string()).style(TuiPalette::muted_style())
@@ -523,8 +563,14 @@ impl App {
         frame.render_widget(input_text, inner);
 
         // Show cursor only when focused
-        if is_focused {
-            frame.set_cursor_position((inner.x + 2 + self.cursor as u16, inner.y));
+        if is_focused && inner.width > 0 && inner.height > 0 {
+            let rel_cursor = clamped_cursor.saturating_sub(h_offset);
+            let cursor_x = inner
+                .x
+                .saturating_add(2)
+                .saturating_add(u16::try_from(rel_cursor).unwrap_or(u16::MAX))
+                .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
+            frame.set_cursor_position((cursor_x, inner.y));
         }
     }
 
@@ -567,7 +613,7 @@ impl App {
         frame.render_widget(clear, palette_area);
 
         // Render palette
-        self.palette.render(frame, palette_area, self.selected);
+        self.palette.render(frame, palette_area, None);
     }
 
     /// Byte offset in `self.input` for the current char-index cursor.

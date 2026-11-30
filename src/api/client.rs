@@ -3453,6 +3453,7 @@ pub(crate) fn parse_retry_after_secs_unclamped(body: &str) -> Option<u64> {
 /// Extract a provider cooldown / retry-after window (in seconds) from an error
 /// body or message (e.g. `"Queue purged by operator; admission held for 115s cooldown."`,
 /// `"retry after 30s"`, `"retry_after": 15`), clamped to 300s.
+#[allow(dead_code)]
 pub(crate) fn parse_retry_after_from_body(body: &str) -> Option<u64> {
     parse_retry_after_secs_unclamped(body).map(|secs| secs.min(300))
 }

@@ -223,34 +223,24 @@ a coding task verified. Secure artifact traversal is currently Unix-only. See
 >
 > Browse the full free list at <https://openrouter.ai/models?q=%3Afree>.
 
-> ### 🌱 Boot assistant — a tiny local model that helps you set Selfware up
+> ### 🌱 Zero-key cold start & hardware-guided setup (`selfware boot`)
 >
-> Want help configuring your own backend, fully offline? Run
-> [`google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant`](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant)
-> — a 0.16 GB instruction-tuned model whose job is to be your **setup buddy**:
-> it explains Selfware's settings, helps you write `config.toml` for your
-> endpoint (local server, OpenRouter, or a provider of choice), and walks you
-> through `llm-doctor` output when something fails validation. It is an
-> onboarding assistant, not a coding model — use it to get configured, then
-> switch to a real model for agent work.
+> Starting fresh with **no API key and no local server configured**? Run:
 >
 > ```bash
-> # 1. Serve it (any OpenAI-compatible server works; transformers is enough here):
-> pip install "transformers[serve]"
-> transformers serve google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant   # http://localhost:8000
->
-> # 2. Point Selfware at it (boot.toml):
-> #    endpoint = "http://localhost:8000/v1"
-> #    model    = "google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant"
-> #    context_length = 32768
-> selfware --config boot.toml chat
+> selfware boot          # Guided recipe-card wizard (cloud, Ollama, MLX, vLLM, or bundled GGUF)
+> selfware models fit    # Probe CPU/RAM/VRAM/disk and see which local cohort tier fits
+> selfware boot --chat   # Offline hardware-aware setup Q&A with FunctionGemma 270M (<1 GiB RAM)
 > ```
 >
-> Ask it things like *"I have an OpenRouter key and no GPU — write my config"*
-> or *"llm-doctor says endpoint not reachable, what do I check?"* — then run
-> `selfware llm-doctor` to verify the result mechanically. A 2B-class model
-> can give wrong answers; `llm-doctor` is the source of truth for whether a
-> config actually works.
+> `selfware boot --chat` runs Google **FunctionGemma 270M IT**
+> (`functiongemma-270m-it-UD-Q6_K_XL.gguf`, 273 MB GGUF, ~476 MiB RSS, 32k context)
+> via a SHA-256-verified `llama-server` runtime pack on `127.0.0.1:8787`, injecting a
+> live **Measured Machine & Capability Brief** (`/hardware`, `/fit`, `/download`,
+> `/capabilities`). FunctionGemma 270M is an onboarding and single-tool routing
+> assistant, not a coding model: configurations always come from deterministic
+> recipe cards (`selfware boot --cards`), never raw model prose, and
+> `selfware llm-doctor` mechanically verifies the resulting setup.
 
 ### 1. Install Selfware
 
@@ -323,7 +313,29 @@ docker run --rm -it -v "$(pwd):/workspace" -w /workspace selfware chat
 
 ### 2. Find the Right Model for Your Hardware
 
-Not sure which model fits your GPU? **[llmfit](https://github.com/AlexsJones/llmfit)** detects your hardware and recommends the best model automatically:
+#### Hardware-to-Capability User Guide
+
+Selfware ships built-in hardware probing, GGUF header preflight, and deterministic memory budgeting (`Total Memory = Model Weights + KV Cache + Compute Headroom`, using `-np 1 --no-repack`, `q8_0` KV up to `128k`, `q4_0` KV at `256k`, and bounded sliding-window attention `LLAMA_ARG_SWA_FULL=0` on looped MoE models):
+
+```bash
+selfware engine probe                                     # Detect CPU ISA, RAM/cgroup limits, Metal/CUDA/ROCm/Vulkan
+selfware models fit                                       # Check all 4 local cohort tiers + speed/context/scope brief
+selfware engine plan ternary-bonsai-2.5-27b-ptq1          # Show exact runtime pack, GPU layers, KV dtype, and server flags
+selfware engine preflight ./path/to/model.gguf --ctx 32768 # Constant-memory GGUF v3 header & F16/Q8_0/Q4_0 KV budget
+selfware boot --chat                                      # Interactive hardware-guided setup Q&A (FunctionGemma 270M)
+```
+
+| Usable Hardware Budget | Recommended Tier & Model ID | Memory Math (`Weights + KV + Headroom`) | Context Window | Expected Speed Tier | Realistic Task Scope |
+|------------------------|-----------------------------|-----------------------------------------|----------------|---------------------|----------------------|
+| **`< 520 MiB` free RAM** (micro VPS / tight cgroup) | **Remote fallback** (`openrouter-free` / `selfware-design`) | `0 MiB` local VRAM (local neural inference refused `< 520 MiB`) | Up to `1M` | Provider-dependent | Full multi-file repository engineering via cloud or LAN (`ollama`, `vllm`, `sglang`) |
+| **`>= 520 MiB` RAM** (`< 1 GiB` tier) | **Tier 1: `boot-assistant`** (FunctionGemma 270M `UD-Q6_K_XL`) | `273 MB` weights + `q8_0` KV + headroom ≈ **`476–520 MiB`** | `32k` | Ultra-fast (`80–240+ tok/s` CPU/Metal) | Offline setup Q&A (`boot --chat`), `/endpoint scout`, single-tool routing (**not** multi-file coding) |
+| **`>= 1,580 MiB` RAM** (`< 2 GiB` tier; `4–8 GiB` laptops/containers) | **Tier 2: `lfm3-1.7b-gsq-1gb`** (or `lfm3-1.7b-gsq-slq` `1.59 GB`) | `1.00 GB` weights + KV + headroom ≈ **`1,580–2,000 MiB`** (`256k` `q4_0` ≈ `1.95 GiB` RSS) | `64k` / `128k` / **`256k`** | Fast (`25–85 tok/s` CPU · `90–220+ tok/s` GPU) | Single-file edits, focused bug fixes, shell/git tool routing, long-context repo Q&A |
+| **`>= 7,600 MiB` VRAM / unified** (or `8+` core CPU w/ `>= 12 GiB` free RAM) | **Tier 3: `ternary-bonsai-2.5-27b-ptq1`** (PrismML `PTQ1_0` via `PrismML-Eng/llama.cpp`) | `5.58 GiB` weights + `32k` `q8_0` KV + headroom ≈ **`7,450–7,700 MiB`** (`< 8 GiB`) | `16k` / `32k` / `64k` | Moderate GPU (`20–55 tok/s`) · Slow CPU (`4–12 tok/s`) | Multi-file debugging, grounded code reviews, structured tool chains, medium-horizon tasks |
+| **`>= 10,900 MiB` VRAM** (`12+ GiB` GPU) or **`16+ GiB` unified RAM** (or `8+` core CPU w/ `>= 16 GiB` free RAM) | **Tier 4: `inkling-2-mini-gsq-rco-q2k-xl`** (looped sparse MoE `128E/8A`, bounded SWA) | `9.12 GiB` weights + bounded SWA KV + headroom ≈ **`10,900–11,600 MiB`** | `32k` / `64k` / `128k` | Fast sparse MoE (`45–130+ tok/s` GPU · `12–30 tok/s` CPU) | Flagship local multi-file repository engineering, test-driven debugging, autonomous refactoring |
+
+Switch tiers live inside the TUI with `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` or fail over automatically across local/LAN/cloud servers (`ollama`, Apple Silicon `mlx_lm.server` via `local-mlx`, `vllm`, `sglang`, `lmstudio`) with `/endpoint scout`.
+
+Want to explore hundreds of third-party HuggingFace models beyond the built-in 4-tier cohort? **[llmfit](https://github.com/AlexsJones/llmfit)** also detects your hardware and scores general models:
 
 ```bash
 # Install llmfit
@@ -449,6 +461,75 @@ selfware --tui
 ```
 
 ---
+
+## What's New in 0.9.15
+
+0.9.15 consolidates the `0.9.10`–`0.9.15` release train: it ships a zero-key
+hardware-guided bootstrap (`selfware boot`, `selfware engine`, `selfware models`)
+across a 4-tier SHA-256-verified local GGUF cohort, an 8-infrastructure verification
+matrix, Wave 21 Lean 4 ↔ Rust formal bisimulation (`PA1–PA82`, `402` rows in
+`phi_arena_trust_table.json` / `1,063` total rows), and end-to-end honesty, safety,
+Windows, and TUI improvements. Details are in [CHANGELOG.md](CHANGELOG.md):
+
+- **FunctionGemma 270M hardware-guided bootstrap & 4-tier local model cohort (`selfware boot`, `selfware engine`, `selfware models`).**
+  Zero-key cold start probes CPU SIMD ISA (`AVX2+FMA`, `AVX-512 VNNI`, `ARM64 NEON`/`DotProd`/`I8MM`),
+  Linux cgroup v1/v2 RAM limits, Apple Metal `iogpu.wired_limit_mb` working set
+  (including the M5 `GGML_METAL_TENSOR_DISABLE=1` quirk), NVIDIA NVML CUDA, AMD ROCm
+  KFD/DRM sysfs, and hardware Vulkan ICDs. `selfware boot --chat` and `selfware models fit`
+  explain what fits and what is realistically achievable on your machine, guiding
+  upgrades across the 4-tier GGUF cohort — Tier 1 `boot-assistant` FunctionGemma 270M
+  (`< 1 GiB`, `32k` ctx), Tier 2 `lfm3-1.7b-gsq` (`< 2 GiB`, `64k`/`128k` `q8_0` and
+  `256k` `q4_0` KV context), Tier 3 `ternary-bonsai-2.5-27b-ptq1` (`< 8 GiB` via
+  auto-fetched `PrismML-Eng/llama.cpp`), and Tier 4 `inkling-2-mini-gsq-rco-q2k-xl`
+  (`12+ GiB` VRAM / `16+ GiB` unified RAM with bounded SWA) — plus recipe cards for
+  `ollama`, Apple Silicon `mlx_lm.server` (`local-mlx`), `vllm`, `sglang`, `lmstudio`,
+  `openrouter-free`, and `selfware-design`. See the
+  [Hardware-to-Capability User Guide](#hardware-to-capability-user-guide).
+- **Multi-model, multi-infrastructure verification matrix (`SELFWARE_SIMULATE_HARDWARE_JSON` & `scripts/eval_local_models.py`).**
+  `python3 scripts/eval_local_models.py --hardware-matrix-check <selfware-bin>`
+  validates zero-contradiction probing and model-fit recommendations across 8
+  canonical simulated infrastructures (`512 MiB` VPS, `2 GiB` ARM64 cgroup container,
+  `6 GiB` RTX 3050 Windows, `8 GiB` Apple M1, `12 GiB` RTX 3060 + `7 GiB` host RAM,
+  `16 GiB` CPU laptop, `16 GiB` Radeon RX 9070 XT ROCm, and `96 GiB` Apple M2 Max
+  Studio) while explicitly tagging `hardware.simulated = true`. Full cohort runs
+  score **GSM8K**, **HumanEval** (isolated scrubbed temp dirs), **BFCL**, and
+  **MMLU-CS** alongside hard RSS + discrete VRAM ceilings and degenerate
+  reasoning-loop guards.
+- **402-row Lean 4 ↔ Rust formal bisimulation (`PA1–PA82`) & honesty/security hardening.**
+  Wave 21 (`PA79`–`PA82`) brings `formal/PhiArenaAndTrustBounds.lean` to `402`
+  decision-table rows (`442` theorems) and `formal/` to `1,063` total rows (`680`
+  theorems across `11` `.lean` files, `14,940` lines, zero `sorry`/`admit`/`axiom`):
+  - *Honest non-neural separation (`PA79`):* `StandbyNoServer` and deterministic
+    `StubHarness` report `neural_inference: false`; `llama-server` `/health` and
+    endpoint scouting reject `"is_stub": true` / `"neural_inference": false` and
+    never infer a live engine from an on-disk binary alone; URL privacy tiers
+    (`SovereignLoopback`, `PrivateLanCompute`, `TunnelOrHf`, `ExternalCloud`) parse
+    `url.host()` strictly to block spoofed subdomains and non-RFC1918/non-CGNAT blocks.
+  - *Hardware-fit & local context coherence (`PA80`):* Linux cgroup clamping,
+    `available_memory == 0` guard (never reporting 100% total RAM free), local
+    `.gguf` clamping away from the 1M cloud context default, and system-prompt
+    rebuild on `native_function_calling` transitions.
+  - *Quote-masked safety guardrails & persistence safety (`PA81`):* `mcp_*` tool
+    calls are screened alongside `shell_exec`, governance paths block across all
+    file-mutation tools, pipeline-stage tokenization blocks `curl | sh` while
+    allowing `curl | sha256sum` and prose/search strings, `TRUST: DETERMINISTIC_GUARDRAIL`
+    requires 100% self-test pass, checkpoint pruning unlinks `.json.lock` only
+    after non-blocking `flock` acquisition, and `LongTermStore::load_all` never
+    deletes user memory files on disk.
+  - *Pure-Rust quantization kernels & balanced tool parsers (`PA82`):* IEEE-754
+    round-to-nearest-even `f32_to_f16`, `ggml`-compatible `Q2_0`, PrismML `PTQ1_0`
+    (`GGML_TYPE_PTQ1_0 = 143`) + Sylvester Walsh-Hadamard, exact LFM3 `6/5/13`
+    layer budgeting, fail-closed GGUF v3 preflight on unknown tensor types, and
+    string-balanced Inkling (`<|content_invoke_tool_json|>`) & FunctionGemma
+    (`<start_function_call>`) tool parsing.
+- **TUI, Phi Fox, headless preflight & Windows (`0.9.10`–`0.9.15`).**
+  Unattended runs preflight `/models` and name unreachable endpoints (`0.9.10`),
+  Windows direct `.exe` launch, double-input, and Winsock `SystemRoot` preservation
+  work out of the box (`0.9.10`–`0.9.12`), `CALL_TIME_CAP` recovers cleanly without
+  freezing the TUI alongside the Phi Fox visual/multi-terminal meta-agent (`0.9.13`),
+  and the TUI adds `/endpoint scout` failover, interactive Garden View with
+  right-click clipboard copy and streaming 64 KiB `O_NOFOLLOW` line counting,
+  Reedline bracketed paste, and poll-serialized `ask_user` clarification (`0.9.14`–`0.9.15`).
 
 ## What's New in 0.9.9
 
@@ -1524,6 +1605,9 @@ bash system_tests/projecte2e/run_full_sab.sh
 | `selfware workflow run <file>` | `w run` | Run a workflow file |
 | `selfware workflow list` | `w list` | List workflows in the current directory |
 | `selfware init` | | Setup wizard |
+| `selfware boot` | | Zero-key recipe-card wizard (`--chat`, `--check`, `--cards`) |
+| `selfware engine <cmd>` | | Hardware & runtime engine (`probe`, `status`, `preflight`, `packs`, `plan`) |
+| `selfware models <cmd>` | | 4-tier local GGUF cohort (`list`, `fit`, `inspect`) |
 | `selfware evolve` | | Run evolution engine* |
 | `selfware improve` | | Self-improvement pass* |
 | `selfware doctor` | | System dependency check |
@@ -1570,6 +1654,8 @@ bash system_tests/projecte2e/run_full_sab.sh
 | `SELFWARE_DEBUG` | Enable debug logging | Disabled |
 | `SELFWARE_ASCII` | Force ASCII-only mode | Disabled |
 | `SELFWARE_ALLOW_PLAINTEXT_REMOTE` | Set `1` to allow sending the API key over plaintext HTTP to a *trusted* remote endpoint (e.g. a LAN inference box). Default refuses. | Disabled |
+| `SELFWARE_BOOT_MODEL` | Select local cohort model (`boot-assistant`, `lfm3-1.7b-gsq-1gb`, `lfm3-1.7b-gsq-slq`, `ternary-bonsai-2.5-27b-ptq1`, `inkling-2-mini-gsq-rco-q2k-xl`) | Auto |
+| `SELFWARE_SIMULATE_HARDWARE_JSON` | Inline JSON or `@path.json` hardware profile for deterministic cross-infrastructure verification (marks `simulated: true`) | Disabled |
 | `NO_COLOR` | Disable colors (standard) | Disabled |
 
 ### Interactive Commands
@@ -1582,6 +1668,8 @@ During a chat session, use slash commands to control the agent:
 | `/think` | Toggle extended thinking |
 | `/hooks` | Toggle hook presets on/off |
 | `/queue` | View and manage the work queue |
+| `/endpoint scout` | Probe and rank healthy local, LAN, and cloud endpoints |
+| `/endpoint upgrade <tier>` | Switch local cohort tier (`gemma`, `lfm3`, `lfm3-256k`, `slq`, `bonsai`, `inkling`) |
 
 ---
 

@@ -29,6 +29,27 @@ pub enum GardenFocus {
     Plants,
 }
 
+/// Interactive action returned by `GardenView` when handling keyboard or mouse input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GardenAction {
+    /// Moved selection to index (`selected`).
+    Moved { selected: usize },
+    /// Toggled expansion of a directory bed (`expanded` is the new state).
+    ToggledBed { path: String, expanded: bool },
+    /// Expanded or collapsed all beds.
+    ToggledAll,
+    /// Activated a file (`Plant`) or directory (`Bed`) to inspect/analyze in Chat.
+    InspectItem { path: String, is_bed: bool },
+    /// Copied the selected path (`c` or `y`) to the system clipboard.
+    CopySelected { path: String },
+    /// Requested a workspace rescan (`r`).
+    Rescan,
+    /// Requested toggling full-screen zoom on the Garden pane (`z` or `f`).
+    ToggleZoom,
+    /// Requested returning focus to Chat (`Esc`).
+    ReturnToChat,
+}
+
 /// A single item in the tree view
 #[derive(Debug, Clone)]
 pub enum GardenItem {
@@ -100,10 +121,62 @@ impl GardenView {
         }
     }
 
-    /// Set the garden data
+    /// Set the garden data, preserving any expanded beds and re-selecting
+    /// the previously selected bed or plant path (falling back to `0` if gone).
     pub fn set_garden(&mut self, garden: DigitalGarden) {
+        let prev_selected_path = self.selected_path().map(str::to_string);
+        let prev_expanded_beds: std::collections::HashSet<String> = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                GardenItem::Bed {
+                    path,
+                    expanded: true,
+                    ..
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+
         self.garden = Some(garden);
         self.rebuild_items();
+
+        if !prev_expanded_beds.is_empty() {
+            let mut idx = 0;
+            while idx < self.items.len() {
+                if let GardenItem::Bed {
+                    path,
+                    expanded: false,
+                    ..
+                } = &self.items[idx]
+                {
+                    if prev_expanded_beds.contains(path) {
+                        let path = path.clone();
+                        self.expand_bed(idx, &path);
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        if self.items.is_empty() {
+            self.selected = 0;
+            self.list_state.select(None);
+        } else if let Some(ref target_path) = prev_selected_path {
+            let new_idx = self
+                .items
+                .iter()
+                .position(|item| match item {
+                    GardenItem::Bed { path, .. } => path == target_path,
+                    GardenItem::Plant { plant, .. } => &plant.path == target_path,
+                })
+                .unwrap_or(0);
+            self.selected = new_idx;
+            self.list_state.select(Some(new_idx));
+        } else {
+            self.selected = 0;
+            self.list_state.select(Some(0));
+        }
     }
 
     /// Get reference to garden data
@@ -148,6 +221,283 @@ impl GardenView {
                 self.items.push(bed_item);
             }
         }
+        if self.items.is_empty() {
+            self.selected = 0;
+            self.list_state.select(None);
+        } else {
+            self.selected = self.selected.min(self.items.len() - 1);
+            self.list_state.select(Some(self.selected));
+        }
+    }
+
+    /// Ensure at least one bed is expanded so the user immediately sees both
+    /// directories and files when focusing the Garden View via `Tab` or mouse.
+    pub fn ensure_any_expanded(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let any_expanded = self
+            .items
+            .iter()
+            .any(|item| matches!(item, GardenItem::Bed { expanded: true, .. }));
+        if !any_expanded {
+            self.expand_selected();
+        }
+    }
+
+    /// Activate the currently selected item (`Enter` key):
+    /// - On a directory (`Bed`): toggles expand/collapse.
+    /// - On a file (`Plant`): inspects/opens the file in Chat (`GardenAction::InspectItem`).
+    pub fn activate_selected(&mut self) -> Option<GardenAction> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let selected = self.selected.min(self.items.len() - 1);
+        match &self.items[selected] {
+            GardenItem::Bed { path, expanded, .. } => {
+                let path = path.clone();
+                let was_expanded = *expanded;
+                if was_expanded {
+                    self.collapse_bed(selected);
+                } else {
+                    self.expand_bed(selected, &path);
+                }
+                Some(GardenAction::ToggledBed {
+                    path,
+                    expanded: !was_expanded,
+                })
+            }
+            GardenItem::Plant { plant, .. } => Some(GardenAction::InspectItem {
+                path: plant.path.clone(),
+                is_bed: false,
+            }),
+        }
+    }
+
+    /// Move selection up by `step` rows (clamped at 0).
+    pub fn page_up(&mut self, step: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = self.selected.saturating_sub(step.max(1));
+        self.list_state.select(Some(self.selected));
+    }
+
+    /// Move selection down by `step` rows (clamped at `items.len() - 1`).
+    pub fn page_down(&mut self, step: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + step.max(1)).min(self.items.len() - 1);
+        self.list_state.select(Some(self.selected));
+    }
+
+    /// Jump to first item (`Home`).
+    pub fn select_first(&mut self) {
+        if !self.items.is_empty() {
+            self.selected = 0;
+            self.list_state.select(Some(0));
+        }
+    }
+
+    /// Jump to last item (`End`).
+    pub fn select_last(&mut self) {
+        if !self.items.is_empty() {
+            self.selected = self.items.len() - 1;
+            self.list_state.select(Some(self.selected));
+        }
+    }
+
+    /// Handle a keyboard event while `GardenView` has focus (via `Tab`, `Ctrl+G`, or mouse click).
+    /// Returns `Some(GardenAction)` if the key was handled by `GardenView`.
+    pub fn on_key(&mut self, key: crossterm::event::KeyEvent) -> Option<GardenAction> {
+        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::ALT)
+        {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.select_prev();
+                Some(GardenAction::Moved {
+                    selected: self.selected,
+                })
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                self.select_next();
+                Some(GardenAction::Moved {
+                    selected: self.selected,
+                })
+            }
+            KeyCode::PageUp => {
+                self.page_up(8);
+                Some(GardenAction::Moved {
+                    selected: self.selected,
+                })
+            }
+            KeyCode::PageDown => {
+                self.page_down(8);
+                Some(GardenAction::Moved {
+                    selected: self.selected,
+                })
+            }
+            KeyCode::Home => {
+                self.select_first();
+                Some(GardenAction::Moved {
+                    selected: self.selected,
+                })
+            }
+            KeyCode::End => {
+                self.select_last();
+                Some(GardenAction::Moved {
+                    selected: self.selected,
+                })
+            }
+            KeyCode::Enter => self.activate_selected(),
+            KeyCode::Char(' ') => {
+                if let Some(GardenItem::Plant { plant, .. }) = self.selected_item() {
+                    Some(GardenAction::InspectItem {
+                        path: plant.path.clone(),
+                        is_bed: false,
+                    })
+                } else {
+                    self.activate_selected()
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L') => {
+                if self.items.is_empty() {
+                    return None;
+                }
+                let selected = self.selected.min(self.items.len() - 1);
+                match &self.items[selected] {
+                    GardenItem::Bed {
+                        path,
+                        expanded: false,
+                        ..
+                    } => {
+                        let path = path.clone();
+                        self.expand_bed(selected, &path);
+                        Some(GardenAction::ToggledBed {
+                            path,
+                            expanded: true,
+                        })
+                    }
+                    GardenItem::Bed { expanded: true, .. } => {
+                        // Already expanded: step down into first child plant
+                        if selected + 1 < self.items.len() {
+                            self.selected = selected + 1;
+                            self.list_state.select(Some(self.selected));
+                        }
+                        Some(GardenAction::Moved {
+                            selected: self.selected,
+                        })
+                    }
+                    GardenItem::Plant { plant, .. } => Some(GardenAction::InspectItem {
+                        path: plant.path.clone(),
+                        is_bed: false,
+                    }),
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H') => {
+                self.collapse_selected();
+                Some(GardenAction::Moved {
+                    selected: self.selected,
+                })
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                self.toggle_expand_all();
+                Some(GardenAction::ToggledAll)
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => Some(GardenAction::Rescan),
+            KeyCode::Char('i') | KeyCode::Char('I') | KeyCode::Char('o') | KeyCode::Char('O') => {
+                let is_bed = self.selected_item().is_some_and(|item| item.is_bed());
+                let path = self.selected_path()?.to_string();
+                Some(GardenAction::InspectItem { path, is_bed })
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let path = self.selected_path()?.to_string();
+                Some(GardenAction::CopySelected { path })
+            }
+            KeyCode::Char('z') | KeyCode::Char('Z') | KeyCode::Char('f') | KeyCode::Char('F') => {
+                Some(GardenAction::ToggleZoom)
+            }
+            KeyCode::Esc => Some(GardenAction::ReturnToChat),
+            _ => None,
+        }
+    }
+
+    /// Compute the exact `Rect` where `render` draws the interactive tree list.
+    /// In full mode (`inner.width >= 68 && inner.height >= 12`), only the left
+    /// 58% (`chunks[0]`) holds the tree; the right 42% Details column and bottom
+    /// 2-row footer are excluded.
+    fn tree_layout_area(area: Rect) -> Option<Rect> {
+        if area.width < 4 || area.height < 3 {
+            return None;
+        }
+        let inner = Block::default().borders(Borders::ALL).inner(area);
+        if inner.width == 0 || inner.height == 0 {
+            return None;
+        }
+        if inner.width < 68 || inner.height < 12 {
+            let has_footer = inner.height >= 6;
+            let constraints = if has_footer {
+                vec![
+                    Constraint::Length(1),
+                    Constraint::Min(2),
+                    Constraint::Length(2),
+                ]
+            } else {
+                vec![Constraint::Length(1), Constraint::Min(1)]
+            };
+            let vchunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints(constraints)
+                .split(inner);
+            Some(vchunks[1])
+        } else {
+            let vchunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(6), Constraint::Length(2)])
+                .split(inner);
+            let chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+                .split(vchunks[0]);
+            Some(chunks[0])
+        }
+    }
+
+    /// Handle a mouse left-click inside `area` (`(col, row)` in terminal coords).
+    /// Selects the clicked tree row and toggles/activates it if clicked directly.
+    pub fn on_mouse_click(&mut self, area: Rect, col: u16, row: u16) -> Option<GardenAction> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let tree_area = Self::tree_layout_area(area)?;
+        if col < tree_area.x
+            || col >= tree_area.x.saturating_add(tree_area.width)
+            || row < tree_area.y
+            || row >= tree_area.y.saturating_add(tree_area.height)
+        {
+            return None;
+        }
+        let clicked_offset = (row - tree_area.y) as usize + self.list_state.offset();
+        if clicked_offset < self.items.len() {
+            let already_selected = self.selected == clicked_offset;
+            self.selected = clicked_offset;
+            self.list_state.select(Some(clicked_offset));
+            if already_selected || self.items[clicked_offset].is_bed() {
+                return self.activate_selected();
+            }
+            return Some(GardenAction::Moved {
+                selected: self.selected,
+            });
+        }
+        None
     }
 
     /// Toggle expansion of the selected bed
@@ -367,16 +717,22 @@ impl GardenView {
             .tended_fraction()
             .map(|h| format!("{:.0}%", h * 100.0))
             .unwrap_or_else(|| "n/a".to_string());
+        let cap_note = if garden.scan_truncated {
+            " (capped at 2,500 files)"
+        } else {
+            ""
+        };
 
         let mut out = format!(
             "🌳 Digital Garden Status (`{}`):\n  \
              • Season: {} {}\n  \
-             • Total:  {} files ({} lines) across {} beds · {} active (changed ≤90d)\n  \
+             • Total:  {} files{} ({} lines) across {} beds · {} active (changed ≤90d)\n  \
              • Top Garden Beds (Directories):\n",
             garden.project_name,
             garden.season.glyph(),
             garden.season.description(),
             garden.total_plants,
+            cap_note,
             garden.total_lines,
             beds.len(),
             overall_pct,
@@ -450,32 +806,63 @@ impl GardenView {
         };
 
         // Get season and stats from garden
-        let (season_glyph, season_desc, total_plants, total_lines, tended_pct) = self
-            .garden
-            .as_ref()
-            .map(|g| {
-                let pct = g
-                    .tended_fraction()
-                    .map(|h| (h * 100.0).round() as u8)
-                    .unwrap_or(0);
-                (
-                    g.season.glyph(),
-                    g.season.description(),
-                    g.total_plants,
-                    g.total_lines,
-                    pct,
-                )
-            })
-            .unwrap_or(("🌱", "unknown", 0, 0, 0));
+        let (season_glyph, season_desc, total_plants, total_lines, tended_pct, scan_truncated) =
+            self.garden
+                .as_ref()
+                .map(|g| {
+                    let pct = g
+                        .tended_fraction()
+                        .map(|h| (h * 100.0).round() as u8)
+                        .unwrap_or(0);
+                    (
+                        g.season.glyph(),
+                        g.season.description(),
+                        g.total_plants,
+                        g.total_lines,
+                        pct,
+                        g.scan_truncated,
+                    )
+                })
+                .unwrap_or(("🌱", "unknown", 0, 0, 0, false));
+
+        let cap_suffix = if scan_truncated {
+            " (capped at 2,500 files)"
+        } else {
+            ""
+        };
 
         let title = if self.focused {
+            if area.width >= 96 && scan_truncated {
+                format!(
+                    " 🌳 Garden View {}{} [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] ",
+                    season_glyph, cap_suffix
+                )
+            } else if area.width >= 76 {
+                format!(
+                    " 🌳 Garden View {} [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] ",
+                    season_glyph
+                )
+            } else if area.width >= 52 {
+                format!(
+                    " 🌳 Garden View {} [FOCUSED: ↑↓ · Enter · z zoom · Esc] ",
+                    season_glyph
+                )
+            } else {
+                format!(" 🌳 Garden View {} [FOCUSED: ↑↓·Enter·z] ", season_glyph)
+            }
+        } else if area.width >= 74 && scan_truncated {
             format!(
-                " 🌳 Garden View {} [FOCUSED · ↑↓/jk · Enter expand · a all · i inspect · Esc chat] ",
-                season_glyph
+                " 🌳 Garden View {} ({} files{} · Tab or Ctrl+G to explore) ",
+                season_glyph, total_plants, cap_suffix
+            )
+        } else if area.width >= 58 {
+            format!(
+                " 🌳 Garden View {} ({} files · Tab or Ctrl+G to explore) ",
+                season_glyph, total_plants
             )
         } else {
             format!(
-                " 🌳 Garden View {} ({} files · Ctrl+G or /garden to explore) ",
+                " 🌳 Garden View {} ({}f · Tab/Ctrl+G) ",
                 season_glyph, total_plants
             )
         };
@@ -521,7 +908,7 @@ impl GardenView {
 
             let header_line = Line::from(vec![
                 Span::styled(
-                    format!(" {} {} files", season_glyph, total_plants),
+                    format!(" {} {} files{}", season_glyph, total_plants, cap_suffix),
                     Style::default()
                         .fg(TuiPalette::AMBER)
                         .add_modifier(Modifier::BOLD),
@@ -544,7 +931,7 @@ impl GardenView {
                         expanded,
                         ..
                     }) => format!(
-                        " 📁 {} ({} files, {:.0}% ≤90d) — {}",
+                        " 📁 {} ({}f, {:.0}%) [{}]",
                         path,
                         plant_count,
                         health * 100.0,
@@ -555,23 +942,24 @@ impl GardenView {
                         }
                     ),
                     Some(GardenItem::Plant { plant, .. }) => format!(
-                        " 📄 {} ({} lines, {} {})",
+                        " 📄 {} ({}L, {}) [Enter/i: inspect]",
                         plant.path,
                         plant.lines,
-                        plant.growth_stage.glyph(),
                         plant.growth_stage.description()
                     ),
                     None => " Select a bed or file".to_string(),
+                };
+                let key_hint = if inner.width >= 54 {
+                    " ↑↓/jk move · Enter open/expand · a all · z zoom · i chat"
+                } else {
+                    " ↑↓/jk move · Enter open · a all · z zoom"
                 };
                 let footer_lines = vec![
                     Line::from(Span::styled(
                         selected_summary,
                         Style::default().fg(TuiPalette::BLOOM),
                     )),
-                    Line::from(Span::styled(
-                        " Keys: Ctrl+G zoom · Tab focus · ↑↓/jk move · Enter expand · a all · i inspect",
-                        TuiPalette::muted_style(),
-                    )),
+                    Line::from(Span::styled(key_hint, TuiPalette::muted_style())),
                 ];
                 frame.render_widget(Paragraph::new(footer_lines), vchunks[2]);
             }
@@ -607,21 +995,21 @@ impl GardenView {
                 ),
                 Span::styled("[↑/↓/j/k]", Style::default().fg(TuiPalette::BLOOM)),
                 Span::raw(" Navigate  "),
-                Span::styled("[Enter/Space]", Style::default().fg(TuiPalette::BLOOM)),
-                Span::raw(" Expand/Collapse Bed  "),
+                Span::styled("[Enter]", Style::default().fg(TuiPalette::BLOOM)),
+                Span::raw(" Expand Bed / Inspect File  "),
                 Span::styled("[a]", Style::default().fg(TuiPalette::BLOOM)),
-                Span::raw(" Expand/Collapse All  "),
+                Span::raw(" All  "),
                 Span::styled("[r]", Style::default().fg(TuiPalette::BLOOM)),
                 Span::raw(" Rescan  "),
                 Span::styled("[i]", Style::default().fg(TuiPalette::BLOOM)),
-                Span::raw(" Inspect in Chat  "),
-                Span::styled("[Ctrl+G / Esc]", Style::default().fg(TuiPalette::AMBER)),
-                Span::raw(" Return to Chat"),
+                Span::raw(" Inspect  "),
+                Span::styled("[z / Ctrl+G / Esc]", Style::default().fg(TuiPalette::AMBER)),
+                Span::raw(" Chat"),
             ]),
             Line::from(Span::styled(
                 format!(
-                    " 📊 Workspace: {} files · {} total lines · {}% changed in last 90 days · Season: {} {}",
-                    total_plants, total_lines, tended_pct, season_glyph, season_desc
+                    " 📊 Workspace: {} files{} · {} total lines · {}% changed in last 90 days · Season: {} {}",
+                    total_plants, cap_suffix, total_lines, tended_pct, season_glyph, season_desc
                 ),
                 TuiPalette::muted_style(),
             )),
@@ -895,12 +1283,12 @@ impl GardenView {
                     Line::from(""),
                     Line::from(vec![
                         Span::styled(
-                            "Press [i]",
+                            "Press [Enter] or [i]",
                             Style::default()
                                 .fg(TuiPalette::SAGE)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(" to analyze in Chat", TuiPalette::muted_style()),
+                        Span::styled(" to inspect & analyze in Chat", TuiPalette::muted_style()),
                     ]),
                 ]
             }

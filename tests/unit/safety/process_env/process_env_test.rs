@@ -328,6 +328,116 @@ async fn container_keep_list_forwards_daemon_location_not_secrets() {
     }
 }
 
+/// GPU/accelerator inference engine spawn sites preserve CUDA/ROCm/HIP/Vulkan/Metal
+/// device-selection and library-path vars while still stripping all credentials.
+#[tokio::test]
+#[cfg(not(windows))]
+async fn gpu_engine_keep_list_forwards_accelerator_vars_not_secrets() {
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    sanitize_command_env_from(
+        &mut cmd,
+        GPU_ENGINE_RUNTIME_ENV,
+        parent_env_with(&[
+            ("CUDA_VISIBLE_DEVICES", "0"),
+            ("ROCR_VISIBLE_DEVICES", "0"),
+            ("HIP_VISIBLE_DEVICES", "0"),
+            ("HSA_OVERRIDE_GFX_VERSION", "11.0.0"),
+            (
+                "VK_ICD_FILENAMES",
+                "/usr/share/vulkan/icd.d/radeon_icd.json",
+            ),
+            ("GGML_METAL_TENSOR_DISABLE", "1"),
+            ("OPENAI_API_KEY", "sk-sentinel-gpu"),
+            ("HF_TOKEN", "hf_sentinel_gpu"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret-sentinel"),
+            (SENTINEL, "leak-me"),
+        ]),
+    );
+    let stdout = child_env(cmd).await;
+    for expected in [
+        "CUDA_VISIBLE_DEVICES=0",
+        "ROCR_VISIBLE_DEVICES=0",
+        "HIP_VISIBLE_DEVICES=0",
+        "HSA_OVERRIDE_GFX_VERSION=11.0.0",
+        "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json",
+        "GGML_METAL_TENSOR_DISABLE=1",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "expected GPU var {expected} to survive sanitization; saw:\n{stdout}"
+        );
+    }
+    for secret in [
+        "sk-sentinel-gpu",
+        "hf_sentinel_gpu",
+        "aws-secret-sentinel",
+        SENTINEL,
+    ] {
+        assert!(!stdout.contains(secret), "{secret} leaked:\n{stdout}");
+    }
+    for name in GPU_ENGINE_RUNTIME_ENV {
+        let lower = name.to_ascii_lowercase();
+        assert!(
+            !["token", "secret", "password", "key"]
+                .iter()
+                .any(|s| lower.contains(s)),
+            "GPU keep-list must not name credential vars: {name}"
+        );
+    }
+}
+
+/// Cross-platform (including Windows) check that `GPU_ENGINE_RUNTIME_ENV`
+/// preserves CUDA/ROCm/Vulkan/SWA/Windows runtime variables while stripping
+/// credentials.
+#[test]
+fn gpu_engine_keep_list_preserves_windows_and_gpu_vars_cross_platform() {
+    let kept = sanitized_env_from(
+        GPU_ENGINE_RUNTIME_ENV,
+        [
+            (
+                "CUDA_PATH",
+                r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4",
+            ),
+            ("CUDA_VISIBLE_DEVICES", "0"),
+            ("HIP_PATH", r"C:\Program Files\AMD\ROCm\6.2"),
+            ("VULKAN_SDK", r"C:\VulkanSDK\1.3.296.0"),
+            ("LLAMA_ARG_SWA_FULL", "0"),
+            ("SystemRoot", r"C:\Windows"),
+            ("OPENAI_API_KEY", "sk-windows-secret"),
+            ("HF_TOKEN", "hf_windows_secret"),
+            (SENTINEL, "leak-me"),
+        ],
+    );
+    let kept_map: std::collections::HashMap<String, String> = kept
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    for key in [
+        "CUDA_PATH",
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_PATH",
+        "VULKAN_SDK",
+        "LLAMA_ARG_SWA_FULL",
+        "SystemRoot",
+    ] {
+        assert!(
+            kept_map.contains_key(key),
+            "expected {key} to survive GPU env sanitization on all platforms"
+        );
+    }
+    for secret in ["OPENAI_API_KEY", "HF_TOKEN", SENTINEL] {
+        assert!(
+            !kept_map.contains_key(secret),
+            "credential var {secret} leaked through GPU env sanitization"
+        );
+    }
+}
+
 /// Rule 5 guard: every `Command::new(` in non-test `src/` code must be
 /// sanitized (a `sanitize*`/`sanitized_env*`/`env_clear` call within the
 /// following lines), except the files listed here — each with the number of
@@ -620,6 +730,17 @@ async fn protect_process_env_blocks_child_procfs_environ_read() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
+    struct RestoreDumpable(libc::c_int);
+    impl Drop for RestoreDumpable {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::prctl(libc::PR_SET_DUMPABLE, self.0, 0, 0, 0);
+            }
+        }
+    }
+    let prev_dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }.max(1);
+    let _restore_dumpable = RestoreDumpable(prev_dumpable);
+
     let out = {
         let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_ALLOW_DUMPABLE"]);
         std::env::remove_var("SELFWARE_ALLOW_DUMPABLE");

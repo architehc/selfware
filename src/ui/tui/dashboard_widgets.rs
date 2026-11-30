@@ -128,6 +128,19 @@ pub struct DashboardState {
     pub last_activity: Instant,
     /// Coordinator mode status
     pub coordinator_status: CoordinatorUiStatus,
+    /// Animation tick counter for the Phi Fox companion in the dashboard
+    pub fox_tick: usize,
+    /// Scroll offset in the Logs / Terminal pane (0 = newest at top)
+    pub log_scroll: usize,
+    /// Last rendered inner viewport height of the Logs / Terminal pane (used to clamp scroll)
+    pub log_viewport_height: usize,
+    /// Measured available disk space in GiB on the workspace filesystem
+    pub disk_free_gb: f64,
+    /// Tick counter for periodic disk free space re-sampling in `refresh_memory_stats`
+    pub mem_refresh_ticks: u64,
+    /// Whether TUI mouse capture is enabled (`true` = UI pane clicking/scrolling,
+    /// `false` = native terminal mouse text selection & drag-copy via `Ctrl+M` / `/mouse`).
+    pub mouse_capture_enabled: bool,
 }
 
 impl Default for DashboardState {
@@ -155,12 +168,70 @@ impl Default for DashboardState {
             sandbox_enabled: false,
             last_activity: now,
             coordinator_status: CoordinatorUiStatus::default(),
+            fox_tick: 0,
+            log_scroll: 0,
+            log_viewport_height: 1,
+            disk_free_gb: 0.0,
+            mem_refresh_ticks: 0,
+            mouse_capture_enabled: true,
         }
     }
 }
 
 impl DashboardState {
-    /// Sample current process RSS and system RAM footprint via `sysinfo`.
+    /// Format all session logs as clean text (without TUI borders) for clipboard copy or export.
+    pub fn format_logs_text(&self) -> String {
+        if self.logs.is_empty() {
+            return String::from("(No session logs recorded yet)");
+        }
+        self.logs
+            .iter()
+            .map(|entry| {
+                let level_label = match entry.level {
+                    LogLevel::Info => "INFO",
+                    LogLevel::Success => "OK",
+                    LogLevel::Warning => "WARN",
+                    LogLevel::Error => "ERR",
+                    LogLevel::Debug => "DBG",
+                };
+                format!("[{}] [{}] {}", entry.timestamp, level_label, entry.message)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Maximum valid `log_scroll` offset for a viewport of `max_logs` rows so the
+    /// Logs / Terminal pane never scrolls past the oldest full page into blank space.
+    pub fn max_log_scroll(&self, max_logs: usize) -> usize {
+        self.logs.len().saturating_sub(max_logs.max(1))
+    }
+
+    /// Scroll logs UP toward newest entries at the top (`Up` / `k` / wheel-up).
+    /// Because logs render newest-at-top (`.rev().skip(offset)`), moving up
+    /// decrements `log_scroll` back toward `0`.
+    pub fn scroll_logs_up(&mut self, amount: usize) {
+        if self.logs.is_empty() {
+            self.log_scroll = 0;
+            return;
+        }
+        let max_scroll = self.max_log_scroll(self.log_viewport_height);
+        let clamped = self.log_scroll.min(max_scroll);
+        self.log_scroll = clamped.saturating_sub(amount.max(1));
+    }
+
+    /// Scroll logs DOWN to reveal older entries below the fold (`Down` / `j` / wheel-down).
+    /// Increments `log_scroll`, clamped by `max_log_scroll(log_viewport_height)`.
+    pub fn scroll_logs_down(&mut self, amount: usize) {
+        if self.logs.is_empty() {
+            self.log_scroll = 0;
+            return;
+        }
+        let max_scroll = self.max_log_scroll(self.log_viewport_height);
+        self.log_scroll = (self.log_scroll + amount.max(1)).min(max_scroll);
+    }
+
+    /// Sample current process + local `llama-server` RSS, system RAM footprint, and
+    /// live available disk space.
     pub fn refresh_memory_stats(&mut self) {
         use sysinfo::{
             MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
@@ -185,9 +256,20 @@ impl DashboardState {
         } else {
             0
         };
-        if let Some(proc_info) = sys.process(pid) {
+        let mem_snap = crate::boot::model::measure_memory_snapshot();
+        if mem_snap.combined_rss_mb > 0 {
+            self.process_rss_mb = mem_snap.combined_rss_mb;
+        } else if let Some(proc_info) = sys.process(pid) {
             self.process_rss_mb = proc_info.memory() / (1024 * 1024);
         }
+        if self.disk_free_gb <= 0.0 || self.mem_refresh_ticks.is_multiple_of(5) {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let (free_mb, measured) = crate::boot::detect_available_disk_measured(&cwd);
+            if measured {
+                self.disk_free_gb = free_mb as f64 / 1024.0;
+            }
+        }
+        self.mem_refresh_ticks = self.mem_refresh_ticks.wrapping_add(1);
     }
 
     /// Create a new dashboard state with the given model
@@ -512,10 +594,66 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         ),
     };
 
+    let status_lower = state.status_message.to_ascii_lowercase();
+    let guardrail_failed = status_lower.contains("guardrail")
+        && (status_lower.contains("failed")
+            || status_lower.contains(" 0/")
+            || status_lower.starts_with("0/")
+            || status_lower.contains(": 0/"));
+    let fox_emotion = if status_lower.contains("error") || guardrail_failed {
+        "error"
+    } else if !state.active_tools.is_empty()
+        || status_lower.contains("agent working")
+        || status_lower.contains("running")
+        || status_lower.contains("working")
+    {
+        "working"
+    } else if status_lower.contains("scout") || status_lower.contains("functiongemma") {
+        "scouting"
+    } else if status_lower.contains("permission") || status_lower.contains("guardrail") {
+        "shield"
+    } else {
+        "curious"
+    };
+    let fox_badge = super::phi_arena::compact_fox_status_badge(fox_emotion, state.fox_tick);
+    let inner_w = if area.height >= 3 {
+        area.width.saturating_sub(2)
+    } else {
+        area.width
+    };
+    let is_narrow = inner_w < 100;
+    let model_label = if is_narrow {
+        truncate_for_display(&state.model, 16)
+    } else {
+        state.model.clone()
+    };
+    let status_label = if is_narrow {
+        truncate_for_display(&state.status_message, 28)
+    } else {
+        truncate_for_display(&state.status_message, 48)
+    };
+    let status_style = if status_lower.contains("error") || guardrail_failed {
+        TuiPalette::error_style()
+    } else if status_lower.contains("agent asks") || status_lower.contains("permission") {
+        TuiPalette::warning_style()
+    } else {
+        TuiPalette::muted_style()
+    };
+
     let mut spans = vec![
         Span::styled(format!(" {} ", connection_icon), connection_style),
         Span::styled(
-            format!("{} ", state.model),
+            if is_narrow {
+                "🦊 ".to_string()
+            } else {
+                format!("{fox_badge} ")
+            },
+            Style::default()
+                .fg(TuiPalette::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{model_label} "),
             Style::default()
                 .fg(TuiPalette::AMBER)
                 .add_modifier(Modifier::BOLD),
@@ -523,40 +661,15 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         Span::styled(" │ ", TuiPalette::muted_style()),
         Span::styled(mode_badge, mode_style),
         Span::styled(" │ ", TuiPalette::muted_style()),
-        Span::styled("Tokens: ", TuiPalette::muted_style()),
-        Span::styled(tokens_display, Style::default().fg(TuiPalette::COPPER)),
-        Span::styled(" │ ", TuiPalette::muted_style()),
-        Span::styled("⏱ ", TuiPalette::muted_style()),
-        Span::styled(
-            state.elapsed_formatted(),
-            Style::default().fg(TuiPalette::SAGE),
-        ),
+        Span::styled(status_label, status_style),
     ];
 
-    if state.system_mem_total_gb > 0.0 || state.process_rss_mb > 0 {
-        let mem_style = if state.system_mem_pct >= 90 {
-            TuiPalette::error_style()
-        } else if state.system_mem_pct >= 75 {
-            TuiPalette::warning_style()
-        } else {
-            Style::default().fg(TuiPalette::SAGE)
-        };
+    if !state.mouse_capture_enabled {
         spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
         spans.push(Span::styled(
-            format!(
-                "🧠 {}MB ({}% RAM)",
-                state.process_rss_mb, state.system_mem_pct
-            ),
-            mem_style,
-        ));
-    }
-
-    if state.sandbox_enabled {
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
-        spans.push(Span::styled(
-            "📦 SANDBOX",
+            "🖱️ SELECT (Ctrl+M)",
             Style::default()
-                .fg(TuiPalette::BLOOM)
+                .fg(TuiPalette::AMBER)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -571,18 +684,78 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         ));
     }
 
+    if state.sandbox_enabled {
+        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(
+            "📦 SANDBOX",
+            Style::default()
+                .fg(TuiPalette::BLOOM)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     // Add coordinator indicator if active
     spans.extend(coordinator_spans);
 
-    spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
-    spans.push(Span::styled(
-        &state.status_message,
-        if state.status_message.contains("Error") {
+    if !is_narrow {
+        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled("Tokens: ", TuiPalette::muted_style()));
+        spans.push(Span::styled(
+            tokens_display,
+            Style::default().fg(TuiPalette::COPPER),
+        ));
+        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled("⏱ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(
+            state.elapsed_formatted(),
+            Style::default().fg(TuiPalette::SAGE),
+        ));
+    } else if state.tokens_used > 0 {
+        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(
+            format!("Tok:{tokens_display}"),
+            Style::default().fg(TuiPalette::COPPER),
+        ));
+    }
+
+    if state.system_mem_total_gb > 0.0 || state.process_rss_mb > 0 {
+        let mem_style = if state.system_mem_pct >= 90 {
             TuiPalette::error_style()
+        } else if state.system_mem_pct >= 75 {
+            TuiPalette::warning_style()
         } else {
-            TuiPalette::muted_style()
-        },
-    ));
+            Style::default().fg(TuiPalette::SAGE)
+        };
+        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(
+            if is_narrow {
+                format!("🧠 {}MB", state.process_rss_mb)
+            } else {
+                format!(
+                    "🧠 {}MB ({}% RAM)",
+                    state.process_rss_mb, state.system_mem_pct
+                )
+            },
+            mem_style,
+        ));
+    }
+
+    if state.disk_free_gb > 0.0 {
+        let disk_style = if state.disk_free_gb < 2.0 {
+            TuiPalette::error_style()
+        } else if state.disk_free_gb < 5.0 {
+            TuiPalette::warning_style()
+        } else {
+            Style::default().fg(TuiPalette::SAGE)
+        };
+        let disk_text = if state.disk_free_gb < 10.0 {
+            format!("💾 {:.1}GB", state.disk_free_gb)
+        } else {
+            format!("💾 {:.0}GB", state.disk_free_gb)
+        };
+        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(disk_text, disk_style));
+    }
 
     let paragraph = Paragraph::new(Line::from(spans));
     if area.height < 3 {
@@ -590,13 +763,17 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         return;
     }
 
+    let bar_title = if area.width >= 82 {
+        " 🦊 Selfware Dashboard (Ctrl+P Palette · /tips Guide · Ctrl+G Garden · ? Keys) "
+    } else if area.width >= 56 {
+        " 🦊 Selfware Dashboard (Ctrl+P · Ctrl+G · ? Keys) "
+    } else {
+        " 🦊 Selfware "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(TuiPalette::border_style())
-        .title(Span::styled(
-            " 🦊 Selfware Dashboard (Ctrl+P Palette · /tips Guide · Ctrl+G Garden · ? Keys) ",
-            TuiPalette::title_style(),
-        ));
+        .title(Span::styled(bar_title, TuiPalette::title_style()));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -605,13 +782,38 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
 
 /// Render the garden health widget
 pub fn render_garden_health(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    render_garden_health_pane(frame, area, state, false);
+}
+
+/// Render the garden health widget with explicit pane focus state
+pub fn render_garden_health_pane(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    focused: bool,
+) {
+    let border_style = if focused {
+        TuiPalette::title_style()
+    } else {
+        TuiPalette::border_style()
+    };
+    let title = if focused {
+        if area.width >= 64 {
+            " 🌱 Garden Health [FOCUSED · Enter/Ctrl+G: Open Garden Tree] "
+        } else if area.width >= 42 {
+            " 🌱 Garden Health [FOCUSED · Enter/Esc] "
+        } else {
+            " 🌱 Garden [FOCUSED] "
+        }
+    } else if area.width >= 22 {
+        " 🌱 Garden Health "
+    } else {
+        " 🌱 Garden "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(TuiPalette::border_style())
-        .title(Span::styled(
-            " 🌱 Garden Health ",
-            TuiPalette::title_style(),
-        ));
+        .border_style(border_style)
+        .title(Span::styled(title, TuiPalette::title_style()));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -659,16 +861,62 @@ pub fn render_garden_health(frame: &mut Frame, area: Rect, state: &DashboardStat
 
 /// Render the active tools widget
 pub fn render_active_tools(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    render_active_tools_pane(frame, area, state, false);
+}
+
+/// Render the active tools widget with explicit pane focus state
+pub fn render_active_tools_pane(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    focused: bool,
+) {
+    let border_style = if focused {
+        TuiPalette::title_style()
+    } else {
+        TuiPalette::border_style()
+    };
+    let title = if focused {
+        if area.width >= 76 {
+            " 🔧 Active Tools [FOCUSED · Enter: Phi Fox Arena · z: Zoom · Esc: Chat] "
+        } else if area.width >= 46 {
+            " 🔧 Active Tools [FOCUSED · Enter/z/Esc] "
+        } else {
+            " 🔧 Tools [FOCUSED] "
+        }
+    } else if area.width >= 20 {
+        " 🔧 Active Tools "
+    } else {
+        " 🔧 Tools "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(TuiPalette::border_style())
-        .title(Span::styled(" 🔧 Active Tools ", TuiPalette::title_style()));
+        .border_style(border_style)
+        .title(Span::styled(title, TuiPalette::title_style()));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if state.active_tools.is_empty() {
-        let idle = Paragraph::new("  No active tools").style(TuiPalette::muted_style());
+        let fox_badge = super::phi_arena::compact_fox_status_badge("curious", state.fox_tick);
+        let idle_copy = if state.connected {
+            "Endpoint Connected — /fox · /survey · /endpoint · /guardrails"
+        } else {
+            "Idle — /fox · /survey · /endpoint · /guardrails"
+        };
+        let lines = vec![
+            Line::from(Span::styled("  No active tools", TuiPalette::muted_style())),
+            Line::from(vec![
+                Span::styled(
+                    format!("  {fox_badge} "),
+                    Style::default()
+                        .fg(TuiPalette::AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(idle_copy, TuiPalette::muted_style()),
+            ]),
+        ];
+        let idle = Paragraph::new(lines);
         frame.render_widget(idle, inner);
         return;
     }
@@ -711,10 +959,51 @@ pub fn render_active_tools(frame: &mut Frame, area: Rect, state: &DashboardState
 
 /// Render the logs widget
 pub fn render_logs(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    render_logs_pane(frame, area, state, false);
+}
+
+/// Render the logs widget with explicit pane focus state and scroll support
+pub fn render_logs_pane(frame: &mut Frame, area: Rect, state: &DashboardState, focused: bool) {
+    let border_style = if focused {
+        TuiPalette::title_style()
+    } else {
+        TuiPalette::border_style()
+    };
+    let probe_inner = Block::default().borders(Borders::ALL).inner(area);
+    let max_logs = probe_inner.height as usize;
+    let skip = state.log_scroll.min(state.max_log_scroll(max_logs));
+
+    let title = if focused {
+        if skip > 0 {
+            if area.width >= 82 {
+                format!(
+                    " 📜 Logs [FOCUSED · +{skip} scrolled · ↑↓/jk scroll · c/y copy · z zoom · Esc chat] "
+                )
+            } else if area.width >= 52 {
+                format!(" 📜 Logs [FOCUSED · +{skip} · ↑↓/jk · c/y · Esc] ")
+            } else {
+                format!(" 📜 Logs [+{skip} · FOCUSED] ")
+            }
+        } else if area.width >= 70 {
+            " 📜 Logs [FOCUSED · ↑↓/jk scroll · c/y copy · z zoom · Esc chat] ".to_string()
+        } else if area.width >= 44 {
+            " 📜 Logs [FOCUSED · ↑↓/jk · c/y · Esc] ".to_string()
+        } else {
+            " 📜 Logs [FOCUSED] ".to_string()
+        }
+    } else if skip > 0 {
+        if area.width >= 30 {
+            format!(" 📜 Logs (+{skip} scrolled) ")
+        } else {
+            format!(" 📜 Logs (+{skip}) ")
+        }
+    } else {
+        " 📜 Logs ".to_string()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(TuiPalette::border_style())
-        .title(Span::styled(" 📜 Logs ", TuiPalette::title_style()));
+        .border_style(border_style)
+        .title(Span::styled(title, TuiPalette::title_style()));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -725,12 +1014,12 @@ pub fn render_logs(frame: &mut Frame, area: Rect, state: &DashboardState) {
         return;
     }
 
-    // Show most recent logs that fit
-    let max_logs = inner.height as usize;
+    // Show most recent logs at top, clamped so we never scroll into blank space
     let items: Vec<ListItem> = state
         .logs
         .iter()
         .rev()
+        .skip(skip)
         .take(max_logs)
         .map(|entry| {
             let icon_span = Span::styled(format!(" {} ", entry.level.icon()), entry.level.style());
@@ -748,10 +1037,14 @@ pub fn render_logs(frame: &mut Frame, area: Rect, state: &DashboardState) {
 
 /// Render keyboard help overlay
 pub fn render_help_overlay(frame: &mut Frame, area: Rect) {
+    render_help_overlay_scrolled(frame, area, 0);
+}
+
+/// Render keyboard help overlay with vertical scroll offset for short terminals
+pub fn render_help_overlay_scrolled(frame: &mut Frame, area: Rect, scroll: usize) {
     let shortcuts = [
         ("Enter", "Send message (or queue while agent runs)"),
-        ("Ctrl+P", "Open fuzzy Command Palette"),
-        ("/tips", "Show Tips & Tricks Playbook in chat"),
+        ("Ctrl+P / /tips", "Command Palette · Tips & Tricks Playbook"),
         ("Ctrl+G", "Open / zoom interactive Garden View"),
         ("Ctrl+F", "Open Phi Fox Arena & Meta-Agent Hub"),
         ("Ctrl+T", "Tasks: open, edit, pause, cancel"),
@@ -759,20 +1052,33 @@ pub fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ("Ctrl+K", "Toggle container sandbox isolation"),
         ("Ctrl+U", "Unstuck / nudge stalled running task"),
         ("Ctrl+Z", "Undo / rollback last file edit"),
-        ("Ctrl+V", "Paste from system clipboard"),
-        ("Ctrl+D", "Toggle Dashboard / Focus chat view"),
-        ("Ctrl+L", "Focus & zoom Logs pane"),
+        (
+            "Ctrl+V / /paste",
+            "Paste text, file path, or clipboard image",
+        ),
+        (
+            "Ctrl+O / /copy",
+            "Copy last reply, transcript, logs, or code",
+        ),
+        (
+            "Ctrl+M / /mouse",
+            "Toggle mouse UI clicks vs native text select",
+        ),
+        (
+            "/export / /import",
+            "Export or import transcript, logs, files, images",
+        ),
+        ("Ctrl+D / Ctrl+L", "Toggle Dashboard/Focus · Zoom Logs pane"),
         ("Tab / S-Tab", "Cycle focus between panes"),
-        ("z", "Toggle full-screen zoom on focused pane"),
+        ("z / Alt+1-6", "Toggle pane zoom · Switch layout presets"),
         ("Space", "Hold / resume display updates"),
-        ("Esc", "Cancel task / unzoom / close overlay"),
-        ("Alt+1-6", "Switch layout presets"),
+        ("Esc", "Cancel task / return to Chat / close overlay"),
         ("?", "Toggle this shortcuts overlay"),
         ("q / Ctrl+C", "Quit (press q twice or Ctrl+C)"),
     ];
 
     let desired_h = (shortcuts.len() as u16).saturating_add(2);
-    let width = 66.min(area.width.saturating_sub(2)).max(area.width.min(20));
+    let width = 74.min(area.width.saturating_sub(2)).max(area.width.min(20));
     let height = desired_h
         .min(area.height.saturating_sub(2))
         .max(area.height.min(6));
@@ -782,24 +1088,39 @@ pub fn render_help_overlay(frame: &mut Frame, area: Rect) {
     let help_area = Rect::new(x, y, width, height);
     frame.render_widget(Clear, help_area);
 
+    let probe_inner_h = height.saturating_sub(2) as usize;
+    let max_scroll = shortcuts.len().saturating_sub(probe_inner_h.max(1));
+    let effective_scroll = scroll.min(max_scroll);
+
+    let title = if max_scroll > 0 {
+        if width >= 62 {
+            format!(" ❓ Keyboard Shortcuts (↑/↓ scroll +{effective_scroll} · Esc/? close) ")
+        } else {
+            " ❓ Shortcuts (↑/↓ · Esc) ".to_string()
+        }
+    } else if width >= 54 {
+        " ❓ Keyboard Shortcuts & Tips (Esc or ? to close) ".to_string()
+    } else {
+        " ❓ Shortcuts (Esc/?) ".to_string()
+    };
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(TuiPalette::title_style())
         .style(Style::default().bg(TuiPalette::INK))
-        .title(Span::styled(
-            " ❓ Keyboard Shortcuts & Tips (Esc or ? to close) ",
-            TuiPalette::title_style(),
-        ));
+        .title(Span::styled(title, TuiPalette::title_style()));
 
     let inner = block.inner(help_area);
     frame.render_widget(block, help_area);
 
     let items: Vec<ListItem> = shortcuts
         .iter()
+        .skip(effective_scroll)
+        .take(inner.height as usize)
         .map(|(key, action)| {
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!(" {:13} ", key),
+                    format!(" {:18} ", key),
                     Style::default()
                         .fg(TuiPalette::AMBER)
                         .add_modifier(Modifier::BOLD),

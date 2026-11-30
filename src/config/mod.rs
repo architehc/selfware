@@ -337,7 +337,19 @@ impl Config {
         let max_reservable = context
             .saturating_sub(safety_margin)
             .saturating_sub(MIN_CONVERSATION_TOKENS);
-        let reserved_output = self.max_tokens.min(max_reservable);
+        // When `max_tokens` was neither set explicitly nor pinned by a model
+        // profile on a loaded/switched config and exceeds 25% of `context`,
+        // cap the output reservation to `context / 4` (e.g. 8,192 on a 32k
+        // local model -> 18,023 conversation tokens instead of collapsing to
+        // `MIN_CONVERSATION_TOKENS`).
+        let reserved_output = if !self.sources.is_empty()
+            && self.source_of("max_tokens") == ConfigSource::Default
+            && self.max_tokens > context / 4
+        {
+            (context / 4).max(1024).min(max_reservable)
+        } else {
+            self.max_tokens.min(max_reservable)
+        };
         let max_context_tokens = context
             .saturating_sub(reserved_output)
             .saturating_sub(safety_margin);

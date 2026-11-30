@@ -8126,6 +8126,237 @@ theorem review_client_config_floors_tokens_and_disables_template_thinking :
     reviewClientConfigModel 16384 true = (16384, false) := by
   decide
 
+-- ============================================================================
+-- Section PA79: Boot & Non-Neural StubHarness Honesty, URL Host Privacy & Scout Gate
+-- (`src/boot/model.rs`, `src/boot/endpoint_scout.rs`, `src/cli/engine_cmd.rs`)
+-- ============================================================================
+
+/-- Mirrors `boot::model::is_llama_health_json`: `status == "ok"` is rejected whenever
+    `"is_stub": true` or `"neural_inference": false` is present. -/
+def isNeuralLlamaHealthModel (statusOk isStub explicitNeuralFalse : Bool) : Bool :=
+  statusOk && !isStub && !explicitNeuralFalse
+
+/-- Mirrors `cli::engine_cmd` honest status: binary presence on disk never implies
+    live neural inference or a reachable endpoint unless `/health` passed non-stub. -/
+def engineStatusNeuralLiveModel (healthProbedOk isStub _binaryFoundOnDisk : Bool) : Bool × Bool :=
+  if healthProbedOk && !isStub then (true, true) else (false, false)
+
+inductive ParsedHostKindModel where
+  | loopback
+  | rfc1918Private
+  | cgnatSecondOctet (oct2 : Nat)
+  | ipv4172SecondOctet (oct2 : Nat)
+  | localMdnsOrTsNet
+  | tunnelOrHfDomain
+  | spoofedLookalikeHost
+  | publicCloudHost
+  deriving DecidableEq, Repr
+
+/-- Mirrors `boot::endpoint_scout::classify_endpoint_privacy_tier` on parsed `url.host()`. -/
+def classifyEndpointPrivacyModel (h : ParsedHostKindModel) : String :=
+  match h with
+  | .loopback => "SovereignLoopback"
+  | .rfc1918Private | .localMdnsOrTsNet => "PrivateLanCompute"
+  | .cgnatSecondOctet oct2 =>
+      if 64 <= oct2 && oct2 <= 127 then "PrivateLanCompute" else "ExternalCloud"
+  | .ipv4172SecondOctet oct2 =>
+      if 16 <= oct2 && oct2 <= 31 then "PrivateLanCompute" else "ExternalCloud"
+  | .tunnelOrHfDomain => "TunnelOrHf"
+  | .spoofedLookalikeHost | .publicCloudHost => "ExternalCloud"
+
+/-- Mirrors HuggingFace Router scout candidate gate: requires both an explicit model pin
+    and an HF token, and never sets `functiongemma_used` when answered by `StubHarness`. -/
+def scoutHfCandidateAndGemmaAttribution (hasHfToken hasExplicitHfModel answeredByNeuralGemma : Bool) :
+    Bool × Bool :=
+  (hasHfToken && hasExplicitHfModel, answeredByNeuralGemma)
+
+theorem stub_never_accepted_as_neural_llama_health (s : Bool) :
+    isNeuralLlamaHealthModel s true false = false ∧
+    isNeuralLlamaHealthModel s false true = false := by
+  cases s <;> decide
+
+theorem binary_on_disk_alone_never_reports_live_neural_engine (b : Bool) :
+    engineStatusNeuralLiveModel false false b = (false, false) ∧
+    engineStatusNeuralLiveModel true true b = (false, false) ∧
+    engineStatusNeuralLiveModel true false b = (true, true) := by
+  cases b <;> decide
+
+theorem url_host_privacy_blocks_spoofed_subdomains_and_non_rfc1918_blocks :
+    classifyEndpointPrivacyModel .loopback = "SovereignLoopback" ∧
+    classifyEndpointPrivacyModel .spoofedLookalikeHost = "ExternalCloud" ∧
+    classifyEndpointPrivacyModel (.ipv4172SecondOctet 20) = "PrivateLanCompute" ∧
+    classifyEndpointPrivacyModel (.ipv4172SecondOctet 217) = "ExternalCloud" ∧
+    classifyEndpointPrivacyModel (.cgnatSecondOctet 100) = "PrivateLanCompute" ∧
+    classifyEndpointPrivacyModel (.cgnatSecondOctet 1) = "ExternalCloud" ∧
+    classifyEndpointPrivacyModel .localMdnsOrTsNet = "PrivateLanCompute" := by
+  decide
+
+theorem hf_router_requires_pinned_model_and_stub_never_claims_neural_scout :
+    scoutHfCandidateAndGemmaAttribution true false false = (false, false) ∧
+    scoutHfCandidateAndGemmaAttribution true true false = (true, false) ∧
+    scoutHfCandidateAndGemmaAttribution true true true = (true, true) := by
+  decide
+
+-- ============================================================================
+-- Section PA80: Hardware-Fit Coherence, Cgroup/Zero-RAM Guard & Local Context Budget
+-- (`src/engine/hardware_probe.rs`, `src/config/mod.rs`, `src/agent/mod.rs`)
+-- ============================================================================
+
+/-- Mirrors cgroup-aware available-RAM resolution: clamps to cgroup limit when active,
+    and never treats `sysAvailRawMb == 0` as 100% of `sysTotalMb` free. -/
+def resolveAvailableRamModel
+    (sysTotalMb sysAvailRawMb sysUsedMb cgroupLimitMb cgroupUsedMb : Nat) : Nat × Bool :=
+  let (hostAvail, measured) :=
+    if sysAvailRawMb > 0 then
+      (Nat.min sysAvailRawMb sysTotalMb, true)
+    else if sysUsedMb > 0 && sysUsedMb <= sysTotalMb then
+      (sysTotalMb - sysUsedMb, true)
+    else
+      (0, false)
+  if cgroupLimitMb > 0 && cgroupLimitMb < sysTotalMb then
+    let cgFree := cgroupLimitMb - Nat.min cgroupUsedMb cgroupLimitMb
+    (Nat.min hostAvail cgFree, true)
+  else
+    (hostAvail, measured)
+
+/-- Mirrors unified cohort hardware-fit tiering across discrete free VRAM, unified working set,
+    and host available RAM (`inkling` >= 10900 MiB, `bonsai` >= 7600 MiB, `lfm3` >= 1580 MiB,
+    `gemma` >= 520 MiB, else `remote`). -/
+def unifiedCohortTierModel (effectiveAccelFreeMb hostAvailRamMb : Nat) (hasGpu : Bool) : String :=
+  let fitPool := if hasGpu then Nat.max effectiveAccelFreeMb hostAvailRamMb else hostAvailRamMb
+  if fitPool >= 10900 && (hasGpu || hostAvailRamMb >= 12288) then
+    "inkling-2-mini-gsq-rco-q2k-xl"
+  else if fitPool >= 7600 && (hasGpu || hostAvailRamMb >= 9216) then
+    "ternary-bonsai-2.5-27b-ptq1"
+  else if hostAvailRamMb >= 1580 then
+    "lfm3-1.7b-gsq-1gb"
+  else if hostAvailRamMb >= 520 then
+    "boot-assistant"
+  else
+    "openrouter-free"
+
+/-- Mirrors `Agent::install_config` system-prompt rebuild trigger when `native_fc` changes. -/
+def shouldRebuildSystemPromptModel (prevSchemaInPrompt nextNativeFc : Bool) : Bool :=
+  prevSchemaInPrompt != (!nextNativeFc)
+
+theorem cgroup_clamps_host_ram_and_zero_avail_never_reports_full_total :
+    resolveAvailableRamModel 65536 49152 16384 2048 512 = (1536, true) ∧
+    resolveAvailableRamModel 32768 0 24576 0 0 = (8192, true) ∧
+    resolveAvailableRamModel 32768 0 0 0 0 = (0, false) := by
+  decide
+
+theorem unified_cohort_tier_aligns_discrete_vram_and_host_ram :
+    unifiedCohortTierModel 11800 7000 true = "inkling-2-mini-gsq-rco-q2k-xl" ∧
+    unifiedCohortTierModel 7900 7000 true = "ternary-bonsai-2.5-27b-ptq1" ∧
+    unifiedCohortTierModel 0 2048 false = "lfm3-1.7b-gsq-1gb" ∧
+    unifiedCohortTierModel 0 768 false = "boot-assistant" ∧
+    unifiedCohortTierModel 0 400 false = "openrouter-free" := by
+  decide
+
+theorem system_prompt_rebuilds_iff_tool_schema_mode_flips :
+    shouldRebuildSystemPromptModel true true = true ∧
+    shouldRebuildSystemPromptModel false false = true ∧
+    shouldRebuildSystemPromptModel true false = false ∧
+    shouldRebuildSystemPromptModel false true = false := by
+  decide
+
+-- ============================================================================
+-- Section PA81: Quote-Masked Guardrail, Pipe-to-Shell Tokenization & Persistence Safety
+-- (`src/safety/functiongemma_guardrail.rs`, `src/session/checkpoint.rs`,
+--  `src/consolidation/store.rs`)
+-- ============================================================================
+
+inductive GuardrailToolClassModel where
+  | commandExec
+  | mcpCommandExec
+  | fileMutation
+  | urlFetch
+  | searchOrReadOnly
+  deriving DecidableEq, Repr
+
+/-- Mirrors tool-scoped guardrail dispatch: `mcp_*` commands are screened like `shell_exec`,
+    governance paths block across all file-mutation tools, and search/file-body prose passes. -/
+def evaluateToolGuardrailScopeModel
+    (cls : GuardrailToolClassModel)
+    (unquotedCmdHazard governancePathTamper metadataSsrf : Bool) : Bool :=
+  match cls with
+  | .commandExec | .mcpCommandExec => !unquotedCmdHazard
+  | .fileMutation => !governancePathTamper
+  | .urlFetch => !metadataSsrf
+  | .searchOrReadOnly => true
+
+inductive PipeTargetKindModel where
+  | shellInterpreter
+  | checksumOrTextTool
+  | noPipe
+  deriving DecidableEq, Repr
+
+def isPipeToShellBlockedModel (hasNetFetch : Bool) (target : PipeTargetKindModel) : Bool :=
+  hasNetFetch && target == .shellInterpreter
+
+/-- Mirrors checkpoint `.lock` unlink safety & guardrail suite honest badge. -/
+def canUnlinkCheckpointLockModel (jsonGone bakGone deltaGone tryLockAcquired : Bool) : Bool :=
+  jsonGone && bakGone && deltaGone && tryLockAcquired
+
+def guardrailSuiteBadgeModel (passed total : Nat) : String :=
+  if total > 0 && passed == total then
+    "TRUST: DETERMINISTIC_GUARDRAIL"
+  else
+    "TRUST: FAILED_VERIFICATION"
+
+theorem guardrail_screens_mcp_and_spares_quoted_prose_search_and_shasum :
+    evaluateToolGuardrailScopeModel .commandExec false true true = true ∧
+    evaluateToolGuardrailScopeModel .mcpCommandExec true false false = false ∧
+    evaluateToolGuardrailScopeModel .fileMutation false false true = true ∧
+    evaluateToolGuardrailScopeModel .fileMutation false true false = false ∧
+    evaluateToolGuardrailScopeModel .searchOrReadOnly true true true = true ∧
+    isPipeToShellBlockedModel true .shellInterpreter = true ∧
+    isPipeToShellBlockedModel true .checksumOrTextTool = false := by
+  decide
+
+theorem held_checkpoint_lock_never_unlinked_and_short_suite_withholds_trust (j b d : Bool) :
+    canUnlinkCheckpointLockModel j b d false = false ∧
+    guardrailSuiteBadgeModel 9 9 = "TRUST: DETERMINISTIC_GUARDRAIL" ∧
+    guardrailSuiteBadgeModel 8 9 = "TRUST: FAILED_VERIFICATION" ∧
+    guardrailSuiteBadgeModel 0 0 = "TRUST: FAILED_VERIFICATION" := by
+  cases j <;> cases b <;> cases d <;> decide
+
+-- ============================================================================
+-- Section PA82: Engine Quantization Layouts, LFM3/GGUF Preflight & Inkling Parser
+-- (`src/engine/quant_kernels.rs`, `src/engine/gguf_preflight.rs`,
+--  `src/engine/runtime_catalog.rs`, `src/tool_parser.rs`)
+-- ============================================================================
+
+/-- IEEE-754 binary16 round-to-nearest-even carry predicate. -/
+def roundToNearestEvenCarryModel (roundBit stickyNonZero lsbOdd : Bool) : Bool :=
+  roundBit && (stickyNonZero || lsbOdd)
+
+/-- LFM3 24-layer architecture split (`6` Full GQA + `5` SWA + `13` ShortConv = `24`). -/
+def lfm3LayerCountsModel (nBlocks : Nat) : Nat × Nat × Nat :=
+  let full := nBlocks / 4
+  let swa := Nat.min ((nBlocks + 4) / 5) (nBlocks - full)
+  let sconv := nBlocks - (full + swa)
+  (full, swa, sconv)
+
+/-- GGUF preflight fails closed whenever any tensor has an unknown `ggml_type`. -/
+def ggufPreflightAllowedModel (unknownTensorCount : Nat) : Bool :=
+  unknownTensorCount == 0
+
+/-- Balanced-JSON Inkling tool call frame acceptance (`name` non-empty, `args` is Object). -/
+def inklingBalancedFrameAcceptedModel (balancedObjectFound hasName argsIsObject : Bool) : Bool :=
+  balancedObjectFound && hasName && argsIsObject
+
+theorem ieee754_rne_ties_to_even_and_lfm3_24_layer_split_exact :
+    roundToNearestEvenCarryModel true false false = false ∧
+    roundToNearestEvenCarryModel true false true = true ∧
+    roundToNearestEvenCarryModel true true false = true ∧
+    lfm3LayerCountsModel 24 = (6, 5, 13) ∧
+    ggufPreflightAllowedModel 0 = true ∧
+    ggufPreflightAllowedModel 1 = false ∧
+    inklingBalancedFrameAcceptedModel true true true = true ∧
+    inklingBalancedFrameAcceptedModel true true false = false := by
+  decide
+
 /-! ## Export deterministic 3-column table for `scripts/check_formal.sh` & Rust conformance tests -/
 
 def exportTablePart1 : List String :=
@@ -9929,8 +10160,62 @@ def wave20Rows : List String :=
       s!"[\"citation_conjoined_fenced_and_assistant_lattice:grounded_assistant_config_and_deserializer_recovery\",\"floors_max_tokens_disables_template_thinking_and_extracts_json_before_trailing_braces\",\"m1={m1}:t1={t1}:m2={m2}:t2={t2}:brace_trail_claims=1:brace_trail_rej=0\"]"
     ]
 
+-- 79–82. PA79–PA82 rows (Wave 21: Boot Stub Honesty & URL Privacy, Hardware/Cgroup/Context Budget, Quote-Masked Guardrail & Lock Safety, Engine Quant/GGUF/Inkling Parser)
+def wave21Rows : List String :=
+    [ let hReal := isNeuralLlamaHealthModel true false false
+      let hStub := isNeuralLlamaHealthModel true true false
+      let hNonN := isNeuralLlamaHealthModel true false true
+      let (stBinN, stBinEp) := engineStatusNeuralLiveModel false false true
+      let (stLiveN, stLiveEp) := engineStatusNeuralLiveModel true false true
+      s!"[\"boot_and_stub_honesty_lattice:llama_health_and_engine_status_stub_rejection\",\"rejects_is_stub_or_non_neural_health_and_withholds_live_neural_on_disk_only_binary\",\"real_ok={hReal}:stub_ok={hStub}:non_neural_ok={hNonN}:disk_only={stBinN}/{stBinEp}:live_verified={stLiveN}/{stLiveEp}\"]"
+    , let pLoop := classifyEndpointPrivacyModel .loopback
+      let pSpoof := classifyEndpointPrivacyModel .spoofedLookalikeHost
+      let p172Lan := classifyEndpointPrivacyModel (.ipv4172SecondOctet 20)
+      let p172Pub := classifyEndpointPrivacyModel (.ipv4172SecondOctet 217)
+      let p100Ts := classifyEndpointPrivacyModel (.cgnatSecondOctet 100)
+      let p100Pub := classifyEndpointPrivacyModel (.cgnatSecondOctet 1)
+      let pMdns := classifyEndpointPrivacyModel .localMdnsOrTsNet
+      let (hfNoPin, fgStub) := scoutHfCandidateAndGemmaAttribution true false false
+      let (hfPinned, fgNeural) := scoutHfCandidateAndGemmaAttribution true true true
+      s!"[\"boot_and_stub_honesty_lattice:url_host_privacy_and_hf_scout_gate\",\"parses_host_strictly_rejecting_spoofed_subdomains_public_172_100_and_unpinned_hf_router\",\"loop={pLoop}:spoof={pSpoof}:lan172={p172Lan}:pub172={p172Pub}:ts100={p100Ts}:pub100={p100Pub}:mdns={pMdns}:hf_nopin={hfNoPin}:hf_pin={hfPinned}:fg_stub={fgStub}:fg_neural={fgNeural}\"]"
+    , let (cgMb, cgMeas) := resolveAvailableRamModel 65536 49152 16384 2048 512
+      let (zUsedMb, zUsedMeas) := resolveAvailableRamModel 32768 0 24576 0 0
+      let (zUnkMb, zUnkMeas) := resolveAvailableRamModel 32768 0 0 0 0
+      s!"[\"hardware_fit_and_context_budget_lattice:cgroup_ram_clamp_and_zero_available_guard\",\"clamps_available_ram_to_cgroup_limit_and_never_substitutes_total_ram_for_zero\",\"cg={cgMb}/{cgMeas}:zero_with_used={zUsedMb}/{zUsedMeas}:zero_unknown={zUnkMb}/{zUnkMeas}\"]"
+    , let t12Gpu := unifiedCohortTierModel 11800 7000 true
+      let t8Gpu := unifiedCohortTierModel 7900 7000 true
+      let t2Cpu := unifiedCohortTierModel 0 2048 false
+      let t768Cpu := unifiedCohortTierModel 0 768 false
+      let t400Cpu := unifiedCohortTierModel 0 400 false
+      let rbXmlToNat := shouldRebuildSystemPromptModel true true
+      let rbSame := shouldRebuildSystemPromptModel false true
+      s!"[\"hardware_fit_and_context_budget_lattice:unified_cohort_tier_and_prompt_rebuild\",\"aligns_discrete_vram_with_host_ram_fit_tiers_and_rebuilds_system_prompt_on_fc_flip\",\"gpu12g={t12Gpu}:gpu8g={t8Gpu}:cpu2g={t2Cpu}:cpu768m={t768Cpu}:cpu400m={t400Cpu}:rebuild_flip={rbXmlToNat}:rebuild_same={rbSame}\"]"
+    , let gQuoted := evaluateToolGuardrailScopeModel .commandExec false true true
+      let gMcp := evaluateToolGuardrailScopeModel .mcpCommandExec true false false
+      let gFileBody := evaluateToolGuardrailScopeModel .fileMutation false false true
+      let gGovPath := evaluateToolGuardrailScopeModel .fileMutation false true false
+      let gSearch := evaluateToolGuardrailScopeModel .searchOrReadOnly true true true
+      let pShell := isPipeToShellBlockedModel true .shellInterpreter
+      let pShasum := isPipeToShellBlockedModel true .checksumOrTextTool
+      s!"[\"guardrail_and_persistence_safety_lattice:quote_masked_command_mcp_and_pipe_token_scope\",\"allows_quoted_prose_search_file_bodies_and_shasum_while_blocking_mcp_and_gov_paths\",\"quoted_ok={gQuoted}:mcp_ok={gMcp}:file_body_ok={gFileBody}:gov_path_ok={gGovPath}:search_ok={gSearch}:pipe_sh_blk={pShell}:pipe_shasum_blk={pShasum}\"]"
+    , let lkHeld := canUnlinkCheckpointLockModel true true true false
+      let lkFree := canUnlinkCheckpointLockModel true true true true
+      let bPass := guardrailSuiteBadgeModel 9 9
+      let bFail := guardrailSuiteBadgeModel 8 9
+      s!"[\"guardrail_and_persistence_safety_lattice:checkpoint_lock_unlink_and_guardrail_badge_honesty\",\"refuses_unlinking_held_flock_keeps_consolidation_load_nondestructive_and_gates_trust_badge\",\"unlink_held={lkHeld}:unlink_free={lkFree}:load_deletes=false:badge_all={bPass}:badge_short={bFail}\"]"
+    , let rEven := roundToNearestEvenCarryModel true false false
+      let rOdd := roundToNearestEvenCarryModel true false true
+      let rAbove := roundToNearestEvenCarryModel true true false
+      let (lfFull, lfSwa, lfConv) := lfm3LayerCountsModel 24
+      let unk0 := ggufPreflightAllowedModel 0
+      let unk1 := ggufPreflightAllowedModel 1
+      let inkOk := inklingBalancedFrameAcceptedModel true true true
+      let inkScalar := inklingBalancedFrameAcceptedModel true true false
+      s!"[\"engine_quant_preflight_and_parser_lattice:ieee754_rne_q2_lfm3_gguf_and_inkling_json\",\"ties_to_even_f16_front_scale_q2_lfm3_6_5_13_unknown_gguf_reject_and_balanced_inkling\",\"rne_even_tie={rEven}:rne_odd_tie={rOdd}:rne_sticky={rAbove}:q2_scale_offset=0:lfm3_24={lfFull}/{lfSwa}/{lfConv}:gguf_known={unk0}:gguf_unk={unk1}:ink_obj={inkOk}:ink_nonobj={inkScalar}\"]"
+    ]
+
 def exportTable : String :=
-  "[" ++ ",".intercalate (exportTablePart1 ++ wave15Rows ++ wave16Rows ++ wave17Rows ++ wave18Rows ++ wave19Rows ++ wave20Rows) ++ "]"
+  "[" ++ ",".intercalate (exportTablePart1 ++ wave15Rows ++ wave16Rows ++ wave17Rows ++ wave18Rows ++ wave19Rows ++ wave20Rows ++ wave21Rows) ++ "]"
 
 end PhiArenaAndTrustBounds
 
