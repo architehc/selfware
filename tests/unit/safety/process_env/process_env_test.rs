@@ -764,3 +764,52 @@ async fn protect_process_env_blocks_child_procfs_environ_read() {
         out.stdout.len()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mark_cloexec_from_closes_non_cloexec_parent_fds_across_exec() {
+    use std::os::unix::process::CommandExt;
+
+    let mut pipe_fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    struct PipeGuard([libc::c_int; 2]);
+    impl Drop for PipeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::close(self.0[0]);
+                let _ = libc::close(self.0[1]);
+            }
+        }
+    }
+    let pipe_guard = PipeGuard(pipe_fds);
+    unsafe {
+        assert_eq!(libc::fcntl(pipe_guard.0[0], libc::F_SETFD, 0), 0);
+        assert_eq!(libc::fcntl(pipe_guard.0[1], libc::F_SETFD, 0), 0);
+    }
+    let leaked_fd = pipe_guard.0[1];
+    assert!(
+        leaked_fd >= 3,
+        "pipe write fd must be >= 3, got {leaked_fd}"
+    );
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    sanitize_command_env(&mut cmd);
+    unsafe {
+        cmd.as_std_mut().pre_exec(|| {
+            mark_cloexec_from(3);
+            Ok(())
+        });
+    }
+    let out = cmd
+        .args([
+            "-c",
+            &format!("(echo leaked > /dev/fd/{leaked_fd}) 2>/dev/null"),
+        ])
+        .output()
+        .await
+        .expect("spawn sh");
+    assert!(
+        !out.status.success(),
+        "child must not inherit fd {leaked_fd} after mark_cloexec_from(3)"
+    );
+}

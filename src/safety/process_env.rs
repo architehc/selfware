@@ -429,6 +429,64 @@ pub fn protect_process_env() {
     }
 }
 
+/// Mark every open file descriptor `>= min_fd` as close-on-exec (`FD_CLOEXEC`).
+///
+/// Uses only async-signal-safe syscalls (`SYS_close_range` with
+/// `CLOSE_RANGE_CLOEXEC` on Linux >= 5.11, falling back to bounded
+/// `fcntl(F_GETFD / F_SETFD)`), so it is safe both at single-threaded process
+/// startup and inside `CommandExt::pre_exec` between `fork` and `exec`.
+///
+/// Setting `FD_CLOEXEC` rather than calling `close()` directly preserves
+/// descriptors the current process or `std::process`'s `do_exec` status pipe
+/// still need prior to `execve`, while guaranteeing the exec'd child never
+/// inherits leaked parent descriptors (such as GitHub Actions `Runner.Worker`
+/// anonymous IPC pipes, IDE host channels, or sibling test descriptors).
+#[cfg(unix)]
+pub fn mark_cloexec_from(min_fd: std::os::fd::RawFd) {
+    let start = min_fd.max(0);
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 1;
+        // SAFETY: `SYS_close_range` takes integer arguments only and sets
+        // `FD_CLOEXEC` in the calling process's descriptor table; async-signal-safe.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                start as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    // Portable Unix fallback (macOS, BSDs, or older/seccomp-filtered Linux).
+    // SAFETY: `sysconf` and `fcntl` with integer commands are async-signal-safe.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let upper = if open_max > 0 {
+        open_max.clamp(1024, 65_536) as std::os::fd::RawFd
+    } else {
+        4096
+    };
+    for fd in start..upper {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && (flags & libc::FD_CLOEXEC) == 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+/// Mark all inherited file descriptors above `STDERR_FILENO` (`>= 3`) as
+/// `FD_CLOEXEC` at single-threaded process startup so no child process spawned
+/// via `posix_spawn` or `fork`/`exec` inherits parent IPC descriptors.
+pub fn cloexec_inherited_fds() {
+    #[cfg(unix)]
+    mark_cloexec_from(3);
+}
+
 /// Pin `RUSTUP_TOOLCHAIN` on `cmd` so a `rustup` proxy spawned inside an
 /// untrusted directory ignores that directory's `rust-toolchain.toml`.
 ///

@@ -16,10 +16,12 @@ const SHUTDOWN_GRACE_SECS: u64 = 10;
 const MAIN_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 fn main() -> ExitCode {
-    // Clear the Linux dumpable bit before spawning any threads or child
-    // processes so sanitized children cannot read the parent's environment
-    // (`SELFWARE_API_KEY`, cloud tokens) back out of `/proc/$PPID/environ`.
+    // Clear the Linux dumpable bit and mark inherited descriptors >= 3
+    // close-on-exec before spawning any threads or child processes so
+    // sanitized children cannot read `/proc/$PPID/environ` or inherit leaked
+    // parent IPC pipes (e.g. CI runner channels or IDE host sockets).
     selfware::safety::process_env::protect_process_env();
+    selfware::safety::process_env::cloexec_inherited_fds();
     // SIGPIPE is deliberately left at Rust's default (ignored). Resetting it
     // to SIG_DFL made ANY write to a closed pipe fatal — including pipes to
     // child processes (MCP stdio servers, LSP servers, the PTY shell, the

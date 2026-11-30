@@ -191,6 +191,11 @@ impl PtySession {
                     if libc::fcntl(CONTROL_FD, libc::F_SETFD, 0) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
+                    // Prevent the supervisor (and any `/proc/<supervisor>/fd/*`
+                    // reopen by a child command) from inheriting non-CLOEXEC
+                    // descriptors `>= 4` leaked by the parent process tree
+                    // (e.g. GitHub Actions `Runner.Worker` anonymous pipes).
+                    crate::safety::process_env::mark_cloexec_from(CONTROL_FD + 1);
                     Ok(())
                 });
             }

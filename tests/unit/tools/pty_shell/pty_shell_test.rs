@@ -905,11 +905,103 @@ async fn test_child_stdin_cannot_consume_completion_protocol() {
         .await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_supervisor_does_not_inherit_parent_non_cloexec_descriptors() {
+    let _guard = TEST_LOCK.lock().await;
+    clear_all_sessions().await;
+
+    // Simulate a parent runner/daemon (such as GitHub Actions `Runner.Worker`)
+    // holding an open anonymous pipe WITHOUT `FD_CLOEXEC`.
+    let mut pipe_fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    struct PipeGuard([libc::c_int; 2]);
+    impl Drop for PipeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::close(self.0[0]);
+                let _ = libc::close(self.0[1]);
+            }
+        }
+    }
+    let pipe_guard = PipeGuard(pipe_fds);
+    unsafe {
+        assert_eq!(libc::fcntl(pipe_guard.0[0], libc::F_SETFD, 0), 0);
+        assert_eq!(libc::fcntl(pipe_guard.0[1], libc::F_SETFD, 0), 0);
+        let fl = libc::fcntl(pipe_guard.0[0], libc::F_GETFL);
+        assert!(fl >= 0);
+        assert_eq!(
+            libc::fcntl(pipe_guard.0[0], libc::F_SETFL, fl | libc::O_NONBLOCK),
+            0
+        );
+    }
+
+    let tool = PtyShellTool::new();
+    let result = tool
+        .execute(serde_json::json!({ "action": "start", "shell": "/bin/sh" }))
+        .await
+        .unwrap();
+    let session_id = result["session_id"].as_str().unwrap().to_string();
+
+    let leaked_write_fd = pipe_guard.0[1];
+    let probe_cmd = format!("(echo leaked > /dev/fd/{leaked_write_fd}) 2>/dev/null");
+    let send_res = tool
+        .execute(serde_json::json!({
+            "action": "send",
+            "session_id": &session_id,
+            "command": probe_cmd,
+            "timeout_secs": 5
+        }))
+        .await
+        .unwrap();
+    assert_ne!(
+        send_res["exit_code"], 0,
+        "child command must not inherit parent's non-CLOEXEC pipe fd {leaked_write_fd}: {send_res}"
+    );
+
+    let mut buf = [0u8; 16];
+    let n = unsafe { libc::read(pipe_guard.0[0], buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(
+        n, -1,
+        "parent's non-CLOEXEC pipe must remain untouched (0 bytes written)"
+    );
+
+    let _ = tool
+        .execute(serde_json::json!({ "action": "close", "session_id": &session_id }))
+        .await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_procfs_reopen_of_supervisor_descriptors_cannot_queue_script() {
     let _guard = TEST_LOCK.lock().await;
     clear_all_sessions().await;
+
+    // Also hold a non-CLOEXEC pipe in the parent so `/proc/<supervisor>/fd/*`
+    // proves it neither queues a forged supervisor script NOR corrupts leaked
+    // parent IPC pipes (regression test for GitHub Actions `Runner.Worker`).
+    let mut pipe_fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    struct PipeGuard([libc::c_int; 2]);
+    impl Drop for PipeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::close(self.0[0]);
+                let _ = libc::close(self.0[1]);
+            }
+        }
+    }
+    let pipe_guard = PipeGuard(pipe_fds);
+    unsafe {
+        assert_eq!(libc::fcntl(pipe_guard.0[0], libc::F_SETFD, 0), 0);
+        assert_eq!(libc::fcntl(pipe_guard.0[1], libc::F_SETFD, 0), 0);
+        let fl = libc::fcntl(pipe_guard.0[0], libc::F_GETFL);
+        assert!(fl >= 0);
+        assert_eq!(
+            libc::fcntl(pipe_guard.0[0], libc::F_SETFL, fl | libc::O_NONBLOCK),
+            0
+        );
+    }
 
     let tool = PtyShellTool::new();
 
@@ -971,6 +1063,18 @@ async fn test_procfs_reopen_of_supervisor_descriptors_cannot_queue_script() {
     assert!(
         !result["stdout"].as_str().unwrap().contains("forged"),
         "{result}"
+    );
+    let mut leaked_buf = [0u8; 16];
+    let n = unsafe {
+        libc::read(
+            pipe_guard.0[0],
+            leaked_buf.as_mut_ptr().cast(),
+            leaked_buf.len(),
+        )
+    };
+    assert_eq!(
+        n, -1,
+        "procfs walk over /proc/<supervisor>/fd/* must not write into parent's non-CLOEXEC pipe"
     );
 
     let _ = tool
