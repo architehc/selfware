@@ -348,11 +348,7 @@ impl SearchFilter {
         }
 
         // Check tags
-        if !self.tags.is_empty() && !self.tags.iter().any(|t| chunk.metadata.tags.contains(t)) {
-            return false;
-        }
-
-        true
+        self.tags.is_empty() || self.tags.iter().any(|t| chunk.metadata.tags.contains(t))
     }
 }
 

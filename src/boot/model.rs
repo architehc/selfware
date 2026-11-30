@@ -1113,6 +1113,51 @@ pub fn detect_available_memory_mb() -> u64 {
     avail_mb
 }
 
+/// Strip Windows extended-length verbatim prefixes (`\\?\UNC\server\share` ->
+/// `\\server\share`, `\\?\D:\...` -> `D:\...`) so `Path::starts_with` matches
+/// `sysinfo::Disk::mount_point()` (`D:\` / `C:\`).
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Cross-platform mount-point prefix check handling Windows `\\?\` verbatim
+/// paths and case-insensitive drive letters (`d:\a\...` vs `D:\`).
+pub(crate) fn path_matches_disk_mount(path: &Path, mount_point: &Path) -> bool {
+    let clean_path = strip_windows_verbatim_prefix(path);
+    let clean_mount = strip_windows_verbatim_prefix(mount_point);
+    if clean_path.starts_with(&clean_mount) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let p = clean_path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let mut m = clean_mount
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if !m.is_empty() && !m.ends_with('\\') {
+            if p == m {
+                return true;
+            }
+            m.push('\\');
+        }
+        if !m.is_empty() && p.starts_with(&m) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detect `(available_disk_mb, measured)` on the mount point containing
 /// `target_dir` via `sysinfo::Disks` (picks the longest matching mount prefix).
 /// Returns `(0, false)` when no mount matches `target_dir` or the mount reports
@@ -1123,10 +1168,10 @@ pub fn detect_available_disk_measured(target_dir: &Path) -> (u64, bool) {
     let mut probe_path = target_dir.to_path_buf();
     let canonical = loop {
         if let Ok(canon) = probe_path.canonicalize() {
-            break canon;
+            break strip_windows_verbatim_prefix(&canon);
         }
         if !probe_path.pop() {
-            break target_dir.to_path_buf();
+            break strip_windows_verbatim_prefix(target_dir);
         }
     };
 
@@ -1134,7 +1179,7 @@ pub fn detect_available_disk_measured(target_dir: &Path) -> (u64, bool) {
     let best_match = disks
         .list()
         .iter()
-        .filter(|d| canonical.starts_with(d.mount_point()))
+        .filter(|d| path_matches_disk_mount(&canonical, d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len());
 
     match best_match {

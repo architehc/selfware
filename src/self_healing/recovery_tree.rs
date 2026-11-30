@@ -48,7 +48,7 @@ pub enum RecoveryDirective {
 /// reason about.
 ///
 /// Every variant maps (or will map, in future increments) to one or more
-/// [`Resolution`](trait.Resolution.html) strategies.
+/// [`Resolution`] strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureKind {
     /// The LLM endpoint cannot be reached (network/DNS/refused).

@@ -676,9 +676,12 @@ pub fn quantize_kv_rotated_q4_0(src: &[f32], block_size: usize) -> Result<Vec<u8
     );
     let mut rotated = src.to_vec();
     fwht_normalized_inplace(&mut rotated, block_size)?;
-    let mut packed = Vec::with_capacity((rotated.len() / QK_Q4_0) * BYTES_Q4_0);
-    for chunk in rotated.chunks_exact(QK_Q4_0) {
-        let arr: &[f32; QK_Q4_0] = chunk.try_into().expect("exact Q4_0 chunk");
+    let n_blocks = rotated.len() / QK_Q4_0;
+    let mut packed = Vec::with_capacity(n_blocks * BYTES_Q4_0);
+    for b in 0..n_blocks {
+        let arr: &[f32; QK_Q4_0] = rotated[b * QK_Q4_0..(b + 1) * QK_Q4_0]
+            .try_into()
+            .expect("exact Q4_0 chunk");
         packed.extend_from_slice(&quantize_q4_0_block(arr));
     }
     Ok(packed)

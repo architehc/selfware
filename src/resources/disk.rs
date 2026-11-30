@@ -129,10 +129,13 @@ impl DiskManager {
 
         // Find the disk containing checkpoints
         for disk in disks.list() {
-            if self.checkpoints_path.starts_with(disk.mount_point()) {
+            if crate::boot::model::path_matches_disk_mount(
+                &self.checkpoints_path,
+                disk.mount_point(),
+            ) {
                 let total = disk.total_space();
                 let available = disk.available_space();
-                let used = total - available;
+                let used = total.saturating_sub(available);
 
                 return Ok(DiskUsage {
                     used,
@@ -153,10 +156,10 @@ impl DiskManager {
         })?;
 
         for disk in disks.list() {
-            if current.starts_with(disk.mount_point()) {
+            if crate::boot::model::path_matches_disk_mount(&current, disk.mount_point()) {
                 let total = disk.total_space();
                 let available = disk.available_space();
-                let used = total - available;
+                let used = total.saturating_sub(available);
 
                 return Ok(DiskUsage {
                     used,

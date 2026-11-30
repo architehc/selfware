@@ -553,14 +553,9 @@ fn is_question_without_edit_imperative(lower: &str) -> bool {
         after_polite = rest.trim_start();
     }
 
-    if edit_imperatives
+    !edit_imperatives
         .iter()
         .any(|verb| after_polite.starts_with(verb))
-    {
-        return false;
-    }
-
-    true
 }
 
 pub fn task_requires_mutation(task_context: &str) -> bool {

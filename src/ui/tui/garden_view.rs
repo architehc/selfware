@@ -563,8 +563,8 @@ impl GardenView {
 
         // Remove all plants following this bed until we hit another bed or end
         let mut remove_count = 0;
-        for i in (index + 1)..self.items.len() {
-            if self.items[i].is_bed() {
+        for item in self.items.iter().skip(index + 1) {
+            if item.is_bed() {
                 break;
             }
             remove_count += 1;

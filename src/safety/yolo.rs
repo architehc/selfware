@@ -188,7 +188,7 @@ impl YoloConfig {
 
         // Sensitive credential files (.env, secrets, ssh keys) are always protected from automated modification
         let lower = normalized.to_lowercase();
-        if lower.contains("/secrets/")
+        lower.contains("/secrets/")
             || lower.starts_with("secrets/")
             || lower == "secrets"
             || lower.contains("/.env")
@@ -198,11 +198,6 @@ impl YoloConfig {
             || lower.contains("/.ssh/")
             || lower.starts_with(".ssh/")
             || lower == ".ssh"
-        {
-            return true;
-        }
-
-        false
     }
 
     /// Check whether a path matches any configured `denied_paths` glob pattern.
