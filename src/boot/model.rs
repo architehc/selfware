@@ -2721,7 +2721,10 @@ fn env_flag_enabled(var: &str) -> bool {
 /// directly by Selfware's zero-dependency in-process pure-Rust neural engine
 /// (`EngineKind::InProcessRust`).
 pub fn is_natively_supported_architecture(arch: &str) -> bool {
-    matches!(arch.trim().to_ascii_lowercase().as_str(), "gemma3")
+    matches!(
+        arch.trim().to_ascii_lowercase().as_str(),
+        "gemma3" | "lfm3" | "qwen35" | "inkling2_loop" | "inkling2"
+    )
 }
 
 /// Decide whether `selfware boot` should launch the in-process pure-Rust neural
@@ -2758,8 +2761,21 @@ pub(crate) async fn spawn_native_boot_server(
                 effective_ctx,
                 None,
             )?)),
+            "lfm3" => Ok(Box::new(crate::engine::NativeLfm3Engine::load_with_kv(
+                &path_owned,
+                effective_ctx,
+                None,
+            )?)),
+            "qwen35" => Ok(Box::new(crate::engine::NativeBonsaiEngine::load_with_kv(
+                &path_owned,
+                effective_ctx,
+                None,
+            )?)),
+            "inkling2_loop" | "inkling2" => Ok(Box::new(
+                crate::engine::NativeInkling2Engine::load_with_kv(&path_owned, effective_ctx, None)?,
+            )),
             other => bail!(
-                "GGUF architecture `{other}` is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3)"
+                "GGUF architecture `{other}` is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop)"
             ),
         }
     })
@@ -2892,7 +2908,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
 
         if force_native && !arch_supported {
             bail!(
-                "SELFWARE_NATIVE_ENGINE=1 requested, but `{alias}` (architecture `{}`) is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3)",
+                "SELFWARE_NATIVE_ENGINE=1 requested, but `{alias}` (architecture `{}`) is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop)",
                 gguf_arch.as_deref().unwrap_or("unknown")
             );
         }
@@ -2927,10 +2943,20 @@ pub async fn ensure_background_boot_server_for_model_with_context(
                 preflight.as_ref(),
                 false,
             )?;
-            let bin = if let Some(pack) = plan.runtime_pack.as_ref() {
-                crate::engine::ensure_runtime_pack(&boot_dir(), pack).await?
+            let bin_res = if let Some(pack) = plan.runtime_pack.as_ref() {
+                crate::engine::ensure_runtime_pack(&boot_dir(), pack).await
             } else {
-                ensure_llama_server(&boot_dir()).await?
+                ensure_llama_server(&boot_dir()).await
+            };
+            let bin = match bin_res {
+                Ok(bin) => bin,
+                Err(_) if arch_supported => {
+                    let base_url =
+                        spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
+                            .await?;
+                    return Ok((base_url, crate::engine::EngineKind::InProcessRust));
+                }
+                Err(err) => return Err(err),
             };
             let kind = match plan.family {
                 crate::engine::RuntimeFamily::LlamaPrism => {
@@ -2965,7 +2991,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             )
         };
 
-        let guard = spawn_server_with_args(
+        let guard = match spawn_server_with_args(
             &server_bin,
             alias,
             target_port,
@@ -2973,7 +2999,17 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             &server_args,
             &extra_env,
         )
-        .await?;
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) if arch_supported => {
+                let base_url =
+                    spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
+                        .await?;
+                return Ok((base_url, crate::engine::EngineKind::InProcessRust));
+            }
+            Err(err) => return Err(err),
+        };
         let base_url = guard.base_url();
         if let Ok(mut slot) = background_server_slot().lock() {
             *slot = Some(guard);

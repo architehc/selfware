@@ -34,7 +34,7 @@ use super::gguf_loader::{GgufModelFile, GgufTokenizer};
 use super::gguf_preflight::GgmlType;
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{dequantize_row, uses_q8_0_activation, vec_dot_row_q8_0, Q8_0Activation};
-use super::kv_cache::{recommend_kv_precision, KvCache, KvCacheStats, KvLayerSpec, KvPrecision};
+use super::kv_cache::{resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision};
 use super::native_server::{
     format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
 };
@@ -776,7 +776,7 @@ impl NativeGemma3Engine {
     /// with an explicit or hardware-adaptive (`None`) [`KvPrecision`].
     ///
     /// When `kv_precision` is `None`, queries [`probe_hardware`] and
-    /// [`recommend_kv_precision`] to pick [`KvPrecision::Q8_0`] when plenty of
+    /// [`resolve_auto_kv_plan`] to pick [`KvPrecision::Q8_0`] when plenty of
     /// RAM is available, step down to [`KvPrecision::RotatedQ4_0`] on tight
     /// low-end RAM, and cap `max_context` rather than allowing an OOM.
     pub fn from_gguf_with_kv(
@@ -923,24 +923,17 @@ impl NativeGemma3Engine {
                     4096
                 };
                 let weight_bytes = gguf.file_len() as u64;
-                let plan = recommend_kv_precision(
+                let auto = resolve_auto_kv_plan(
                     avail_mb,
                     weight_bytes,
+                    gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
-                );
-                ensure!(
-                    plan.fits_in_ram && plan.effective_context > 0,
-                    "insufficient RAM to safely initialize KV cache: {}",
-                    plan.reason
-                );
-                let precision = match plan.recommended_precision {
-                    // Default to Q8_0 when plenty of RAM is available; step down to
-                    // RotatedQ4_0 when host RAM is constrained.
-                    KvPrecision::F16 | KvPrecision::Q8_0 | KvPrecision::F32 => KvPrecision::Q8_0,
-                    KvPrecision::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
-                };
-                (precision, plan.effective_context)
+                )?;
+                if auto.mmap_streaming_fallback {
+                    tracing::warn!("Gemma3 native KV auto-sizing: {}", auto.reason);
+                }
+                (auto.precision, auto.effective_context)
             }
         };
         config.max_context = effective_context;

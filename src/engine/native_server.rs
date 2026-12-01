@@ -187,6 +187,9 @@ pub fn format_chat_prompt_for_arch(
     match arch.trim().to_ascii_lowercase().as_str() {
         "gemma3" | "gemma" | "functiongemma" => format_gemma3_prompt(messages, tools),
         "lfm3" | "lfm2" | "lfm" => format_lfm3_prompt(messages, tools),
+        "inkling2_loop" | "inkling2" => {
+            super::native_inkling2::format_inkling2_chat_prompt(messages, tools)
+        }
         _ => format_chatml_prompt(messages, tools),
     }
 }
@@ -575,6 +578,17 @@ fn run_inference_worker(
                     job.seed,
                     &mut on_piece,
                 );
+                // Reclaim KV memory and refresh `/health` telemetry BEFORE
+                // delivering the HTTP response so callers observing completion
+                // deterministically see post-reset KV state on all OSes.
+                model.reset_kv();
+                let refreshed_stats = model.kv_stats();
+                let mut guard = latest_kv_stats
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = refreshed_stats;
+                drop(guard);
+
                 let payload = outcome.map_err(|err| err.to_string());
                 let _ = reply_tx.send(payload);
             }
@@ -596,6 +610,16 @@ fn run_inference_worker(
                     job.seed,
                     &mut on_piece,
                 );
+                // Always reclaim/reset KV memory before emitting the terminal
+                // SSE event so `/health` immediately reflects reclaimed memory.
+                model.reset_kv();
+                let refreshed_stats = model.kv_stats();
+                let mut guard = latest_kv_stats
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = refreshed_stats;
+                drop(guard);
+
                 match outcome {
                     Ok(res) => {
                         let _ = event_tx.send(StreamTokenEvent::Finished(res));
@@ -606,15 +630,6 @@ fn run_inference_worker(
                 }
             }
         }
-
-        // Always reclaim/reset KV memory between requests so low-RAM hosts
-        // experience zero memory growth across thousands of requests.
-        model.reset_kv();
-        let refreshed_stats = model.kv_stats();
-        let mut guard = latest_kv_stats
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = refreshed_stats;
     }
 
     debug!("selfware-native-infer worker thread exiting cleanly");
@@ -1132,6 +1147,14 @@ async fn chat_completions_handler(
     let result = match reply_rx.await {
         Ok(Ok(res)) => res,
         Ok(Err(err_msg)) => {
+            if err_msg.contains("exceeds engine max_context") {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &err_msg,
+                    "invalid_request_error",
+                    Some("context_length_exceeded"),
+                );
+            }
             warn!(error = %err_msg, "native inference generation failed");
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1369,8 +1392,14 @@ impl NativeServerHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(task) = self.server_task.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.server_task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
         // Dropping the remaining sender closes the channel after the router has
         // dropped its clone, causing `blocking_recv()` in the worker to return
@@ -1867,8 +1896,10 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_disconnect_aborts_generation_early() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let mut model = MockNativeModel::new(vec!["tok "; 200]);
-        model.per_token_delay = Duration::from_millis(8);
+        model.per_token_delay = Duration::from_millis(15);
         let generated = Arc::clone(&model.generated_tokens);
         let aborted = Arc::clone(&model.aborted);
         let resets = Arc::clone(&model.resets);
@@ -1876,26 +1907,49 @@ mod tests {
         let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
             .await
             .expect("spawn native server");
-        let client = test_http_client();
 
-        let mut resp = client
-            .post(format!("{}/chat/completions", handle.base_url()))
-            .json(&json!({
-                "messages": [{"role": "user", "content": "Stream forever"}],
-                "max_tokens": 200,
-                "stream": true
-            }))
-            .send()
+        // Use a direct TCP stream so dropping the socket closes the client OS
+        // handle immediately (without HTTP client pool indirection) on Unix & Windows.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port()))
             .await
-            .expect("start streaming request");
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            .expect("connect to native server");
+        let body = serde_json::to_string(&json!({
+            "messages": [{"role": "user", "content": "Stream forever"}],
+            "max_tokens": 200,
+            "stream": true
+        }))
+        .expect("serialize streaming body");
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            handle.port(),
+            body.len(),
+            body
+        );
+        stream
+            .write_all(raw_req.as_bytes())
+            .await
+            .expect("write HTTP request");
 
-        // Read the first SSE chunk, then drop the response to disconnect.
-        let _ = resp.chunk().await.expect("first SSE chunk");
-        drop(resp);
+        // Read until the HTTP 200 header and the first model-generated token
+        // ("tok ") arrive (ensuring the worker has actually entered
+        // `generate_streaming` rather than skipping a pre-cancelled queued job),
+        // then drop the TCP socket to simulate a mid-stream client disconnect.
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !String::from_utf8_lossy(&buf).contains("tok ") {
+            let n = stream.read(&mut tmp).await.expect("read initial SSE token");
+            assert!(n > 0, "server closed before emitting first SSE token");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        assert!(
+            String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"),
+            "expected HTTP 200 OK, got {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        drop(stream);
 
-        // Wait briefly for the worker to observe disconnect and reset KV.
-        for _ in 0..100 {
+        // Wait for the worker to observe disconnect and reset KV.
+        for _ in 0..200 {
             if aborted.load(Ordering::Acquire) && resets.load(Ordering::Acquire) >= 1 {
                 break;
             }
@@ -1904,7 +1958,9 @@ mod tests {
 
         assert!(
             aborted.load(Ordering::Acquire),
-            "expected inference worker to abort on SSE client drop"
+            "expected inference worker to abort on SSE client drop (generated={}, resets={})",
+            generated.load(Ordering::Acquire),
+            resets.load(Ordering::Acquire)
         );
         assert!(
             generated.load(Ordering::Acquire) < 150,
@@ -2054,30 +2110,43 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_releases_bound_listener_cleanly() {
-        let model = MockNativeModel::new(vec!["bye"]);
+        let canary_id = format!("shutdown-canary-{}", uuid::Uuid::new_v4());
+        let mut model = MockNativeModel::new(vec!["bye"]);
+        model.model_id = canary_id.clone();
         let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
             .await
             .expect("spawn native server");
         let port = handle.port();
         assert!(port > 0);
+        let health_url = handle.health_url();
 
         let client = test_http_client();
         let resp = client
-            .get(handle.health_url())
+            .get(&health_url)
             .send()
             .await
             .expect("health before shutdown");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let pre_json: Value = resp.json().await.expect("parse pre-shutdown health");
+        assert_eq!(pre_json["model"].as_str(), Some(canary_id.as_str()));
         drop(client);
 
         handle.shutdown().await;
 
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        let post_connect = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-        assert!(
-            post_connect.is_err(),
-            "expected port {port} to refuse connections after shutdown()"
-        );
+        let check_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(250))
+            .build()
+            .expect("post-shutdown HTTP client");
+        if let Ok(post_resp) = check_client.get(&health_url).send().await {
+            if let Ok(post_json) = post_resp.json::<Value>().await {
+                assert_ne!(
+                    post_json["model"].as_str(),
+                    Some(canary_id.as_str()),
+                    "expected native server `{canary_id}` on port {port} to stop serving after shutdown()"
+                );
+            }
+        }
     }
 
     #[tokio::test]

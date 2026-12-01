@@ -328,7 +328,7 @@ impl Q8_0Activation {
         self.bsums.reserve(n_blocks);
         self.bsums16.reserve(n_blocks * 2);
 
-        for chunk in x.chunks_exact(QK_Q8_0) {
+        for chunk in x.as_chunks::<QK_Q8_0>().0 {
             let amax = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let d = amax / 127.0;
             let inv_d = if d != 0.0 { 1.0 / d } else { 0.0 };
@@ -2681,6 +2681,9 @@ pub fn vec_dot_iq3_s_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
 /// elements stored in `qtype`. Returns an error if `qtype` is unsupported or
 /// `cols` is not divisible by the format's block width.
 pub fn row_byte_size(qtype: GgmlType, cols: usize) -> Result<usize> {
+    if super::iq_lowbit::is_iq_lowbit(qtype) {
+        return super::iq_lowbit::iq_lowbit_row_byte_size(qtype, cols);
+    }
     let (qk, bsz) = match qtype {
         GgmlType::F32 => (1, 4),
         GgmlType::F16 | GgmlType::Bf16 => (1, 2),
@@ -2732,8 +2735,12 @@ pub fn uses_q8_0_activation(qtype: GgmlType) -> bool {
 /// `qtype` (`raw`) into `dst`.
 ///
 /// Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q2_0`, `PTQ1_0`, `Q2_K`,
-/// `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, and `IQ3_S`.
+/// `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, and the 1–3 bit
+/// lattice formats (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ1_S`, `IQ1_M`).
 pub fn dequantize_row(qtype: GgmlType, raw: &[u8], dst: &mut [f32]) -> Result<()> {
+    if super::iq_lowbit::is_iq_lowbit(qtype) {
+        return super::iq_lowbit::dequantize_iq_lowbit_row(qtype, raw, dst);
+    }
     let n = dst.len();
     let expected_bytes = row_byte_size(qtype, n)?;
     ensure!(
@@ -2959,6 +2966,9 @@ fn vec_dot_bf16_bytes(raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
 /// `qtype` (`raw`) and an `f32` activation vector `x` using runtime-dispatched
 /// SIMD (`isa`).
 pub fn vec_dot_row_f32(qtype: GgmlType, raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
+    if super::iq_lowbit::is_iq_lowbit(qtype) {
+        return super::iq_lowbit::vec_dot_iq_lowbit_row_f32(qtype, raw, x, isa);
+    }
     match qtype {
         GgmlType::F32 => vec_dot_f32_bytes(raw, x, isa),
         GgmlType::F16 => vec_dot_f16_bytes(raw, x, isa),
@@ -3018,7 +3028,13 @@ pub fn vec_dot_row_q8_0(
         | GgmlType::Ptq1_0
         | GgmlType::Iq3S
         | GgmlType::Q3K
-        | GgmlType::Q2K => vec_dot_row_f32(qtype, raw, x_f32, isa),
+        | GgmlType::Q2K
+        | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
+        | GgmlType::Iq2S
+        | GgmlType::Iq3Xxs
+        | GgmlType::Iq1S
+        | GgmlType::Iq1M => vec_dot_row_f32(qtype, raw, x_f32, isa),
         other => bail!(
             "unsupported quantization type {} (id {}) for vec_dot_row_q8_0",
             other.name(),

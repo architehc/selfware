@@ -2181,6 +2181,80 @@ fn bytes_to_mib_ceil(bytes: u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
 }
 
+/// Resolved automatic KV-cache precision and safe context length for a native
+/// pure-Rust engine, including demand-paged `mmap` fallback on constrained
+/// low-RAM hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoKvSelection {
+    /// Selected KV storage precision (`Q8_0` when RAM is ample, `RotatedQ4_0`
+    /// under tight RAM or demand-paged mmap streaming).
+    pub precision: KvPrecision,
+    /// Effective context limit (`<= requested_ctx`), safely capped to prevent
+    /// OOM.
+    pub effective_context: usize,
+    /// `true` when total model weight bytes exceeded immediately available host
+    /// RAM and the engine fell back to read-only OS demand-paged `mmap`
+    /// streaming with `RotatedQ4_0` KV compression.
+    pub mmap_streaming_fallback: bool,
+    /// Human-readable rationale for the chosen precision and context bound.
+    pub reason: String,
+}
+
+/// Resolve automatic KV-cache precision and safe context length for a native
+/// engine given measured available host RAM, weight file size, whether weights
+/// are zero-copy memory-mapped (`is_mmap`), and per-layer cache topology.
+pub fn resolve_auto_kv_plan(
+    available_ram_mb: u64,
+    weight_bytes: u64,
+    is_mmap: bool,
+    layer_specs: &[KvLayerSpec],
+    requested_ctx: usize,
+) -> Result<AutoKvSelection> {
+    let plan = recommend_kv_precision(available_ram_mb, weight_bytes, layer_specs, requested_ctx);
+    if plan.fits_in_ram && (plan.effective_context > 0 || requested_ctx == 0) {
+        let precision = match plan.recommended_precision {
+            KvPrecision::F16 | KvPrecision::Q8_0 | KvPrecision::F32 => KvPrecision::Q8_0,
+            KvPrecision::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+        };
+        return Ok(AutoKvSelection {
+            precision,
+            effective_context: plan.effective_context,
+            mmap_streaming_fallback: false,
+            reason: plan.reason,
+        });
+    }
+
+    if !is_mmap {
+        bail!(
+            "insufficient RAM to safely initialize KV cache (non-mmap heap weights): {}",
+            plan.reason
+        );
+    }
+
+    // Weights are read-only OS-mapped (demand-paged via Unix mmap or Windows
+    // MapViewOfFile). Budget dirty memory (fixed recurrent state + RotatedQ4_0
+    // KV pages) inside half of available RAM so the OS retains page-cache
+    // headroom for weight streaming.
+    let dirty_budget_mb = (available_ram_mb / 2).max(1);
+    let streaming_plan = recommend_kv_precision(dirty_budget_mb, 0, layer_specs, requested_ctx);
+    ensure!(
+        streaming_plan.fits_in_ram && (streaming_plan.effective_context > 0 || requested_ctx == 0),
+        "insufficient RAM even for demand-paged mmap streaming + RotatedQ4_0 KV: {}",
+        streaming_plan.reason
+    );
+
+    Ok(AutoKvSelection {
+        precision: KvPrecision::RotatedQ4_0,
+        effective_context: streaming_plan.effective_context,
+        mmap_streaming_fallback: true,
+        reason: format!(
+            "Weights ({} MiB) exceed immediately free RAM ({available_ram_mb} MiB); using read-only mmap demand paging + RotatedQ4_0 KV at ctx={} (dirty budget {dirty_budget_mb} MiB)",
+            bytes_to_mib_ceil(weight_bytes),
+            streaming_plan.effective_context,
+        ),
+    })
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -2787,5 +2861,58 @@ mod tests {
         let stats_json = serde_json::to_string(&stats).unwrap();
         let stats_back: KvCacheStats = serde_json::from_str(&stats_json).unwrap();
         assert_eq!(stats, stats_back);
+    }
+
+    #[test]
+    fn resolve_auto_kv_plan_supports_low_ram_mmap_streaming_and_rejects_guaranteed_oom() {
+        let bonsai_like_specs: Vec<KvLayerSpec> = (0..64)
+            .map(|l| {
+                if (l + 1) % 4 == 0 {
+                    KvLayerSpec::full_attention(l, 4, 256)
+                } else {
+                    KvLayerSpec::gated_delta_net(l, 10_240, 4, 48, 128, 128)
+                }
+            })
+            .collect();
+        let bonsai_weight_bytes = 5_717 * 1024 * 1024u64;
+
+        // 1. Ample RAM (32 GiB): fits without mmap streaming, chooses Q8_0.
+        let ample = resolve_auto_kv_plan(
+            32_768,
+            bonsai_weight_bytes,
+            true,
+            &bonsai_like_specs,
+            32_768,
+        )
+        .unwrap();
+        assert_eq!(ample.precision, KvPrecision::Q8_0);
+        assert_eq!(ample.effective_context, 32_768);
+        assert!(!ample.mmap_streaming_fallback);
+
+        // 2. Low-end 8 GiB host with 4.5 GiB immediately free RAM and read-only
+        //    mmap weights: succeeds via demand-paged mmap streaming + RotatedQ4_0.
+        let low_ram_mmap =
+            resolve_auto_kv_plan(4_608, bonsai_weight_bytes, true, &bonsai_like_specs, 32_768)
+                .unwrap();
+        assert_eq!(low_ram_mmap.precision, KvPrecision::RotatedQ4_0);
+        assert!(low_ram_mmap.mmap_streaming_fallback);
+        assert!(low_ram_mmap.effective_context > 0);
+
+        // 3. Same host WITHOUT mmap (heap-copied weights): must reject cleanly.
+        assert!(resolve_auto_kv_plan(
+            4_608,
+            bonsai_weight_bytes,
+            false,
+            &bonsai_like_specs,
+            32_768
+        )
+        .is_err());
+
+        // 4. Tiny 256 MiB host where even fixed 150 MiB GDN recurrent state
+        //    cannot fit inside half of available RAM: must reject before OOM.
+        assert!(
+            resolve_auto_kv_plan(256, bonsai_weight_bytes, true, &bonsai_like_specs, 4_096)
+                .is_err()
+        );
     }
 }

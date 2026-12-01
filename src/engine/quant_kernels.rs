@@ -1163,9 +1163,10 @@ pub fn apply_prism_hadamard_activation(
     fwht_normalized_inplace(data, block_size)
 }
 
-/// Permute GDN value activations from tiled `[group, sub_head, head_dim]` to
-/// grouped `[sub_head, group, head_dim]` layout when `prism.hadamard.gdn_v_grouped`
-/// is true (Bonsai-2.5-27B `ssm_out` width `6144 = 16 groups * 3 sub-heads * 128`).
+/// Permute GDN value activations from tiled `[sub_head, group, head_dim]` to
+/// grouped `[group, sub_head, head_dim]` layout when `prism.hadamard.gdn_v_grouped`
+/// is true (Bonsai-2.5-27B `ssm_out` width `6144 = 16 groups * 3 sub-heads * 128`,
+/// matching `PrismML-Eng/llama.cpp@f702476` `src/llama-graph.cpp:1699-1706`).
 pub fn permute_gdn_v_tiled_to_grouped(
     src: &[f32],
     group_count: usize,
@@ -1186,8 +1187,8 @@ pub fn permute_gdn_v_tiled_to_grouped(
     let mut dst = vec![0.0f32; expected];
     for g in 0..group_count {
         for r in 0..ratio {
-            let src_head = g * ratio + r;
-            let dst_head = r * group_count + g;
+            let src_head = r * group_count + g;
+            let dst_head = g * ratio + r;
             let src_off = src_head * head_dim;
             let dst_off = dst_head * head_dim;
             dst[dst_off..dst_off + head_dim].copy_from_slice(&src[src_off..src_off + head_dim]);

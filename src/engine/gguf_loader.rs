@@ -2,10 +2,12 @@
 //! / GPT-2 byte-level BPE tokenizer for pure-Rust in-process neural inference
 //! (`EngineKind::InProcessRust`).
 //!
-//! Uses `libc::mmap` (`PROT_READ | MAP_PRIVATE`) directly on Unix hosts so
-//! gigabyte-scale GGUF weights map with zero heap duplication and zero new
-//! Cargo dependencies, with a safe heap-read fallback on non-Unix platforms and
-//! an in-memory constructor ([`GgufModelFile::from_bytes`]) for hermetic tests.
+//! Uses `libc::mmap` (`PROT_READ | MAP_PRIVATE`) on Unix hosts and Win32
+//! `CreateFileMappingW`/`MapViewOfFile` (`PAGE_READONLY` / `FILE_MAP_READ`) on
+//! Windows hosts so gigabyte-scale GGUF weights map with zero heap duplication
+//! and zero new Cargo dependencies, with a safe heap-read fallback on other
+//! platforms and an in-memory constructor ([`GgufModelFile::from_bytes`]) for
+//! hermetic tests.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -98,9 +100,118 @@ impl Drop for UnixMmap {
     }
 }
 
+#[cfg(windows)]
+mod win_mmap {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    use anyhow::{ensure, Context, Result};
+
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileMappingW(
+            file_handle: *mut c_void,
+            file_mapping_attributes: *const c_void,
+            protect: u32,
+            max_size_high: u32,
+            max_size_low: u32,
+            name: *const u16,
+        ) -> *mut c_void;
+
+        fn MapViewOfFile(
+            file_mapping_object: *mut c_void,
+            desired_access: u32,
+            file_offset_high: u32,
+            file_offset_low: u32,
+            number_of_bytes_to_map: usize,
+        ) -> *mut c_void;
+
+        fn UnmapViewOfFile(base_address: *const c_void) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct WindowsMmap {
+        ptr: *mut c_void,
+        len: usize,
+    }
+
+    // SAFETY: `WindowsMmap` holds an immutable `FILE_MAP_READ` view whose
+    // lifetime is strictly bound to `self` and unmapped only in `Drop`.
+    unsafe impl Send for WindowsMmap {}
+    // SAFETY: Shared immutable byte access (`&[u8]`) across threads is safe.
+    unsafe impl Sync for WindowsMmap {}
+
+    impl WindowsMmap {
+        pub(super) fn map_file(file: &File, len: usize) -> Result<Self> {
+            ensure!(len > 0, "cannot mmap zero-length file");
+            ensure!(
+                len <= isize::MAX as usize,
+                "file length {len} exceeds addressable slice size"
+            );
+            // SAFETY: `file` is a valid open Windows file handle and `len > 0`.
+            // Passing 0/0 maps the entire current file size read-only.
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle(),
+                    std::ptr::null(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return Err(std::io::Error::last_os_error())
+                    .context("CreateFileMappingW failed for GGUF file");
+            }
+            // SAFETY: `mapping` is a valid non-null read-only file mapping handle
+            // and `len` matches the file metadata size.
+            let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+            let map_err = if ptr.is_null() {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            // SAFETY: Win32 guarantees closing the mapping handle does not unmap
+            // an active view; the kernel retains its reference until `UnmapViewOfFile`.
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            if let Some(err) = map_err {
+                return Err(err).context("MapViewOfFile failed for GGUF file");
+            }
+            Ok(Self { ptr, len })
+        }
+
+        #[inline]
+        pub(super) fn as_slice(&self) -> &[u8] {
+            // SAFETY: `self.ptr` is a valid read-only view of `self.len` bytes
+            // created by `MapViewOfFile` and alive for `&self`.
+            unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+        }
+    }
+
+    impl Drop for WindowsMmap {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.len > 0 {
+                // SAFETY: `self.ptr` came directly from `MapViewOfFile`.
+                unsafe {
+                    let _ = UnmapViewOfFile(self.ptr);
+                }
+            }
+        }
+    }
+}
+
 enum MmapBacking {
     #[cfg(unix)]
     Mmap(UnixMmap),
+    #[cfg(windows)]
+    Mmap(win_mmap::WindowsMmap),
     Heap(Vec<u8>),
 }
 
@@ -131,7 +242,18 @@ impl MmapBacking {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            match win_mmap::WindowsMmap::map_file(&file, len) {
+                Ok(m) => Ok(Self::Mmap(m)),
+                Err(_) => {
+                    let bytes = std::fs::read(path)
+                        .with_context(|| format!("reading GGUF file {}", path.display()))?;
+                    Ok(Self::Heap(bytes))
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = file;
             let bytes = std::fs::read(path)
@@ -143,7 +265,7 @@ impl MmapBacking {
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Mmap(m) => m.as_slice(),
             Self::Heap(v) => v.as_slice(),
         }
@@ -151,11 +273,11 @@ impl MmapBacking {
 
     #[inline]
     fn is_mmap(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             matches!(self, Self::Mmap(_))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             false
         }
@@ -2158,5 +2280,90 @@ mod tests {
         assert_eq!(ids3.len(), 1);
         assert_eq!(tok.tokens[ids3[0] as usize], "aaa");
         assert_eq!(tok.decode(&ids3, false), "aaa");
+    }
+
+    fn build_minimal_gguf_bytes(tensor_name: &str, f32_values: &[f32]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+
+        // KV: general.architecture = "gemma3"
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+        let val = b"gemma3";
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+
+        // Tensor header: 1D F32 tensor at offset 0.
+        buf.extend_from_slice(&(tensor_name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(tensor_name.as_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+        buf.extend_from_slice(&(f32_values.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
+
+        // Align to 32 bytes.
+        let rem = buf.len() % 32;
+        if rem != 0 {
+            buf.resize(buf.len() + (32 - rem), 0);
+        }
+        for &v in f32_values {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn open_file_uses_zero_copy_mmap_on_unix_and_windows() {
+        let values = [1.25f32, -2.5, 3.75, 42.0];
+        let bytes = build_minimal_gguf_bytes("test.weight", &values);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("minimal.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let model = GgufModelFile::open(&path).unwrap();
+        #[cfg(any(unix, windows))]
+        assert!(
+            model.is_mmap(),
+            "expected zero-copy OS memory mapping on Unix and Windows"
+        );
+        assert_eq!(model.version(), 3);
+        assert_eq!(model.kv_str("general.architecture"), Some("gemma3"));
+        let (info, raw) = model.tensor_bytes("test.weight").unwrap();
+        assert_eq!(info.dims, vec![values.len() as u64]);
+        let decoded: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn corrupted_and_truncated_gguf_inputs_fail_cleanly_without_panic() {
+        // Empty, bad magic, truncated header, absurd counts, truncated tensor payload.
+        assert!(GgufModelFile::from_bytes(Vec::new()).is_err());
+        assert!(GgufModelFile::from_bytes(b"NOPE1234567890123456".to_vec()).is_err());
+
+        let valid = build_minimal_gguf_bytes("w", &[1.0, 2.0, 3.0, 4.0]);
+        for cut in [4usize, 12, 24, valid.len() - 4] {
+            assert!(
+                GgufModelFile::from_bytes(valid[..cut].to_vec()).is_err(),
+                "truncated GGUF at byte {cut} should error cleanly"
+            );
+        }
+
+        // Absurd KV count must be rejected by MAX_KV_COUNT guard.
+        let mut bad_kv = Vec::new();
+        bad_kv.extend_from_slice(&GGUF_MAGIC);
+        bad_kv.extend_from_slice(&3u32.to_le_bytes());
+        bad_kv.extend_from_slice(&0u64.to_le_bytes());
+        bad_kv.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(GgufModelFile::from_bytes(bad_kv).is_err());
     }
 }

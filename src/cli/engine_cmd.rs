@@ -21,7 +21,8 @@ use crate::cli::args::{EngineCommands, ModelsCommands};
 use crate::engine::{
     inspect_gguf_file, plan_cohort_execution, probe_hardware, probe_local_engine_status,
     spawn_native_openai_server, EngineKind, HardwareProfile, KvCacheDtype, KvPrecision,
-    NativeCausalModel, NativeGemma3Engine, NativeGenOptions, RUNTIME_PACKS,
+    NativeBonsaiEngine, NativeCausalModel, NativeGemma3Engine, NativeGenOptions,
+    NativeInkling2Engine, NativeLfm3Engine, RUNTIME_PACKS,
 };
 
 /// Inspect `path`'s GGUF architecture and construct the matching pure-Rust
@@ -38,8 +39,23 @@ pub(crate) fn open_native_model(
             ctx_size,
             kv_precision,
         )?)),
+        "lfm3" => Ok(Box::new(NativeLfm3Engine::load_with_kv(
+            path,
+            ctx_size,
+            kv_precision,
+        )?)),
+        "qwen35" => Ok(Box::new(NativeBonsaiEngine::load_with_kv(
+            path,
+            ctx_size,
+            kv_precision,
+        )?)),
+        "inkling2_loop" | "inkling2" => Ok(Box::new(NativeInkling2Engine::load_with_kv(
+            path,
+            ctx_size,
+            kv_precision,
+        )?)),
         arch => bail!(
-            "pure-Rust in-process engine does not yet support GGUF architecture `{arch}` (file: {}); currently supported in-process architectures: gemma3",
+            "pure-Rust in-process engine does not yet support GGUF architecture `{arch}` (file: {}); currently supported in-process architectures: gemma3, lfm3, qwen35, inkling2_loop",
             path.display()
         ),
     }
@@ -933,9 +949,9 @@ mod tests {
         use crate::engine::{encode_synthetic_gguf_v3, GgmlType, SyntheticGgufSpec};
 
         let spec = SyntheticGgufSpec {
-            architecture: "lfm3".into(),
-            name: "synthetic-lfm3".into(),
-            u32_kvs: vec![("lfm3.block_count".into(), 1)],
+            architecture: "mistral_unknown".into(),
+            name: "synthetic-mistral".into(),
+            u32_kvs: vec![("mistral_unknown.block_count".into(), 1)],
             bool_kvs: vec![],
             u32_array_kvs: vec![],
             string_array_kvs: vec![],
@@ -945,12 +961,15 @@ mod tests {
         std::fs::write(tmp.path(), encode_synthetic_gguf_v3(&spec)).unwrap();
 
         let err = match open_native_model(tmp.path(), 512, None) {
-            Ok(_) => panic!("unwired architecture `lfm3` must return typed error"),
+            Ok(_) => panic!("unwired architecture `mistral_unknown` must return typed error"),
             Err(e) => e,
         };
         let msg = err.to_string();
         assert!(
-            msg.contains("lfm3") && msg.contains("gemma3"),
+            msg.contains("mistral_unknown")
+                && msg.contains("gemma3")
+                && msg.contains("lfm3")
+                && msg.contains("qwen35"),
             "unexpected error message: {msg}"
         );
     }

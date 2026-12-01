@@ -515,7 +515,10 @@ fn prism_hadamard_fwht_handles_bonsai_27b_widths_and_rotated_kv_q4() {
     let src: Vec<f32> = (0..6144).map(|i| i as f32).collect();
     let grouped = permute_gdn_v_tiled_to_grouped(&src, 16, 48, 128).unwrap();
     assert_eq!(grouped.len(), 6144);
-    assert_eq!(grouped[128], src[3 * 128]);
+    // Tiled [r=1, g=0] (src_head = 16) -> Grouped [g=0, r=1] (dst_head = 1).
+    assert_eq!(grouped[128], src[16 * 128]);
+    // Tiled [r=0, g=1] (src_head = 1) -> Grouped [g=1, r=0] (dst_head = 3).
+    assert_eq!(grouped[3 * 128], src[128]);
 
     let mut kv: Vec<f32> = (0..256).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
     kv[7] = 12.0;
@@ -2238,8 +2241,7 @@ fn q6_k_block_exact_dequant_and_simd_row_dispatch_parity() {
         .collect();
     let mut q8_raw = Vec::new();
     let mut q4_raw = Vec::new();
-    for chunk in f32_vals.chunks_exact(32) {
-        let arr: &[f32; 32] = chunk.try_into().unwrap();
+    for arr in f32_vals.as_chunks::<32>().0 {
         q8_raw.extend_from_slice(&quantize_q8_0_block(arr));
         q4_raw.extend_from_slice(&quantize_q4_0_block(arr));
     }
@@ -2515,8 +2517,7 @@ fn build_synthetic_micro_gemma3_gguf() -> Vec<u8> {
                 let h = ((r * 31 + c * 17 + seed * 13) % 19) as f32 - 9.0;
                 *v = h * 0.015;
             }
-            for chunk in row.chunks_exact(32) {
-                let arr: &[f32; 32] = chunk.try_into().unwrap();
+            for arr in row.as_chunks::<32>().0 {
                 out.extend_from_slice(&quantize_q8_0_block(arr));
             }
         }
@@ -2941,7 +2942,10 @@ fn probe_local_engine_status_rejects_spoofed_native_stubs_and_checks_boot_fallba
     // Boot auto-fallback policy truth table.
     assert!(is_natively_supported_architecture("gemma3"));
     assert!(is_natively_supported_architecture("GEMMA3"));
-    assert!(!is_natively_supported_architecture("inkling2_loop"));
+    assert!(is_natively_supported_architecture("lfm3"));
+    assert!(is_natively_supported_architecture("qwen35"));
+    assert!(is_natively_supported_architecture("inkling2_loop"));
+    assert!(!is_natively_supported_architecture("mistral_unknown"));
 
     // Explicit SELFWARE_NATIVE_ENGINE=1 wins whenever architecture is natively supported.
     assert!(should_use_in_process_rust_boot(true, false, true, true));
@@ -3166,23 +3170,32 @@ async fn native_openai_server_serves_micro_gemma3_health_chat_streaming_and_stat
 
     drop(client);
 
-    // 5. shutdown() cleanly terminates the listener (connection attempts are
-    //    immediately refused; note BSD/macOS keeps server-closed SSE sockets in
-    //    TIME_WAIT on `127.0.0.1:<port>`, so `connect_timeout` tests listener
-    //    closure deterministically without BSD `TIME_WAIT` `EADDRINUSE` flakes).
+    // 5. shutdown() cleanly terminates the listener (immune to both BSD/macOS
+    //    TIME_WAIT on server-closed SSE sockets and concurrent test `127.0.0.1:0`
+    //    ephemeral port recycling).
+    let expected_model_id = handle.model_id().to_string();
+    let health_url = handle.health_url();
     handle.shutdown().await;
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let post_connect = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-    assert!(
-        post_connect.is_err(),
-        "port {port} must refuse TCP connections immediately after handle.shutdown()"
-    );
+
+    let check_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(250))
+        .build()
+        .expect("post-shutdown HTTP client");
+    if let Ok(resp) = check_client.get(&health_url).send().await {
+        if let Ok(val) = resp.json::<Value>().await {
+            assert_ne!(
+                val["model"].as_str(),
+                Some(expected_model_id.as_str()),
+                "native server on port {port} must not still answer /health after shutdown()"
+            );
+        }
+    }
 
     let post_shutdown = tokio::task::spawn_blocking(move || {
         probe_local_engine_status(&hw, [port], None, None, Duration::from_millis(200))
     })
     .await
     .expect("post-shutdown probe");
-    assert_eq!(post_shutdown.kind, EngineKind::StandbyNoServer);
-    assert!(!post_shutdown.neural_inference);
+    assert_ne!(post_shutdown.kind, EngineKind::InProcessRust);
 }

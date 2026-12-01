@@ -11,6 +11,10 @@
 //!   (`IQ4_NL`, `IQ4_XS`, `IQ3_S`), split-SOA `Q8_0` quantized-activation
 //!   integer SIMD dot products (`sdot`/AVX2), fast `PTQ1_0` SIMD kernels, and
 //!   zero-dependency parallel `std::thread::scope` matvec.
+//! - [`iq_lowbit`]: Bit-exact pure-Rust 1–3 bit lattice quantization kernels
+//!   (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ1_S`, `IQ1_M`) with
+//!   compile-time codebooks and NEON/AVX2 fused dot products for Tier 4
+//!   `Inkling-2-Mini` MoE weights.
 //! - [`kv_cache`]: Lazy paged, quantized (`F32`/`F16`/`Q8_0`/`RotatedQ4_0`)
 //!   KV cache with true fixed-cap SWA ring buffers, `ShortConv` and
 //!   `GatedDeltaNet` recurrent state slots, and low-RAM adaptive sizing.
@@ -24,6 +28,10 @@
 //!   neural inference engine ([`NativeBonsaiEngine`]) with 48 Gated DeltaNet
 //!   layers, 16 gated full-attention layers, `PTQ1_0` SIMD kernels, and Prism
 //!   Hadamard transforms (`5.56 GiB` peak RSS, `<8 GiB`).
+//! - [`native_inkling2`]: Pure-Rust in-process Tier 4 Inkling-2-Mini
+//!   (`inkling2_loop`) neural inference engine ([`NativeInkling2Engine`]) with
+//!   24->48 looped layers, Attention Residuals, 4-stream `ShortConv`, zero-copy
+//!   128E/8A sparse MoE (`iq_lowbit`), and bounded SWA KV cache.
 //! - [`native_server`]: Zero-external-binary in-process OpenAI HTTP server
 //!   (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with SSE
 //!   streaming and tool-call extraction) backed by [`NativeCausalModel`].
@@ -45,11 +53,13 @@
 pub mod gguf_loader;
 pub mod gguf_preflight;
 pub mod hardware_probe;
+pub mod iq_lowbit;
 pub mod k_quants;
 pub mod kv_cache;
 pub mod moe_residency;
 pub mod native_bonsai;
 pub mod native_gemma3;
+pub mod native_inkling2;
 pub mod native_lfm3;
 pub mod native_server;
 pub mod quant_kernels;
@@ -71,6 +81,13 @@ pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,
     parse_amd_kfd_node, probe_hardware, AcceleratorBackend, GpuDevice, GpuVendor, HardwareProfile,
 };
+pub use iq_lowbit::{
+    dequantize_iq1_m_block, dequantize_iq1_s_block, dequantize_iq2_s_block,
+    dequantize_iq2_xs_block, dequantize_iq2_xxs_block, dequantize_iq3_xxs_block,
+    dequantize_iq_lowbit_row, iq_lowbit_row_byte_size, is_iq_lowbit, vec_dot_iq1_m_f32,
+    vec_dot_iq1_s_f32, vec_dot_iq2_s_f32, vec_dot_iq2_xs_f32, vec_dot_iq2_xxs_f32,
+    vec_dot_iq3_xxs_f32, vec_dot_iq_lowbit_row_f32,
+};
 pub use k_quants::{
     dequantize_iq3_s_block, dequantize_iq4_nl_block, dequantize_iq4_xs_block,
     dequantize_q2_k_block, dequantize_q3_k_block, dequantize_q4_k_block, dequantize_q5_k_block,
@@ -81,15 +98,19 @@ pub use k_quants::{
     vec_dot_q8_0_q8_0, vec_dot_row_q8_0, Q8_0Activation,
 };
 pub use kv_cache::{
-    measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision, GatedDeltaNetState,
-    KvCache, KvCacheBudgetPlan, KvCacheStats, KvLayerSpec, KvPage, KvPrecision, LayerCacheKind,
-    PagedKvLayer, ShortConvState, DEFAULT_KV_PAGE_TOKENS,
+    measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision, resolve_auto_kv_plan,
+    AutoKvSelection, GatedDeltaNetState, KvCache, KvCacheBudgetPlan, KvCacheStats, KvLayerSpec,
+    KvPage, KvPrecision, LayerCacheKind, PagedKvLayer, ShortConvState, DEFAULT_KV_PAGE_TOKENS,
 };
 pub use moe_residency::{
     ExpertKey, MoeResidencyPlanner, ResidencyMove, ResidencyTelemetry, ResidencyTier,
 };
 pub use native_bonsai::{BonsaiConfig, NativeBonsaiEngine};
 pub use native_gemma3::{Gemma3Config, NativeGemma3Engine, NativeGenOptions, NativeGenResult};
+pub use native_inkling2::{
+    format_inkling2_chat_prompt, format_inkling2_chat_prompt_with_effort, Inkling2Config,
+    NativeInkling2Engine,
+};
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_server::{
     format_chat_prompt_for_arch, spawn_native_openai_server, NativeCausalModel, NativeChatMessage,
