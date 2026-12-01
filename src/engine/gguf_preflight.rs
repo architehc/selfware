@@ -386,6 +386,21 @@ impl MeasuredMemoryBudget {
     }
 }
 
+/// Compute the default LiquidAI LFM3 hybrid layer split
+/// `(full_layers, swa_layers, shortconv_layers)` for `total_layers` blocks
+/// (e.g. `24 -> (6, 5, 13)`), satisfying `full + swa + shortconv == total_layers`.
+pub fn lfm3_hybrid_layer_split(total_layers: u32) -> (u32, u32, u32) {
+    if total_layers == 0 {
+        return (0, 0, 0);
+    }
+    let full = (total_layers / 4).max(1).min(total_layers);
+    let swa = total_layers
+        .div_ceil(5)
+        .min(total_layers.saturating_sub(full));
+    let shortconv = total_layers.saturating_sub(full + swa);
+    (full, swa, shortconv)
+}
+
 /// Complete constant-memory inspection result for a GGUF v3 model file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GgufPreflight {
@@ -570,14 +585,8 @@ impl GgufPreflight {
                     }
                     _ => {
                         defaults_used = true;
-                        if total == 0 {
-                            (0, 0, 0)
-                        } else {
-                            let full = (total / 4).max(1).min(total);
-                            let swa = total.div_ceil(5).min(total.saturating_sub(full));
-                            let sconv = total.saturating_sub(full + swa);
-                            (full, swa, sconv)
-                        }
+                        let (full, swa, sconv) = lfm3_hybrid_layer_split(self.block_count);
+                        (u64::from(full), u64::from(swa), u64::from(sconv))
                     }
                 };
                 let l_cache = u64::from(self.shortconv_l_cache.unwrap_or(7));

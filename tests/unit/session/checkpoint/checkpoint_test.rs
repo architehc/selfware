@@ -3401,3 +3401,147 @@ fn checkpoint_on_disk_holds_no_secret_from_the_corpus() {
         }
     }
 }
+
+#[test]
+fn prune_skips_locked_checkpoint_and_never_unlinks_advisory_lock_inode() {
+    let dir = tempdir().unwrap();
+    let manager = CheckpointManager::new(dir.path().to_path_buf()).unwrap();
+    let now = std::time::SystemTime::now();
+
+    let setup_full_artifacts = |task_id: &str, age_secs: u64| -> PathBuf {
+        let mut cp = sizeable_checkpoint(task_id);
+        manager.save_final(&cp).unwrap();
+        cp.set_step(1);
+        manager.save_final(&cp).unwrap(); // creates .json.bak
+        cp.set_step(2);
+        manager.save(&cp).unwrap(); // creates .delta.jsonl
+
+        let primary = manager.checkpoint_path(task_id).unwrap();
+        let delta = manager.checkpoint_delta_path(task_id).unwrap();
+        let bak = primary.with_extension("json.bak");
+        let lock = lock_sibling_path(&primary);
+        assert!(primary.exists());
+        assert!(delta.exists());
+        assert!(bak.exists());
+        assert!(lock.exists());
+
+        std::fs::File::options()
+            .write(true)
+            .open(&primary)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(age_secs))
+            .unwrap();
+        primary
+    };
+
+    let locked_other_path = setup_full_artifacts("locked_other", 300);
+    let unlocked_old_path = setup_full_artifacts("unlocked_old", 200);
+    let newest_cp = TaskCheckpoint::new("newest_keep".to_string(), "Newest".to_string());
+    manager.save(&newest_cp).unwrap();
+
+    let unlocked_lock_path = lock_sibling_path(&unlocked_old_path);
+    let locked_other_lock_path = lock_sibling_path(&locked_other_path);
+    #[cfg(unix)]
+    let (unlocked_ino_before, locked_ino_before) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            std::fs::metadata(&unlocked_lock_path).unwrap().ino(),
+            std::fs::metadata(&locked_other_lock_path).unwrap().ino(),
+        )
+    };
+
+    // Hold `locked_other`'s advisory lock on another thread while pruning with cap = 1.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let thread_target = locked_other_path.clone();
+    let holder = std::thread::spawn(move || {
+        let _guard = FileLock::acquire(&thread_target).unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    ready_rx.recv().unwrap();
+
+    manager.prune_old_checkpoints_with_cap(1);
+
+    // 1. Cross-thread locked checkpoint is untouched (primary, delta, and backup survive).
+    assert!(locked_other_path.exists(), "locked primary must survive");
+    assert!(
+        manager
+            .checkpoint_delta_path("locked_other")
+            .unwrap()
+            .exists(),
+        "locked delta must survive"
+    );
+    assert!(
+        locked_other_path.with_extension("json.bak").exists(),
+        "locked backup must survive"
+    );
+
+    // 2. Unlocked old checkpoint IS pruned (primary, delta, and backup removed),
+    // while its `.json.lock` sibling is NEVER unlinked (same inode).
+    assert!(
+        !unlocked_old_path.exists(),
+        "unlocked primary must be pruned"
+    );
+    assert!(
+        !manager
+            .checkpoint_delta_path("unlocked_old")
+            .unwrap()
+            .exists(),
+        "unlocked delta must be pruned"
+    );
+    assert!(
+        !unlocked_old_path.with_extension("json.bak").exists(),
+        "unlocked backup must be pruned"
+    );
+    assert!(
+        unlocked_lock_path.exists(),
+        "advisory .json.lock must never be unlinked during prune"
+    );
+    assert!(locked_other_lock_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(&unlocked_lock_path).unwrap().ino(),
+            unlocked_ino_before,
+            "unlocked .json.lock inode must not split"
+        );
+        assert_eq!(
+            std::fs::metadata(&locked_other_lock_path).unwrap().ino(),
+            locked_ino_before,
+            "locked .json.lock inode must not split"
+        );
+    }
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+
+    // 3. Same-thread reentrant lock (`!lock.held`) also prevents pruning until dropped.
+    let reentrant_guard = FileLock::acquire(&locked_other_path).unwrap();
+    manager.prune_old_checkpoints_with_cap(1);
+    assert!(
+        locked_other_path.exists(),
+        "reentrantly-held checkpoint must not be pruned mid-save"
+    );
+    drop(reentrant_guard);
+
+    manager.prune_old_checkpoints_with_cap(1);
+    assert!(
+        !locked_other_path.exists(),
+        "once unlocked, old checkpoint is pruned"
+    );
+    assert!(
+        locked_other_lock_path.exists(),
+        "advisory .json.lock remains intact after pruning"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(&locked_other_lock_path).unwrap().ino(),
+            locked_ino_before,
+            ".json.lock inode remains identical after subsequent prune"
+        );
+    }
+}

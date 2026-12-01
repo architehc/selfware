@@ -4197,6 +4197,16 @@ impl Agent {
             if scouted.context_length > 0 {
                 p.context_length = scouted.context_length;
             }
+            let has_nonempty_key = p
+                .api_key
+                .as_ref()
+                .is_some_and(|k| !k.expose().trim().is_empty());
+            if !has_nonempty_key {
+                p.api_key = crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(
+                    &scouted.endpoint,
+                )
+                .map(|z| crate::config::RedactedString::new(z.as_str()));
+            }
             p
         } else {
             let context_length = if scouted.context_length > 0 {
@@ -4218,21 +4228,9 @@ impl Agent {
                 .and_then(|p| p.temperature)
                 .unwrap_or(defaults.temperature);
             let native_function_calling = matched.and_then(|p| p.native_function_calling);
-            let api_key = if crate::config::is_local_endpoint(&scouted.endpoint) {
-                std::env::var("SELFWARE_LOCAL_API_KEY")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(crate::config::RedactedString::new)
-            } else if crate::boot::endpoint_scout::is_exact_hf_router_endpoint(&scouted.endpoint) {
-                std::env::var("HF_TOKEN")
-                    .ok()
-                    .or_else(|| std::env::var("HUGGINGFACE_API_KEY").ok())
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                    .map(crate::config::RedactedString::new)
-            } else {
-                None
-            };
+            let api_key =
+                crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(&scouted.endpoint)
+                    .map(|z| crate::config::RedactedString::new(z.as_str()));
             crate::config::ModelProfile {
                 endpoint: scouted.endpoint.clone(),
                 model: scouted.model.clone(),
@@ -4258,6 +4256,11 @@ impl Agent {
         config.extra_body = profile.extra_body.clone();
         config.agent.native_function_calling =
             profile.effective_native_function_calling(config.agent.native_function_calling);
+        if let Some(ref name) = scouted.profile_name {
+            if config.models.contains_key(name) {
+                config.models.insert(name.clone(), profile.clone());
+            }
+        }
         config.models.insert("default".to_string(), profile);
         self.install_config(config)
     }
@@ -4279,11 +4282,22 @@ impl Agent {
         Ok(None)
     }
 
+    pub(crate) fn should_rebuild_system_prompt_on_config_install(
+        prev_native_fc: bool,
+        next_native_fc: bool,
+        prev_model: &str,
+        next_model: &str,
+    ) -> bool {
+        prev_native_fc != next_native_fc || prev_model != next_model
+    }
+
     /// Replace the session configuration and rebuild the API client from it
     /// (the usage ledger, wall-budget anchor and progress emitter carry
     /// over), so limits the client enforces itself and the context window
     /// budgets follow the change.
     pub(crate) fn install_config(&mut self, config: Config) -> Result<()> {
+        let prev_native_fc = !self.tool_schema_in_prompt;
+        let prev_model = self.config.model.clone();
         let (max_context_tokens, _) = config.derive_context_budget()?;
         let content_ratio = config.effective_context_content_ratio();
         let client = self.client.rebuild(&config)?;
@@ -4304,7 +4318,12 @@ impl Agent {
 
         let effective_native_fc = self.effective_native_fc();
         let want_tool_schema_in_prompt = !effective_native_fc;
-        if want_tool_schema_in_prompt != self.tool_schema_in_prompt {
+        if Self::should_rebuild_system_prompt_on_config_install(
+            prev_native_fc,
+            effective_native_fc,
+            &prev_model,
+            &self.config.model,
+        ) {
             let rebuilt_prompt = build_agent_system_prompt(
                 &self.config,
                 &self.tools,
@@ -4661,3 +4680,130 @@ impl PendingMessage {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scout_failover_tests {
+    use super::*;
+    use crate::boot::endpoint_scout::ScoutedEndpoint;
+    use crate::config::{ModelProfile, RedactedString};
+    use crate::test_support::{mock_agent_config, EnvGuard};
+
+    #[tokio::test]
+    async fn apply_scouted_endpoint_fills_missing_profile_api_key_from_env() {
+        let env = EnvGuard::capture(&["HF_TOKEN", "HUGGINGFACE_API_KEY", "SELFWARE_LOCAL_API_KEY"]);
+        env.set("HF_TOKEN", "hf_test_profile_secret_token");
+        std::env::remove_var("HUGGINGFACE_API_KEY");
+        env.set("SELFWARE_LOCAL_API_KEY", "local_loopback_token");
+
+        let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.api_key = Some(RedactedString::new("sk-primary-must-never-leak"));
+        cfg.models.insert(
+            "hf".to_string(),
+            ModelProfile {
+                endpoint: "https://router.huggingface.co/v1".to_string(),
+                model: "mock-hf-model".to_string(),
+                api_key: None,
+                max_tokens: 8192,
+                temperature: 0.3,
+                context_length: 32_768,
+                ..Default::default()
+            },
+        );
+        cfg.models.insert(
+            "local".to_string(),
+            ModelProfile {
+                endpoint: "http://127.0.0.1:11434/v1".to_string(),
+                model: "mock-local-model".to_string(),
+                api_key: Some(RedactedString::new("   ")),
+                max_tokens: 8192,
+                temperature: 0.3,
+                context_length: 32_768,
+                ..Default::default()
+            },
+        );
+        cfg.models.insert(
+            "cloud".to_string(),
+            ModelProfile {
+                endpoint: "https://api.example.com/v1".to_string(),
+                model: "mock-cloud-model".to_string(),
+                api_key: None,
+                max_tokens: 8192,
+                temperature: 0.3,
+                context_length: 32_768,
+                ..Default::default()
+            },
+        );
+
+        let mut agent = Agent::new(cfg).await.expect("construct mock agent");
+
+        // 1. Named HF router profile with `api_key: None` gets `HF_TOKEN` installed.
+        let hf_selected = ScoutedEndpoint {
+            provider: "Profile [hf]".to_string(),
+            endpoint: "https://router.huggingface.co/v1".to_string(),
+            model: "mock-hf-model".to_string(),
+            context_length: 32_768,
+            latency_ms: 42,
+            profile_name: Some("hf".to_string()),
+        };
+        agent
+            .apply_scouted_endpoint(&hf_selected)
+            .expect("apply HF router profile");
+        assert_eq!(
+            agent.config().api_key.as_ref().map(RedactedString::expose),
+            Some("hf_test_profile_secret_token")
+        );
+        assert_eq!(
+            agent
+                .config()
+                .models
+                .get("hf")
+                .and_then(|p| p.api_key.as_ref().map(RedactedString::expose)),
+            Some("hf_test_profile_secret_token")
+        );
+
+        // 2. Named local profile with blank `api_key` gets `SELFWARE_LOCAL_API_KEY` installed.
+        let local_selected = ScoutedEndpoint {
+            provider: "Profile [local]".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "mock-local-model".to_string(),
+            context_length: 32_768,
+            latency_ms: 6,
+            profile_name: Some("local".to_string()),
+        };
+        agent
+            .apply_scouted_endpoint(&local_selected)
+            .expect("apply local profile");
+        assert_eq!(
+            agent.config().api_key.as_ref().map(RedactedString::expose),
+            Some("local_loopback_token")
+        );
+
+        // 3. Unrelated external cloud profile with `api_key: None` never leaks HF_TOKEN or primary key.
+        let cloud_selected = ScoutedEndpoint {
+            provider: "Profile [cloud]".to_string(),
+            endpoint: "https://api.example.com/v1".to_string(),
+            model: "mock-cloud-model".to_string(),
+            context_length: 32_768,
+            latency_ms: 20,
+            profile_name: Some("cloud".to_string()),
+        };
+        agent
+            .apply_scouted_endpoint(&cloud_selected)
+            .expect("apply cloud profile");
+        assert!(agent.config().api_key.is_none());
+
+        // 4. Verify `should_rebuild_system_prompt_on_config_install` contract.
+        assert!(!Agent::should_rebuild_system_prompt_on_config_install(
+            true, true, "qwen3-8b", "qwen3-8b"
+        ));
+        assert!(Agent::should_rebuild_system_prompt_on_config_install(
+            false, true, "qwen3-8b", "qwen3-8b"
+        ));
+        assert!(Agent::should_rebuild_system_prompt_on_config_install(
+            true,
+            true,
+            "qwen3-8b",
+            "deepseek-v4.1-flash"
+        ));
+    }
+}

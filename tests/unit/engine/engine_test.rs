@@ -297,6 +297,20 @@ fn synthetic_micro_gguf_inkling2_loop_preflight_and_swa_savings() {
 
 #[test]
 fn synthetic_micro_gguf_lfm3_24_layer_split_6_full_5_swa_13_shortconv() {
+    use crate::engine::gguf_preflight::lfm3_hybrid_layer_split;
+
+    assert_eq!(lfm3_hybrid_layer_split(0), (0, 0, 0));
+    assert_eq!(lfm3_hybrid_layer_split(1), (1, 0, 0));
+    assert_eq!(lfm3_hybrid_layer_split(24), (6, 5, 13));
+    for total in [0u32, 1, 2, 3, 4, 5, 18, 24, 32, 48, 64, u32::MAX] {
+        let (f, s, sc) = lfm3_hybrid_layer_split(total);
+        assert_eq!(
+            u64::from(f) + u64::from(s) + u64::from(sc),
+            u64::from(total),
+            "LFM3 layer split must partition {total} exactly"
+        );
+    }
+
     // 24-element per-layer head_count_kv array: 11 attention layers (head_count_kv=4) + 13 ShortConv (0).
     let mut kv_heads_24 = vec![0u32; 24];
     for idx in [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] {
@@ -622,6 +636,40 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
     assert_eq!(amd_unmeasured.vram_total_mb, 16_384);
     assert!(!amd_unmeasured.vram_free_measured);
     assert_eq!(amd_unmeasured.vram_free_mb, 0);
+    assert_eq!(
+        amd_unmeasured.usable_discrete_vram_mb(),
+        0,
+        "unmeasured discrete VRAM must report 0 usable MiB (never 90% of total)"
+    );
+
+    // Even a 16 GiB card with unmeasured free VRAM + 8 GiB host RAM must NOT recommend Inkling/Bonsai!
+    let hw_amd_unmeasured = HardwareProfile {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        cpu_brand: "AMD Ryzen 7".into(),
+        cpu_cores: 8,
+        cpu_isa: CpuIsa::X86Avx2Fma,
+        ram_total_mb: 16_384,
+        ram_available_mb: 8_192,
+        ram_available_measured: true,
+        gpus: vec![GpuDevice {
+            vram_free_mb: 15_000,
+            vram_free_measured: false,
+            ..amd_unmeasured.clone()
+        }],
+        vulkan_available: true,
+        metal_tensor_disable_quirk: false,
+        metal_working_set_mb: None,
+        disk_available_mb: Some(102_400),
+        simulated: true,
+    };
+    assert_eq!(hw_amd_unmeasured.usable_discrete_vram_mb(), 0);
+    assert!(!hw_amd_unmeasured.can_fit_cohort_model(INKLING_2_MINI_MODEL_ID, 32_768));
+    assert!(!hw_amd_unmeasured.can_fit_cohort_model(BONSAI_27B_MODEL_ID, 32_768));
+    assert_eq!(
+        hw_amd_unmeasured.recommended_cohort_model_id(),
+        "lfm3-1.7b-gsq-1gb"
+    );
 
     std::fs::write(
         tmp.path().join("mem_info_vram_used"),
@@ -706,52 +754,52 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
     // 5. Full 10-profile deterministic JSON simulation matrix — verify zero contradictions!
     let matrix: &[(&str, &str, AcceleratorBackend)] = &[
         (
-            r#"{"os":"linux","arch":"x86_64","cpu_brand":"KVM","cpu_cores":1,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":380,"gpus":[]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"KVM","cpu_cores":1,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":380,"ram_available_measured":true,"disk_available_mb":10240,"gpus":[]}"#,
             "openrouter-free",
             AcceleratorBackend::CpuX86Avx2,
         ),
         (
-            r#"{"os":"linux","arch":"aarch64","cpu_brand":"Neoverse-N1","cpu_cores":2,"cpu_isa":"Arm64Neon","ram_total_mb":2048,"ram_available_mb":1700,"gpus":[]}"#,
+            r#"{"os":"linux","arch":"aarch64","cpu_brand":"Neoverse-N1","cpu_cores":2,"cpu_isa":"Arm64Neon","ram_total_mb":2048,"ram_available_mb":1700,"ram_available_measured":true,"disk_available_mb":20480,"gpus":[]}"#,
             "lfm3-1.7b-gsq-1gb",
             AcceleratorBackend::CpuArm64Neon,
         ),
         (
-            r#"{"os":"windows","arch":"x86_64","cpu_brand":"Core i5","cpu_cores":6,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":10500,"gpus":[{"vendor":"Nvidia","name":"RTX 3050","vram_total_mb":6144,"vram_free_mb":5600,"unified_memory":false,"arch_tag":"sm_86"}],"vulkan_available":true}"#,
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"Core i5","cpu_cores":6,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":10500,"ram_available_measured":true,"disk_available_mb":102400,"gpus":[{"vendor":"Nvidia","name":"RTX 3050","vram_total_mb":6144,"vram_free_mb":5600,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_86"}],"vulkan_available":true}"#,
             "lfm3-1.7b-gsq-1gb",
             AcceleratorBackend::NvidiaCuda,
         ),
         (
-            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M1","cpu_cores":8,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":8192,"ram_available_mb":5400,"gpus":[{"vendor":"Apple","name":"Apple M1","vram_total_mb":8192,"vram_free_mb":5400,"unified_memory":true,"arch_tag":"apple-m1"}]}"#,
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M1","cpu_cores":8,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":8192,"ram_available_mb":5400,"ram_available_measured":true,"disk_available_mb":65536,"gpus":[{"vendor":"Apple","name":"Apple M1","vram_total_mb":8192,"vram_free_mb":5400,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-m1"}]}"#,
             "lfm3-1.7b-gsq-1gb",
             AcceleratorBackend::AppleMetal,
         ),
         (
-            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 5 5600X","cpu_cores":12,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":7168,"gpus":[{"vendor":"Nvidia","name":"RTX 3060","vram_total_mb":12288,"vram_free_mb":11400,"unified_memory":false,"arch_tag":"sm_86"}],"vulkan_available":true}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 5 5600X","cpu_cores":12,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":7168,"ram_available_measured":true,"disk_available_mb":102400,"gpus":[{"vendor":"Nvidia","name":"RTX 3060","vram_total_mb":12288,"vram_free_mb":11400,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_86"}],"vulkan_available":true}"#,
             INKLING_2_MINI_MODEL_ID,
             AcceleratorBackend::NvidiaCuda,
         ),
         (
-            r#"{"os":"linux","arch":"x86_64","cpu_brand":"ThinkPad i7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":10500,"gpus":[]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"ThinkPad i7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":10500,"ram_available_measured":true,"disk_available_mb":102400,"gpus":[]}"#,
             "lfm3-1.7b-gsq-1gb",
             AcceleratorBackend::CpuX86Avx2,
         ),
         (
-            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 9","cpu_cores":16,"cpu_isa":"X86Avx512Vnni","ram_total_mb":32768,"ram_available_mb":24000,"gpus":[{"vendor":"Amd","name":"RX 9070 XT","vram_total_mb":16384,"vram_free_mb":15600,"unified_memory":false,"arch_tag":"gfx1201"}],"vulkan_available":true}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 9","cpu_cores":16,"cpu_isa":"X86Avx512Vnni","ram_total_mb":32768,"ram_available_mb":24000,"ram_available_measured":true,"disk_available_mb":204800,"gpus":[{"vendor":"Amd","name":"RX 9070 XT","vram_total_mb":16384,"vram_free_mb":15600,"vram_free_measured":true,"unified_memory":false,"arch_tag":"gfx1201"}],"vulkan_available":true}"#,
             INKLING_2_MINI_MODEL_ID,
             AcceleratorBackend::AmdRocmHip,
         ),
         (
-            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":98304,"ram_available_mb":76000,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":98304,"vram_free_mb":73728,"unified_memory":true,"arch_tag":"apple-m2-max"}]}"#,
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":98304,"ram_available_mb":76000,"ram_available_measured":true,"disk_available_mb":512000,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":98304,"vram_free_mb":73728,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-m2-max"}]}"#,
             INKLING_2_MINI_MODEL_ID,
             AcceleratorBackend::AppleMetal,
         ),
         (
-            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"gpus":[{"vendor":"Nvidia","name":"RTX 3090 #0","vram_total_mb":24576,"vram_free_mb":23500,"unified_memory":false},{"vendor":"Nvidia","name":"RTX 3090 #1","vram_total_mb":24576,"vram_free_mb":23500,"unified_memory":false}]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"disk_available_mb":512000,"gpus":[{"vendor":"Nvidia","name":"RTX 3090 #0","vram_total_mb":24576,"vram_free_mb":23500,"vram_free_measured":true,"unified_memory":false},{"vendor":"Nvidia","name":"RTX 3090 #1","vram_total_mb":24576,"vram_free_mb":23500,"vram_free_measured":true,"unified_memory":false}]}"#,
             INKLING_2_MINI_MODEL_ID,
             AcceleratorBackend::NvidiaCuda,
         ),
         (
-            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen AI Max+ 395","cpu_cores":16,"cpu_isa":"X86Avx512Vnni","ram_total_mb":131072,"ram_available_mb":110000,"gpus":[{"vendor":"Amd","name":"Radeon 8060S","vram_total_mb":98304,"vram_free_mb":96000,"unified_memory":true,"arch_tag":"gfx1151"}]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen AI Max+ 395","cpu_cores":16,"cpu_isa":"X86Avx512Vnni","ram_total_mb":131072,"ram_available_mb":110000,"ram_available_measured":true,"disk_available_mb":512000,"gpus":[{"vendor":"Amd","name":"Radeon 8060S","vram_total_mb":98304,"vram_free_mb":96000,"vram_free_measured":true,"unified_memory":true,"arch_tag":"gfx1151"}]}"#,
             INKLING_2_MINI_MODEL_ID,
             AcceleratorBackend::AmdRocmHip,
         ),
@@ -847,7 +895,7 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
 
     // 3. Tiny 2 GiB dGPU (`< 3_072 MiB` effective accelerator memory) avoids `-ngl 99`.
     let hw_tiny_gpu = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"i5","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[{"vendor":"Nvidia","name":"MX150","vram_total_mb":2048,"vram_free_mb":1800,"unified_memory":false}]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"i5","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"disk_available_mb":102400,"gpus":[{"vendor":"Nvidia","name":"MX150","vram_total_mb":2048,"vram_free_mb":1800,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
     let tiny_plan = plan_cohort_execution(
@@ -862,6 +910,56 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
     .unwrap();
     assert_eq!(tiny_plan.gpu_layers, 0);
     assert!(!tiny_plan.server_args.iter().any(|a| a == "-ngl"));
+
+    // 3b. Small 4 GiB discrete GPU (`4096 MiB` free VRAM) + 8 cores + `20000 MiB` free host RAM:
+    //     CPU-RAM arm fits Inkling-2-Mini & Bonsai-27B ONLY on CPU (`gpu_layers == 0`), NEVER `-ngl 99`!
+    let hw_4gb_gpu_20gb_ram = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Core i7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":20000,"ram_available_measured":true,"disk_available_mb":204800,"gpus":[{"vendor":"Nvidia","name":"RTX 3050 Laptop","vram_total_mb":4096,"vram_free_mb":4096,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_86"}],"vulkan_available":true}"#,
+    )
+    .unwrap();
+    assert_eq!(hw_4gb_gpu_20gb_ram.usable_discrete_vram_mb(), 4096);
+    assert!(hw_4gb_gpu_20gb_ram.can_fit_cohort_model(INKLING_2_MINI_MODEL_ID, 32_768));
+    assert!(hw_4gb_gpu_20gb_ram.can_fit_cohort_model(BONSAI_27B_MODEL_ID, 32_768));
+    assert_eq!(
+        hw_4gb_gpu_20gb_ram.recommended_cohort_model_id(),
+        INKLING_2_MINI_MODEL_ID
+    );
+    assert!(
+        hw_4gb_gpu_20gb_ram
+            .recommendation_rationale()
+            .contains("gpu_layers=0"),
+        "rationale must explain CPU execution rather than claiming 4096 MiB >= 10900 MiB"
+    );
+    for (mid, prefer_strata) in [
+        (INKLING_2_MINI_MODEL_ID, false),
+        (INKLING_2_MINI_MODEL_ID, true),
+        (BONSAI_27B_MODEL_ID, false),
+    ] {
+        let cpu_fallback_plan = plan_cohort_execution(
+            mid,
+            Path::new("/tmp/CohortModel.gguf"),
+            8787,
+            32_768,
+            &hw_4gb_gpu_20gb_ram,
+            None,
+            prefer_strata,
+        )
+        .unwrap();
+        assert_eq!(
+            cpu_fallback_plan.gpu_layers, 0,
+            "{mid} (prefer_strata={prefer_strata}) must keep gpu_layers=0 on 4096 MiB GPU"
+        );
+        assert!(
+            !cpu_fallback_plan.backend.is_gpu(),
+            "expected CPU backend on 4096 MiB GPU, got {:?}",
+            cpu_fallback_plan.backend
+        );
+        assert!(!cpu_fallback_plan.server_args.iter().any(|a| a == "-ngl"));
+        assert!(cpu_fallback_plan
+            .server_args
+            .iter()
+            .any(|a| a == "--no-repack"));
+    }
 
     // 4. Strata `--serve` argv matches Strata v0.2+ CLI: `["--serve", "--native", path, "--max-context", ctx, "--kv", kv_mode]`.
     //    Apple Metal uses `--kv fp8` (live `strata-inkling 0.1.70` rejects `k8v8`/`k8v4` on Metal);
@@ -891,7 +989,7 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
     );
 
     let hw_cuda = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"unified_memory":false}]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"disk_available_mb":512000,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
     let strata_cuda_plan = plan_cohort_execution(
@@ -1457,6 +1555,10 @@ async fn strata_ipc_transport_handles_errors_eof_timeouts_and_validation() {
         eof_err.to_string().contains("received 2 tokens"),
         "got: {eof_err:#}"
     );
+    assert!(
+        !t_val.is_ready(),
+        "premature stdout EOF must mark transport not-ready"
+    );
 
     // 7. Oversized line without newline (> 64 KiB) fails closed.
     let (client_in, _server_in) = tokio::io::duplex(256);
@@ -1601,7 +1703,7 @@ done
 
     // Verify `spawn_from_plan` rejects non-Strata plans and accepts Strata plans.
     let hw_metal = HardwareProfile::from_json_str(
-        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":48000,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":65536,"vram_free_mb":48000,"unified_memory":true}]}"#,
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":48000,"disk_available_mb":512000,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":65536,"vram_free_mb":48000,"vram_free_measured":true,"unified_memory":true}]}"#,
     )
     .unwrap();
     let llama_plan = plan_cohort_execution(
@@ -1732,4 +1834,1355 @@ async fn strata_serve_client_startup_err_and_process_group_cleanup_on_timeout_an
         all_gone(&[drop_child, drop_gc]).await,
         "Drop must kill child {drop_child} and grandchild {drop_gc}"
     );
+}
+
+#[tokio::test]
+async fn ensure_runtime_pack_verifies_extracted_binary_digest_and_rejects_tampering() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::boot::model::sha256_file;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg_root = tmp.path().join("pkg_src").join("build").join("bin");
+    std::fs::create_dir_all(&pkg_root).unwrap();
+
+    // 32-byte authentic binary payload; we will later tamper with an equal-length
+    // 32-byte payload so even a size-only check cannot pass without SHA-256!
+    let authentic_bytes = b"#!/bin/sh\necho version: 12859!!\n";
+    let tampered_same_len = b"#!/bin/sh\necho TAMPERED_12859!!\n";
+    assert_eq!(authentic_bytes.len(), tampered_same_len.len());
+
+    let src_bin = pkg_root.join("llama-server");
+    std::fs::write(&src_bin, authentic_bytes).unwrap();
+    let archive_file = tmp.path().join("llama-test-pack.tar.gz");
+    let tar_bin = crate::engine::runtime_catalog::preferred_tar_executable();
+    let tar_status = {
+        use crate::safety::process_env::SanitizedEnvExt;
+        std::process::Command::new(&tar_bin)
+            .sanitized_env()
+            .args(["-czf"])
+            .arg(&archive_file)
+            .arg("-C")
+            .arg(tmp.path().join("pkg_src"))
+            .arg("build")
+            .status()
+            .expect("pack test tar.gz")
+    };
+    assert!(tar_status.success());
+
+    let archive_bytes = std::fs::read(&archive_file).unwrap();
+    let archive_sha = sha256_file(&archive_file).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let downloads_srv = Arc::clone(&downloads);
+    let srv = std::thread::spawn(move || {
+        // Serve 3 downloads: initial install, re-install after binary tamper, re-install after legacy marker.
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept pack download");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            downloads_srv.fetch_add(1, Ordering::SeqCst);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                archive_bytes.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&archive_bytes).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let leaked_url: &'static str =
+        Box::leak(format!("http://127.0.0.1:{port}/llama-test-pack.tar.gz").into_boxed_str());
+    let leaked_sha: &'static str = Box::leak(archive_sha.into_boxed_str());
+    let pack = RuntimePackSpec {
+        family: RuntimeFamily::LlamaUpstream,
+        version: "b12859",
+        os: "linux",
+        arch: "x86_64",
+        backend: AcceleratorBackend::CpuX86Avx2,
+        archive_name: "llama-test-pack.tar.gz",
+        url: leaked_url,
+        sha256: leaked_sha,
+        size_bytes: std::fs::metadata(&archive_file).unwrap().len(),
+    };
+
+    let boot_dir = tmp.path().join("boot");
+
+    // 1. Fresh install downloads once, extracts via staging dir, and writes structured JSON `.pack-sha256`.
+    let installed_bin = ensure_runtime_pack(&boot_dir, &pack)
+        .await
+        .expect("initial ensure_runtime_pack");
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&installed_bin).unwrap(), authentic_bytes);
+
+    let bin_dir = boot_dir.join(pack.install_subdir());
+    let marker_raw = std::fs::read_to_string(bin_dir.join(".pack-sha256")).unwrap();
+    let marker_json: serde_json::Value = serde_json::from_str(&marker_raw).unwrap();
+    assert_eq!(marker_json["pack_sha256"], pack.sha256);
+    assert_eq!(
+        marker_json["binary_size"].as_u64(),
+        Some(authentic_bytes.len() as u64)
+    );
+    assert_eq!(
+        marker_json["binary_sha256"].as_str(),
+        Some(sha256_file(&src_bin).unwrap().as_str())
+    );
+
+    // 2. Untampered cache hit must NOT re-download.
+    let cached_bin = ensure_runtime_pack(&boot_dir, &pack)
+        .await
+        .expect("cached ensure_runtime_pack");
+    assert_eq!(cached_bin, installed_bin);
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+    // 3. Same-length byte tampering of extracted binary invalidates cache hit and triggers clean re-install!
+    std::fs::write(&installed_bin, tampered_same_len).unwrap();
+    assert!(
+        crate::engine::runtime_catalog::verify_cached_runtime_pack(&bin_dir, &pack).is_none(),
+        "tampered binary must fail verify_cached_runtime_pack even when byte length matches"
+    );
+    let repaired_bin = ensure_runtime_pack(&boot_dir, &pack)
+        .await
+        .expect("re-install after binary tamper");
+    assert_eq!(downloads.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read(&repaired_bin).unwrap(), authentic_bytes);
+
+    // 4. Legacy plain-text `.pack-sha256` without binary digest is refused and refreshed.
+    std::fs::write(bin_dir.join(".pack-sha256"), format!("{}\n", pack.sha256)).unwrap();
+    assert!(crate::engine::runtime_catalog::verify_cached_runtime_pack(&bin_dir, &pack).is_none());
+    let refreshed_bin = ensure_runtime_pack(&boot_dir, &pack)
+        .await
+        .expect("re-install after legacy plain-text marker");
+    assert_eq!(downloads.load(Ordering::SeqCst), 3);
+    assert_eq!(std::fs::read(&refreshed_bin).unwrap(), authentic_bytes);
+
+    srv.join().unwrap();
+}
+
+#[tokio::test]
+async fn strata_ipc_transport_enforces_max_tokens_cap_and_timeout_not_ready() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // 1. `max_tokens = 3`: worker streams 5 tokens before noticing `STOP` and emitting `DONE`.
+    //    Transport must write `STOP`, cap `token_ids` at 3, and stay ready after `DONE`.
+    let (client_in, server_in) = tokio::io::duplex(4096);
+    let (mut server_out, client_out) = tokio::io::duplex(4096);
+
+    let srv = tokio::spawn(async move {
+        server_out.write_all(b"READY 16384 stop\n").await.unwrap();
+        let mut reader = BufReader::new(server_in);
+        let mut line = String::new();
+
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("GEN 3 "));
+        server_out
+            .write_all(b"T 10\nT 20\nT 30\nT 40\nT 50\n")
+            .await
+            .unwrap();
+        server_out.flush().await.unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim(), "STOP");
+        server_out
+            .write_all(b"DONE 5 2 1.0 2.0 cancel 0 0 0\n")
+            .await
+            .unwrap();
+        server_out.flush().await.unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim(), "HELLO");
+        server_out
+            .write_all(b"HELLO ok engine=strata\n")
+            .await
+            .unwrap();
+    });
+
+    let mut transport = StrataIpcTransport::new(client_in, client_out);
+    transport.wait_ready(Duration::from_secs(1)).await.unwrap();
+    let req = StrataIpcGenRequest {
+        prompt_tokens: vec![1, 2],
+        max_tokens: 3,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 1,
+    };
+    let mut seen_tokens = Vec::new();
+    let out = transport
+        .generate_streaming(&req, Duration::from_secs(2), |ev| {
+            if let StrataIpcEvent::Token { token_id } = ev {
+                seen_tokens.push(*token_id);
+            }
+        })
+        .await
+        .expect("capped generation completes cleanly on DONE");
+    assert_eq!(out.token_ids, vec![10, 20, 30]);
+    assert_eq!(seen_tokens, vec![10, 20, 30]);
+    assert_eq!(out.finish_reason, "cancel");
+    assert!(transport.is_ready());
+    let hello = transport.hello(Duration::from_secs(1)).await.unwrap();
+    assert!(hello.starts_with("HELLO ok"));
+    srv.await.unwrap();
+
+    // 2. Timeout during `generate` writes `STOP` and permanently marks transport not-ready.
+    let (client_in2, server_in2) = tokio::io::duplex(4096);
+    let (mut server_out2, client_out2) = tokio::io::duplex(4096);
+    let srv2 = tokio::spawn(async move {
+        server_out2.write_all(b"READY 16384 stop\n").await.unwrap();
+        let mut reader = BufReader::new(server_in2);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        server_out2.write_all(b"T 1\n").await.unwrap();
+        server_out2.flush().await.unwrap();
+        // Hang until STOP arrives, then ignore STOP so drain times out too.
+        line.clear();
+        let _ = reader.read_line(&mut line).await;
+        assert_eq!(line.trim(), "STOP");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    });
+    let mut t2 = StrataIpcTransport::new(client_in2, client_out2);
+    t2.wait_ready(Duration::from_secs(1)).await.unwrap();
+    let t_err = t2
+        .generate(&req, Duration::from_millis(60))
+        .await
+        .expect_err("hung generation must time out");
+    assert!(t_err.to_string().contains("timed out"), "got: {t_err:#}");
+    assert!(
+        !t2.is_ready(),
+        "timed-out transport must report !is_ready()"
+    );
+    assert!(
+        t2.hello(Duration::from_secs(1)).await.is_err(),
+        "subsequent command on timed-out transport must fail closed"
+    );
+    let _ = srv2.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn strata_serve_client_gen_timeout_marks_not_ready_and_stops_worker_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::tools::process_guard::tests::{all_gone, wait_for_pidfile};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid_file = tmp.path().join("gen_timeout.pid");
+    let gc_pid_file = tmp.path().join("gen_timeout.gc.pid");
+    let mock_bin = tmp.path().join("mock-strata-gen-timeout");
+
+    // Worker announces READY, spawns a background grandchild, then hangs mid-GEN ignoring STOP.
+    let script = format!(
+        r#"#!/bin/sh
+echo $$ > '{}'
+sleep 60 >/dev/null 2>&1 &
+echo $! > '{}'
+printf 'READY 16384 stop hold holdb\n'
+while IFS= read -r line; do
+    case "$line" in
+        GEN\ *)
+            printf 'T 77\n'
+            sleep 60
+            ;;
+    esac
+done
+"#,
+        pid_file.display(),
+        gc_pid_file.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut client = StrataServeClient::spawn(&mock_bin, &[], &[], Duration::from_secs(5))
+        .await
+        .expect("spawn mock strata");
+    assert!(client.is_ready());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let worker_pid = wait_for_pidfile(&pid_file, deadline)
+        .await
+        .expect("worker pid");
+    let gc_pid = wait_for_pidfile(&gc_pid_file, deadline)
+        .await
+        .expect("grandchild pid");
+
+    let req = StrataIpcGenRequest {
+        prompt_tokens: vec![1, 2, 3],
+        max_tokens: 8,
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 40,
+        seed: 1,
+    };
+    let err = client
+        .generate(&req, Duration::from_millis(120))
+        .await
+        .expect_err("mid-GEN hang must time out");
+    assert!(err.to_string().contains("timed out"), "got: {err:#}");
+    assert!(
+        !client.is_ready(),
+        "StrataServeClient must set is_ready() == false on timeout"
+    );
+    assert!(
+        client.pid().is_none(),
+        "worker child must be reaped after timeout cleanup"
+    );
+    assert!(
+        all_gone(&[worker_pid, gc_pid]).await,
+        "worker {worker_pid} and grandchild {gc_pid} must be stopped on GEN timeout"
+    );
+    assert!(client.hello(Duration::from_secs(1)).await.is_err());
+    assert!(client.shutdown(Duration::from_secs(1)).await.is_ok());
+}
+
+// ============================================================================
+// Phase 2a: Q6_K kernel, GGUF v3 mmap loader, SentencePiece tokenizer,
+// and Pure-Rust In-Process Gemma 3 neural inference tests
+// ============================================================================
+
+#[test]
+fn q6_k_block_exact_dequant_and_simd_row_dispatch_parity() {
+    // Build a deterministic 210-byte `block_q6_K` with known 6-bit quants across
+    // both 128-element halves, all 4 quadrants (q1..q4), and signed i8 sub-scales.
+    let mut blk = [0u8; BYTES_Q6_K];
+    let mut expected_q = [0i32; QK_Q6_K];
+    let mut scales = [0i8; 16];
+    for (i, s) in scales.iter_mut().enumerate() {
+        *s = if i % 2 == 0 {
+            (i as i8) + 1
+        } else {
+            -((i as i8) + 1)
+        };
+        blk[192 + i] = *s as u8;
+    }
+
+    for half in 0..2 {
+        let y_off = half * 128;
+        let ql_off = half * 64;
+        let qh_off = half * 32;
+        for l in 0..32 {
+            // Choose distinct 6-bit values in 0..64 (shifted by -32 -> -32..31).
+            let u1 = ((half * 17 + l * 3 + 1) % 64) as u8;
+            let u2 = ((half * 19 + l * 5 + 7) % 64) as u8;
+            let u3 = ((half * 23 + l * 7 + 13) % 64) as u8;
+            let u4 = ((half * 29 + l * 11 + 29) % 64) as u8;
+
+            blk[ql_off + l] = (u1 & 0x0f) | ((u3 & 0x0f) << 4);
+            blk[ql_off + l + 32] = (u2 & 0x0f) | ((u4 & 0x0f) << 4);
+            blk[128 + qh_off + l] = ((u1 >> 4) & 3)
+                | (((u2 >> 4) & 3) << 2)
+                | (((u3 >> 4) & 3) << 4)
+                | (((u4 >> 4) & 3) << 6);
+
+            expected_q[y_off + l] = i32::from(u1) - 32;
+            expected_q[y_off + l + 32] = i32::from(u2) - 32;
+            expected_q[y_off + l + 64] = i32::from(u3) - 32;
+            expected_q[y_off + l + 96] = i32::from(u4) - 32;
+        }
+    }
+
+    let d_f32 = 0.25f32;
+    let d_bits = f32_to_f16(d_f32).to_le_bytes();
+    blk[208] = d_bits[0];
+    blk[209] = d_bits[1];
+
+    let mut deq = [0.0f32; QK_Q6_K];
+    dequantize_q6_k_block(&blk, &mut deq);
+
+    for (idx, &val) in deq.iter().enumerate() {
+        let sc = f32::from(scales[idx / 16]);
+        let want = d_f32 * sc * (expected_q[idx] as f32);
+        assert!(
+            (val - want).abs() < 1e-5,
+            "Q6_K index {idx}: got {val}, expected {want}"
+        );
+    }
+
+    // Verify scalar vs host ISA parity on a 2-block (512-element) Q6_K row.
+    let mut row_bytes = Vec::with_capacity(BYTES_Q6_K * 2);
+    row_bytes.extend_from_slice(&blk);
+    row_bytes.extend_from_slice(&blk);
+    let act: Vec<f32> = (0..512).map(|i| ((i % 23) as f32 - 11.0) * 0.125).collect();
+    let mut row_deq = vec![0.0f32; 512];
+    dequantize_row_f32(GgmlType::Q6K, &row_bytes, &mut row_deq).unwrap();
+    let ref_dot: f32 = row_deq.iter().zip(act.iter()).map(|(a, b)| a * b).sum();
+
+    let scalar = resolve_cpu_isa(Some("scalar"));
+    let host = detect_cpu_isa();
+    let dot_s = vec_dot_q6_k_f32(&row_bytes, &act, scalar).unwrap();
+    let dot_h = vec_dot_q6_k_f32(&row_bytes, &act, host).unwrap();
+    let dot_dispatch = vec_dot_row_f32(GgmlType::Q6K, &row_bytes, &act, host).unwrap();
+    assert!(
+        (dot_s - ref_dot).abs() < 1e-3,
+        "scalar={dot_s} ref={ref_dot}"
+    );
+    assert!((dot_h - ref_dot).abs() < 1e-3, "host={dot_h} ref={ref_dot}");
+    assert!((dot_s - dot_h).abs() < 1e-3, "scalar={dot_s} host={dot_h}");
+    assert!((dot_dispatch - dot_h).abs() < 1e-5);
+
+    // Verify generic `dequantize_row_f32` and `vec_dot_row_f32` across all 8 formats.
+    let f32_vals: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.05).collect();
+    let f32_raw: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f16_raw: Vec<u8> = f32_vals
+        .iter()
+        .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+        .collect();
+    let bf16_raw: Vec<u8> = f32_vals
+        .iter()
+        .flat_map(|v| f32_to_bf16(*v).to_le_bytes())
+        .collect();
+    let mut q8_raw = Vec::new();
+    let mut q4_raw = Vec::new();
+    for chunk in f32_vals.chunks_exact(32) {
+        let arr: &[f32; 32] = chunk.try_into().unwrap();
+        q8_raw.extend_from_slice(&quantize_q8_0_block(arr));
+        q4_raw.extend_from_slice(&quantize_q4_0_block(arr));
+    }
+    let q2_raw: Vec<u8> = [
+        pack_q2_0_block(&[1i8; 64], 0.5),
+        pack_q2_0_block(&[-1i8; 64], 0.5),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let ptq_raw = pack_ptq1_0_block(&[1i8; 128], 0.25).to_vec();
+
+    let x128: Vec<f32> = (0..128).map(|i| ((i % 13) as f32 - 6.0) * 0.2).collect();
+    for (qtype, raw) in [
+        (GgmlType::F32, &f32_raw),
+        (GgmlType::F16, &f16_raw),
+        (GgmlType::Bf16, &bf16_raw),
+        (GgmlType::Q8_0, &q8_raw),
+        (GgmlType::Q4_0, &q4_raw),
+        (GgmlType::Q2_0, &q2_raw),
+        (GgmlType::Ptq1_0, &ptq_raw),
+    ] {
+        let mut deq_buf = vec![0.0f32; 128];
+        dequantize_row_f32(qtype, raw, &mut deq_buf).unwrap();
+        let expected: f32 = deq_buf.iter().zip(x128.iter()).map(|(a, b)| a * b).sum();
+        let got_s = vec_dot_row_f32(qtype, raw, &x128, scalar).unwrap();
+        let got_h = vec_dot_row_f32(qtype, raw, &x128, host).unwrap();
+        assert!(
+            (got_s - expected).abs() < 1e-3 && (got_h - expected).abs() < 1e-3,
+            "qtype {:?}: scalar={got_s} host={got_h} expected={expected}",
+            qtype
+        );
+    }
+
+    // Unsupported type must fail closed.
+    assert!(vec_dot_row_f32(GgmlType::Iq1S, &[], &[], scalar).is_err());
+}
+
+#[test]
+fn gguf_tokenizer_special_tokens_sentencepiece_merges_and_byte_fallback() {
+    let mut tokens: Vec<String> = vec![
+        "<pad>".into(),                 // 0 (control)
+        "<eos>".into(),                 // 1 (control)
+        "<bos>".into(),                 // 2 (control)
+        "<unk>".into(),                 // 3 (control)
+        "<start_of_turn>".into(),       // 4 (control)
+        "<end_of_turn>".into(),         // 5 (control)
+        "<start_function_call>".into(), // 6 (user-defined)
+        "<end_function_call>".into(),   // 7 (user-defined)
+        "<escape>".into(),              // 8 (user-defined)
+        "\n".into(),                    // 9 (user-defined)
+        "h".into(),                     // 10
+        "e".into(),                     // 11
+        "l".into(),                     // 12
+        "o".into(),                     // 13
+        "he".into(),                    // 14
+        "ll".into(),                    // 15
+        "hello".into(),                 // 16
+        "\u{2581}".into(),              // 17 ('▁')
+        "w".into(),                     // 18
+        "r".into(),                     // 19
+        "d".into(),                     // 20
+        "\u{2581}w".into(),             // 21
+        "\u{2581}wo".into(),            // 22
+        "\u{2581}wor".into(),           // 23
+        "\u{2581}worl".into(),          // 24
+        "\u{2581}world".into(),         // 25
+        "hel".into(),                   // 26
+        "hell".into(),                  // 27
+        "user".into(),                  // 28
+        "u".into(),                     // 29
+        "s".into(),                     // 30
+        "us".into(),                    // 31
+        "use".into(),                   // 32
+    ];
+    let mut scores: Vec<f32> = vec![
+        -1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0,
+        -100.0, -100.0, -100.0, -100.0, -5.0, -6.0, -1.0, -200.0, -100.0, -100.0, -100.0, -10.0,
+        -9.0, -8.0, -7.0, -2.0, -4.0, -3.0, -1.5, -100.0, -100.0, -15.0, -12.0,
+    ];
+    let mut ttypes: Vec<i32> = vec![
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_USER_DEFINED,
+        TOKEN_TYPE_USER_DEFINED,
+        TOKEN_TYPE_USER_DEFINED,
+        TOKEN_TYPE_USER_DEFINED,
+    ];
+    ttypes.resize(tokens.len(), TOKEN_TYPE_NORMAL);
+
+    // Append full 256 byte-fallback table `<0x00>`..`<0xFF>`.
+    let byte_base = tokens.len() as u32;
+    for b in 0u16..256 {
+        tokens.push(format!("<0x{b:02X}>"));
+        scores.push(0.0);
+        ttypes.push(TOKEN_TYPE_BYTE);
+    }
+
+    let tok = GgufTokenizer::from_parts(tokens, scores, ttypes, 2, 5, 3, true, false).unwrap();
+    assert!(tok.is_eog(1));
+    assert!(tok.is_eog(5));
+    assert!(!tok.is_eog(2));
+
+    // Input already starting with `<bos>` must NOT duplicate `<bos>`.
+    let prompt = "<bos><start_of_turn>user\nhello world<start_function_call><escape>🚀<escape><end_function_call><end_of_turn>";
+    let ids = tok.encode(prompt);
+    assert_eq!(ids[0], 2, "must start with single <bos>");
+    assert_eq!(ids[1], 4, "<start_of_turn>");
+    assert_eq!(ids[2], 28, "user");
+    assert_eq!(ids[3], 9, "newline");
+    assert_eq!(ids[4], 16, "hello merged via score BPE");
+    assert_eq!(ids[5], 25, "▁world merged via score BPE");
+    assert_eq!(ids[6], 6, "<start_function_call>");
+    assert_eq!(ids[7], 8, "<escape>");
+    // "🚀" is UTF-8 [0xF0, 0x9F, 0x9A, 0x80] -> 4 `<0xXX>` byte-fallback tokens!
+    assert_eq!(ids[8], byte_base + 0xF0);
+    assert_eq!(ids[9], byte_base + 0x9F);
+    assert_eq!(ids[10], byte_base + 0x9A);
+    assert_eq!(ids[11], byte_base + 0x80);
+    assert_eq!(ids[12], 8, "<escape>");
+    assert_eq!(ids[13], 7, "<end_function_call>");
+    assert_eq!(ids[14], 5, "<end_of_turn>");
+    assert_eq!(ids.len(), 15);
+
+    // Lossless round-trip with control tokens preserved vs stripped.
+    assert_eq!(tok.decode(&ids, true), prompt);
+    assert_eq!(
+        tok.decode(&ids, false),
+        "user\nhello world<start_function_call><escape>🚀<escape><end_function_call>"
+    );
+
+    // Input WITHOUT `<bos>` automatically prepends `<bos>` when `add_bos = true`.
+    let no_bos = tok.encode("hello world");
+    assert_eq!(no_bos, vec![2, 16, 25]);
+}
+
+/// Build a complete, real binary GGUF v3 file for a synthetic micro Gemma 3
+/// model with mixed `F32`, `Q8_0`, and `Q6_K` weight tensors and an embedded
+/// SentencePiece vocabulary.
+fn build_synthetic_micro_gemma3_gguf() -> Vec<u8> {
+    let n_layers: usize = 6; // 5 local SWA (0..5) + 1 global full (layer 5)
+    let n_embd: usize = 64;
+    let n_ff: usize = 128;
+    let n_head: usize = 4;
+    let n_head_kv: usize = 1;
+    let head_dim: usize = 64; // n_head * head_dim = 256 -> exact Q6_K block width!
+    let sliding_window: usize = 4;
+    let vocab_size: usize = 32;
+
+    let mut vocab: Vec<String> = vec![
+        "<pad>".into(),
+        "<eos>".into(),
+        "<bos>".into(),
+        "<unk>".into(),
+        "<start_of_turn>".into(),
+        "<end_of_turn>".into(),
+        "\n".into(),
+        "\u{2581}".into(),
+    ];
+    let mut scores = vec![-1000.0f32; 7];
+    scores.push(-20.0);
+    let mut ttypes = vec![
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_USER_DEFINED,
+        TOKEN_TYPE_NORMAL,
+    ];
+    for ch in 'a'..='x' {
+        vocab.push(ch.to_string());
+        scores.push(-10.0);
+        ttypes.push(TOKEN_TYPE_NORMAL);
+    }
+    assert_eq!(vocab.len(), vocab_size);
+
+    fn write_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn write_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        write_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(buf, v);
+    }
+    fn write_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        write_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn write_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        write_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn write_kv_bool(buf: &mut Vec<u8>, k: &str, v: bool) {
+        write_str(buf, k);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(u8::from(v));
+    }
+
+    let mut kv_buf = Vec::new();
+    let mut kv_count = 0u64;
+    let mut push_kv = |f: &dyn Fn(&mut Vec<u8>)| {
+        f(&mut kv_buf);
+        kv_count += 1;
+    };
+
+    push_kv(&|b| write_kv_str(b, "general.architecture", "gemma3"));
+    push_kv(&|b| write_kv_str(b, "general.name", "micro-gemma3-unit-test"));
+    push_kv(&|b| write_kv_u32(b, "general.alignment", 32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.block_count", n_layers as u32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.context_length", 64));
+    push_kv(&|b| write_kv_u32(b, "gemma3.embedding_length", n_embd as u32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.feed_forward_length", n_ff as u32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.attention.head_count", n_head as u32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.attention.head_count_kv", n_head_kv as u32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.attention.key_length", head_dim as u32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.attention.value_length", head_dim as u32));
+    push_kv(&|b| write_kv_u32(b, "gemma3.attention.sliding_window", sliding_window as u32));
+    push_kv(&|b| write_kv_f32(b, "gemma3.rope.freq_base", 1_000_000.0));
+    push_kv(&|b| write_kv_f32(b, "gemma3.attention.layer_norm_rms_epsilon", 1e-6));
+    push_kv(&|b| write_kv_u32(b, "tokenizer.ggml.bos_token_id", 2));
+    push_kv(&|b| write_kv_u32(b, "tokenizer.ggml.eos_token_id", 5));
+    push_kv(&|b| write_kv_u32(b, "tokenizer.ggml.unknown_token_id", 3));
+    push_kv(&|b| write_kv_bool(b, "tokenizer.ggml.add_bos_token", true));
+    push_kv(&|b| write_kv_bool(b, "tokenizer.ggml.add_space_prefix", false));
+
+    // Token strings array
+    write_str(&mut kv_buf, "tokenizer.ggml.tokens");
+    kv_buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+    kv_buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+    kv_buf.extend_from_slice(&(vocab.len() as u64).to_le_bytes());
+    for s in &vocab {
+        write_str(&mut kv_buf, s);
+    }
+    kv_count += 1;
+
+    // Scores array
+    write_str(&mut kv_buf, "tokenizer.ggml.scores");
+    kv_buf.extend_from_slice(&9u32.to_le_bytes());
+    kv_buf.extend_from_slice(&6u32.to_le_bytes()); // F32
+    kv_buf.extend_from_slice(&(scores.len() as u64).to_le_bytes());
+    for s in &scores {
+        kv_buf.extend_from_slice(&s.to_le_bytes());
+    }
+    kv_count += 1;
+
+    // Token types array
+    write_str(&mut kv_buf, "tokenizer.ggml.token_type");
+    kv_buf.extend_from_slice(&9u32.to_le_bytes());
+    kv_buf.extend_from_slice(&5u32.to_le_bytes()); // I32
+    kv_buf.extend_from_slice(&(ttypes.len() as u64).to_le_bytes());
+    for t in &ttypes {
+        kv_buf.extend_from_slice(&t.to_le_bytes());
+    }
+    kv_count += 1;
+
+    // Helpers to generate deterministic quantized tensor payloads.
+    let make_f32_ones =
+        |n: usize| -> Vec<u8> { (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect() };
+    let make_q8_matrix = |in_cols: usize, out_rows: usize, seed: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        for r in 0..out_rows {
+            let mut row = vec![0.0f32; in_cols];
+            for (c, v) in row.iter_mut().enumerate() {
+                let h = ((r * 31 + c * 17 + seed * 13) % 19) as f32 - 9.0;
+                *v = h * 0.015;
+            }
+            for chunk in row.chunks_exact(32) {
+                let arr: &[f32; 32] = chunk.try_into().unwrap();
+                out.extend_from_slice(&quantize_q8_0_block(arr));
+            }
+        }
+        out
+    };
+    let make_q6k_matrix = |in_cols: usize, out_rows: usize, seed: usize| -> Vec<u8> {
+        assert_eq!(in_cols % QK_Q6_K, 0);
+        let blocks_per_row = in_cols / QK_Q6_K;
+        let mut out = Vec::with_capacity(out_rows * blocks_per_row * BYTES_Q6_K);
+        for r in 0..out_rows {
+            for b in 0..blocks_per_row {
+                let mut blk = [0u8; BYTES_Q6_K];
+                for (i, slot) in blk[0..128].iter_mut().enumerate() {
+                    *slot = (((r + b + i + seed) % 15) as u8) | ((((r * 3 + i) % 15) as u8) << 4);
+                }
+                for (i, slot) in blk[128..192].iter_mut().enumerate() {
+                    *slot = ((r + i + seed) % 256) as u8;
+                }
+                for (i, slot) in blk[192..208].iter_mut().enumerate() {
+                    *slot = (((r + i) % 5) as i8 - 2) as u8;
+                }
+                let d_bits = f32_to_f16(0.005).to_le_bytes();
+                blk[208] = d_bits[0];
+                blk[209] = d_bits[1];
+                out.extend_from_slice(&blk);
+            }
+        }
+        out
+    };
+
+    // Collect (name, dims, qtype, payload_bytes).
+    let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+    tensors.push((
+        "output_norm.weight".into(),
+        vec![n_embd as u64],
+        GgmlType::F32,
+        make_f32_ones(n_embd),
+    ));
+    tensors.push((
+        "token_embd.weight".into(),
+        vec![n_embd as u64, vocab_size as u64],
+        GgmlType::Q8_0,
+        make_q8_matrix(n_embd, vocab_size, 1),
+    ));
+
+    let q_out = n_head * head_dim; // 256
+    let kv_out = n_head_kv * head_dim; // 64
+    for l in 0..n_layers {
+        let s = l * 10 + 7;
+        tensors.push((
+            format!("blk.{l}.attn_norm.weight"),
+            vec![n_embd as u64],
+            GgmlType::F32,
+            make_f32_ones(n_embd),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_q.weight"),
+            vec![n_embd as u64, q_out as u64],
+            GgmlType::Q8_0,
+            make_q8_matrix(n_embd, q_out, s + 1),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_k.weight"),
+            vec![n_embd as u64, kv_out as u64],
+            GgmlType::Q8_0,
+            make_q8_matrix(n_embd, kv_out, s + 2),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_v.weight"),
+            vec![n_embd as u64, kv_out as u64],
+            GgmlType::Q8_0,
+            make_q8_matrix(n_embd, kv_out, s + 3),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_q_norm.weight"),
+            vec![head_dim as u64],
+            GgmlType::F32,
+            make_f32_ones(head_dim),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_k_norm.weight"),
+            vec![head_dim as u64],
+            GgmlType::F32,
+            make_f32_ones(head_dim),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_output.weight"),
+            vec![q_out as u64, n_embd as u64],
+            GgmlType::Q6K,
+            make_q6k_matrix(q_out, n_embd, s + 4),
+        ));
+        tensors.push((
+            format!("blk.{l}.post_attention_norm.weight"),
+            vec![n_embd as u64],
+            GgmlType::F32,
+            make_f32_ones(n_embd),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_norm.weight"),
+            vec![n_embd as u64],
+            GgmlType::F32,
+            make_f32_ones(n_embd),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_gate.weight"),
+            vec![n_embd as u64, n_ff as u64],
+            GgmlType::Q8_0,
+            make_q8_matrix(n_embd, n_ff, s + 5),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_up.weight"),
+            vec![n_embd as u64, n_ff as u64],
+            GgmlType::Q8_0,
+            make_q8_matrix(n_embd, n_ff, s + 6),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_down.weight"),
+            vec![n_ff as u64, n_embd as u64],
+            GgmlType::Q8_0,
+            make_q8_matrix(n_ff, n_embd, s + 7),
+        ));
+        tensors.push((
+            format!("blk.{l}.post_ffw_norm.weight"),
+            vec![n_embd as u64],
+            GgmlType::F32,
+            make_f32_ones(n_embd),
+        ));
+    }
+
+    // Build payload blob with 32-byte aligned tensor offsets.
+    let mut payload = Vec::new();
+    let mut tensor_table = Vec::new();
+    for (name, dims, qtype, data) in &tensors {
+        let aligned_off = align_up(payload.len() as u64, 32).unwrap() as usize;
+        payload.resize(aligned_off, 0);
+        write_str(&mut tensor_table, name);
+        tensor_table.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            tensor_table.extend_from_slice(&d.to_le_bytes());
+        }
+        tensor_table.extend_from_slice(&qtype.id().to_le_bytes());
+        tensor_table.extend_from_slice(&(aligned_off as u64).to_le_bytes());
+        payload.extend_from_slice(data);
+    }
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"GGUF");
+    file.extend_from_slice(&3u32.to_le_bytes());
+    file.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    file.extend_from_slice(&kv_count.to_le_bytes());
+    file.extend_from_slice(&kv_buf);
+    file.extend_from_slice(&tensor_table);
+    let data_offset = align_up(file.len() as u64, 32).unwrap() as usize;
+    file.resize(data_offset, 0);
+    file.extend_from_slice(&payload);
+    file
+}
+
+#[test]
+fn native_gemma3_synthetic_micro_model_load_forward_and_generate() {
+    let gguf_bytes = build_synthetic_micro_gemma3_gguf();
+
+    // 1. Verify truncated GGUF fails closed on open.
+    let truncated = gguf_bytes[..gguf_bytes.len() - 64].to_vec();
+    assert!(
+        GgufModelFile::from_bytes(truncated).is_err(),
+        "truncated GGUF tensor payload must fail bounds validation"
+    );
+
+    // 2. Write to disk and verify zero-copy mmap load via `NativeGemma3Engine::load`.
+    let tmp = tempfile::NamedTempFile::new().expect("temp gguf file");
+    std::fs::write(tmp.path(), &gguf_bytes).unwrap();
+
+    let loaded = GgufModelFile::open(tmp.path()).expect("open micro gemma3 GGUF");
+    #[cfg(unix)]
+    assert!(
+        loaded.is_mmap(),
+        "Unix GgufModelFile::open must use zero-copy mmap"
+    );
+    let (emb_info, emb_bytes) = loaded.tensor_bytes("token_embd.weight").unwrap();
+    assert_eq!(emb_info.dims, vec![64, 32]);
+    assert_eq!(emb_bytes.len(), 32 * (64 / 32) * 34);
+
+    let mut engine = NativeGemma3Engine::load(tmp.path(), 32).expect("load micro Gemma 3");
+    assert_eq!(engine.config().n_layers, 6);
+    assert!(!engine.config().is_global_layer(0));
+    assert!(!engine.config().is_global_layer(4));
+    assert!(engine.config().is_global_layer(5));
+
+    // 3. Greedy generation across > sliding_window (4) positions to exercise SWA ring wrap!
+    let opts = NativeGenOptions {
+        max_tokens: 8,
+        temperature: 0.0,
+        ..NativeGenOptions::default()
+    };
+    let r1 = engine.generate("abc", &opts).expect("greedy generate #1");
+    let r2 = engine.generate("abc", &opts).expect("greedy generate #2");
+    assert_eq!(r1.engine_kind, EngineKind::InProcessRust);
+    assert_eq!(r1.prompt_tokens, 4); // <bos> + a + b + c
+    assert!(!r1.token_ids.is_empty());
+    assert_eq!(
+        r1.token_ids, r2.token_ids,
+        "greedy decoding must be deterministic"
+    );
+    assert_eq!(r1.text, r2.text);
+
+    // 4. Verify forward logits are all finite across positions 0..10 (> sliding_window=4).
+    engine.reset_kv_cache();
+    for pos in 0..10 {
+        let tok_id = (8 + (pos % 10)) as u32;
+        let logits = engine.forward_logits(tok_id, pos).expect("forward_logits");
+        assert_eq!(logits.len(), 32);
+        assert!(
+            logits.iter().all(|v| v.is_finite()),
+            "all logits at pos {pos} must be finite"
+        );
+    }
+
+    // 5. Verify deterministic seeded top-k/top-p sampling.
+    let sample_opts = NativeGenOptions {
+        max_tokens: 6,
+        temperature: 0.8,
+        top_k: 8,
+        top_p: 0.9,
+        seed: 1337,
+        ..NativeGenOptions::default()
+    };
+    let s1 = engine.generate("ab", &sample_opts).unwrap();
+    let s2 = engine.generate("ab", &sample_opts).unwrap();
+    assert_eq!(
+        s1.token_ids, s2.token_ids,
+        "seeded sampling must be deterministic"
+    );
+}
+
+#[test]
+fn cli_engine_run_parses_without_colliding_with_global_model_arg() {
+    use clap::Parser;
+
+    let parsed = crate::cli::args::Cli::try_parse_from([
+        "selfware",
+        "engine",
+        "run",
+        "/tmp/functiongemma.gguf",
+        "--prompt",
+        "Hello world",
+        "--max-tokens",
+        "32",
+        "--temperature",
+        "0.2",
+        "--ctx-size",
+        "2048",
+        "--json",
+    ])
+    .expect("`selfware engine run` must parse cleanly without colliding with global --model");
+
+    match parsed.command {
+        Some(crate::cli::args::Commands::Engine {
+            command:
+                crate::cli::args::EngineCommands::Run {
+                    model,
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    ctx_size,
+                    kv,
+                    json,
+                },
+        }) => {
+            assert_eq!(model, Path::new("/tmp/functiongemma.gguf"));
+            assert_eq!(prompt, "Hello world");
+            assert_eq!(max_tokens, 32);
+            assert!((temperature - 0.2).abs() < 1e-6);
+            assert_eq!(ctx_size, 2048);
+            assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
+            assert!(json);
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+
+    // Verify explicit `--kv` modes parse cleanly.
+    for (flag, expected) in [
+        ("auto", crate::cli::args::EngineKvMode::Auto),
+        ("q8_0", crate::cli::args::EngineKvMode::Q8_0),
+        ("q4_rot", crate::cli::args::EngineKvMode::Q4Rot),
+        ("f16", crate::cli::args::EngineKvMode::F16),
+        ("f32", crate::cli::args::EngineKvMode::F32),
+    ] {
+        let parsed_kv = crate::cli::args::Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "run",
+            "/tmp/functiongemma.gguf",
+            "--prompt",
+            "Hi",
+            "--kv",
+            flag,
+        ])
+        .unwrap_or_else(|e| panic!("failed to parse --kv {flag}: {e}"));
+        match parsed_kv.command {
+            Some(crate::cli::args::Commands::Engine {
+                command: crate::cli::args::EngineCommands::Run { kv, .. },
+            }) => assert_eq!(kv, expected),
+            other => panic!("unexpected command for --kv {flag}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cli_engine_serve_parses_defaults_and_custom_flags() {
+    use clap::Parser;
+
+    let parsed = crate::cli::args::Cli::try_parse_from([
+        "selfware",
+        "engine",
+        "serve",
+        "model.gguf",
+        "--port",
+        "18787",
+        "--kv",
+        "q4_rot",
+    ])
+    .expect("`selfware engine serve` must parse cleanly without colliding with global --model");
+
+    match parsed.command {
+        Some(crate::cli::args::Commands::Engine {
+            command:
+                crate::cli::args::EngineCommands::Serve {
+                    model,
+                    host,
+                    port,
+                    ctx_size,
+                    kv,
+                },
+        }) => {
+            assert_eq!(model, Path::new("model.gguf"));
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(port, 18787);
+            assert_eq!(ctx_size, 4096);
+            assert_eq!(kv, crate::cli::args::EngineKvMode::Q4Rot);
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+
+    let parsed_defaults =
+        crate::cli::args::Cli::try_parse_from(["selfware", "engine", "serve", "/tmp/gemma3.gguf"])
+            .expect("`selfware engine serve` defaults must parse cleanly");
+    match parsed_defaults.command {
+        Some(crate::cli::args::Commands::Engine {
+            command:
+                crate::cli::args::EngineCommands::Serve {
+                    model,
+                    host,
+                    port,
+                    ctx_size,
+                    kv,
+                },
+        }) => {
+            assert_eq!(model, Path::new("/tmp/gemma3.gguf"));
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(port, 8787);
+            assert_eq!(ctx_size, 4096);
+            assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
+        }
+        other => panic!("unexpected default serve command: {other:?}"),
+    }
+}
+
+#[test]
+fn probe_local_engine_status_rejects_spoofed_native_stubs_and_checks_boot_fallback_policy() {
+    use crate::boot::model::{is_natively_supported_architecture, should_use_in_process_rust_boot};
+
+    let hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+    )
+    .unwrap();
+
+    // Spoofed stub claiming native engine + is_stub=true MUST stay StubHarness (PA79 / Rule 3).
+    for (body, expected_kind, expected_neural) in [
+        (
+            r#"{"status":"ok","engine":"selfware-rust-native","engine_kind":"in-process-rust","is_stub":true,"neural_inference":true,"model":"fake"}"#,
+            EngineKind::StubHarness,
+            false,
+        ),
+        (
+            r#"{"status":"ok","engine":"selfware-rust-native","engine_kind":"in-process-rust","is_stub":false,"neural_inference":false,"model":"fake"}"#,
+            EngineKind::StubHarness,
+            false,
+        ),
+        (
+            r#"{"status":"ok","engine":"selfware-rust-native","model":"no-neural-flag"}"#,
+            EngineKind::ManagedLlamaUpstream,
+            true,
+        ),
+        (
+            r#"{"status":"ok","engine_kind":"in-process-rust","neural_inference":true,"is_stub":false,"model":"micro-gemma3"}"#,
+            EngineKind::InProcessRust,
+            true,
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_owned = body.to_string();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_owned.len(),
+                    body_owned
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let report = probe_local_engine_status(&hw, [port], None, None, Duration::from_millis(250));
+        srv.join().unwrap();
+        assert_eq!(report.kind, expected_kind, "body={body}");
+        assert_eq!(report.neural_inference, expected_neural, "body={body}");
+    }
+
+    // Boot auto-fallback policy truth table.
+    assert!(is_natively_supported_architecture("gemma3"));
+    assert!(is_natively_supported_architecture("GEMMA3"));
+    assert!(!is_natively_supported_architecture("inkling2_loop"));
+
+    // Explicit SELFWARE_NATIVE_ENGINE=1 wins whenever architecture is natively supported.
+    assert!(should_use_in_process_rust_boot(true, false, true, true));
+    assert!(should_use_in_process_rust_boot(true, true, true, true));
+    // Unsupported architecture never routes to in-process engine.
+    assert!(!should_use_in_process_rust_boot(true, false, false, false));
+    assert!(!should_use_in_process_rust_boot(false, false, false, false));
+    // Zero-outside-component auto-fallback: no llama-server + not forced download + gemma3 => InProcessRust!
+    assert!(should_use_in_process_rust_boot(false, false, false, true));
+    // Existing llama-server keeps external path unless SELFWARE_NATIVE_ENGINE=1 is opted in.
+    assert!(!should_use_in_process_rust_boot(false, false, true, true));
+    // Forced llama download defers to download first.
+    assert!(!should_use_in_process_rust_boot(false, true, false, true));
+}
+
+#[tokio::test]
+async fn native_openai_server_serves_micro_gemma3_health_chat_streaming_and_status_probe() {
+    use serde_json::{json, Value};
+
+    let gguf_bytes = build_synthetic_micro_gemma3_gguf();
+    let tmp = tempfile::NamedTempFile::new().expect("temp micro gemma3 gguf");
+    std::fs::write(tmp.path(), &gguf_bytes).unwrap();
+
+    let engine = NativeGemma3Engine::load_with_kv(tmp.path(), 64, Some(KvPrecision::Q8_0))
+        .expect("load micro Gemma 3 with Q8_0 KV cache");
+    assert_eq!(engine.model_id(), "micro-gemma3-unit-test");
+    assert_eq!(engine.architecture(), "gemma3");
+    assert_eq!(engine.max_context(), 64);
+
+    let handle = spawn_native_openai_server(Box::new(engine), "127.0.0.1", 0)
+        .await
+        .expect("spawn native OpenAI HTTP server");
+    let port = handle.port();
+    assert!(port > 0);
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("loopback http client");
+
+    // 1. GET /health returns 200 with honest neural pure-Rust metadata.
+    let health_resp = client
+        .get(handle.health_url())
+        .send()
+        .await
+        .expect("GET /health");
+    assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+    let health_text = health_resp.text().await.expect("health text");
+    assert!(
+        crate::boot::model::is_llama_health_json(&health_text),
+        "live pure-Rust neural /health must satisfy is_llama_health_json: {health_text}"
+    );
+    assert!(
+        !crate::boot::model::is_stub_health_json(&health_text),
+        "live pure-Rust neural /health must never match is_stub_health_json: {health_text}"
+    );
+    assert!(crate::boot::model::is_boot_server_healthy(port).await);
+    assert!(!crate::boot::model::is_stub_server_healthy(port).await);
+
+    let health_json: Value = serde_json::from_str(&health_text).expect("parse health JSON");
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["engine"], "selfware-rust-native");
+    assert_eq!(health_json["engine_kind"], "in-process-rust");
+    assert_eq!(health_json["neural_inference"], true);
+    assert_eq!(health_json["is_stub"], false);
+    assert_eq!(health_json["architecture"], "gemma3");
+    assert_eq!(health_json["model"], "micro-gemma3-unit-test");
+
+    // 2. Synchronous `probe_local_engine_port` & `probe_local_engine_status` classify as InProcessRust.
+    let hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+    )
+    .unwrap();
+    let hw_clone = hw.clone();
+    let (live_port, status_report) = tokio::task::spawn_blocking(move || {
+        let lp = probe_local_engine_port(port, Duration::from_secs(2));
+        let rep = probe_local_engine_status(&hw_clone, [port], None, None, Duration::from_secs(2));
+        (lp, rep)
+    })
+    .await
+    .expect("blocking probe task");
+
+    let live_port = live_port.expect("probe_local_engine_port must detect live native server");
+    assert!(!live_port.is_stub);
+    assert!(live_port.is_in_process_rust);
+    assert_eq!(live_port.engine_kind, Some(EngineKind::InProcessRust));
+    assert_eq!(
+        live_port.engine_label.as_deref(),
+        Some("selfware-rust-native")
+    );
+
+    assert_eq!(status_report.kind, EngineKind::InProcessRust);
+    assert!(status_report.neural_inference);
+    assert_eq!(
+        status_report.endpoint.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/v1").as_str())
+    );
+    assert_eq!(
+        status_report.model_id.as_deref(),
+        Some("micro-gemma3-unit-test")
+    );
+
+    // 3. POST /v1/chat/completions (stream: false) produces real generated tokens + KV telemetry.
+    let unary_resp = client
+        .post(format!("{}/chat/completions", handle.base_url()))
+        .json(&json!({
+            "model": "micro-gemma3-unit-test",
+            "messages": [{"role": "user", "content": "abc"}],
+            "max_tokens": 6,
+            "temperature": 0.0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("POST /v1/chat/completions unary");
+    assert_eq!(unary_resp.status(), reqwest::StatusCode::OK);
+    let unary_json: Value = unary_resp.json().await.expect("parse unary completion");
+    assert_eq!(unary_json["object"], "chat.completion");
+    assert_eq!(unary_json["choices"][0]["message"]["role"], "assistant");
+    let unary_text = unary_json["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("completion text")
+        .to_string();
+    let finish_reason = unary_json["choices"][0]["finish_reason"]
+        .as_str()
+        .expect("finish_reason");
+    assert!(
+        matches!(finish_reason, "stop" | "length"),
+        "unexpected finish_reason: {finish_reason}"
+    );
+    assert!(unary_json["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert!(unary_json["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+    assert!(
+        unary_json["timings"]["kv_allocated_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "expected non-zero kv_allocated_bytes telemetry, got {}",
+        unary_json["timings"]
+    );
+
+    // Verify KV cache memory was reclaimed right after the request completed.
+    let post_health: Value = client
+        .get(handle.health_url())
+        .send()
+        .await
+        .expect("post-request GET /health")
+        .json()
+        .await
+        .expect("post-request health JSON");
+    assert_eq!(
+        post_health["kv_cache"]["allocated_bytes"].as_u64(),
+        Some(0),
+        "KV cache must be reset and shrunk to 0 bytes between requests"
+    );
+
+    // 4. POST /v1/chat/completions (stream: true) emits real SSE chunks + timings + [DONE].
+    let sse_resp = client
+        .post(format!("{}/chat/completions", handle.base_url()))
+        .json(&json!({
+            "model": "micro-gemma3-unit-test",
+            "messages": [{"role": "user", "content": "abc"}],
+            "max_tokens": 6,
+            "temperature": 0.0,
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("POST /v1/chat/completions stream");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let content_type = sse_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected SSE content-type, got {content_type}"
+    );
+
+    let sse_raw = sse_resp.text().await.expect("read SSE response");
+    let data_lines: Vec<&str> = sse_raw
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("data:")
+                .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+        })
+        .collect();
+    assert!(
+        data_lines.len() >= 3,
+        "expected role + content + finish + [DONE] SSE lines, got {data_lines:?}"
+    );
+    assert_eq!(*data_lines.last().unwrap(), "[DONE]");
+
+    let mut streamed_text = String::new();
+    let mut saw_terminal = false;
+    for line in &data_lines[1..data_lines.len() - 1] {
+        let chunk: Value = serde_json::from_str(line).expect("parse SSE JSON chunk");
+        assert_eq!(chunk["object"], "chat.completion.chunk");
+        if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
+            streamed_text.push_str(piece);
+        }
+        if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+            saw_terminal = true;
+            assert!(
+                matches!(fr, "stop" | "length"),
+                "unexpected SSE finish_reason: {fr}"
+            );
+            assert!(chunk["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+            assert!(chunk["timings"]["kv_allocated_bytes"].as_u64().unwrap() > 0);
+        }
+    }
+    assert!(
+        saw_terminal,
+        "expected terminal SSE chunk with finish_reason and timings"
+    );
+    assert_eq!(
+        streamed_text, unary_text,
+        "greedy SSE stream must match non-streaming completion text"
+    );
+
+    drop(client);
+
+    // 5. shutdown() cleanly terminates the listener (connection attempts are
+    //    immediately refused; note BSD/macOS keeps server-closed SSE sockets in
+    //    TIME_WAIT on `127.0.0.1:<port>`, so `connect_timeout` tests listener
+    //    closure deterministically without BSD `TIME_WAIT` `EADDRINUSE` flakes).
+    handle.shutdown().await;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let post_connect = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+    assert!(
+        post_connect.is_err(),
+        "port {port} must refuse TCP connections immediately after handle.shutdown()"
+    );
+
+    let post_shutdown = tokio::task::spawn_blocking(move || {
+        probe_local_engine_status(&hw, [port], None, None, Duration::from_millis(200))
+    })
+    .await
+    .expect("post-shutdown probe");
+    assert_eq!(post_shutdown.kind, EngineKind::StandbyNoServer);
+    assert!(!post_shutdown.neural_inference);
 }

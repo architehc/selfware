@@ -681,10 +681,9 @@ fn arm_git_wrapper_execs_its_target_with_all_arguments() {
     }
     let bin = tmp.path().join("bin");
     write_git_wrapper(&bin, &target).unwrap();
-    let out = StdCommand::new(bin.join("git"))
-        .args(["-C", "a b", "status"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    let mut cmd = StdCommand::new(bin.join("git"));
+    cmd.args(["-C", "a b", "status"]);
+    let out = crate::tools::process_guard::std_output_retry_etxtbsy(&mut cmd).unwrap();
+    assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "-C|a b|status|");
 }

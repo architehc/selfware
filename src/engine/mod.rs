@@ -4,10 +4,33 @@
 //! Architecture:
 //! - [`gguf_preflight`]: Zero-dependency constant-memory GGUF v3 header parser
 //!   and formula-measured RAM/VRAM budget calculator (`AGENTS.md` Rule 4).
+//! - [`gguf_loader`]: Zero-copy memory-mapped GGUF v2/v3 tensor loader and
+//!   embedded SentencePiece tokenizer (special-token splitting + BPE/score
+//!   merging + `<0xXX>` byte fallback).
+//! - [`k_quants`]: Bit-exact pure-Rust K-quant (`Q2_K`–`Q6_K`), IQ-quant
+//!   (`IQ4_NL`, `IQ4_XS`, `IQ3_S`), split-SOA `Q8_0` quantized-activation
+//!   integer SIMD dot products (`sdot`/AVX2), fast `PTQ1_0` SIMD kernels, and
+//!   zero-dependency parallel `std::thread::scope` matvec.
+//! - [`kv_cache`]: Lazy paged, quantized (`F32`/`F16`/`Q8_0`/`RotatedQ4_0`)
+//!   KV cache with true fixed-cap SWA ring buffers, `ShortConv` and
+//!   `GatedDeltaNet` recurrent state slots, and low-RAM adaptive sizing.
+//! - [`native_gemma3`]: Pure-Rust in-process Gemma 3 neural inference engine
+//!   ([`NativeGemma3Engine`], [`EngineKind::InProcessRust`]) with NeoX RoPE,
+//!   5:1 sliding-window + global GQA attention, GEGLU FFN, and tied logits.
+//! - [`native_lfm3`]: Pure-Rust in-process Tier 2 LFM3-1.7B neural inference
+//!   engine ([`NativeLfm3Engine`]) combining causal `ShortConv`, SWA, gated
+//!   GQA, partial RoPE, and paged quantized KV cache (`<1.0 GiB` RSS at 256K).
+//! - [`native_bonsai`]: Pure-Rust in-process Tier 3 Ternary-Bonsai-2.5-27B
+//!   neural inference engine ([`NativeBonsaiEngine`]) with 48 Gated DeltaNet
+//!   layers, 16 gated full-attention layers, `PTQ1_0` SIMD kernels, and Prism
+//!   Hadamard transforms (`5.56 GiB` peak RSS, `<8 GiB`).
+//! - [`native_server`]: Zero-external-binary in-process OpenAI HTTP server
+//!   (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with SSE
+//!   streaming and tool-call extraction) backed by [`NativeCausalModel`].
 //! - [`quant_kernels`]: Pure-Rust Strata-inspired runtime-dispatched SIMD CPU
-//!   quantization kernels (`PTQ1_0`, `Q2_0`, `Q8_0`, `Q4_0`), normalized
-//!   Sylvester Walsh-Hadamard transforms (`prism.hadamard`), and FWHT-rotated
-//!   `Q4_0` KV-cache compression.
+//!   quantization kernels (`PTQ1_0`, `Q2_0`, `Q4_0`, `Q6_K`, `Q8_0`),
+//!   normalized Sylvester Walsh-Hadamard transforms (`prism.hadamard`), and
+//!   FWHT-rotated `Q4_0` KV-cache compression.
 //! - [`moe_residency`]: Strata-inspired 3-tier MoE expert residency planner
 //!   (`GPU VRAM` / `Host RAM` / `NVMe mmap`) with EMA heat scoring.
 //! - [`hardware_probe`]: Unified cross-vendor hardware capability detector and
@@ -19,15 +42,27 @@
 //!   ([`StrataServeClient`] and [`StrataIpcTransport`]) with sanitized GPU env
 //!   and Unix process-group lifecycle guards.
 
+pub mod gguf_loader;
 pub mod gguf_preflight;
 pub mod hardware_probe;
+pub mod k_quants;
+pub mod kv_cache;
 pub mod moe_residency;
+pub mod native_bonsai;
+pub mod native_gemma3;
+pub mod native_lfm3;
+pub mod native_server;
 pub mod quant_kernels;
 pub mod runtime_catalog;
 pub mod strata_client;
 
 use serde::{Deserialize, Serialize};
 
+pub use gguf_loader::{
+    align_up, parse_byte_token, GgufArray, GgufModelFile, GgufTensorInfo, GgufTokenizer, GgufValue,
+    DEFAULT_GGUF_ALIGNMENT, TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL,
+    TOKEN_TYPE_UNKNOWN, TOKEN_TYPE_UNUSED, TOKEN_TYPE_USER_DEFINED,
+};
 pub use gguf_preflight::{
     encode_synthetic_gguf_v3, inspect_gguf_file, inspect_gguf_reader, GgmlType, GgufPreflight,
     KvCacheDtype, MeasuredMemoryBudget, PrismHadamardSpec, QuantHistogramEntry, SyntheticGgufSpec,
@@ -36,16 +71,38 @@ pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,
     parse_amd_kfd_node, probe_hardware, AcceleratorBackend, GpuDevice, GpuVendor, HardwareProfile,
 };
+pub use k_quants::{
+    dequantize_iq3_s_block, dequantize_iq4_nl_block, dequantize_iq4_xs_block,
+    dequantize_q2_k_block, dequantize_q3_k_block, dequantize_q4_k_block, dequantize_q5_k_block,
+    dequantize_row, matvec_parallel, row_byte_size, uses_q8_0_activation, vec_dot_iq3_s_f32,
+    vec_dot_iq4_nl_f32, vec_dot_iq4_nl_q8_0, vec_dot_iq4_xs_f32, vec_dot_iq4_xs_q8_0,
+    vec_dot_ptq1_0_f32_fast, vec_dot_q2_k_f32, vec_dot_q3_k_f32, vec_dot_q4_0_q8_0,
+    vec_dot_q4_k_f32, vec_dot_q4_k_q8_0, vec_dot_q5_k_f32, vec_dot_q5_k_q8_0, vec_dot_q6_k_q8_0,
+    vec_dot_q8_0_q8_0, vec_dot_row_q8_0, Q8_0Activation,
+};
+pub use kv_cache::{
+    measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision, GatedDeltaNetState,
+    KvCache, KvCacheBudgetPlan, KvCacheStats, KvLayerSpec, KvPage, KvPrecision, LayerCacheKind,
+    PagedKvLayer, ShortConvState, DEFAULT_KV_PAGE_TOKENS,
+};
 pub use moe_residency::{
     ExpertKey, MoeResidencyPlanner, ResidencyMove, ResidencyTelemetry, ResidencyTier,
 };
+pub use native_bonsai::{BonsaiConfig, NativeBonsaiEngine};
+pub use native_gemma3::{Gemma3Config, NativeGemma3Engine, NativeGenOptions, NativeGenResult};
+pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
+pub use native_server::{
+    format_chat_prompt_for_arch, spawn_native_openai_server, NativeCausalModel, NativeChatMessage,
+    NativeServerHandle, NativeStreamResult, NATIVE_ENGINE_LABEL, NATIVE_QUEUE_CAPACITY,
+};
 pub use quant_kernels::{
     apply_prism_hadamard_activation, bf16_to_f32, dequantize_kv_rotated_q4_0,
-    dequantize_ptq1_0_block, dequantize_q2_0_block, dequantize_q4_0_block, dequantize_q8_0_block,
-    detect_cpu_isa, dot_f32_slice, f16_to_f32, f32_to_bf16, f32_to_f16, fwht_normalized_inplace,
-    pack_ptq1_0_block, pack_q2_0_block, permute_gdn_v_tiled_to_grouped, quantize_kv_rotated_q4_0,
-    quantize_q4_0_block, quantize_q8_0_block, resolve_cpu_isa, vec_dot_ptq1_0_f32,
-    vec_dot_q2_0_f32, vec_dot_q8_0_f32, CpuIsa,
+    dequantize_ptq1_0_block, dequantize_q2_0_block, dequantize_q4_0_block, dequantize_q6_k_block,
+    dequantize_q8_0_block, dequantize_row_f32, detect_cpu_isa, dot_f32_slice, f16_to_f32,
+    f32_to_bf16, f32_to_f16, fwht_normalized_inplace, pack_ptq1_0_block, pack_q2_0_block,
+    permute_gdn_v_tiled_to_grouped, quantize_kv_rotated_q4_0, quantize_q4_0_block,
+    quantize_q8_0_block, resolve_cpu_isa, vec_dot_ptq1_0_f32, vec_dot_q2_0_f32, vec_dot_q4_0_f32,
+    vec_dot_q6_k_f32, vec_dot_q8_0_f32, vec_dot_row_f32, CpuIsa, BYTES_Q6_K, QK_Q6_K,
 };
 pub use runtime_catalog::{
     encode_strata_gen_command, ensure_runtime_pack, inspect_llama_binary_build,

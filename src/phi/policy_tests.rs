@@ -15220,15 +15220,34 @@ cc = "1.0"
                         let p_mdns =
                             name_of(classify_endpoint_privacy_tier("http://myhost.local/v1"));
 
-                        let hf_gate = |has_tok: bool, has_model: bool| has_tok && has_model;
-                        let hf_nopin = hf_gate(true, false);
-                        let hf_pin = hf_gate(true, true);
-                        let fg_stub = !crate::boot::model::is_stub_health_json(
-                            r#"{"status":"ok","is_stub":true,"neural_inference":false}"#,
+                        let hf_nopin =
+                            crate::boot::endpoint_scout::should_include_hf_router_candidate(
+                                true, None,
+                            );
+                        let hf_pin =
+                            crate::boot::endpoint_scout::should_include_hf_router_candidate(
+                                true,
+                                Some("Qwen/Qwen2.5-Coder-32B-Instruct"),
+                            );
+                        let stub_sel =
+                            crate::boot::endpoint_scout::parse_functiongemma_selected_index(
+                                r#"{"status":"ok","is_stub":true} SELECT [0]"#,
+                                2,
+                            );
+                        assert!(
+                            stub_sel.is_none(),
+                            "StubHarness output must never yield a neural FunctionGemma index"
                         );
-                        let fg_neural = !crate::boot::model::is_stub_health_json(
-                            r#"{"status":"ok"}"#,
-                        );
+                        let fg_stub = stub_sel.is_some()
+                            || !crate::boot::model::is_stub_health_json(
+                                r#"{"status":"ok","is_stub":true,"neural_inference":false}"#,
+                            );
+                        let fg_neural =
+                            crate::boot::endpoint_scout::parse_functiongemma_selected_index(
+                                "SELECT [0] — fastest LAN vLLM",
+                                2,
+                            ) == Some(0)
+                                && !crate::boot::model::is_stub_health_json(r#"{"status":"ok"}"#);
 
                         format!(
                             "loop={p_loop}:spoof={p_spoof}:lan172={p_172_lan}:pub172={p_172_pub}:ts100={p_100_ts}:pub100={p_100_pub}:mdns={p_mdns}:hf_nopin={hf_nopin}:hf_pin={hf_pin}:fg_stub={fg_stub}:fg_neural={fg_neural}"
@@ -15312,10 +15331,14 @@ cc = "1.0"
                         let cpu2g = mk(2_048, None).recommended_cohort_model_id();
                         let cpu768m = mk(768, None).recommended_cohort_model_id();
                         let cpu400m = mk(400, None).recommended_cohort_model_id();
-                        let should_rebuild =
-                            |prev_in_prompt: bool, next_native_fc: bool| prev_in_prompt == next_native_fc;
-                        let rebuild_flip = should_rebuild(true, true);
-                        let rebuild_same = should_rebuild(false, true);
+                        let rebuild_flip =
+                            crate::agent::Agent::should_rebuild_system_prompt_on_config_install(
+                                true, false, "m1", "m1",
+                            );
+                        let rebuild_same =
+                            crate::agent::Agent::should_rebuild_system_prompt_on_config_install(
+                                true, true, "m1", "m1",
+                            );
                         format!(
                             "gpu12g={gpu12g}:gpu8g={gpu8g}:cpu2g={cpu2g}:cpu768m={cpu768m}:cpu400m={cpu400m}:rebuild_flip={rebuild_flip}:rebuild_same={rebuild_same}"
                         )
@@ -15382,25 +15405,52 @@ cc = "1.0"
                         "refuses_unlinking_held_flock_keeps_consolidation_load_nondestructive_and_gates_trust_badge",
                     ) => {
                         use crate::consolidation::store::LongTermStore;
-                        use crate::safety::functiongemma_guardrail::run_builtin_unwanted_action_test_suite;
-                        use crate::session::checkpoint::FileLock;
+                        use crate::safety::functiongemma_guardrail::{
+                            guardrail_suite_trust_badge, run_builtin_unwanted_action_test_suite,
+                        };
+                        use crate::session::checkpoint::{CheckpointManager, FileLock};
 
                         let tmp = tempfile::tempdir().unwrap();
-                        let target = tmp.path().join("cp.json");
-                        let held_lock = FileLock::acquire(&target).unwrap();
-                        let target_for_thread = target.clone();
-                        let unlink_held = std::thread::spawn(move || {
-                            FileLock::try_acquire(&target_for_thread).is_ok()
-                        })
-                        .join()
-                        .unwrap();
-                        drop(held_lock);
-                        let target_after_drop = target.clone();
-                        let unlink_free = std::thread::spawn(move || {
-                            FileLock::try_acquire(&target_after_drop).is_ok()
-                        })
-                        .join()
-                        .unwrap();
+                        let cp_dir = tmp.path().join("checkpoints");
+                        let mgr = CheckpointManager::new(cp_dir.clone()).unwrap();
+                        let old_path = cp_dir.join("old_task.json");
+                        let old_lock_path = cp_dir.join("old_task.json.lock");
+                        let new_path = cp_dir.join("new_task.json");
+                        std::fs::write(&old_path, "{}").unwrap();
+                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&old_path) {
+                            let past =
+                                std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+                            let _ = f.set_times(std::fs::FileTimes::new().set_modified(past));
+                        }
+                        std::fs::write(&new_path, "{}").unwrap();
+
+                        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+                        let (release_tx, release_rx) = std::sync::mpsc::channel();
+                        let old_for_thread = old_path.clone();
+                        let holder = std::thread::spawn(move || {
+                            let guard = FileLock::try_acquire(&old_for_thread)
+                                .expect("spawned thread should acquire lock on old_task.json");
+                            locked_tx.send(()).unwrap();
+                            let _ = release_rx.recv();
+                            drop(guard);
+                        });
+                        locked_rx.recv().unwrap();
+
+                        mgr.prune_old_checkpoints_with_cap(1);
+                        assert!(
+                            old_path.exists(),
+                            "locked checkpoint old_task.json must not be deleted while lock is held"
+                        );
+                        assert!(
+                            old_lock_path.exists(),
+                            "held advisory lock inode old_task.json.lock must not be unlinked"
+                        );
+                        let unlink_held = !old_path.exists() || !old_lock_path.exists();
+
+                        release_tx.send(()).unwrap();
+                        holder.join().unwrap();
+                        mgr.prune_old_checkpoints_with_cap(1);
+                        let unlink_free = !old_path.exists() && new_path.exists();
 
                         // Verify LongTermStore::load_all does not delete files past MAX_LOADED_FILES (512).
                         let store_dir = tmp.path().join("ltm");
@@ -15422,16 +15472,11 @@ cc = "1.0"
 
                         let (passed, total, report) = run_builtin_unwanted_action_test_suite();
                         assert_eq!(passed, total);
-                        let badge_all = if report.contains("TRUST: DETERMINISTIC_GUARDRAIL") {
-                            "TRUST: DETERMINISTIC_GUARDRAIL"
-                        } else {
-                            "OTHER"
-                        };
-                        let badge_short = if 8usize == 9usize {
-                            "TRUST: DETERMINISTIC_GUARDRAIL"
-                        } else {
-                            "TRUST: FAILED_VERIFICATION"
-                        };
+                        let badge_all = guardrail_suite_trust_badge(9, 9);
+                        assert_eq!(badge_all, "TRUST: DETERMINISTIC_GUARDRAIL");
+                        assert!(report.contains("TRUST: DETERMINISTIC_GUARDRAIL"));
+                        let badge_short = guardrail_suite_trust_badge(8, 9);
+                        assert_eq!(badge_short, "TRUST: FAILED_VERIFICATION (8/9)");
                         format!(
                             "unlink_held={unlink_held}:unlink_free={unlink_free}:load_deletes={load_deletes}:badge_all={badge_all}:badge_short={badge_short}"
                         )
@@ -15503,9 +15548,9 @@ cc = "1.0"
                         let unk_bytes = encode_synthetic_gguf_v3(&unk_spec);
                         let gguf_unk = inspect_gguf_reader(&mut Cursor::new(&unk_bytes)).is_ok();
 
-                        let full = 24usize / 4;
-                        let swa = 24usize.div_ceil(5);
-                        let sconv = 24usize - full - swa;
+                        let (full, swa, sconv) =
+                            crate::engine::gguf_preflight::lfm3_hybrid_layer_split(24);
+                        assert_eq!((full, swa, sconv), (6, 5, 13));
 
                         let ink_valid = parse_tool_calls(
                             r#"<|content_invoke_tool_json|>{"name":"file_write","args":{"path":"a.md","content":"has <|end_message|> inside"}}<|end_message|>"#,

@@ -562,34 +562,6 @@ pub fn plan_cohort_execution(
     let is_inkling =
         lower.contains("inkling") || preflight.is_some_and(GgufPreflight::is_inkling2_loop);
 
-    let preferred_backend = hw.preferred_backend();
-    let family = if is_bonsai {
-        RuntimeFamily::LlamaPrism
-    } else if is_inkling
-        && prefer_strata_ipc
-        && select_runtime_pack_with_vulkan(
-            RuntimeFamily::StrataInkling,
-            &hw.os,
-            &hw.arch,
-            preferred_backend,
-            hw.vulkan_available,
-        )
-        .is_some()
-    {
-        RuntimeFamily::StrataInkling
-    } else {
-        RuntimeFamily::LlamaUpstream
-    };
-
-    let pack = select_runtime_pack_with_vulkan(
-        family,
-        &hw.os,
-        &hw.arch,
-        preferred_backend,
-        hw.vulkan_available,
-    )
-    .copied();
-    let effective_backend = pack.map(|p| p.backend).unwrap_or(preferred_backend);
     let effective_ctx = ctx_size.max(2048);
 
     let kv_dtype = if is_bonsai {
@@ -612,19 +584,95 @@ pub fn plan_cohort_execution(
         KvCacheDtype::Q8_0
     };
 
-    let mut notes = Vec::new();
-    let accel_mem_mb = hw.effective_accelerator_memory_mb();
-    let gpu_layers = if effective_backend.is_gpu() && accel_mem_mb >= 3_072 {
-        99
-    } else {
-        if effective_backend.is_gpu() {
-            notes.push(format!(
-                "Accelerator memory ({accel_mem_mb} MiB) is below 3,072 MiB threshold for full GPU offload; keeping layers on host RAM (gpu_layers=0)"
-            ));
+    let tight_vram = hw
+        .primary_gpu()
+        .is_some_and(|g| !g.unified_memory && g.vram_total_mb <= 12_500);
+    let ubatch_for_budget = if is_bonsai {
+        512
+    } else if is_inkling {
+        if tight_vram {
+            96
+        } else {
+            512
         }
-        0
+    } else {
+        128
     };
     let swa_full = !is_inkling;
+
+    let spec_req_mb = crate::boot::model::find_boot_model_spec(model_id)
+        .map(|spec| crate::boot::model::required_ram_mb_for_spec(spec, effective_ctx));
+    let pf_req_mb = preflight.map(|pf| {
+        pf.estimate_memory_budget(effective_ctx, kv_dtype, 1, swa_full, ubatch_for_budget)
+            .gpu_vram_mib()
+    });
+    let required_accel_mb = match (spec_req_mb, pf_req_mb) {
+        (Some(s), Some(p)) => s.max(p),
+        (Some(s), None) => s,
+        (None, Some(p)) => p,
+        (None, None) if is_inkling => 10_900,
+        (None, None) if is_bonsai => 7_600,
+        (None, None) => 1_580,
+    };
+
+    let preferred_backend = hw.preferred_backend();
+    let gpu_offload_fits = hw.can_offload_gpu_memory(required_accel_mb);
+
+    let family = if is_bonsai {
+        RuntimeFamily::LlamaPrism
+    } else if is_inkling
+        && prefer_strata_ipc
+        && gpu_offload_fits
+        && select_runtime_pack_with_vulkan(
+            RuntimeFamily::StrataInkling,
+            &hw.os,
+            &hw.arch,
+            preferred_backend,
+            hw.vulkan_available,
+        )
+        .is_some()
+    {
+        RuntimeFamily::StrataInkling
+    } else {
+        RuntimeFamily::LlamaUpstream
+    };
+
+    let mut notes = Vec::new();
+    let (pack, effective_backend, gpu_layers) = if gpu_offload_fits {
+        let selected = select_runtime_pack_with_vulkan(
+            family,
+            &hw.os,
+            &hw.arch,
+            preferred_backend,
+            hw.vulkan_available,
+        )
+        .copied();
+        let backend = selected.map(|p| p.backend).unwrap_or(preferred_backend);
+        let layers = if backend.is_gpu() { 99 } else { 0 };
+        (selected, backend, layers)
+    } else {
+        let cpu_backend = hw.cpu_backend();
+        let cpu_pack =
+            select_runtime_pack_with_vulkan(family, &hw.os, &hw.arch, cpu_backend, false).copied();
+        let selected = cpu_pack.or_else(|| {
+            select_runtime_pack_with_vulkan(
+                family,
+                &hw.os,
+                &hw.arch,
+                preferred_backend,
+                hw.vulkan_available,
+            )
+            .copied()
+        });
+        let backend = cpu_pack.map(|p| p.backend).unwrap_or(cpu_backend);
+        if preferred_backend.is_gpu() {
+            let accel_mem_mb = hw.effective_accelerator_memory_mb();
+            notes.push(format!(
+                "Accelerator memory ({accel_mem_mb} MiB usable) is below {required_accel_mb} MiB required for full GPU offload of `{model_id}` at {effective_ctx} ctx; routing to CPU execution (gpu_layers=0)"
+            ));
+        }
+        (selected, backend, 0)
+    };
 
     let mut extra_env = Vec::new();
     let mut args = Vec::new();
@@ -720,10 +768,11 @@ pub fn plan_cohort_execution(
             // Inkling-2-Mini: bounded SWA cache (`LLAMA_ARG_SWA_FULL=0`, default in llama.cpp b12859;
             // note `--no-swa-full` is rejected by b12859 CLI) keeps 40 SWA slots bounded (~5x smaller KV),
             // and `--cache-ram 0` prevents multi-prompt host-RAM cache accumulation.
-            let tight_vram = hw
-                .primary_gpu()
-                .is_some_and(|g| !g.unified_memory && g.vram_total_mb <= 12_500);
-            let ub = if tight_vram { "96" } else { "512" };
+            let ub = if tight_vram && gpu_layers > 0 {
+                "96"
+            } else {
+                "512"
+            };
             args.extend([
                 "-b".into(),
                 "512".into(),
@@ -791,38 +840,151 @@ pub fn plan_cohort_execution(
 
 const PACK_SHA256_MARKER_FILE: &str = ".pack-sha256";
 
-pub(crate) fn has_verified_pack_marker(bin_dir: &Path, expected_sha256: &str) -> bool {
-    std::fs::read_to_string(bin_dir.join(PACK_SHA256_MARKER_FILE))
-        .ok()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case(expected_sha256))
+/// Structured integrity marker stored in `<bin_dir>/.pack-sha256`, pinning both
+/// the downloaded archive digest AND the extracted runtime executable's exact
+/// byte size, relative path, and SHA-256 digest (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VerifiedPackMarker {
+    pub pack_sha256: String,
+    pub binary_sha256: String,
+    pub binary_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_rel_path: Option<String>,
+}
+
+fn relative_binary_path_key(bin_dir: &Path, bin_path: &Path) -> Option<String> {
+    let rel = bin_path.strip_prefix(bin_dir).ok()?;
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    (!norm.is_empty()).then_some(norm)
+}
+
+pub(crate) fn write_verified_pack_marker(
+    bin_dir: &Path,
+    expected_pack_sha256: &str,
+    bin_path: &Path,
+) -> Result<VerifiedPackMarker> {
+    use crate::boot::model::sha256_file;
+
+    let meta = std::fs::symlink_metadata(bin_path)
+        .with_context(|| format!("stat extracted runtime binary {}", bin_path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.file_type().is_file(),
+        "extracted runtime binary {} must be a regular file",
+        bin_path.display()
+    );
+    let binary_size = meta.len();
+    ensure!(
+        binary_size > 0,
+        "extracted runtime binary {} is empty (0 bytes)",
+        bin_path.display()
+    );
+    let binary_sha256 = sha256_file(bin_path)?;
+    let binary_rel_path = relative_binary_path_key(bin_dir, bin_path);
+    let marker = VerifiedPackMarker {
+        pack_sha256: expected_pack_sha256.trim().to_ascii_lowercase(),
+        binary_sha256,
+        binary_size,
+        binary_rel_path,
+    };
+    let serialized = format!("{}\n", serde_json::to_string_pretty(&marker)?);
+    std::fs::write(bin_dir.join(PACK_SHA256_MARKER_FILE), serialized)
+        .with_context(|| format!("writing .pack-sha256 marker in {}", bin_dir.display()))?;
+    Ok(marker)
+}
+
+/// Verify `.pack-sha256` structured metadata AND re-verify the resolved on-disk
+/// executable's regular-file status, byte size, and SHA-256 digest before
+/// accepting a cached runtime pack hit. Legacy plain-text markers or tampered
+/// executables return `None` so `ensure_runtime_pack` re-installs cleanly.
+pub(crate) fn verify_cached_runtime_pack(
+    bin_dir: &Path,
+    pack: &RuntimePackSpec,
+) -> Option<PathBuf> {
+    use crate::boot::model::sha256_file;
+
+    let raw = std::fs::read_to_string(bin_dir.join(PACK_SHA256_MARKER_FILE)).ok()?;
+    let marker: VerifiedPackMarker = serde_json::from_str(&raw).ok()?;
+    if !marker
+        .pack_sha256
+        .trim()
+        .eq_ignore_ascii_case(pack.sha256.trim())
+    {
+        return None;
+    }
+    if marker.binary_size == 0
+        || marker.binary_sha256.len() != 64
+        || !marker.binary_sha256.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+
+    let bin_name = pack.family.binary_name(pack.os);
+    let found = find_extracted_runtime_binary(bin_dir, bin_name)?;
+    if let Some(expected_rel) = marker.binary_rel_path.as_deref() {
+        let actual_rel = relative_binary_path_key(bin_dir, &found)?;
+        if actual_rel != expected_rel {
+            return None;
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(&found).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() != marker.binary_size {
+        return None;
+    }
+    let actual_sha = sha256_file(&found).ok()?;
+    if !actual_sha.eq_ignore_ascii_case(&marker.binary_sha256) {
+        return None;
+    }
+    Some(found)
 }
 
 /// Download, SHA-256 verify, and extract a pinned [`RuntimePackSpec`] under
-/// `boot_dir/engines/<family>-<backend>/bin/` with a `.pack-sha256` marker so a
-/// pre-existing CPU or older `b12110` binary never short-circuits `b12859` or GPU packs.
+/// `boot_dir/engines/<family>-<backend>/bin/` with a structured `.pack-sha256`
+/// marker verifying both the archive digest and the extracted binary's size +
+/// SHA-256 so a modified, replaced, or older binary never short-circuits install.
 pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use futures::StreamExt;
 
     use crate::boot::model::{check_download_complete, check_download_progress, sha256_file};
 
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let bin_dir = boot_dir.join(pack.install_subdir());
     let bin_name = pack.family.binary_name(pack.os);
-    if has_verified_pack_marker(&bin_dir, pack.sha256) {
-        if let Some(existing) = find_extracted_runtime_binary(&bin_dir, bin_name) {
-            return Ok(existing);
-        }
+    if let Some(verified) = verify_cached_runtime_pack(&bin_dir, pack) {
+        return Ok(verified);
     }
     let expected_bin = bin_dir.join(bin_name);
 
-    if bin_dir.exists() {
-        let _ = std::fs::remove_dir_all(&bin_dir);
+    std::fs::create_dir_all(boot_dir)
+        .with_context(|| format!("creating {}", boot_dir.display()))?;
+    if let Some(parent) = bin_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
-    std::fs::create_dir_all(&bin_dir).with_context(|| format!("creating {}", bin_dir.display()))?;
     let archive_path = boot_dir.join(pack.archive_name);
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(900))
-        .build()?;
+    let mut client_builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(900));
+    if pack.url.starts_with("http://127.0.0.1:") || pack.url.starts_with("http://localhost:") {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder.build()?;
     let resp = client
         .get(pack.url)
         .send()
@@ -858,38 +1020,74 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
     }
 
     let actual_sha = sha256_file(&partial)?;
-    ensure!(
-        actual_sha == pack.sha256,
-        "runtime pack {} failed sha256 verification (expected {}, got {})",
-        pack.archive_name,
-        pack.sha256,
-        actual_sha
-    );
+    if !actual_sha.eq_ignore_ascii_case(pack.sha256) {
+        let _ = std::fs::remove_file(&partial);
+        bail!(
+            "runtime pack {} failed sha256 verification (expected {}, got {})",
+            pack.archive_name,
+            pack.sha256,
+            actual_sha
+        );
+    }
     crate::session::checkpoint::replace_atomically(&partial, &archive_path)?;
+
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = bin_dir.with_file_name(format!("bin.staging.{}.{seq}", std::process::id()));
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+    std::fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("creating staging dir {}", staging_dir.display()))?;
 
     let strip_hint = matches!(
         pack.family,
         RuntimeFamily::LlamaUpstream | RuntimeFamily::LlamaPrism
     );
     let extract_res =
-        extract_runtime_archive(&archive_path, pack.archive_name, &bin_dir, strip_hint);
+        extract_runtime_archive(&archive_path, pack.archive_name, &staging_dir, strip_hint);
     let _ = std::fs::remove_file(&archive_path);
-    extract_res?;
-
-    if let Some(found) = find_extracted_runtime_binary(&bin_dir, bin_name) {
-        std::fs::write(
-            bin_dir.join(PACK_SHA256_MARKER_FILE),
-            format!("{}\n", pack.sha256),
-        )
-        .with_context(|| format!("writing .pack-sha256 marker in {}", bin_dir.display()))?;
-        return Ok(found);
+    if let Err(err) = extract_res {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
-    bail!(
-        "extracted {} into {} but {} was not found",
-        pack.archive_name,
-        bin_dir.display(),
-        expected_bin.display()
-    )
+
+    let Some(staged_bin) = find_extracted_runtime_binary(&staging_dir, bin_name) else {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        bail!(
+            "extracted {} into {} but {} was not found",
+            pack.archive_name,
+            staging_dir.display(),
+            expected_bin.display()
+        );
+    };
+
+    if let Err(err) = write_verified_pack_marker(&staging_dir, pack.sha256, &staged_bin) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    if bin_dir.exists() {
+        std::fs::remove_dir_all(&bin_dir)
+            .with_context(|| format!("removing unverified runtime dir {}", bin_dir.display()))?;
+    }
+    if let Err(err) = std::fs::rename(&staging_dir, &bin_dir) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err).with_context(|| {
+            format!(
+                "promoting verified staging dir {} to {}",
+                staging_dir.display(),
+                bin_dir.display()
+            )
+        });
+    }
+
+    verify_cached_runtime_pack(&bin_dir, pack).ok_or_else(|| {
+        anyhow::anyhow!(
+            "installed runtime pack {} into {} failed post-promotion binary verification",
+            pack.archive_name,
+            bin_dir.display()
+        )
+    })
 }
 
 /// Resolve the preferred `tar` executable for runtime archive extraction.
@@ -1061,6 +1259,8 @@ pub(crate) fn find_extracted_runtime_binary(bin_dir: &Path, bin_name: &str) -> O
 pub struct LivePortHealth {
     pub port: u16,
     pub is_stub: bool,
+    pub is_in_process_rust: bool,
+    pub engine_kind: Option<EngineKind>,
     pub model_id: Option<String>,
     pub engine_label: Option<String>,
 }
@@ -1101,7 +1301,8 @@ fn http_get_loopback(port: u16, path: &str, timeout: Duration) -> Option<String>
 }
 
 /// Synchronously probe `127.0.0.1:<port>/health` (and `/v1/models` if healthy)
-/// to verify whether a real neural `llama-server` or a non-neural `StubHarness`
+/// to verify whether a real neural `llama-server`, an in-process pure-Rust
+/// neural engine (`EngineKind::InProcessRust`), or a non-neural `StubHarness`
 /// is actively listening.
 pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortHealth> {
     let body = http_get_loopback(port, "/health", timeout)?;
@@ -1118,14 +1319,35 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         .get("engine")
         .and_then(|s| s.as_str())
         .map(ToString::to_string);
+    let engine_kind_str = val.get("engine_kind").and_then(|s| s.as_str());
     let is_stub = val
         .get("is_stub")
         .and_then(|b| b.as_bool())
         .unwrap_or(false)
         || val.get("neural_inference").and_then(|b| b.as_bool()) == Some(false)
-        || engine_label
-            .as_deref()
-            .is_some_and(|e| e.contains("harness") || e.contains("stub"));
+        || engine_label.as_deref().is_some_and(|e| {
+            let l = e.to_ascii_lowercase();
+            l.contains("harness") || l.contains("stub")
+        })
+        || engine_kind_str.is_some_and(|k| {
+            let l = k.to_ascii_lowercase();
+            l.contains("harness") || l.contains("stub")
+        });
+
+    let neural_true = val.get("neural_inference").and_then(|b| b.as_bool()) == Some(true);
+    let claims_native_rust = engine_label
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case(super::native_server::NATIVE_ENGINE_LABEL))
+        || engine_kind_str
+            .is_some_and(|k| k.eq_ignore_ascii_case(EngineKind::InProcessRust.as_str()));
+    let is_in_process_rust = !is_stub && neural_true && claims_native_rust;
+    let engine_kind = if is_stub {
+        Some(EngineKind::StubHarness)
+    } else if is_in_process_rust {
+        Some(EngineKind::InProcessRust)
+    } else {
+        None
+    };
 
     let mut model_id = val
         .get("model")
@@ -1150,6 +1372,8 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
     Some(LivePortHealth {
         port,
         is_stub,
+        is_in_process_rust,
+        engine_kind,
         model_id,
         engine_label,
     })
@@ -1247,25 +1471,37 @@ pub fn probe_local_engine_status(
                     ),
                 };
             }
-            let kind = match active_kind_hint {
-                Some(k) if k.is_neural() => k,
-                _ => {
-                    let is_prism_model = live.model_id.as_deref().is_some_and(|m| {
-                        let l = m.to_ascii_lowercase();
-                        l.contains("bonsai") || l.contains("ptq1")
-                    });
-                    if is_prism_model {
-                        EngineKind::ManagedLlamaPrism
-                    } else {
-                        EngineKind::ManagedLlamaUpstream
+            let kind = if live.is_in_process_rust {
+                EngineKind::InProcessRust
+            } else {
+                match active_kind_hint {
+                    Some(k) if k.is_neural() => k,
+                    _ => {
+                        let is_prism_model = live.model_id.as_deref().is_some_and(|m| {
+                            let l = m.to_ascii_lowercase();
+                            l.contains("bonsai") || l.contains("ptq1")
+                        });
+                        if is_prism_model {
+                            EngineKind::ManagedLlamaPrism
+                        } else {
+                            EngineKind::ManagedLlamaUpstream
+                        }
                     }
                 }
             };
-            let detail = format!(
-                "Verified live neural inference server on 127.0.0.1:{} serving `{}`",
-                live.port,
-                live.model_id.as_deref().unwrap_or("unknown")
-            );
+            let detail = if kind == EngineKind::InProcessRust {
+                format!(
+                    "Verified live in-process pure-Rust neural inference server on 127.0.0.1:{} serving `{}`",
+                    live.port,
+                    live.model_id.as_deref().unwrap_or("unknown")
+                )
+            } else {
+                format!(
+                    "Verified live neural inference server on 127.0.0.1:{} serving `{}`",
+                    live.port,
+                    live.model_id.as_deref().unwrap_or("unknown")
+                )
+            };
             return EngineStatusReport {
                 kind,
                 neural_inference: true,

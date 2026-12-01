@@ -86,18 +86,14 @@ pub struct GpuDevice {
 }
 
 impl GpuDevice {
-    /// Usable VRAM in MiB for discrete GPUs (`vram_free_mb` when measured, else
-    /// conservative 90% of `vram_total_mb` to leave compositor/driver headroom
-    /// rather than falsely claiming 100% free).
+    /// Usable VRAM in MiB for discrete GPUs (`vram_free_mb` when measured, else `0`
+    /// — `AGENTS.md` Rule 4: never estimate free discrete VRAM when driver/sysfs
+    /// occupancy was not measured).
     pub fn usable_discrete_vram_mb(&self) -> u64 {
-        if self.unified_memory {
+        if self.unified_memory || !self.vram_free_measured {
             return 0;
         }
-        if self.vram_free_measured {
-            self.vram_free_mb.min(self.vram_total_mb)
-        } else {
-            self.vram_total_mb.saturating_mul(9) / 10
-        }
+        self.vram_free_mb.min(self.vram_total_mb)
     }
 }
 
@@ -220,6 +216,18 @@ impl HardwareProfile {
         self.usable_discrete_vram_mb()
     }
 
+    /// Select the host CPU [`AcceleratorBackend`] matching this machine's SIMD ISA.
+    pub fn cpu_backend(&self) -> AcceleratorBackend {
+        match self.cpu_isa {
+            CpuIsa::X86Avx512Vnni => AcceleratorBackend::CpuX86Avx512,
+            CpuIsa::X86Avx2Fma => AcceleratorBackend::CpuX86Avx2,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm => {
+                AcceleratorBackend::CpuArm64Neon
+            }
+            CpuIsa::Scalar => AcceleratorBackend::CpuPortable,
+        }
+    }
+
     /// Select the preferred [`AcceleratorBackend`] for this hardware profile.
     /// Avoids selecting `AmdRocmHip` (or tiny iGPU Vulkan) when `vram_total_mb < 2_048`
     /// (e.g. 512 MiB Ryzen desktop iGPU carveouts `gfx1036` or 0-FB KFD nodes).
@@ -254,49 +262,55 @@ impl HardwareProfile {
                 _ => {}
             }
         }
-        match self.cpu_isa {
-            CpuIsa::X86Avx512Vnni => AcceleratorBackend::CpuX86Avx512,
-            CpuIsa::X86Avx2Fma => AcceleratorBackend::CpuX86Avx2,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm => {
-                AcceleratorBackend::CpuArm64Neon
-            }
-            CpuIsa::Scalar => AcceleratorBackend::CpuPortable,
+        self.cpu_backend()
+    }
+
+    /// True when this machine has an active GPU backend whose **measured** usable
+    /// memory covers `required_ram_mb` (and `>= 3,072 MiB` on discrete GPUs so
+    /// tiny <=2 GiB display/laptop dGPUs keep layers on host RAM with `gpu_layers = 0`).
+    pub fn can_offload_gpu_memory(&self, required_ram_mb: u64) -> bool {
+        if !self.preferred_backend().is_gpu() || !self.ram_available_measured {
+            return false;
+        }
+        let Some(gpu) = self.primary_gpu() else {
+            return false;
+        };
+        if gpu.unified_memory {
+            gpu.vram_free_measured
+                && self.effective_accelerator_memory_mb() >= required_ram_mb
+                && self.ram_available_mb >= required_ram_mb
+        } else {
+            self.usable_discrete_vram_mb() >= required_ram_mb.max(3_072)
         }
     }
 
     /// Evaluate whether this machine's usable accelerator/host memory can run
     /// cohort `model_id` at `ctx_size` comfortably without OOM or unusable prefill:
     /// - Tier 4 (`inkling-2-mini-gsq-rco-q2k-xl`, req `10,900..11,600 MiB`):
-    ///   - Discrete GPU: `usable_discrete_vram_mb() >= req` and `ram_available_mb >= 2,048`
-    ///   - Unified GPU (Apple Metal / Unified APU): `effective_accelerator_memory_mb() >= req` and `ram_available_mb >= req`
-    ///   - CPU fallback: `cpu_cores >= 8` and `ram_available_mb >= req.max(16_384)`
+    ///   - Discrete GPU (`gpu_layers = 99`): `can_offload_gpu_memory(req)` and `ram_available_mb >= 2,048`
+    ///   - Unified GPU (Apple Metal / Unified APU): `can_offload_gpu_memory(req)`
+    ///   - CPU execution (`gpu_layers = 0`): `cpu_cores >= 8` and `ram_available_mb >= req.max(16_384)`
     /// - Tier 3 (`ternary-bonsai-2.5-27b-ptq1`, req `7,450..7,700 MiB`):
-    ///   - Discrete GPU: `usable_discrete_vram_mb() >= req` and `ram_available_mb >= 1,536`
-    ///   - Unified GPU: `effective_accelerator_memory_mb() >= req` and `ram_available_mb >= req`
-    ///   - CPU fallback: `cpu_cores >= 8` and `ram_available_mb >= req.max(12_288)`
+    ///   - Discrete GPU (`gpu_layers = 99`): `can_offload_gpu_memory(req)` and `ram_available_mb >= 1,536`
+    ///   - Unified GPU: `can_offload_gpu_memory(req)`
+    ///   - CPU execution (`gpu_layers = 0`): `cpu_cores >= 8` and `ram_available_mb >= req.max(12_288)`
     /// - Tier 1 & Tier 2 (`boot-assistant`, `lfm3-1.7b-gsq-1gb`, `lfm3-1.7b-gsq-slq`):
-    ///   - Fits if discrete VRAM (`+ >= 520 MiB` host RAM), unified working set, or `ram_available_mb` meets `req`.
+    ///   - Fits if discrete VRAM (`can_offload_gpu_memory(req)` + `>= 520 MiB` host RAM),
+    ///     unified working set, or `ram_available_mb` (`gpu_layers = 0`) meets `req`.
     pub fn can_fit_cohort_model(&self, model_id: &str, ctx_size: usize) -> bool {
+        if !self.ram_available_measured {
+            return false;
+        }
         let Some(spec) = find_boot_model_spec(model_id) else {
             return false;
         };
         let req_mb = required_ram_mb_for_spec(spec, ctx_size);
         let has_unified_gpu = self.primary_gpu().is_some_and(|g| g.unified_memory);
-        let discrete_vram = if self.preferred_backend().is_gpu() && !has_unified_gpu {
-            self.usable_discrete_vram_mb()
-        } else {
-            0
-        };
+        let gpu_offload_fits = self.can_offload_gpu_memory(req_mb);
 
         if spec.id == INKLING_2_MINI_MODEL_ID {
-            if discrete_vram >= req_mb && self.ram_available_mb >= 2_048 {
-                return true;
-            }
-            if has_unified_gpu
-                && self.effective_accelerator_memory_mb() >= req_mb
-                && self.ram_available_mb >= req_mb
-            {
-                return true;
+            if gpu_offload_fits {
+                return has_unified_gpu || self.ram_available_mb >= 2_048;
             }
             return !has_unified_gpu
                 && self.cpu_cores >= 8
@@ -304,14 +318,8 @@ impl HardwareProfile {
         }
 
         if spec.id == BONSAI_27B_MODEL_ID {
-            if discrete_vram >= req_mb && self.ram_available_mb >= 1_536 {
-                return true;
-            }
-            if has_unified_gpu
-                && self.effective_accelerator_memory_mb() >= req_mb
-                && self.ram_available_mb >= req_mb
-            {
-                return true;
+            if gpu_offload_fits {
+                return has_unified_gpu || self.ram_available_mb >= 1_536;
             }
             return !has_unified_gpu
                 && self.cpu_cores >= 8
@@ -319,12 +327,11 @@ impl HardwareProfile {
         }
 
         // Tier 1 (FunctionGemma 270M) & Tier 2 (LFM3 1.7B): run cleanly on GPU, unified, or CPU.
-        if discrete_vram >= req_mb && self.ram_available_mb >= 520 {
-            return true;
+        if gpu_offload_fits {
+            return has_unified_gpu || self.ram_available_mb >= 520;
         }
         if has_unified_gpu {
-            return self.effective_accelerator_memory_mb() >= req_mb
-                && self.ram_available_mb >= req_mb;
+            return false;
         }
         self.ram_available_mb >= req_mb
     }
@@ -361,21 +368,32 @@ impl HardwareProfile {
         let backend = self.preferred_backend();
         match rec {
             INKLING_2_MINI_MODEL_ID => {
-                if let Some(gpu) = self.primary_gpu() {
-                    if gpu.unified_memory {
-                        format!(
-                            "{} unified memory exposes {} MiB usable working set (>= 10,900 MiB required for Inkling-2-Mini Q2_K_XL with bounded SWA).",
-                            gpu.name, accel_mb
-                        )
-                    } else {
-                        format!(
+                if self.can_offload_gpu_memory(10_900) {
+                    if let Some(gpu) = self.primary_gpu() {
+                        if gpu.unified_memory {
+                            return format!(
+                                "{} unified memory exposes {} MiB usable working set (>= 10,900 MiB required for Inkling-2-Mini Q2_K_XL with bounded SWA).",
+                                gpu.name, accel_mb
+                            );
+                        }
+                        return format!(
                             "{} provides {} MiB usable discrete VRAM on `{}` (>= 10,900 MiB required for Inkling-2-Mini Q2_K_XL) with {} MiB free host RAM.",
                             gpu.name,
                             self.usable_discrete_vram_mb(),
                             backend.as_str(),
                             self.ram_available_mb
-                        )
+                        );
                     }
+                }
+                if let Some(gpu) = self.primary_gpu().filter(|g| !g.unified_memory) {
+                    format!(
+                        "{}-core CPU (`{}`) with {} MiB free RAM (>= 16,384 MiB CPU threshold) runs Inkling-2-Mini on host RAM (`gpu_layers=0`; {} usable discrete VRAM is {} MiB < 10,900 MiB).",
+                        self.cpu_cores,
+                        self.cpu_isa.label(),
+                        self.ram_available_mb,
+                        gpu.name,
+                        self.usable_discrete_vram_mb()
+                    )
                 } else {
                     format!(
                         "{}-core CPU (`{}`) with {} MiB free RAM (>= 16,384 MiB CPU threshold) can run Inkling-2-Mini's sparse 128E/8A MoE (~2.5B active params/token).",
@@ -386,19 +404,30 @@ impl HardwareProfile {
                 }
             }
             BONSAI_27B_MODEL_ID => {
-                if let Some(gpu) = self.primary_gpu() {
-                    if gpu.unified_memory {
-                        format!(
-                            "{} unified working set ({} MiB) fits Tier 3 Ternary-Bonsai-2.5-27B PTQ1_0 (>= 7,600 MiB) while staying safely below Tier 4's 10,900 MiB ceiling.",
-                            gpu.name, accel_mb
-                        )
-                    } else {
-                        format!(
+                if self.can_offload_gpu_memory(7_600) {
+                    if let Some(gpu) = self.primary_gpu() {
+                        if gpu.unified_memory {
+                            return format!(
+                                "{} unified working set ({} MiB) fits Tier 3 Ternary-Bonsai-2.5-27B PTQ1_0 (>= 7,600 MiB) while staying safely below Tier 4's 10,900 MiB ceiling.",
+                                gpu.name, accel_mb
+                            );
+                        }
+                        return format!(
                             "{} provides {} MiB usable discrete VRAM (>= 7,600 MiB for Ternary-Bonsai-2.5-27B PTQ1_0; below 10,900 MiB for Tier 4 Inkling-2-Mini).",
                             gpu.name,
                             self.usable_discrete_vram_mb()
-                        )
+                        );
                     }
+                }
+                if let Some(gpu) = self.primary_gpu().filter(|g| !g.unified_memory) {
+                    format!(
+                        "{}-core CPU (`{}`) with {} MiB free RAM (>= 12,288 MiB CPU threshold) fits Tier 3 Ternary-Bonsai-2.5-27B PTQ1_0 on host RAM (`gpu_layers=0`; {} usable discrete VRAM is {} MiB < 7,600 MiB).",
+                        self.cpu_cores,
+                        self.cpu_isa.label(),
+                        self.ram_available_mb,
+                        gpu.name,
+                        self.usable_discrete_vram_mb()
+                    )
                 } else {
                     format!(
                         "{}-core CPU (`{}`) with {} MiB free RAM (>= 12,288 MiB CPU threshold) fits Tier 3 Ternary-Bonsai-2.5-27B PTQ1_0.",
@@ -409,7 +438,7 @@ impl HardwareProfile {
                 }
             }
             "lfm3-1.7b-gsq-1gb" => {
-                if self.gpus.is_empty() || !backend.is_gpu() {
+                if !self.can_offload_gpu_memory(1_580) {
                     if self.ram_available_mb >= 7_600 && self.cpu_cores < 8 {
                         format!(
                             "CPU-only host has {} MiB free RAM but only {} cores (< 8 cores needed for viable 27B CPU prefill); recommending fast Tier 2 LFM3-1.7B-GSQ (< 2 GiB RSS, 64k–256k ctx).",

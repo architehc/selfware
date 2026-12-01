@@ -47,6 +47,18 @@ const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 /// Maximum stderr bytes retained for startup/crash diagnostics (64 KiB).
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
+/// Best-effort timeout for writing `STOP\n` on timeout / cap cleanup.
+const STOP_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Brief bounded drain window for `DONE` after sending `STOP\n` on timeout/cap breach.
+const STOP_DRAIN_GRACE: Duration = Duration::from_millis(100);
+
+/// Grace period for `DONE` after `req.max_tokens` is reached and `STOP\n` is sent.
+const MAX_TOKENS_STOP_GRACE: Duration = Duration::from_millis(250);
+
+/// Upper cap on `raw_events` retained for a single `GEN` request.
+const MAX_RAW_EVENTS_CAP: usize = 16_384;
+
 /// Handshake metadata captured when `strata-inkling --serve` reaches `READY`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StrataReadyBanner {
@@ -215,40 +227,87 @@ where
         expected_prefix: &str,
         timeout: Duration,
     ) -> Result<String> {
+        enum ControlOutcome {
+            Ok(String),
+            ProtocolErr(anyhow::Error),
+            FatalDesync {
+                err: anyhow::Error,
+                attempt_stop: bool,
+            },
+        }
+
         ensure!(
             self.ready && !self.closed,
             "StrataIpcTransport is not ready for commands"
         );
-        let fut = async {
-            self.write_and_flush(command).await?;
-            loop {
-                let Some(raw_line) =
-                    read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES).await?
-                else {
-                    bail!(
-                        "strata-inkling stdout closed while awaiting {} response",
-                        expected_prefix.trim()
-                    );
+
+        let outcome = tokio::time::timeout(timeout, async {
+            if let Err(err) = self.write_and_flush(command).await {
+                self.ready = false;
+                self.closed = true;
+                return ControlOutcome::FatalDesync {
+                    err,
+                    attempt_stop: false,
                 };
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.starts_with(expected_prefix) || trimmed == expected_prefix.trim() {
-                    return Ok(trimmed.to_string());
-                }
-                if let StrataIpcEvent::Error { message } = parse_strata_ipc_line(trimmed) {
-                    bail!("strata-inkling {} error: {message}", expected_prefix.trim());
+            }
+            loop {
+                match read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES).await {
+                    Err(err) => {
+                        self.ready = false;
+                        return ControlOutcome::FatalDesync {
+                            err,
+                            attempt_stop: true,
+                        };
+                    }
+                    Ok(None) => {
+                        self.ready = false;
+                        self.closed = true;
+                        return ControlOutcome::FatalDesync {
+                            err: anyhow::anyhow!(
+                                "strata-inkling stdout closed while awaiting {} response",
+                                expected_prefix.trim()
+                            ),
+                            attempt_stop: false,
+                        };
+                    }
+                    Ok(Some(raw_line)) => {
+                        let trimmed = raw_line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if trimmed.starts_with(expected_prefix) || trimmed == expected_prefix.trim()
+                        {
+                            return ControlOutcome::Ok(trimmed.to_string());
+                        }
+                        if let StrataIpcEvent::Error { message } = parse_strata_ipc_line(trimmed) {
+                            return ControlOutcome::ProtocolErr(anyhow::anyhow!(
+                                "strata-inkling {} error: {message}",
+                                expected_prefix.trim()
+                            ));
+                        }
+                    }
                 }
             }
-        };
+        })
+        .await;
 
-        tokio::time::timeout(timeout, fut).await.map_err(|_| {
-            anyhow::anyhow!(
-                "timed out after {timeout:?} waiting for strata-inkling {} response",
-                expected_prefix.trim()
-            )
-        })?
+        match outcome {
+            Ok(ControlOutcome::Ok(line)) => Ok(line),
+            Ok(ControlOutcome::ProtocolErr(err)) => Err(err),
+            Ok(ControlOutcome::FatalDesync { err, attempt_stop }) => {
+                self.ready = false;
+                self.invalidate_and_best_effort_stop(attempt_stop).await;
+                Err(err)
+            }
+            Err(_) => {
+                self.ready = false;
+                self.invalidate_and_best_effort_stop(true).await;
+                bail!(
+                    "timed out after {timeout:?} waiting for strata-inkling {} response",
+                    expected_prefix.trim()
+                )
+            }
+        }
     }
 
     /// Send a [`StrataIpcGenRequest`] and collect all streamed tokens until `DONE`.
@@ -271,6 +330,15 @@ where
     where
         F: FnMut(&StrataIpcEvent),
     {
+        enum GenOutcome {
+            Done(StrataGenOutput),
+            ProtocolErr(anyhow::Error),
+            FatalDesync {
+                err: anyhow::Error,
+                attempt_stop: bool,
+            },
+        }
+
         ensure!(
             self.ready && !self.closed,
             "StrataIpcTransport is not ready; complete READY handshake before generating"
@@ -288,55 +356,242 @@ where
             "Strata GEN request top_p must be finite and within (0.0, 1.0]"
         );
 
+        let token_cap = req.max_tokens.max(1);
+        let raw_events_cap = token_cap.saturating_add(64).clamp(64, MAX_RAW_EVENTS_CAP);
         let cmd_line = encode_strata_gen_command(req);
-        let fut = async {
-            self.write_and_flush(&cmd_line).await?;
 
-            let mut token_ids = Vec::with_capacity(req.max_tokens.min(1024));
-            let mut raw_events = Vec::new();
+        let outcome = tokio::time::timeout(timeout, async {
+            if let Err(err) = self.write_and_flush(&cmd_line).await {
+                self.ready = false;
+                self.closed = true;
+                return GenOutcome::FatalDesync {
+                    err,
+                    attempt_stop: false,
+                };
+            }
+
+            let mut token_ids = Vec::with_capacity(token_cap.min(1024));
+            let mut raw_events = Vec::with_capacity(raw_events_cap.min(1088));
 
             loop {
-                let Some(raw_line) =
-                    read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES).await?
-                else {
-                    bail!(
-                        "strata-inkling stdout closed before DONE (received {} tokens)",
-                        token_ids.len()
-                    );
+                let raw_line = match read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES).await {
+                    Err(err) => {
+                        self.ready = false;
+                        return GenOutcome::FatalDesync {
+                            err,
+                            attempt_stop: true,
+                        };
+                    }
+                    Ok(None) => {
+                        self.ready = false;
+                        self.closed = true;
+                        return GenOutcome::FatalDesync {
+                            err: anyhow::anyhow!(
+                                "strata-inkling stdout closed before DONE (received {} tokens)",
+                                token_ids.len()
+                            ),
+                            attempt_stop: false,
+                        };
+                    }
+                    Ok(Some(line)) => line,
                 };
                 let trimmed = raw_line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 let event = parse_strata_ipc_line(trimmed);
-                on_event(&event);
-                raw_events.push(event.clone());
 
-                match event {
+                match &event {
                     StrataIpcEvent::Token { token_id } => {
-                        token_ids.push(token_id);
+                        if token_ids.len() < token_cap {
+                            on_event(&event);
+                            if raw_events.len() < raw_events_cap {
+                                raw_events.push(event.clone());
+                            }
+                            token_ids.push(*token_id);
+                        }
+
+                        if token_ids.len() >= token_cap {
+                            let done_already_buffered = {
+                                let buffered =
+                                    std::str::from_utf8(self.reader.buffer()).unwrap_or("");
+                                let next_trimmed = buffered.trim_start();
+                                next_trimmed.starts_with("DONE")
+                                    || next_trimmed.starts_with("BDONE")
+                            };
+                            if !done_already_buffered {
+                                if let Err(err) = self.write_and_flush("STOP\n").await {
+                                    self.ready = false;
+                                    self.closed = true;
+                                    return GenOutcome::FatalDesync {
+                                        err,
+                                        attempt_stop: false,
+                                    };
+                                }
+                                let drain = tokio::time::timeout(MAX_TOKENS_STOP_GRACE, async {
+                                    loop {
+                                        match read_bounded_line(
+                                            &mut self.reader,
+                                            MAX_IPC_LINE_BYTES,
+                                        )
+                                        .await
+                                        {
+                                            Err(err) => {
+                                                self.ready = false;
+                                                return GenOutcome::FatalDesync {
+                                                    err,
+                                                    attempt_stop: false,
+                                                };
+                                            }
+                                            Ok(None) => {
+                                                self.ready = false;
+                                                self.closed = true;
+                                                return GenOutcome::FatalDesync {
+                                                    err: anyhow::anyhow!(
+                                                        "strata-inkling stdout closed before DONE after max_tokens ({token_cap}) STOP"
+                                                    ),
+                                                    attempt_stop: false,
+                                                };
+                                            }
+                                            Ok(Some(dline)) => {
+                                                let dtrim = dline.trim();
+                                                if dtrim.is_empty() {
+                                                    continue;
+                                                }
+                                                let dev = parse_strata_ipc_line(dtrim);
+                                                match dev {
+                                                    StrataIpcEvent::Token { .. } => {
+                                                        // Enforce hard `token_cap`: discard in-flight extra tokens.
+                                                    }
+                                                    StrataIpcEvent::Done { finish_reason } => {
+                                                        let done_ev = StrataIpcEvent::Done {
+                                                            finish_reason: finish_reason.clone(),
+                                                        };
+                                                        on_event(&done_ev);
+                                                        if raw_events.len() < raw_events_cap {
+                                                            raw_events.push(done_ev);
+                                                        }
+                                                        return GenOutcome::Done(StrataGenOutput {
+                                                            token_ids: std::mem::take(
+                                                                &mut token_ids,
+                                                            ),
+                                                            finish_reason,
+                                                            raw_events: std::mem::take(
+                                                                &mut raw_events,
+                                                            ),
+                                                        });
+                                                    }
+                                                    StrataIpcEvent::Error { message } => {
+                                                        let err_ev = StrataIpcEvent::Error {
+                                                            message: message.clone(),
+                                                        };
+                                                        on_event(&err_ev);
+                                                        return GenOutcome::ProtocolErr(
+                                                            anyhow::anyhow!(
+                                                                "strata-inkling generation error: {message}"
+                                                            ),
+                                                        );
+                                                    }
+                                                    other => {
+                                                        on_event(&other);
+                                                        if raw_events.len() < raw_events_cap {
+                                                            raw_events.push(other);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                })
+                                .await;
+
+                                return match drain {
+                                    Ok(done_or_err) => done_or_err,
+                                    Err(_) => {
+                                        self.ready = false;
+                                        self.closed = true;
+                                        GenOutcome::FatalDesync {
+                                            err: anyhow::anyhow!(
+                                                "strata-inkling did not emit DONE within {MAX_TOKENS_STOP_GRACE:?} after reaching max_tokens ({token_cap})"
+                                            ),
+                                            attempt_stop: false,
+                                        }
+                                    }
+                                };
+                            }
+                        }
                     }
                     StrataIpcEvent::Done { finish_reason } => {
-                        return Ok(StrataGenOutput {
+                        on_event(&event);
+                        if raw_events.len() < raw_events_cap {
+                            raw_events.push(event.clone());
+                        }
+                        return GenOutcome::Done(StrataGenOutput {
                             token_ids,
-                            finish_reason,
+                            finish_reason: finish_reason.clone(),
                             raw_events,
                         });
                     }
                     StrataIpcEvent::Error { message } => {
-                        bail!("strata-inkling generation error: {message}");
+                        on_event(&event);
+                        return GenOutcome::ProtocolErr(anyhow::anyhow!(
+                            "strata-inkling generation error: {message}"
+                        ));
                     }
                     StrataIpcEvent::Info(_)
                     | StrataIpcEvent::Ready
                     | StrataIpcEvent::PrefillProgress { .. }
-                    | StrataIpcEvent::Unknown(_) => {}
+                    | StrataIpcEvent::Unknown(_) => {
+                        on_event(&event);
+                        if raw_events.len() < raw_events_cap {
+                            raw_events.push(event);
+                        }
+                    }
                 }
             }
-        };
+        })
+        .await;
 
-        tokio::time::timeout(timeout, fut).await.map_err(|_| {
-            anyhow::anyhow!("timed out after {timeout:?} waiting for strata-inkling generation")
-        })?
+        match outcome {
+            Ok(GenOutcome::Done(out)) => Ok(out),
+            Ok(GenOutcome::ProtocolErr(err)) => Err(err),
+            Ok(GenOutcome::FatalDesync { err, attempt_stop }) => {
+                self.ready = false;
+                self.invalidate_and_best_effort_stop(attempt_stop).await;
+                Err(err)
+            }
+            Err(_) => {
+                self.ready = false;
+                self.invalidate_and_best_effort_stop(true).await;
+                bail!("timed out after {timeout:?} waiting for strata-inkling generation")
+            }
+        }
+    }
+
+    async fn invalidate_and_best_effort_stop(&mut self, attempt_stop: bool) {
+        self.ready = false;
+        if attempt_stop && !self.closed {
+            let wrote = tokio::time::timeout(STOP_WRITE_TIMEOUT, self.write_and_flush("STOP\n"))
+                .await
+                .is_ok_and(|r| r.is_ok());
+            if wrote {
+                let _ = tokio::time::timeout(STOP_DRAIN_GRACE, async {
+                    while let Ok(Some(line)) =
+                        read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES).await
+                    {
+                        let trimmed = line.trim();
+                        if matches!(
+                            parse_strata_ipc_line(trimmed),
+                            StrataIpcEvent::Done { .. } | StrataIpcEvent::Error { .. }
+                        ) {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+        self.closed = true;
     }
 
     /// Send `STOP` to abort an in-flight single-slot `GEN` generation.
@@ -385,6 +640,7 @@ pub struct StrataServeClient {
     transport: StrataIpcTransport<ChildStdin, ChildStdout>,
     banner: StrataReadyBanner,
     stderr_drain: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    reaped_status: Option<ExitStatus>,
     pg_guard: ProcessGroupGuard,
     child: Child,
 }
@@ -461,6 +717,7 @@ impl StrataServeClient {
             transport,
             banner: StrataReadyBanner::default(),
             stderr_drain,
+            reaped_status: None,
             pg_guard,
             child,
         };
@@ -510,6 +767,11 @@ impl StrataServeClient {
         &self.banner
     }
 
+    /// True while the IPC session is synchronized and ready for commands.
+    pub fn is_ready(&self) -> bool {
+        self.transport.is_ready()
+    }
+
     /// OS process ID of the live worker, if not yet reaped.
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
@@ -517,12 +779,20 @@ impl StrataServeClient {
 
     /// Query the live worker with `HELLO` and return its `HELLO ok ...` line.
     pub async fn hello(&mut self, timeout: Duration) -> Result<String> {
-        self.transport.hello(timeout).await
+        let res = self.transport.hello(timeout).await;
+        if !self.transport.is_ready() {
+            self.force_terminate_worker().await;
+        }
+        res
     }
 
     /// Query the live worker with `STATS` and return its `STATS ...` telemetry line.
     pub async fn stats(&mut self, timeout: Duration) -> Result<String> {
-        self.transport.stats(timeout).await
+        let res = self.transport.stats(timeout).await;
+        if !self.transport.is_ready() {
+            self.force_terminate_worker().await;
+        }
+        res
     }
 
     /// Execute one generation request and collect all streamed token IDs and events.
@@ -531,7 +801,11 @@ impl StrataServeClient {
         req: &StrataIpcGenRequest,
         timeout: Duration,
     ) -> Result<StrataGenOutput> {
-        self.transport.generate(req, timeout).await
+        let res = self.transport.generate(req, timeout).await;
+        if !self.transport.is_ready() {
+            self.force_terminate_worker().await;
+        }
+        res
     }
 
     /// Execute one generation request while invoking `on_event` for each incoming
@@ -545,9 +819,14 @@ impl StrataServeClient {
     where
         F: FnMut(&StrataIpcEvent),
     {
-        self.transport
+        let res = self
+            .transport
             .generate_streaming(req, timeout, on_event)
-            .await
+            .await;
+        if !self.transport.is_ready() {
+            self.force_terminate_worker().await;
+        }
+        res
     }
 
     /// Send `STOP` to cancel an in-flight generation on the active `GEN` slot.
@@ -555,10 +834,31 @@ impl StrataServeClient {
         self.transport.send_stop().await
     }
 
+    /// Force-kill and reap the child process group immediately when the IPC
+    /// transport has become desynchronized (timeout, premature EOF, or cap breach).
+    async fn force_terminate_worker(&mut self) {
+        self.transport.ready = false;
+        self.transport.closed = true;
+        let _ = tokio::time::timeout(STOP_WRITE_TIMEOUT, self.transport.writer.shutdown()).await;
+        if self.child.id().is_some() {
+            self.pg_guard.kill();
+            let _ = self.child.kill().await;
+            self.reaped_status = self.child.wait().await.ok();
+        }
+        self.pg_guard.disarm();
+        self.abort_stderr_drain();
+    }
+
     /// Cleanly shut down the worker by sending `QUIT`, closing stdin, and
     /// waiting up to `grace` for exit. If the worker does not exit within
     /// `grace`, the entire process group is forcibly killed and reaped.
     pub async fn shutdown(mut self, grace: Duration) -> Result<Option<ExitStatus>> {
+        if self.child.id().is_none() {
+            self.pg_guard.disarm();
+            self.abort_stderr_drain();
+            return Ok(self.reaped_status);
+        }
+
         let _ = self.transport.send_quit().await;
 
         let exit_probe =

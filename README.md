@@ -498,7 +498,7 @@ Windows, and TUI improvements. Details are in [CHANGELOG.md](CHANGELOG.md):
 - **402-row Lean 4 ↔ Rust formal bisimulation (`PA1–PA82`) & honesty/security hardening.**
   Wave 21 (`PA79`–`PA82`) brings `formal/PhiArenaAndTrustBounds.lean` to `402`
   decision-table rows (`442` theorems) and `formal/` to `1,063` total rows (`680`
-  theorems across `11` `.lean` files, `14,940` lines, zero `sorry`/`admit`/`axiom`):
+  theorems across `11` `.lean` files, `14,954` lines, zero `sorry`/`admit`/`axiom`):
   - *Honest non-neural separation (`PA79`):* `StandbyNoServer` and deterministic
     `StubHarness` report `neural_inference: false`; `llama-server` `/health` and
     endpoint scouting reject `"is_stub": true` / `"neural_inference": false` and
@@ -511,17 +511,20 @@ Windows, and TUI improvements. Details are in [CHANGELOG.md](CHANGELOG.md):
     rebuild on `native_function_calling` transitions.
   - *Quote-masked safety guardrails & persistence safety (`PA81`):* `mcp_*` tool
     calls are screened alongside `shell_exec`, governance paths block across all
-    file-mutation tools, pipeline-stage tokenization blocks `curl | sh` while
+    file-mutation tools, pipeline-stage tokenization blocks `curl | sh` and `iex (iwr …)` while
     allowing `curl | sha256sum` and prose/search strings, `TRUST: DETERMINISTIC_GUARDRAIL`
-    requires 100% self-test pass, checkpoint pruning unlinks `.json.lock` only
-    after non-blocking `flock` acquisition, and `LongTermStore::load_all` never
+    requires 100% self-test pass (`TRUST: FAILED_VERIFICATION (passed/total)` otherwise),
+    checkpoint pruning holds non-blocking `flock` across artifact deletion without ever
+    unlinking advisory `.json.lock` inodes, and `LongTermStore::load_all` never
     deletes user memory files on disk.
-  - *Pure-Rust quantization kernels & balanced tool parsers (`PA82`):* IEEE-754
-    round-to-nearest-even `f32_to_f16`, `ggml`-compatible `Q2_0`, PrismML `PTQ1_0`
-    (`GGML_TYPE_PTQ1_0 = 143`) + Sylvester Walsh-Hadamard, exact LFM3 `6/5/13`
-    layer budgeting, fail-closed GGUF v3 preflight on unknown tensor types, and
-    string-balanced Inkling (`<|content_invoke_tool_json|>`) & FunctionGemma
-    (`<start_function_call>`) tool parsing.
+  - *Pure-Rust Gemma 3 engine, quantization kernels & balanced tool parsers (`PA82`):*
+    pure-Rust in-process Gemma 3 GGUF inference (`selfware engine run`, zero-copy mmap
+    `gguf_loader`, `Q2_K`–`Q6_K`/`IQ*` SIMD `k_quants`, paged SWA/quantized `kv_cache`,
+    OpenAI-compatible `native_server`), IEEE-754 round-to-nearest-even `f32_to_f16`,
+    `ggml`-compatible `Q2_0`, PrismML `PTQ1_0` (`GGML_TYPE_PTQ1_0 = 143`) + Sylvester
+    Walsh-Hadamard, exact LFM3 `6/5/13` layer budgeting, fail-closed GGUF v3 preflight
+    on unknown tensor types, and string-balanced Inkling (`<|content_invoke_tool_json|>`)
+    & FunctionGemma (`<start_function_call>`) tool parsing.
 - **TUI, Phi Fox, headless preflight & Windows (`0.9.10`–`0.9.15`).**
   Unattended runs preflight `/models` and name unreachable endpoints (`0.9.10`),
   Windows direct `.exe` launch, double-input, and Winsock `SystemRoot` preservation

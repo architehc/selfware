@@ -3063,16 +3063,20 @@ async fn switch_model_hot_switches_session_model() {
         .unwrap();
     let before = agent.model().to_string();
 
-    let previous = agent.switch_model("qwen3.8-max").expect("switch succeeds");
-    assert_eq!(previous, before);
-    assert_eq!(agent.model(), "qwen3.8-max");
+    {
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_MODEL"]);
+        let previous = agent.switch_model("qwen3.8-max").expect("switch succeeds");
+        assert_eq!(previous, before);
+        assert_eq!(agent.model(), "qwen3.8-max");
 
-    // Empty names are rejected with the config key named.
-    let err = agent
-        .switch_model("   ")
-        .expect_err("empty model must fail");
-    assert!(err.to_string().contains("`model`"), "got: {err}");
-    assert_eq!(agent.model(), "qwen3.8-max", "failed switch is a no-op");
+        // Empty names are rejected with the config key named.
+        let err = agent
+            .switch_model("   ")
+            .expect_err("empty model must fail");
+        assert!(err.to_string().contains("`model`"), "got: {err}");
+        assert_eq!(agent.model(), "qwen3.8-max", "failed switch is a no-op");
+        crate::token_count::set_configured_model(&before);
+    }
     server.stop().await;
 }
 

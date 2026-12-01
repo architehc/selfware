@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
@@ -118,26 +119,80 @@ def rss_mib(pid: int) -> float:
         return 0.0
 
 
-def vram_used_mib(gpu_layers: int = 0) -> float:
-    """Measure active discrete NVIDIA GPU VRAM in MiB when `gpu_layers > 0` and `nvidia-smi` is present."""
+def is_unified_memory_host() -> bool:
+    """True on Apple Silicon macOS (`Darwin` + `arm64`/`aarch64`), where GPU allocations share unified host RAM."""
+    return platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+
+
+def vram_used_mib(gpu_layers: int = 0, pid: int | None = None) -> tuple[float, bool]:
+    """Measure discrete GPU VRAM in MiB, returning `(vram_mib, measured)`.
+
+    - When `gpu_layers <= 0`: no GPU offload is active -> `(0.0, True)`.
+    - On Apple Silicon unified memory (`Darwin` + `arm64`): unified allocations share host RAM (`rss`) -> `(0.0, True)`.
+    - On discrete-GPU hosts (`gpu_layers > 0`): queries per-PID `nvidia-smi --query-compute-apps=pid,used_gpu_memory`
+      first when `pid` is provided, falling back to host `--query-gpu=memory.used` only when NVIDIA reports a
+      positive finite allocation. Never treats missing/unmeasured GPU telemetry as `0.0` passing!
+    """
     if gpu_layers <= 0:
-        return 0.0
+        return 0.0, True
+    if is_unified_memory_host():
+        return 0.0, True
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi:
-        return 0.0
+        return 0.0, False
+    env = scrubbed_subprocess_env()
+    if pid is not None:
+        try:
+            out_apps = subprocess.check_output(
+                [nvidia_smi, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+                text=True,
+                env=env,
+                timeout=3,
+            ).strip()
+            pid_vals: list[float] = []
+            for raw_line in out_apps.splitlines():
+                parts = [p.strip() for p in raw_line.split(",")]
+                if len(parts) < 2:
+                    continue
+                try:
+                    row_pid = int(parts[0])
+                    mem_val = float(parts[1])
+                except ValueError:
+                    continue
+                if row_pid == pid and math.isfinite(mem_val) and mem_val > 0.0:
+                    pid_vals.append(mem_val)
+            if pid_vals:
+                return sum(pid_vals), True
+        except Exception:
+            pass
+
     try:
-        out = subprocess.check_output(
+        out_gpu = subprocess.check_output(
             [nvidia_smi, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
             text=True,
-            env=scrubbed_subprocess_env(),
+            env=env,
             timeout=3,
         ).strip()
-        if not out:
-            return 0.0
-        vals = [float(line.strip()) for line in out.splitlines() if line.strip()]
-        return sum(vals) if vals else 0.0
+        if not out_gpu:
+            return 0.0, False
+        vals = [float(line.strip()) for line in out_gpu.splitlines() if line.strip()]
+        if vals and all(math.isfinite(v) and v >= 0.0 for v in vals):
+            total = sum(vals)
+            if total > 0.0:
+                return total, True
+        return 0.0, False
     except Exception:
-        return 0.0
+        return 0.0, False
+
+
+def _coerce_vram_sample(sample: tuple[float, bool] | float | int) -> tuple[float, bool]:
+    if isinstance(sample, tuple) and len(sample) == 2:
+        val = float(sample[0])
+        ok = bool(sample[1]) and math.isfinite(val) and val >= 0.0
+        return (val if ok else 0.0), ok
+    val = float(sample)
+    ok = math.isfinite(val) and val > 0.0
+    return (val if ok else 0.0), ok
 
 
 def http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 90.0) -> dict[str, Any]:
@@ -544,22 +599,294 @@ def extract_mmlu_choice(content: str) -> str | None:
     return None
 
 
+def _extract_functiongemma_braces(s: str) -> tuple[str, int] | None:
+    """Scan `s` starting at `{` for its matching closing `}`, skipping `<escape>...</escape>` and `"..."` strings."""
+    esc = "<escape>"
+    if not s.startswith("{"):
+        return None
+    depth = 0
+    in_json_str = False
+    i = 0
+    n = len(s)
+    while i < n:
+        if in_json_str:
+            if s[i] == "\\":
+                i = min(i + 2, n)
+                continue
+            if s[i] == '"':
+                in_json_str = False
+            i += 1
+            continue
+        if s.startswith(esc, i):
+            after_open = i + len(esc)
+            close_pos = s.find(esc, after_open)
+            if close_pos < 0:
+                return None
+            i = close_pos + len(esc)
+            continue
+        ch = s[i]
+        if ch == '"':
+            in_json_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[1:i], i + 1
+        i += 1
+    return None
+
+
+_JSON_NUM_RE = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+
+
+def _translate_functiongemma_body_to_json(body: str) -> str:
+    """Deterministic key/value translator matching Rust's `translate_functiongemma_body_to_json`."""
+    esc = "<escape>"
+    trimmed = body.strip()
+    if not trimmed:
+        return "{}"
+
+    out: list[str] = ["{"]
+    # Stack entries: ["obj", state] where state in {"key_or_end", "colon", "val", "comma_or_end"}
+    # or ["arr", state] where state in {"val_or_end", "comma_or_end"}
+    stack: list[list[str]] = [["obj", "key_or_end"]]
+    i = 0
+    n = len(trimmed)
+
+    def finish_value() -> None:
+        if stack:
+            stack[-1][1] = "comma_or_end"
+
+    def copy_quoted_string(pos: int) -> int:
+        out.append('"')
+        pos += 1
+        while pos < n:
+            ch = trimmed[pos]
+            pos += 1
+            out.append(ch)
+            if ch == "\\" and pos < n:
+                out.append(trimmed[pos])
+                pos += 1
+            elif ch == '"':
+                return pos
+        raise ValueError("Unclosed string quote in FunctionGemma arguments")
+
+    def emit_unescaped_val(raw: str) -> None:
+        val = raw.strip()
+        if not val:
+            raise ValueError("Empty value in FunctionGemma arguments")
+        if val in ("true", "True"):
+            out.append("true")
+        elif val in ("false", "False"):
+            out.append("false")
+        elif val in ("null", "None"):
+            out.append("null")
+        elif _JSON_NUM_RE.match(val):
+            out.append(val)
+        else:
+            out.append(json.dumps(val))
+
+    while i < n:
+        if trimmed[i].isspace():
+            i += 1
+            continue
+        if not stack:
+            raise ValueError("Unexpected trailing tokens in FunctionGemma arguments")
+        kind, state = stack[-1]
+
+        if kind == "obj" and state == "key_or_end":
+            if trimmed[i] == "}" and len(stack) > 1:
+                out.append("}")
+                stack.pop()
+                finish_value()
+                i += 1
+            elif trimmed.startswith(esc, i):
+                val_start = i + len(esc)
+                close_pos = trimmed.find(esc, val_start)
+                if close_pos < 0:
+                    raise ValueError("Unclosed <escape> in FunctionGemma key")
+                out.append(json.dumps(trimmed[val_start:close_pos]))
+                i = close_pos + len(esc)
+                stack[-1][1] = "colon"
+            elif trimmed[i] == '"':
+                i = copy_quoted_string(i)
+                stack[-1][1] = "colon"
+            else:
+                start = i
+                while i < n and (trimmed[i].isalnum() or trimmed[i] in "_-."):
+                    i += 1
+                key = trimmed[start:i]
+                if not key:
+                    raise ValueError("Expected object key in FunctionGemma arguments")
+                out.append(json.dumps(key))
+                stack[-1][1] = "colon"
+        elif kind == "obj" and state == "colon":
+            if trimmed[i] != ":":
+                raise ValueError("Expected ':' after key in FunctionGemma arguments")
+            out.append(":")
+            i += 1
+            stack[-1][1] = "val"
+        elif kind == "obj" and state == "comma_or_end":
+            if trimmed[i] == ",":
+                i += 1
+                rem = trimmed[i:].lstrip()
+                if rem and not rem.startswith("}"):
+                    out.append(",")
+                    stack[-1][1] = "key_or_end"
+            elif trimmed[i] == "}" and len(stack) > 1:
+                out.append("}")
+                stack.pop()
+                finish_value()
+                i += 1
+            else:
+                raise ValueError("Expected ',' or '}' in FunctionGemma arguments")
+        elif kind == "arr" and state == "comma_or_end":
+            if trimmed[i] == ",":
+                i += 1
+                rem = trimmed[i:].lstrip()
+                if not rem.startswith("]"):
+                    out.append(",")
+                    stack[-1][1] = "val_or_end"
+            elif trimmed[i] == "]":
+                out.append("]")
+                stack.pop()
+                finish_value()
+                i += 1
+            else:
+                raise ValueError("Expected ',' or ']' in FunctionGemma array")
+        else:
+            in_array = kind == "arr"
+            if in_array and trimmed[i] == "]":
+                out.append("]")
+                stack.pop()
+                finish_value()
+                i += 1
+            elif trimmed.startswith(esc, i):
+                val_start = i + len(esc)
+                close_pos = trimmed.find(esc, val_start)
+                if close_pos < 0:
+                    raise ValueError("Unclosed <escape> in FunctionGemma arguments")
+                out.append(json.dumps(trimmed[val_start:close_pos]))
+                i = close_pos + len(esc)
+                finish_value()
+            elif trimmed[i] == '"':
+                i = copy_quoted_string(i)
+                finish_value()
+            elif trimmed[i] == "{":
+                out.append("{")
+                stack.append(["obj", "key_or_end"])
+                i += 1
+            elif trimmed[i] == "[":
+                out.append("[")
+                stack.append(["arr", "val_or_end"])
+                i += 1
+            else:
+                start = i
+                while i < n:
+                    ch = trimmed[i]
+                    if ch in (",", "}") or (in_array and ch == "]"):
+                        break
+                    i += 1
+                emit_unescaped_val(trimmed[start:i])
+                finish_value()
+
+    if len(stack) != 1 or stack[0][1] in ("colon", "val"):
+        raise ValueError("Incomplete FunctionGemma arguments")
+    out.append("}")
+    return "".join(out)
+
+
+def parse_all_functiongemma_calls(content: str) -> list[tuple[str, dict[str, Any]]]:
+    """Walk `content` left-to-right parsing FunctionGemma calls (with optional `<start_function_call>`)."""
+    start_tag = "<start_function_call>"
+    end_tag = "<end_function_call>"
+    if end_tag not in content:
+        return []
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    cursor = 0
+    n = len(content)
+
+    while cursor < n:
+        st_pos = content.find(start_tag, cursor)
+        bc_pos = content.find("call:", cursor)
+        if st_pos < 0 and bc_pos < 0:
+            break
+
+        if st_pos >= 0 and (bc_pos < 0 or st_pos <= bc_pos):
+            after_tag = st_pos + len(start_tag)
+            ws = after_tag
+            while ws < n and content[ws].isspace():
+                ws += 1
+            if not content.startswith("call:", ws):
+                cursor = after_tag
+                continue
+            call_kw_pos = ws
+        else:
+            if bc_pos > 0 and (content[bc_pos - 1].isalnum() or content[bc_pos - 1] == "_"):
+                cursor = bc_pos + len("call:")
+                continue
+            call_kw_pos = bc_pos
+
+        name_start = call_kw_pos + len("call:")
+        name_end = name_start
+        while name_end < n and (content[name_end].isalnum() or content[name_end] in "_-."):
+            name_end += 1
+        tool_name = content[name_start:name_end]
+        if not tool_name or not (tool_name[0].isalpha() or tool_name[0] == "_"):
+            cursor = name_start
+            continue
+
+        extracted = _extract_functiongemma_braces(content[name_end:])
+        if extracted is None:
+            cursor = name_end
+            continue
+        body, rel_after_brace = extracted
+        after_brace = name_end + rel_after_brace
+        ws_after = after_brace
+        while ws_after < n and content[ws_after].isspace():
+            ws_after += 1
+        if not content.startswith(end_tag, ws_after):
+            cursor = name_end + 1
+            continue
+
+        cursor = ws_after + len(end_tag)
+        try:
+            json_str = _translate_functiongemma_body_to_json(body)
+            parsed_fg = json.loads(json_str)
+            if isinstance(parsed_fg, dict):
+                calls.append((tool_name, parsed_fg))
+        except Exception:
+            continue
+
+    return calls
+
+
 def parse_tool_call_from_response(msg: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
     tcs = msg.get("tool_calls") or []
-    if tcs:
-        fn = tcs[0].get("function", {})
-        name = fn.get("name")
-        raw_arguments = fn.get("arguments")
-        if isinstance(raw_arguments, dict):
-            parsed = raw_arguments
-        else:
-            try:
-                parsed = json.loads(raw_arguments or "{}")
-            except Exception:
-                return None, {}
-        if isinstance(name, str) and name.strip() and isinstance(parsed, dict):
-            return name.strip(), parsed
-        return None, {}
+    if isinstance(tcs, list):
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            if not isinstance(fn, dict):
+                continue
+            name = fn.get("name")
+            raw_arguments = fn.get("arguments")
+            if isinstance(raw_arguments, dict):
+                parsed = raw_arguments
+            elif raw_arguments is None or raw_arguments == "":
+                parsed = {}
+            elif isinstance(raw_arguments, str):
+                try:
+                    parsed = json.loads(raw_arguments)
+                except Exception:
+                    continue
+            else:
+                continue
+            if isinstance(name, str) and name.strip() and isinstance(parsed, dict):
+                return name.strip(), parsed
 
     content = msg.get("content") or ""
 
@@ -586,35 +913,11 @@ def parse_tool_call_from_response(msg: dict[str, Any]) -> tuple[str | None, dict
         if isinstance(name, str) and name.strip() and isinstance(raw_args, dict):
             return name.strip(), raw_args
 
-    # 2. FunctionGemma format: `<start_function_call>call:name{k:<escape>v<escape>}<end_function_call>`
-    #    Use non-greedy `(.*?)` so repeated calls in one generation do not span across closing tags.
-    m = re.search(
-        r"<start_function_call>\s*call:([A-Za-z_][A-Za-z0-9_.-]*)\{(.*?)\}\s*<end_function_call>",
-        content,
-        re.DOTALL,
-    )
-    if m:
-        name = m.group(1).strip()
-        body = m.group(2).strip()
-        if not body:
-            return name, {}
-        # Translate `<escape>...<escape>` spans to JSON strings and unquoted keys to `"key":`
-        esc_parts: list[str] = []
-
-        def _stash_esc(match: re.Match[str]) -> str:
-            esc_parts.append(json.dumps(match.group(1)))
-            return f"__FG_ESC_{len(esc_parts) - 1}__"
-
-        stashed = re.sub(r"<escape>(.*?)<escape>", _stash_esc, body, flags=re.DOTALL)
-        keyed = re.sub(r"([\{,]\s*)([A-Za-z_][A-Za-z0-9_.-]*)\s*:", r'\1"\2":', "{" + stashed + "}")
-        for i_esc, json_lit in enumerate(esc_parts):
-            keyed = keyed.replace(f"__FG_ESC_{i_esc}__", json_lit)
-        try:
-            parsed_fg = json.loads(keyed)
-            if isinstance(parsed_fg, dict):
-                return name, parsed_fg
-        except Exception:
-            pass
+    # 2. FunctionGemma deterministic left-to-right scanner (optional `<start_function_call>`,
+    #    `<escape>`-aware closing `}<end_function_call>`, and unescaped path/URL values).
+    fg_calls = parse_all_functiongemma_calls(content)
+    if fg_calls:
+        return fg_calls[0]
 
     return None, {}
 
@@ -725,6 +1028,49 @@ def build_server_cmd(
     return cmd
 
 
+def _build_memory_gate_status(
+    *,
+    idle_rss: float,
+    peak_rss: float,
+    peak_vram: float,
+    vram_measured: bool,
+    unified_mem: bool,
+    gpu_layers: int,
+    gate_mib: float,
+) -> dict[str, Any]:
+    if gpu_layers > 0 and not unified_mem and (not vram_measured or peak_vram <= 0.0):
+        vram_ok = False
+        memory_gate_passed = False
+        gate_failure_reason: str | None = "vram_unmeasured_with_gpu_offload"
+    elif unified_mem and peak_rss <= 0.0:
+        vram_ok = False
+        memory_gate_passed = False
+        gate_failure_reason = "unified_rss_unmeasured"
+    else:
+        vram_ok = vram_measured
+        peak_total_check = max(peak_rss, peak_vram if vram_ok else 0.0)
+        if peak_total_check <= gate_mib:
+            memory_gate_passed = True
+            gate_failure_reason = None
+        else:
+            memory_gate_passed = False
+            gate_failure_reason = f"peak_memory_exceeded ({round(peak_total_check, 1)} MiB > {gate_mib} MiB)"
+
+    peak_total = max(peak_rss, peak_vram if vram_ok else 0.0)
+    return {
+        "gpu_layers": gpu_layers,
+        "vram_unified_with_rss": unified_mem,
+        "vram_measured": vram_ok,
+        "idle_rss_mib": round(idle_rss, 1),
+        "peak_rss_mib": round(peak_rss, 1),
+        "peak_vram_mib": round(peak_vram, 1) if vram_ok else None,
+        "peak_total_memory_mib": round(peak_total, 1),
+        "memory_gate_mib": gate_mib,
+        "memory_gate_passed": memory_gate_passed,
+        "gate_failure_reason": gate_failure_reason,
+    }
+
+
 def evaluate_model(
     server_bin: Path,
     model_path: Path,
@@ -772,17 +1118,23 @@ def evaluate_model(
             )
 
         startup_ms = (time.perf_counter() - t0) * 1000.0
+        unified_mem = is_unified_memory_host()
         idle_rss = rss_mib(proc.pid)
         peak_rss = idle_rss
-        idle_vram = vram_used_mib(gpu_layers)
-        peak_vram = idle_vram
+        idle_vram, idle_vram_ok = _coerce_vram_sample(vram_used_mib(gpu_layers, pid=proc.pid))
+        vram_measured = True if (gpu_layers <= 0 or unified_mem) else (idle_vram_ok and idle_vram > 0.0)
+        peak_vram = idle_vram if (gpu_layers <= 0 or unified_mem or idle_vram_ok) else 0.0
         decode_tps_list: list[float] = []
         degenerate_loops_detected = 0
 
         def sample_memory() -> None:
-            nonlocal peak_rss, peak_vram
+            nonlocal peak_rss, peak_vram, vram_measured
             peak_rss = max(peak_rss, rss_mib(proc.pid))
-            peak_vram = max(peak_vram, vram_used_mib(gpu_layers))
+            v_mib, v_ok = _coerce_vram_sample(vram_used_mib(gpu_layers, pid=proc.pid))
+            if v_ok:
+                peak_vram = max(peak_vram, v_mib)
+                if gpu_layers <= 0 or unified_mem or v_mib > 0.0:
+                    vram_measured = True
 
         # 1. BFCL Function-Calling Eval (all tiers)
         bfcl_passed = 0
@@ -830,7 +1182,15 @@ def evaluate_model(
             )
 
         if is_functiongemma:
-            peak_total = max(peak_rss, peak_vram)
+            mem_fields = _build_memory_gate_status(
+                idle_rss=idle_rss,
+                peak_rss=peak_rss,
+                peak_vram=peak_vram,
+                vram_measured=vram_measured,
+                unified_mem=unified_mem,
+                gpu_layers=gpu_layers,
+                gate_mib=gate_mib,
+            )
             return {
                 "status": "evaluated",
                 "tier": effective_tier,
@@ -838,12 +1198,7 @@ def evaluate_model(
                 "file": model_path.name,
                 "ctx_size": ctx_size,
                 "startup_ms": round(startup_ms, 1),
-                "idle_rss_mib": round(idle_rss, 1),
-                "peak_rss_mib": round(peak_rss, 1),
-                "peak_vram_mib": round(peak_vram, 1),
-                "peak_total_memory_mib": round(peak_total, 1),
-                "memory_gate_mib": gate_mib,
-                "memory_gate_passed": peak_total <= gate_mib,
+                **mem_fields,
                 "degenerate_loops_detected": degenerate_loops_detected,
                 "avg_decode_tps": round(sum(decode_tps_list) / max(len(decode_tps_list), 1), 1),
                 "bfcl_function_calling": {
@@ -974,7 +1329,15 @@ def evaluate_model(
                 }
             )
 
-        peak_total = max(peak_rss, peak_vram)
+        mem_fields = _build_memory_gate_status(
+            idle_rss=idle_rss,
+            peak_rss=peak_rss,
+            peak_vram=peak_vram,
+            vram_measured=vram_measured,
+            unified_mem=unified_mem,
+            gpu_layers=gpu_layers,
+            gate_mib=gate_mib,
+        )
         return {
             "status": "evaluated",
             "tier": effective_tier,
@@ -982,12 +1345,7 @@ def evaluate_model(
             "file": model_path.name,
             "ctx_size": ctx_size,
             "startup_ms": round(startup_ms, 1),
-            "idle_rss_mib": round(idle_rss, 1),
-            "peak_rss_mib": round(peak_rss, 1),
-            "peak_vram_mib": round(peak_vram, 1),
-            "peak_total_memory_mib": round(peak_total, 1),
-            "memory_gate_mib": gate_mib,
-            "memory_gate_passed": peak_total <= gate_mib,
+            **mem_fields,
             "degenerate_loops_detected": degenerate_loops_detected,
             "avg_decode_tps": round(sum(decode_tps_list) / max(len(decode_tps_list), 1), 1),
             "gsm8k": {
@@ -1043,6 +1401,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 512,
             "ram_available_mb": 380,
             "ram_available_measured": True,
+            "disk_available_mb": 10240,
             "gpus": [],
             "vulkan_available": False,
             "metal_tensor_disable_quirk": False,
@@ -1062,6 +1421,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 2048,
             "ram_available_mb": 1700,
             "ram_available_measured": True,
+            "disk_available_mb": 20480,
             "gpus": [],
             "vulkan_available": False,
             "metal_tensor_disable_quirk": False,
@@ -1081,6 +1441,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 16384,
             "ram_available_mb": 10500,
             "ram_available_measured": True,
+            "disk_available_mb": 102400,
             "gpus": [
                 {
                     "vendor": "Nvidia",
@@ -1110,6 +1471,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 8192,
             "ram_available_mb": 5400,
             "ram_available_measured": True,
+            "disk_available_mb": 65536,
             "gpus": [
                 {
                     "vendor": "Apple",
@@ -1139,6 +1501,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 16384,
             "ram_available_mb": 7168,
             "ram_available_measured": True,
+            "disk_available_mb": 102400,
             "gpus": [
                 {
                     "vendor": "Nvidia",
@@ -1168,6 +1531,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 16384,
             "ram_available_mb": 10500,
             "ram_available_measured": True,
+            "disk_available_mb": 102400,
             "gpus": [],
             "vulkan_available": False,
             "metal_tensor_disable_quirk": False,
@@ -1187,6 +1551,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 32768,
             "ram_available_mb": 24000,
             "ram_available_measured": True,
+            "disk_available_mb": 204800,
             "gpus": [
                 {
                     "vendor": "Amd",
@@ -1216,6 +1581,7 @@ CANONICAL_HARDWARE_PROFILES: list[dict[str, Any]] = [
             "ram_total_mb": 98304,
             "ram_available_mb": 76000,
             "ram_available_measured": True,
+            "disk_available_mb": 512000,
             "gpus": [
                 {
                     "vendor": "Apple",
@@ -1278,9 +1644,9 @@ def run_hardware_matrix_check(
             rec_row = rows.get(fit_rec)
             if rec_row is None:
                 failures.append(f"{pid}: recommended model {fit_rec} missing from cohort fit table")
-            elif not rec_row.get("ready") or not rec_row.get("ram_ok"):
+            elif not rec_row.get("ready") or not rec_row.get("ram_ok") or not rec_row.get("disk_ok", True):
                 failures.append(
-                    f"{pid}: CONTRADICTION — recommended `{fit_rec}` but fit row marked ready={rec_row.get('ready')} ram_ok={rec_row.get('ram_ok')}"
+                    f"{pid}: CONTRADICTION — recommended `{fit_rec}` but fit row marked ready={rec_row.get('ready')} ram_ok={rec_row.get('ram_ok')} disk_ok={rec_row.get('disk_ok')}"
                 )
 
         if not fit.get("hardware_explanation") or not fit.get("next_command"):
@@ -1305,10 +1671,27 @@ def check_eval_report_gates(report: dict[str, Any]) -> tuple[bool, list[str]]:
         if not isinstance(entry, dict) or entry.get("status") == "not_run":
             continue
         evaluated_count += 1
-        if not entry.get("memory_gate_passed", False):
-            failures.append(
-                f"{tk}: exceeded memory gate ({entry.get('peak_total_memory_mib', entry.get('peak_rss_mib'))} MiB > {entry.get('memory_gate_mib')} MiB)"
+        gpu_layers = int(entry.get("gpu_layers", 0) or 0)
+        unified_mem = bool(entry.get("vram_unified_with_rss", False))
+        vram_measured = entry.get("vram_measured", True)
+        peak_vram = entry.get("peak_vram_mib")
+        unmeasured_gpu_offload = (
+            entry.get("gate_failure_reason") == "vram_unmeasured_with_gpu_offload"
+            or (
+                gpu_layers > 0
+                and not unified_mem
+                and (not vram_measured or peak_vram is None or float(peak_vram) <= 0.0)
             )
+        )
+        if unmeasured_gpu_offload:
+            failures.append(
+                f"{tk}: vram_unmeasured_with_gpu_offload (gpu_layers={gpu_layers} ran without measured discrete GPU VRAM)"
+            )
+        elif not entry.get("memory_gate_passed", False):
+            reason = entry.get("gate_failure_reason") or (
+                f"{entry.get('peak_total_memory_mib', entry.get('peak_rss_mib'))} MiB > {entry.get('memory_gate_mib')} MiB"
+            )
+            failures.append(f"{tk}: exceeded memory gate ({reason})")
         for bench_key in ("bfcl_function_calling", "gsm8k", "humaneval_coding", "mmlu_cs"):
             bench = entry.get(bench_key)
             if isinstance(bench, dict) and float(bench.get("accuracy_pct", 0.0)) <= 0.0:

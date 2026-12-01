@@ -459,4 +459,7 @@ fn set_configured_model_updates_active_tokenizer_after_first_use() {
     set_configured_model("qwen3.5-27b");
     assert_eq!(TOKENIZER.active_repo(), hf_tokenizer_repo("qwen3.5-27b"));
     assert!(TOKENIZER.active_repo().is_some());
+    // Restore default mock model before releasing `EnvGuard` so parallel unit
+    // tests continue using the baseline fallback tokenizer.
+    set_configured_model("mock-model");
 }

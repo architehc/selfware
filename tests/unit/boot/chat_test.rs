@@ -143,3 +143,200 @@ fn retrieve_snippet_skips_oversized_markdown_files() {
     std::fs::write(dir.path().join("huge.md"), huge).unwrap();
     assert!(retrieve_snippet(dir.path(), "endpoint context_length").is_none());
 }
+
+#[test]
+fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_disk() {
+    use super::{
+        build_boot_chat_environment_from_parts, build_hardware_capability_brief,
+        execute_boot_chat_action, format_boot_chat_welcome_banner, BootChatAction,
+        InstalledLocalRuntimes,
+    };
+    use crate::boot::model::{
+        BootMemorySnapshot, BONSAI_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID, SHIPPED_BOOT_MODEL_ID,
+    };
+    use crate::engine::HardwareProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Discrete GPU fit: 16 GiB CUDA GPU + 6 GiB free / 8 GiB total host RAM + 25 GiB free disk.
+    //    Host-only `readiness.ram_ok` is false for Inkling (10,900 MiB) and Bonsai (7,600 MiB),
+    //    but `hardware_fits` is true because discrete VRAM covers weights+KV and host RAM >= floor.
+    let gpu_hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":6144,"gpus":[{"vendor":"Nvidia","name":"RTX 4080","vram_total_mb":16384,"vram_free_mb":15500,"vram_free_measured":true,"unified_memory":false}]}"#,
+    )
+    .unwrap();
+    let gpu_mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 6144,
+        system_total_mb: 8192,
+        measured: true,
+    };
+    let gpu_env = build_boot_chat_environment_from_parts(
+        gpu_hw,
+        gpu_mem,
+        25_600,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let gpu_banner = format_boot_chat_welcome_banner(&gpu_env, "http://127.0.0.1:8787/v1");
+    let gpu_brief = build_hardware_capability_brief(&gpu_env);
+    let gpu_rec = execute_boot_chat_action(BootChatAction::RecommendModel, &gpu_env);
+    assert!(
+        gpu_banner.contains(&format!("{INKLING_2_MINI_MODEL_ID}: FITS"))
+            && gpu_banner.contains(&format!("{BONSAI_27B_MODEL_ID}: FITS")),
+        "discrete GPU host must mark Inkling and Bonsai FITS, got:\n{gpu_banner}"
+    );
+    assert!(!gpu_banner.contains("TOO LARGE"));
+    assert!(gpu_brief.contains(&format!("`{INKLING_2_MINI_MODEL_ID}`: FITS")));
+    assert!(!gpu_brief.contains("INSUFFICIENT_MEMORY"));
+    assert!(gpu_rec.contains(&format!("`{INKLING_2_MINI_MODEL_ID}` [FITS]")));
+    assert!(!gpu_rec.contains("EXCEEDS RAM/VRAM"));
+
+    // 2. Unmeasured RAM: CPU-only host where OS could not measure free RAM.
+    let unmeasured_ram_hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Generic x64","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":0,"ram_available_measured":false}"#,
+    )
+    .unwrap();
+    let unmeasured_ram_mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 0,
+        system_total_mb: 16384,
+        measured: false,
+    };
+    let unmeasured_ram_env = build_boot_chat_environment_from_parts(
+        unmeasured_ram_hw,
+        unmeasured_ram_mem,
+        25_600,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let ur_banner =
+        format_boot_chat_welcome_banner(&unmeasured_ram_env, "http://127.0.0.1:8787/v1");
+    let ur_brief = build_hardware_capability_brief(&unmeasured_ram_env);
+    assert!(
+        ur_banner.contains(&format!("{SHIPPED_BOOT_MODEL_ID}: UNMEASURED"))
+            && !ur_banner.contains("TOO LARGE"),
+        "unmeasured RAM must render UNMEASURED (never TOO LARGE), got:\n{ur_banner}"
+    );
+    assert!(
+        ur_brief.contains(&format!("`{SHIPPED_BOOT_MODEL_ID}`: MEMORY_UNMEASURED"))
+            && !ur_brief.contains("INSUFFICIENT_MEMORY"),
+        "unmeasured RAM brief must render MEMORY_UNMEASURED, got:\n{ur_brief}"
+    );
+
+    // 3. Unmeasured disk: ample RAM (32 GiB), uncached models, disk mount unknown (`disk_measured = false`).
+    let ample_cpu_hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":28672}"#,
+    )
+    .unwrap();
+    let ample_mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 28_672,
+        system_total_mb: 32_768,
+        measured: true,
+    };
+    let unmeasured_disk_env = build_boot_chat_environment_from_parts(
+        ample_cpu_hw.clone(),
+        ample_mem.clone(),
+        0,
+        false,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let ud_banner =
+        format_boot_chat_welcome_banner(&unmeasured_disk_env, "http://127.0.0.1:8787/v1");
+    let ud_brief = build_hardware_capability_brief(&unmeasured_disk_env);
+    assert!(
+        ud_banner.contains(&format!("{SHIPPED_BOOT_MODEL_ID}: DISK UNMEASURED"))
+            && !ud_banner.contains(": FITS"),
+        "uncached tier with unmeasured disk must render DISK UNMEASURED (never FITS), got:\n{ud_banner}"
+    );
+    assert!(
+        ud_brief.contains(&format!("`{SHIPPED_BOOT_MODEL_ID}`: DISK UNMEASURED")),
+        "brief must render DISK UNMEASURED, got:\n{ud_brief}"
+    );
+
+    // 4. Insufficient disk: ample RAM (32 GiB), uncached models, measured 100 MiB free disk.
+    let low_disk_env = build_boot_chat_environment_from_parts(
+        ample_cpu_hw,
+        ample_mem,
+        100,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let ld_banner = format_boot_chat_welcome_banner(&low_disk_env, "http://127.0.0.1:8787/v1");
+    let ld_brief = build_hardware_capability_brief(&low_disk_env);
+    assert!(
+        ld_banner.contains(&format!("{SHIPPED_BOOT_MODEL_ID}: LOW DISK"))
+            && !ld_banner.contains(": FITS"),
+        "insufficient disk must render LOW DISK (never FITS), got:\n{ld_banner}"
+    );
+    assert!(
+        ld_brief.contains(&format!("`{SHIPPED_BOOT_MODEL_ID}`: INSUFFICIENT_DISK")),
+        "brief must render INSUFFICIENT_DISK, got:\n{ld_brief}"
+    );
+}
+
+#[test]
+fn show_download_commands_guides_remote_cards_when_no_local_model_fits() {
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_chat_action, BootChatAction,
+        InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tiny_hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Tiny VPS","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":256}"#,
+    )
+    .unwrap();
+    assert_eq!(tiny_hw.recommended_cohort_model_id(), "openrouter-free");
+    let tiny_mem = BootMemorySnapshot {
+        selfware_rss_mb: 44,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 44,
+        system_available_mb: 256,
+        system_total_mb: 512,
+        measured: true,
+    };
+    let env = build_boot_chat_environment_from_parts(
+        tiny_hw,
+        tiny_mem,
+        10_240,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let cmds = execute_boot_chat_action(BootChatAction::ShowDownloadCommands, &env);
+    assert!(
+        cmds.contains("openrouter-free") && cmds.contains("selfware-design"),
+        "constrained host ShowDownloadCommands must recommend remote recipe cards, got:\n{cmds}"
+    );
+    assert!(cmds.contains("selfware boot") && cmds.contains("selfware boot --cards"));
+    assert!(
+        !cmds.contains("/endpoint upgrade"),
+        "constrained host must NOT emit local `/endpoint upgrade`, got:\n{cmds}"
+    );
+    assert!(
+        !cmds.contains("engine plan boot-assistant"),
+        "constrained host must NOT emit `selfware engine plan boot-assistant`, got:\n{cmds}"
+    );
+}

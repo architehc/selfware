@@ -349,6 +349,27 @@ fn lfm3_context_windows_64k_128k_256k_and_platform_runtimes_resolve() {
         resolve_boot_model_context(Some("lfm3-1.7b-gsq-slq"), Some(LFM3_CTX_256K)),
         LFM3_CTX_256K
     );
+    // Smaller explicit context_length overrides MUST be honored even on context-tagged aliases
+    assert_eq!(
+        resolve_boot_model_context(Some("lfm3-1.7b-gsq-256k"), Some(32_768)),
+        32_768
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("lfm3-1.7b-gsq-128k"), Some(16_384)),
+        16_384
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("lfm3-1.7b-gsq-256k"), Some(8_192)),
+        8_192
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("lfm3-1.7b-gsq-256k"), None),
+        LFM3_CTX_256K
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("lfm3-1.7b-gsq-256k"), Some(0)),
+        LFM3_CTX_256K
+    );
 
     // Server args for 64k and 128k use q8_0 KV cache + -np 1 --no-repack; 256k uses q4_0 KV cache (<2 GiB RSS)
     let model_path = PathBuf::from("/tmp/LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf");
@@ -893,4 +914,129 @@ fn llama_server_early_exit_error_surfaces_windows_dll_hint_only_on_status_dll_no
     assert!(normal_err.contains("failed to load model"));
     assert!(!normal_err.contains("VCRUNTIME140.dll"));
     assert!(!normal_err.contains("vc_redist.x64.exe"));
+}
+
+#[test]
+fn embedded_ranker_prefers_lan_and_loopback_over_million_token_external_cloud() {
+    // 1. LAN server (32k ctx, 25ms) beats 1M-context external cloud row (5ms) when neither matches preferred model.
+    let lan_vs_cloud = super::build_embedded_functiongemma_reply(
+        "Preferred model: deepseek-r1\n\
+         Probed healthy endpoints:\n\
+         [0] Cloud Catalog (https://api.example.com/v1) — latency 5ms, ctx 1000000, models: [\"other-cloud\"]\n\
+         [1] LAN vLLM (http://192.168.1.50:8000/v1) — latency 25ms, ctx 32768, models: [\"qwen3-32b\"]",
+    );
+    assert!(
+        lan_vs_cloud.contains("SELECT [1]") && lan_vs_cloud.contains("\"selected_index\":1"),
+        "LAN server [1] must outrank 1M external cloud [0], got: {lan_vs_cloud}"
+    );
+
+    // 2. Loopback beats PrivateLan when model match and profile status are equal.
+    let loopback_vs_lan = super::build_embedded_functiongemma_reply(
+        "Configured preferred model: qwen3-8b\n\
+         Verified live candidates:\n\
+         [0] provider=LAN Server | endpoint=http://10.0.0.20:8000/v1 | model=qwen3-8b | context_length=65536 | latency_ms=4\n\
+         [1] provider=Local Server | endpoint=http://127.0.0.1:8080/v1 | model=qwen3-8b | context_length=32768 | latency_ms=12",
+    );
+    assert!(
+        loopback_vs_lan.contains("SELECT [1]") && loopback_vs_lan.contains("\"selected_index\":1"),
+        "Loopback [1] must outrank LAN [0] under Loopback > PrivateLan > ExternalCloud, got: {loopback_vs_lan}"
+    );
+}
+
+#[tokio::test]
+async fn ensure_llama_server_failed_replacement_preserves_existing_cached_binary() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let boot_tmp = tempfile::tempdir().unwrap();
+    let bin_dir = boot_tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let cached_bin = bin_dir.join(super::LLAMA_SERVER_BIN_NAME);
+    let original_bytes = b"#!/bin/sh\necho cached-llama-server\n";
+    std::fs::write(&cached_bin, original_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&cached_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cached_bin, perms).unwrap();
+    }
+    std::fs::write(
+        bin_dir.join(super::LLAMA_RUNTIME_MARKER_FILE),
+        "000000000000000000000000000000000000000000000000000000000000b121\n",
+    )
+    .unwrap();
+
+    // Mock download server returning corrupted payload (SHA-256 mismatch).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = b"corrupted-archive-bytes";
+    let payload_len = payload.len() as u64;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = b"corrupted-archive-bytes";
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+
+    let leaked_url: &'static str =
+        Box::leak(format!("http://{addr}/llama-b12859-test.tar.gz").into_boxed_str());
+    let spec = super::LlamaServerRuntimeSpec {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        archive_name: "llama-b12859-test.tar.gz",
+        url: leaked_url,
+        sha256: "9b707737264d11dc6dac579734dc69549a893783a478f0e18f799dc79a4be6c4",
+        size_bytes: payload_len,
+    };
+
+    // 1. With a PATH fallback binary available, failed refresh returns PATH hit AND leaves cached_bin untouched.
+    let path_tmp = tempfile::tempdir().unwrap();
+    let path_bin = path_tmp.path().join(super::LLAMA_SERVER_BIN_NAME);
+    std::fs::write(&path_bin, b"#!/bin/sh\necho path-llama\n").unwrap();
+    let resolved_via_path = super::ensure_llama_server_with_spec(
+        boot_tmp.path(),
+        Some(&spec),
+        Some(path_tmp.path().as_os_str()),
+    )
+    .await
+    .expect("PATH fallback must succeed when replacement fails");
+    assert_eq!(resolved_via_path, path_bin);
+    assert!(
+        cached_bin.is_file(),
+        "pre-existing boot_dir/bin/llama-server must not be deleted on failed replacement"
+    );
+    assert_eq!(std::fs::read(&cached_bin).unwrap(), original_bytes);
+
+    // 2. With empty PATH, failed refresh retains the pre-existing cached binary intact and cleans up staging dirs.
+    let resolved_cached = super::ensure_llama_server_with_spec(boot_tmp.path(), Some(&spec), None)
+        .await
+        .expect("existing cached binary fallback must succeed when offline/failed");
+    assert_eq!(resolved_cached, cached_bin);
+    assert_eq!(std::fs::read(&cached_bin).unwrap(), original_bytes);
+    assert!(
+        !super::runtime_marker_matches(&bin_dir, spec.sha256),
+        "failed replacement must not claim the new .runtime-sha256 digest"
+    );
+    let leftover_stages: Vec<_> = std::fs::read_dir(boot_tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".llama-stage-"))
+        .collect();
+    assert!(
+        leftover_stages.is_empty(),
+        "staging directories must be cleaned up on failure: {leftover_stages:?}"
+    );
 }

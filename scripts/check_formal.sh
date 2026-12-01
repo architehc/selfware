@@ -102,6 +102,7 @@ print("[\n" + ",\n".join("  " + json.dumps(r) for r in rows) + "\n]")
 
     if [ "${WRITE}" -eq 1 ]; then
         cp "${generated}" "${table}"
+        chmod 644 "${table}"
         rm -f "${generated}"
         echo "check_formal: wrote ${table} ($(grep -c '^  \[' "${table}") transitions)"
         return 0
@@ -150,6 +151,7 @@ for name, width in widths.items():
         local table="${FORMAL}/review_${name}_table.json"
         if [ "${WRITE}" -eq 1 ]; then
             cp "${out}/review_${name}_table.json" "${table}"
+            chmod 644 "${table}"
             echo "check_formal: wrote ${table} ($(grep -c '^  \[' "${table}") rows)"
         elif ! diff -u "${table}" "${out}/review_${name}_table.json"; then
             rm -rf "${out}"

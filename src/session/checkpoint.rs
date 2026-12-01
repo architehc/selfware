@@ -2359,6 +2359,17 @@ impl CheckpointManager {
     /// This is best-effort — any delete errors are logged and swallowed so a
     /// pruning failure never fails a `save`.
     fn prune_old_checkpoints(&self) {
+        self.prune_old_checkpoints_with_cap(MAX_CHECKPOINT_FILES);
+    }
+
+    /// Best-effort retention pruning parameterized by `max_keep`.
+    ///
+    /// Acquires a non-blocking exclusive [`FileLock`] BEFORE unlinking a
+    /// checkpoint's primary, delta, or backup files (skipping any checkpoint
+    /// locked by another writer or reentrantly held by the current save), and
+    /// intentionally leaves `*.json.lock` advisory lock files in place to
+    /// preserve single-inode mutual exclusion across concurrent openers.
+    pub(crate) fn prune_old_checkpoints_with_cap(&self, max_keep: usize) {
         // Prune the per-task subdirectories FIRST — they grow independently of
         // the flat `.json` files (one `<task_id>/failure_mode.json` dir per run)
         // and the `.json` logic below early-returns when few checkpoints exist,
@@ -2401,11 +2412,11 @@ impl CheckpointManager {
                 }
                 continue;
             }
-            // Only consider .json files (not .json.tmp.*, .delta.jsonl).
+            // Only consider .json files (not .json.tmp.*, .delta.jsonl, .json.lock).
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            // Skip backup files.
+            // Skip backup/temp files.
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if stem.ends_with(".bak") || stem.ends_with(".tmp") {
                     continue;
@@ -2418,19 +2429,27 @@ impl CheckpointManager {
             json_files.push((path, mtime));
         }
 
-        if json_files.len() <= MAX_CHECKPOINT_FILES {
+        if json_files.len() <= max_keep {
             return;
         }
 
         // Sort by mtime descending (most recent first).
         json_files.sort_by_key(|b| std::cmp::Reverse(b.1));
 
-        let to_delete = &json_files[MAX_CHECKPOINT_FILES..];
+        let to_delete = &json_files[max_keep..];
+        let mut pruned = 0usize;
         for (path, _) in to_delete {
+            let Ok(lock) = FileLock::try_acquire(path) else {
+                continue;
+            };
+            if !lock.held {
+                continue;
+            }
+
             // Derive the delta and backup paths from the checkpoint path.
             // The path is `checkpoints_dir/<task_id>.json`.
             // Delta:  `checkpoints_dir/<task_id>.delta.jsonl`
-            // Backup:  `checkpoints_dir/<task_id>.json.bak`
+            // Backup: `checkpoints_dir/<task_id>.json.bak`
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -2469,43 +2488,17 @@ impl CheckpointManager {
                 }
             }
 
-            // Only remove the advisory `.json.lock` sibling when all checkpoint
-            // artifacts are absent AND acquiring a non-blocking exclusive lock
-            // succeeds — never unlink a lock inode another writer may hold.
-            let lock_path = lock_sibling_path(path);
-            if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_file())
-                && fs::symlink_metadata(path).is_err()
-                && fs::symlink_metadata(&delta_path).is_err()
-                && fs::symlink_metadata(&bak_path).is_err()
-            {
-                if let Ok(lock) = FileLock::try_acquire(path) {
-                    let still_absent = lock.held
-                        && fs::symlink_metadata(path).is_err()
-                        && fs::symlink_metadata(&delta_path).is_err()
-                        && fs::symlink_metadata(&bak_path).is_err();
-                    if still_absent {
-                        match fs::remove_file(&lock_path) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            #[cfg(windows)]
-                            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    "prune_old_checkpoints: failed to delete lock {:?}: {}",
-                                    lock_path,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            // Never unlink `lock_sibling_path(path)` (`*.json.lock`): unlinking an
+            // advisory flock file while an fd is open splits the inode and breaks
+            // mutual exclusion for blocked or racing writers.
+            pruned += 1;
+            drop(lock);
         }
 
         tracing::debug!(
             "prune_old_checkpoints: pruned {} checkpoint(s) exceeding cap of {}",
-            to_delete.len(),
-            MAX_CHECKPOINT_FILES,
+            pruned,
+            max_keep,
         );
     }
 

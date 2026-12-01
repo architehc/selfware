@@ -82,6 +82,54 @@ impl Drop for ProcessGroupGuard {
 /// terminal Ctrl-C reaches selfware (which cancels and kills the group), not the
 /// child directly. Do not use it for interactive children the user drives from
 /// the terminal (pagers, `!cmd` passthrough).
+/// Spawn a `tokio::process::Command`, retrying transient Linux `ETXTBSY`
+/// (`ErrorKind::ExecutableFileBusy`) races caused when a sibling thread forks
+/// while a freshly written script/binary descriptor is closing.
+pub async fn spawn_tokio_retry_etxtbsy(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    let mut attempt = 0u32;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Run a synchronous `std::process::Command::output`, retrying transient Linux
+/// `ETXTBSY` (`ExecutableFileBusy`) both on direct `execve` of `cmd` and when a
+/// POSIX wrapper script (`#!/bin/sh\nexec 'target'`) hits `"Text file busy"`
+/// (`exit 126`) exec'ing a freshly written target binary.
+pub fn std_output_retry_etxtbsy(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    let mut attempt = 0u32;
+    loop {
+        match cmd.output() {
+            Ok(out) => {
+                let busy_subexec = out.status.code() == Some(126)
+                    && String::from_utf8_lossy(&out.stderr).contains("Text file busy");
+                if busy_subexec && attempt < 10 {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Ok(out);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub async fn output_in_process_group(
     cmd: &mut tokio::process::Command,
 ) -> std::io::Result<std::process::Output> {
@@ -91,7 +139,7 @@ pub async fn output_in_process_group(
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_tokio_retry_etxtbsy(cmd).await?;
     let mut guard = ProcessGroupGuard::new(child.id());
     // Keep the leader unreaped until inherited output pipes have reached EOF.
     // Otherwise a descendant can hold a pipe open after the leader was reaped,
@@ -362,7 +410,9 @@ pub async fn run_command_bounded(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(CommandRunError::Spawn)?;
+    let mut child = spawn_tokio_retry_etxtbsy(&mut cmd)
+        .await
+        .map_err(CommandRunError::Spawn)?;
     let child_pid = child.id();
     let mut pg_guard = ProcessGroupGuard::new(child_pid);
 

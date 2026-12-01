@@ -150,13 +150,12 @@ pub const GIT_ATTR_SOURCE_MIN: (u32, u32) = (2, 40);
 /// Git-146)` → `(2, 39)`), `None` when it does not run or says something
 /// else. `env` is the whole environment it runs with.
 pub fn git_version(git: &Path, env: &[(OsString, OsString)]) -> Option<(u32, u32)> {
-    let out = std::process::Command::new(git)
-        .env_clear()
+    let mut cmd = std::process::Command::new(git);
+    cmd.env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
+        .stdin(std::process::Stdio::null());
+    let out = crate::tools::process_guard::std_output_retry_etxtbsy(&mut cmd)
         .ok()
         .filter(|o| o.status.success())?;
     parse_git_version(&String::from_utf8_lossy(&out.stdout))

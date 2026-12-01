@@ -40,7 +40,7 @@ specs), and end-to-end honesty, safety, Windows, and interactive TUI improvement
     sparse MoE `128E/8A`, 10,900–11,600 MiB budget at `32k`–`128k` with `-np 1`
     and bounded sliding-window attention `LLAMA_ARG_SWA_FULL=0`).
 - **Cross-vendor hardware capability probe & engine planner (`selfware engine`, `src/engine/`).**
-  Added `selfware engine <probe|status|preflight|packs|plan>` and
+  Added `selfware engine <probe|status|preflight|packs|plan|run>` and
   `selfware models <list|fit|inspect>`, dispatched before config loading so
   offline or broken-TOML hosts can inspect CPU SIMD ISA (`AVX2+FMA`, `AVX-512 VNNI`,
   `ARM64 NEON`/`DotProd`/`I8MM`), Linux cgroup v1/v2 memory limits, Apple Metal
@@ -48,12 +48,15 @@ specs), and end-to-end honesty, safety, Windows, and interactive TUI improvement
   NVIDIA NVML CUDA, AMD ROCm KFD/DRM sysfs, hardware Vulkan ICDs, constant-memory
   GGUF v3 header budgets (`Model Weights + KV Cache + Compute Headroom`), and
   realistic speed/context/task expectations.
-- **Pure-Rust Strata-inspired quantization & MoE residency kernels (`src/engine/quant_kernels.rs`, `src/engine/moe_residency.rs`).**
-  Implemented portable runtime-SIMD-dispatched (`SELFWARE_FORCE_ISA`) kernels for
-  IEEE-754 binary16 round-to-nearest-even `f32_to_f16`, `ggml`-compatible `Q2_0`,
-  PrismML `PTQ1_0` (`GGML_TYPE_PTQ1_0 = 143`) + normalized Sylvester Walsh-Hadamard
-  (`prism.hadamard`), FWHT-rotated `Q4_0` KV-cache compression, and 3-tier MoE
-  expert residency planning (`GPU VRAM` / `Host RAM` / `NVMe mmap`).
+- **Pure-Rust Gemma 3 GGUF engine, quantization & MoE residency kernels (`src/engine/`).**
+  Added zero-copy mmap GGUF v2/v3 loading + SentencePiece tokenizer (`gguf_loader.rs`),
+  `Q2_K`–`Q6_K`/`IQ4_NL`/`IQ4_XS`/`IQ3_S` + split-SOA `Q8_0` SIMD dot products
+  (`k_quants.rs`), paged quantized `F32`/`F16`/`Q8_0`/`RotatedQ4_0` SWA KV cache
+  (`kv_cache.rs`), pure-Rust in-process Gemma 3 neural inference + OpenAI-compatible
+  server (`native_gemma3.rs`, `native_server.rs`, `selfware engine run`), IEEE-754
+  round-to-nearest-even `f32_to_f16`, `ggml`-compatible `Q2_0`, PrismML `PTQ1_0`
+  (`GGML_TYPE_PTQ1_0 = 143`) + Sylvester Walsh-Hadamard (`quant_kernels.rs`), and
+  3-tier MoE expert residency planning (`moe_residency.rs`).
 - **Multi-model, multi-infrastructure verification suite (`scripts/eval_local_models.py`).**
   Added `SELFWARE_SIMULATE_HARDWARE_JSON` (marking `hardware.simulated = true`)
   and `python3 scripts/eval_local_models.py --hardware-matrix-check <selfware-bin>`
@@ -64,9 +67,9 @@ specs), and end-to-end honesty, safety, Windows, and interactive TUI improvement
   alongside live cohort evaluation on GSM8K, HumanEval (isolated scrubbed temp
   dirs), BFCL, MMLU-CS, hard RSS+VRAM ceilings, and degenerate reasoning-loop guards.
 - **Lean 4 formal verification Wave 21 (`PA79–PA82`, `402` rows in `phi_arena_trust_table.json`, `1,063` total rows).**
-  `formal/PhiArenaAndTrustBounds.lean` (`10,224` lines, `442` theorems) adds
+  `formal/PhiArenaAndTrustBounds.lean` (`10,238` lines, `442` theorems) adds
   sections `PA79`–`PA82`, bringing the 11 `.lean` specifications in `formal/` to
-  `14,940` lines, `680` theorems, and `1,063` JSON decision-table rows with zero
+  `14,954` lines, `680` theorems, and `1,063` JSON decision-table rows with zero
   `sorry`/`admit`/`axiom`.
 - **Endpoint scout failover, Phi Fox meta-agent & TUI Garden View (`0.9.10`–`0.9.14`).**
   Added headless `llm_doctor::preflight_endpoint` (`0.9.10`), the Phi Fox
@@ -110,15 +113,18 @@ specs), and end-to-end honesty, safety, Windows, and interactive TUI improvement
   lookalike domains (`localhost.attacker.example`), public `172.x` outside
   `172.16.0.0/12`, and public `100.x` outside Tailscale CGNAT `100.64.0.0/10`
   are classified as `ExternalCloud` rather than local or LAN compute.
-- **Scrubbed subprocess environments with Windows Winsock preservation.**
-  `src/safety/process_env.rs` and `scripts/eval_local_models.py` strip ambient
-  credentials while preserving `SystemRoot`/`WINDIR` required for Windows Winsock
-  TLS resolution (`0.9.11`–`0.9.15`).
+- **Scrubbed subprocess environments, `FD_CLOEXEC` descriptor isolation & Windows Winsock preservation.**
+  `src/safety/process_env.rs`, `src/tools/pty_shell.rs`, and `scripts/eval_local_models.py`
+  strip ambient credentials, mark inherited descriptors `>= 3` (`>= 4` in `pty_shell`
+  supervisors) `FD_CLOEXEC` so child processes cannot reopen leaked parent IPC pipes,
+  and preserve `SystemRoot`/`WINDIR` required for Windows Winsock TLS resolution
+  (`0.9.11`–`0.9.15`).
 
 ### Fixed
-- **Advisory `flock`-safe checkpoint lock pruning & non-destructive memory loading.**
-  `CheckpointManager` unlinks `.json.lock` during cleanup only when `.json`, `.bak`,
-  and `.delta` are all absent and non-blocking `FileLock::try_acquire` succeeds;
+- **Advisory `flock`-safe checkpoint pruning & non-destructive memory loading.**
+  `CheckpointManager` acquires non-blocking `FileLock::try_acquire` before deleting
+  `.json`, `.bak`, and `.delta.jsonl` artifacts, skips locked checkpoints, and never
+  unlinks advisory `.json.lock` inodes;
   `LongTermStore::load_all()` retains the `MAX_LOADED_FILES` most recent records
   in memory without deleting user files on disk.
 - **Cgroup-clamped RAM, zero-available-RAM guard & discrete VRAM fit coherence.**

@@ -17,7 +17,7 @@ pub mod status_line;
 pub mod tasks_view;
 mod widgets;
 
-pub use app::{App, AppState, ChatMessage, MessageRole, TaskProgress};
+pub use app::{App, AppState, ChatMessage, MessageRole, PasteTarget, TaskProgress};
 pub use dashboard_widgets::{
     render_active_tools, render_active_tools_pane, render_garden_health, render_garden_health_pane,
     render_help_overlay, render_help_overlay_scrolled, render_logs, render_logs_pane,
@@ -772,21 +772,34 @@ pub(crate) fn write_system_clipboard(text: &str) -> std::result::Result<&'static
     }
 }
 
-/// Detect if `text` is a path to an image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`).
-/// Strips surrounding quotes or `file://` URI prefixes from drag-and-drop terminal pastes.
-/// Non-existent paths are accepted ONLY when formatted as an explicit path (`/`, `\`, `C:\`, `file://`),
-/// never bare tokens like `icon.png`.
+/// Detect if `text` is a path to an existing image file on disk (`.png`, `.jpg`, `.jpeg`,
+/// `.webp`, `.gif`, `.bmp`, `.svg`, `.tiff`).
+/// Strips surrounding quotes or `file://` URI prefixes from drag-and-drop terminal pastes,
+/// and returns `Some` **only** when the resolved file exists as a regular file on disk
+/// (`candidate.is_file()` or `cwd.join(candidate).is_file()`).
 pub(crate) fn detect_image_path_in_text(text: &str, cwd: &std::path::Path) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 1024 {
         return None;
     }
     let unquoted_raw = trimmed.trim_matches('"').trim_matches('\'').trim();
-    let had_file_scheme = unquoted_raw.starts_with("file://");
-    let unquoted = unquoted_raw
-        .strip_prefix("file://")
-        .unwrap_or(unquoted_raw)
-        .trim();
+    let stripped_scheme = match unquoted_raw.strip_prefix("file://") {
+        Some(rest) => {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 4
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+                && matches!(bytes[3], b'/' | b'\\')
+            {
+                &rest[1..]
+            } else {
+                rest
+            }
+        }
+        None => unquoted_raw,
+    };
+    let unquoted = stripped_scheme.trim();
     let lower = unquoted.to_ascii_lowercase();
     let is_img_ext = [
         ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".tiff",
@@ -796,20 +809,16 @@ pub(crate) fn detect_image_path_in_text(text: &str, cwd: &std::path::Path) -> Op
     if !is_img_ext {
         return None;
     }
-    let bytes = unquoted.as_bytes();
-    let has_windows_drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\');
-    let is_explicit_path =
-        had_file_scheme || unquoted.contains('/') || unquoted.contains('\\') || has_windows_drive;
 
+    let normalized = unquoted.replace('\\', "/");
     let candidate = std::path::Path::new(unquoted);
-    if candidate.exists()
-        || cwd.join(candidate).exists()
-        || (is_explicit_path && (had_file_scheme || !unquoted.contains(' ')))
+    let norm_candidate = std::path::Path::new(&normalized);
+    if candidate.is_file()
+        || cwd.join(candidate).is_file()
+        || norm_candidate.is_file()
+        || cwd.join(norm_candidate).is_file()
     {
-        Some(unquoted.replace('\\', "/"))
+        Some(normalized)
     } else {
         None
     }
@@ -1102,8 +1111,14 @@ pub(crate) fn resolve_survey_upgrade_target(
 
     let target = match sub_lower.as_str() {
         // Survey option 1 = stay on base model (no upgrade command dispatched)
-        "1" | "basic" | "base" | "stay" | "gemma" | "270m" if !is_explicit_upgrade => None,
-        "1" | "gemma" | "270m" | "base" | "functiongemma" => Some("functiongemma-270m-it"),
+        "1" | "basic" | "base" | "stay" | "gemma" | "270m" | "boot-assistant"
+            if !is_explicit_upgrade =>
+        {
+            None
+        }
+        "1" | "gemma" | "270m" | "base" | "functiongemma" | "boot-assistant" => {
+            Some("functiongemma-270m-it")
+        }
         "2" | "q4" | "rco" | "lfm" | "lfm3" | "1gb" | "2gb" | "64k" => Some("lfm3-1.7b-gsq-1gb"),
         "128k" | "lfm3-128k" => Some("lfm3-1.7b-gsq-128k"),
         "3" | "256k" | "lfm3-256k" | "long" => Some("lfm3-1.7b-gsq-256k"),
@@ -1117,6 +1132,140 @@ pub(crate) fn resolve_survey_upgrade_target(
         _ => None,
     };
     (target, implied_arg)
+}
+
+/// Whether `sub_lower` under `/phi <sub_verb>` is a model-fit survey or upgrade alias.
+pub(crate) fn is_phi_survey_or_upgrade_subcommand(sub_lower: &str) -> bool {
+    matches!(
+        sub_lower,
+        "survey"
+            | "upgrade"
+            | "fit"
+            | "morph"
+            | "rco"
+            | "q4"
+            | "lfm"
+            | "lfm3"
+            | "bonsai"
+            | "27b"
+            | "ptq1"
+            | "inkling"
+            | "inkling2"
+    )
+}
+
+/// Shared execution path for `/survey`, `/upgrade`, bare model aliases (`/q4`, `/lfm3`,
+/// `/bonsai`, `/inkling`), and `/phi survey|upgrade|q4|lfm3|bonsai|inkling`.
+///
+/// Honest status (`AGENTS.md` Rule 3):
+/// - Dispatches `/endpoint upgrade {target_model}` (via `enqueue_user_message` when a task
+///   is running, or `user_input_tx.send` when idle) BEFORE rendering any `"Selected ..."`
+///   banner, and withholds `"Selected ..."` if dispatch fails.
+/// - For Option 1 / `boot-assistant` (`upgrade_target == None`), reports staying on the
+///   base model without claiming an upgrade.
+/// - Returns `true` iff an `/endpoint upgrade {target_model}` command was dispatched.
+pub(crate) fn execute_survey_or_upgrade_command(
+    raw_cmd: &str,
+    arg: &str,
+    app: &mut App,
+    task_control: &crate::lifecycle::control::TaskControl,
+    user_input_tx: &std::sync::mpsc::Sender<String>,
+    shared_state: &SharedDashboardState,
+) -> bool {
+    let raw_trimmed = raw_cmd.trim();
+    let raw_lower = raw_trimmed.to_ascii_lowercase();
+    let canon = resolve_forgiving_slash_command(&raw_lower).0;
+    let (effective_raw_cmd, effective_arg) = if matches!(canon, "/phi" | "/arena") {
+        let sub = arg.trim();
+        let (sub_verb, sub_rest) = sub.split_once(' ').unwrap_or((sub, ""));
+        (
+            format!("/{}", sub_verb.to_ascii_lowercase()),
+            sub_rest.trim(),
+        )
+    } else {
+        (raw_trimmed.to_string(), arg.trim())
+    };
+
+    let (upgrade_target, effective_sub) =
+        resolve_survey_upgrade_target(&effective_raw_cmd, effective_arg);
+
+    let task_running = app.state == AppState::RunningTask
+        && !task_control
+            .snapshot()
+            .is_some_and(|live| live.state.is_terminal());
+
+    if let Some(target_model) = upgrade_target {
+        let upgrade_cmd = format!("/endpoint upgrade {target_model}");
+        let spec_detail = crate::boot::find_boot_model_spec(target_model)
+            .map(|s| format!(" (`{}`)", s.file_name))
+            .unwrap_or_default();
+
+        if task_running {
+            let queued_total = task_control.enqueue_user_message(upgrade_cmd);
+            let guide =
+                crate::boot::format_model_fit_survey_and_upgrade_guide(effective_sub.as_deref());
+            app.add_system_message(&guide);
+            app.add_system_message(&format!(
+                "🦊 Queued model upgrade `/endpoint upgrade {target_model}`{spec_detail} (#{queued_total} in `/queue`)."
+            ));
+            with_dashboard_state(shared_state, |state| {
+                state.queued_count = queued_total;
+                state.log(
+                    LogLevel::Info,
+                    &format!("Queued model upgrade `{target_model}` (#{queued_total})"),
+                );
+            });
+            true
+        } else if user_input_tx.send(upgrade_cmd).is_ok() {
+            let guide =
+                crate::boot::format_model_fit_survey_and_upgrade_guide(effective_sub.as_deref());
+            app.add_system_message(&guide);
+            app.add_system_message(&format!(
+                "🦊 Upgrading local harness model to `{target_model}`{spec_detail} → check Logs panel for download & boot progress."
+            ));
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Info,
+                    &format!("Dispatched `/endpoint upgrade {target_model}`"),
+                );
+            });
+            true
+        } else {
+            // Channel disconnected: never render "Selected ..." when dispatch failed.
+            let guide = crate::boot::format_model_fit_survey_and_upgrade_guide(None);
+            app.add_system_message(&guide);
+            app.add_system_message(&format!(
+                "⚠️ Could not dispatch `/endpoint upgrade {target_model}` — agent input channel is closed."
+            ));
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Warning,
+                    &format!(
+                        "Failed to dispatch `/endpoint upgrade {target_model}` (channel closed)"
+                    ),
+                );
+            });
+            false
+        }
+    } else {
+        let non_upgrade_answer = match effective_sub
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "basic" | "base" | "stay" | "gemma" | "270m" | "boot-assistant") => {
+                Some("1")
+            }
+            Some("6" | "remote" | "lan" | "hf") => Some("6"),
+            _ => None,
+        };
+        let guide = crate::boot::format_model_fit_survey_and_upgrade_guide(non_upgrade_answer);
+        app.add_system_message(&guide);
+        with_dashboard_state(shared_state, |state| {
+            state.log(LogLevel::Info, "Displayed Model Fit Survey & Upgrade Guide");
+        });
+        false
+    }
 }
 
 /// Compute the next `mouse_capture_enabled` state for `/mouse` and `/select`.
@@ -1629,32 +1778,11 @@ pub fn run_tui_dashboard_with_events(
         // Handle events (bracketed paste + mouse + keyboard)
         let next_event = read_event(100)?;
         if let Some(Event::Paste(pasted)) = next_event {
-            if !show_help && pending_permission.is_none() {
-                if let Some(img_path) = detect_image_path_in_text(&pasted, &cwd) {
-                    let token = format!("[Image: {img_path}] ");
-                    app.on_paste(&token);
-                    app.add_system_message(&format!(
-                        "🖼️ Attached pasted image `{img_path}` to Chat input!"
-                    ));
-                    with_dashboard_state(&shared_state, |state| {
-                        state.log(
-                            LogLevel::Info,
-                            &format!("🖼️ Attached pasted image `{img_path}`"),
-                        );
-                    });
-                    needs_redraw = true;
-                } else {
-                    let inserted = app.on_paste(&pasted);
-                    if inserted > 0 {
-                        with_dashboard_state(&shared_state, |state| {
-                            state.log(
-                                LogLevel::Info,
-                                &format!("📋 Pasted {} char(s) into input", inserted),
-                            );
-                        });
-                        needs_redraw = true;
-                    }
-                }
+            if !show_help
+                && pending_permission.is_none()
+                && handle_bracketed_paste(&pasted, &cwd, &mut app, &shared_state)
+            {
+                needs_redraw = true;
             }
             continue;
         }
@@ -3488,30 +3616,14 @@ pub fn run_tui_dashboard_with_events(
                                     );
                                 }
                                 "/survey" | "/upgrade" => {
-                                    let (upgrade_target, effective_sub) =
-                                        resolve_survey_upgrade_target(raw_cmd, arg);
-                                    let guide =
-                                        crate::boot::format_model_fit_survey_and_upgrade_guide(
-                                            effective_sub.as_deref(),
-                                        );
-                                    app.add_system_message(&guide);
-                                    if let Some(target_model) = upgrade_target {
-                                        let _ = user_input_tx
-                                            .send(format!("/endpoint upgrade {target_model}"));
-                                        let spec_detail =
-                                            crate::boot::find_boot_model_spec(target_model)
-                                                .map(|s| format!(" (`{}`)", s.file_name))
-                                                .unwrap_or_default();
-                                        app.add_system_message(&format!(
-                                            "🦊 Upgrading local harness model to `{target_model}`{spec_detail} → check Logs panel for download & boot progress."
-                                        ));
-                                    }
-                                    with_dashboard_state(&shared_state, |state| {
-                                        state.log(
-                                            LogLevel::Info,
-                                            "Displayed Model Fit Survey & Upgrade Guide",
-                                        );
-                                    });
+                                    execute_survey_or_upgrade_command(
+                                        raw_cmd,
+                                        arg,
+                                        &mut app,
+                                        &task_control,
+                                        &user_input_tx,
+                                        &shared_state,
+                                    );
                                 }
                                 "/phi" | "/arena" => {
                                     let sub = arg.trim();
@@ -3541,31 +3653,14 @@ pub fn run_tui_dashboard_with_events(
                                             &shared_state,
                                             phi_arena_pane.as_mut().or(inline_arena_pane.as_mut()),
                                         );
-                                    } else if matches!(
-                                        sub_lower.as_str(),
-                                        "survey"
-                                            | "upgrade"
-                                            | "fit"
-                                            | "rco"
-                                            | "q4"
-                                            | "lfm3"
-                                            | "bonsai"
-                                            | "inkling"
-                                    ) {
-                                        let answer = if !sub_rest.is_empty() {
-                                            Some(sub_rest)
-                                        } else if matches!(
-                                            sub_lower.as_str(),
-                                            "rco" | "q4" | "lfm3" | "bonsai" | "inkling"
-                                        ) {
-                                            Some(sub_lower.as_str())
-                                        } else {
-                                            None
-                                        };
-                                        app.add_system_message(
-                                            &crate::boot::format_model_fit_survey_and_upgrade_guide(
-                                                answer,
-                                            ),
+                                    } else if is_phi_survey_or_upgrade_subcommand(&sub_lower) {
+                                        execute_survey_or_upgrade_command(
+                                            raw_cmd,
+                                            arg,
+                                            &mut app,
+                                            &task_control,
+                                            &user_input_tx,
+                                            &shared_state,
                                         );
                                     } else if matches!(
                                         sub_lower.as_str(),
@@ -3613,16 +3708,37 @@ pub fn run_tui_dashboard_with_events(
                                             | "functiongemma"
                                             | "failover"
                                     ) {
-                                        app.add_system_message(
-                                            "🦊 Phi Fox loading FunctionGemma 270M to scout and switch to a live endpoint...",
-                                        );
-                                        let _ = user_input_tx.send("/endpoint scout".to_string());
-                                        with_dashboard_state(&shared_state, |state| {
-                                            state.log(
-                                                LogLevel::Info,
-                                                "Phi Fox launched FunctionGemma endpoint scout",
+                                        let task_terminal = task_control
+                                            .snapshot()
+                                            .is_some_and(|live| live.state.is_terminal());
+                                        if app.state != AppState::RunningTask || task_terminal {
+                                            app.add_system_message(
+                                                "🦊 Phi Fox loading FunctionGemma 270M to scout and switch to a live endpoint...",
                                             );
-                                        });
+                                            let _ =
+                                                user_input_tx.send("/endpoint scout".to_string());
+                                            with_dashboard_state(&shared_state, |state| {
+                                                state.log(
+                                                    LogLevel::Info,
+                                                    "Phi Fox launched FunctionGemma endpoint scout",
+                                                );
+                                            });
+                                        } else {
+                                            let queued_total = task_control
+                                                .enqueue_user_message("/endpoint scout");
+                                            with_dashboard_state(&shared_state, |state| {
+                                                state.queued_count = queued_total;
+                                                state.log(
+                                                    LogLevel::Info,
+                                                    &format!(
+                                                        "Phi Fox queued FunctionGemma endpoint scout (#{queued_total})"
+                                                    ),
+                                                );
+                                            });
+                                            app.add_system_message(&format!(
+                                                "🦊 Queued `/endpoint scout` (#{queued_total} in `/queue`)."
+                                            ));
+                                        }
                                     } else if sub_lower.is_empty() {
                                         phi_arena_refreshed = Instant::now();
                                         phi_arena_pane =
@@ -4345,7 +4461,66 @@ pub(crate) fn copy_target_to_clipboard(
     }
 }
 
-/// Paste text, a file path, or a clipboard bitmap image into the Chat input buffer.
+/// Handle bracketed terminal paste (`Event::Paste`), distinguishing Command Palette
+/// filter pastes (`AppState::Palette`) from Chat input pastes so image attachment is
+/// NEVER announced unless `[Image: ...]` actually entered `app.input`.
+/// Returns `true` if UI state changed and requires a redraw.
+pub(crate) fn handle_bracketed_paste(
+    pasted: &str,
+    cwd: &std::path::Path,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) -> bool {
+    if app.state == AppState::Palette {
+        if let PasteTarget::PaletteFilter(inserted) = app.on_paste_target(pasted) {
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Info,
+                    &format!("📋 Pasted {inserted} filter char(s) into Command Palette"),
+                );
+            });
+            return true;
+        }
+        return false;
+    }
+
+    if !app.accepts_chat_input_paste() {
+        return false;
+    }
+
+    if let Some(img_path) = detect_image_path_in_text(pasted, cwd) {
+        let token = format!("[Image: {img_path}] ");
+        if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
+            app.add_system_message(&format!(
+                "🖼️ Attached pasted image `{img_path}` to Chat input!"
+            ));
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Info,
+                    &format!("🖼️ Attached pasted image `{img_path}`"),
+                );
+            });
+            return true;
+        }
+        return false;
+    }
+
+    if let PasteTarget::ChatInput(inserted) = app.on_paste_target(pasted) {
+        if inserted > 0 {
+            with_dashboard_state(shared_state, |state| {
+                state.log(
+                    LogLevel::Info,
+                    &format!("📋 Pasted {inserted} char(s) into Chat input"),
+                );
+            });
+            return true;
+        }
+    }
+    false
+}
+
+/// Paste text, a file path, or a clipboard bitmap image into the Chat input buffer
+/// (or filter text into the Command Palette when `AppState::Palette` is open).
 pub(crate) fn paste_clipboard_or_image(
     arg: &str,
     cwd: &std::path::Path,
@@ -4355,20 +4530,89 @@ pub(crate) fn paste_clipboard_or_image(
     let trimmed = arg.trim();
     let lower = trimmed.to_ascii_lowercase();
 
+    // Honest Palette routing (`AGENTS.md` Rule 3): while `AppState::Palette` is open,
+    // `on_paste_target` writes into the Command Palette filter, NEVER `app.input` —
+    // never detect/attach `[Image: ...]` or claim "Attached image ... to Chat input"!
+    if app.state == AppState::Palette {
+        if !trimmed.is_empty() && !matches!(lower.as_str(), "text" | "image" | "img" | "screenshot")
+        {
+            let inserted = match app.on_paste_target(trimmed) {
+                PasteTarget::PaletteFilter(n) => n,
+                _ => 0,
+            };
+            let msg = format!(
+                "📋 Pasted {inserted} filter char(s) into Command Palette (press `Esc` to return to Chat input)."
+            );
+            with_dashboard_state(shared_state, |state| {
+                state.log(LogLevel::Info, &msg);
+            });
+            return msg;
+        }
+        if matches!(lower.as_str(), "image" | "img" | "screenshot") {
+            let msg =
+                "📋 Command Palette is open — press `Esc` before attaching an image to Chat input."
+                    .to_string();
+            with_dashboard_state(shared_state, |state| {
+                state.log(LogLevel::Warning, &msg);
+            });
+            return msg;
+        }
+        if let Some(clip) = read_system_clipboard() {
+            if let PasteTarget::PaletteFilter(inserted) = app.on_paste_target(&clip) {
+                if inserted > 0 {
+                    let msg = format!("📋 Pasted {inserted} filter char(s) into Command Palette.");
+                    with_dashboard_state(shared_state, |state| {
+                        state.log(LogLevel::Info, &msg);
+                    });
+                    return msg;
+                }
+            }
+        }
+        let msg = "📋 System clipboard is empty (Command Palette filter unchanged).".to_string();
+        with_dashboard_state(shared_state, |state| {
+            state.log(LogLevel::Info, &msg);
+        });
+        return msg;
+    }
+
+    if !app.accepts_chat_input_paste() {
+        let msg = "📋 Chat input is not editable in the current view — press `Esc` to return to Chat input.".to_string();
+        with_dashboard_state(shared_state, |state| {
+            state.log(LogLevel::Warning, &msg);
+        });
+        return msg;
+    }
+
     // 1. Explicit image path passed to `/paste <path>` or `/image <path>`
     if !trimmed.is_empty() && !matches!(lower.as_str(), "text" | "image" | "img" | "screenshot") {
         if let Some(img_path) = detect_image_path_in_text(trimmed, cwd) {
             let token = format!("[Image: {img_path}] ");
-            app.on_paste(&token);
-            let msg = format!(
-                "🖼️ Attached image `{img_path}` to Chat input. Type your prompt and press **Enter**!"
-            );
-            app.add_system_message(&msg);
-            with_dashboard_state(shared_state, |state| {
-                state.log(LogLevel::Info, &format!("Attached image `{img_path}`"));
-            });
-            return msg;
+            if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
+                let msg = format!(
+                    "🖼️ Attached image `{img_path}` to Chat input. Type your prompt and press **Enter**!"
+                );
+                app.add_system_message(&msg);
+                with_dashboard_state(shared_state, |state| {
+                    state.log(LogLevel::Info, &format!("Attached image `{img_path}`"));
+                });
+                return msg;
+            }
         }
+        let clean_arg = trimmed
+            .trim_matches('"')
+            .trim_matches('\'')
+            .replace('\\', "/");
+        let msg = format!(
+            "⚠️ Image file not found (or unsupported image extension): `{clean_arg}` — nothing attached."
+        );
+        app.add_system_message(&msg);
+        with_dashboard_state(shared_state, |state| {
+            state.log(
+                LogLevel::Warning,
+                &format!("Paste image skipped — file not found or not an image: `{clean_arg}`"),
+            );
+        });
+        return msg;
     }
 
     // 2. Explicit `/paste image` / `/image`
@@ -4376,26 +4620,29 @@ pub(crate) fn paste_clipboard_or_image(
         if let Some(rel_path) = capture_clipboard_image_to_file(cwd) {
             let norm = rel_path.to_string_lossy().replace('\\', "/");
             let token = format!("[Image: {norm}] ");
-            app.on_paste(&token);
-            let msg = format!(
-                "🖼️ Captured clipboard image to `{norm}` and attached `[Image: {norm}]` to input!"
-            );
-            app.add_system_message(&msg);
-            with_dashboard_state(shared_state, |state| {
-                state.log(
-                    LogLevel::Success,
-                    &format!("Captured clipboard image -> {norm}"),
+            if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
+                let msg = format!(
+                    "🖼️ Captured clipboard image to `{norm}` and attached `[Image: {norm}]` to Chat input!"
                 );
-            });
-            return msg;
+                app.add_system_message(&msg);
+                with_dashboard_state(shared_state, |state| {
+                    state.log(
+                        LogLevel::Success,
+                        &format!("Captured clipboard image -> {norm}"),
+                    );
+                });
+                return msg;
+            }
         }
         if let Some(clip_text) = read_system_clipboard() {
             if let Some(img_path) = detect_image_path_in_text(&clip_text, cwd) {
                 let token = format!("[Image: {img_path}] ");
-                app.on_paste(&token);
-                let msg = format!("🖼️ Attached clipboard image path `{img_path}` to input!");
-                app.add_system_message(&msg);
-                return msg;
+                if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
+                    let msg =
+                        format!("🖼️ Attached clipboard image path `{img_path}` to Chat input!");
+                    app.add_system_message(&msg);
+                    return msg;
+                }
             }
         }
         let msg = "🖼️ No bitmap image or image path found on the system clipboard. Tip: copy a screenshot (`Win+Shift+S` / `Cmd+Ctrl+Shift+4`) or pass a path (`/image path/to/screenshot.png`).".to_string();
@@ -4407,24 +4654,27 @@ pub(crate) fn paste_clipboard_or_image(
     if let Some(clip) = read_system_clipboard() {
         if let Some(img_path) = detect_image_path_in_text(&clip, cwd) {
             let token = format!("[Image: {img_path}] ");
-            app.on_paste(&token);
-            let msg = format!("🖼️ Attached image `{img_path}` from clipboard into input!");
-            app.add_system_message(&msg);
-            with_dashboard_state(shared_state, |state| {
-                state.log(
-                    LogLevel::Info,
-                    &format!("Attached image `{img_path}` from clipboard"),
-                );
-            });
-            return msg;
+            if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
+                let msg = format!("🖼️ Attached image `{img_path}` from clipboard into Chat input!");
+                app.add_system_message(&msg);
+                with_dashboard_state(shared_state, |state| {
+                    state.log(
+                        LogLevel::Info,
+                        &format!("Attached image `{img_path}` from clipboard"),
+                    );
+                });
+                return msg;
+            }
         }
-        let inserted = app.on_paste(&clip);
-        if inserted > 0 {
-            let msg = format!("📋 Pasted {inserted} char(s) from system clipboard into input.");
-            with_dashboard_state(shared_state, |state| {
-                state.log(LogLevel::Info, &msg);
-            });
-            return msg;
+        if let PasteTarget::ChatInput(inserted) = app.on_paste_target(&clip) {
+            if inserted > 0 {
+                let msg =
+                    format!("📋 Pasted {inserted} char(s) from system clipboard into Chat input.");
+                with_dashboard_state(shared_state, |state| {
+                    state.log(LogLevel::Info, &msg);
+                });
+                return msg;
+            }
         }
     }
 
@@ -4432,18 +4682,19 @@ pub(crate) fn paste_clipboard_or_image(
         if let Some(rel_path) = capture_clipboard_image_to_file(cwd) {
             let norm = rel_path.to_string_lossy().replace('\\', "/");
             let token = format!("[Image: {norm}] ");
-            app.on_paste(&token);
-            let msg = format!(
-                "🖼️ Captured clipboard screenshot to `{norm}` and attached `[Image: {norm}]` to input!"
-            );
-            app.add_system_message(&msg);
-            with_dashboard_state(shared_state, |state| {
-                state.log(
-                    LogLevel::Success,
-                    &format!("Captured clipboard screenshot -> {norm}"),
+            if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
+                let msg = format!(
+                    "🖼️ Captured clipboard screenshot to `{norm}` and attached `[Image: {norm}]` to Chat input!"
                 );
-            });
-            return msg;
+                app.add_system_message(&msg);
+                with_dashboard_state(shared_state, |state| {
+                    state.log(
+                        LogLevel::Success,
+                        &format!("Captured clipboard screenshot -> {norm}"),
+                    );
+                });
+                return msg;
+            }
         }
     }
 
@@ -4629,9 +4880,15 @@ pub(crate) fn import_data_into_chat(
 
     // 1. Check if it is an image file
     if let Some(img_path) = detect_image_path_in_text(&display_path, cwd) {
+        if app.state == AppState::Palette {
+            app.palette.reset();
+        }
+        if !app.is_input_editable() {
+            app.state = AppState::Chatting;
+        }
         let size_bytes = full_path.metadata().map(|m| m.len()).unwrap_or(0);
         let token = format!("[Image: {img_path}] ");
-        app.on_paste(&token);
+        let _ = app.on_paste_target(&token);
         let msg = format!(
             "🖼️ Imported image `{img_path}` ({size_bytes} bytes) and attached `[Image: {img_path}]` to Chat input!"
         );

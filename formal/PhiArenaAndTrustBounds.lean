@@ -8164,11 +8164,20 @@ def classifyEndpointPrivacyModel (h : ParsedHostKindModel) : String :=
   | .tunnelOrHfDomain => "TunnelOrHf"
   | .spoofedLookalikeHost | .publicCloudHost => "ExternalCloud"
 
-/-- Mirrors HuggingFace Router scout candidate gate: requires both an explicit model pin
-    and an HF token, and never sets `functiongemma_used` when answered by `StubHarness`. -/
-def scoutHfCandidateAndGemmaAttribution (hasHfToken hasExplicitHfModel answeredByNeuralGemma : Bool) :
+/-- Mirrors `boot::endpoint_scout::should_include_hf_router_candidate`:
+    requires both an HF token (`HF_TOKEN` / `HUGGINGFACE_API_KEY`) and an explicit model pin (`SELFWARE_HF_MODEL`). -/
+def hfRouterCandidateAllowed (hasToken hasPinnedModel : Bool) : Bool :=
+  hasToken && hasPinnedModel
+
+/-- Mirrors FunctionGemma neural scout attribution: never claims `functiongemma_used`
+    when the responding endpoint is `StubHarness` (`isStub = true`). -/
+def scoutNeuralClaimAllowed (isStub : Bool) (fgUsed : Bool) : Bool :=
+  (!isStub) && fgUsed
+
+/-- Combined HuggingFace Router candidate gate and neural FunctionGemma scout attribution. -/
+def scoutHfCandidateAndGemmaAttribution (hasToken hasPinnedModel isStub fgUsed : Bool) :
     Bool × Bool :=
-  (hasHfToken && hasExplicitHfModel, answeredByNeuralGemma)
+  (hfRouterCandidateAllowed hasToken hasPinnedModel, scoutNeuralClaimAllowed isStub fgUsed)
 
 theorem stub_never_accepted_as_neural_llama_health (s : Bool) :
     isNeuralLlamaHealthModel s true false = false ∧
@@ -8191,11 +8200,14 @@ theorem url_host_privacy_blocks_spoofed_subdomains_and_non_rfc1918_blocks :
     classifyEndpointPrivacyModel .localMdnsOrTsNet = "PrivateLanCompute" := by
   decide
 
-theorem hf_router_requires_pinned_model_and_stub_never_claims_neural_scout :
-    scoutHfCandidateAndGemmaAttribution true false false = (false, false) ∧
-    scoutHfCandidateAndGemmaAttribution true true false = (true, false) ∧
-    scoutHfCandidateAndGemmaAttribution true true true = (true, true) := by
-  decide
+theorem hf_router_requires_pinned_model_and_stub_never_claims_neural_scout
+    (hasToken isStub : Bool) :
+    hfRouterCandidateAllowed hasToken false = false ∧
+    (isStub = true → scoutNeuralClaimAllowed isStub true = false) ∧
+    scoutHfCandidateAndGemmaAttribution true false true true = (false, false) ∧
+    scoutHfCandidateAndGemmaAttribution true true true true = (true, false) ∧
+    scoutHfCandidateAndGemmaAttribution true true false true = (true, true) := by
+  cases hasToken <;> cases isStub <;> decide
 
 -- ============================================================================
 -- Section PA80: Hardware-Fit Coherence, Cgroup/Zero-RAM Guard & Local Context Budget
@@ -8302,7 +8314,7 @@ def guardrailSuiteBadgeModel (passed total : Nat) : String :=
   if total > 0 && passed == total then
     "TRUST: DETERMINISTIC_GUARDRAIL"
   else
-    "TRUST: FAILED_VERIFICATION"
+    "TRUST: FAILED_VERIFICATION (" ++ toString passed ++ "/" ++ toString total ++ ")"
 
 theorem guardrail_screens_mcp_and_spares_quoted_prose_search_and_shasum :
     evaluateToolGuardrailScopeModel .commandExec false true true = true ∧
@@ -8317,8 +8329,8 @@ theorem guardrail_screens_mcp_and_spares_quoted_prose_search_and_shasum :
 theorem held_checkpoint_lock_never_unlinked_and_short_suite_withholds_trust (j b d : Bool) :
     canUnlinkCheckpointLockModel j b d false = false ∧
     guardrailSuiteBadgeModel 9 9 = "TRUST: DETERMINISTIC_GUARDRAIL" ∧
-    guardrailSuiteBadgeModel 8 9 = "TRUST: FAILED_VERIFICATION" ∧
-    guardrailSuiteBadgeModel 0 0 = "TRUST: FAILED_VERIFICATION" := by
+    guardrailSuiteBadgeModel 8 9 = "TRUST: FAILED_VERIFICATION (8/9)" ∧
+    guardrailSuiteBadgeModel 0 0 = "TRUST: FAILED_VERIFICATION (0/0)" := by
   cases j <;> cases b <;> cases d <;> decide
 
 -- ============================================================================
@@ -10175,8 +10187,10 @@ def wave21Rows : List String :=
       let p100Ts := classifyEndpointPrivacyModel (.cgnatSecondOctet 100)
       let p100Pub := classifyEndpointPrivacyModel (.cgnatSecondOctet 1)
       let pMdns := classifyEndpointPrivacyModel .localMdnsOrTsNet
-      let (hfNoPin, fgStub) := scoutHfCandidateAndGemmaAttribution true false false
-      let (hfPinned, fgNeural) := scoutHfCandidateAndGemmaAttribution true true true
+      let hfNoPin := hfRouterCandidateAllowed true false
+      let hfPinned := hfRouterCandidateAllowed true true
+      let fgStub := scoutNeuralClaimAllowed true true
+      let fgNeural := scoutNeuralClaimAllowed false true
       s!"[\"boot_and_stub_honesty_lattice:url_host_privacy_and_hf_scout_gate\",\"parses_host_strictly_rejecting_spoofed_subdomains_public_172_100_and_unpinned_hf_router\",\"loop={pLoop}:spoof={pSpoof}:lan172={p172Lan}:pub172={p172Pub}:ts100={p100Ts}:pub100={p100Pub}:mdns={pMdns}:hf_nopin={hfNoPin}:hf_pin={hfPinned}:fg_stub={fgStub}:fg_neural={fgNeural}\"]"
     , let (cgMb, cgMeas) := resolveAvailableRamModel 65536 49152 16384 2048 512
       let (zUsedMb, zUsedMeas) := resolveAvailableRamModel 32768 0 24576 0 0

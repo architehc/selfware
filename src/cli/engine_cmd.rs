@@ -20,8 +20,84 @@ use crate::boot::model::{
 use crate::cli::args::{EngineCommands, ModelsCommands};
 use crate::engine::{
     inspect_gguf_file, plan_cohort_execution, probe_hardware, probe_local_engine_status,
-    HardwareProfile, KvCacheDtype, RUNTIME_PACKS,
+    spawn_native_openai_server, EngineKind, HardwareProfile, KvCacheDtype, KvPrecision,
+    NativeCausalModel, NativeGemma3Engine, NativeGenOptions, RUNTIME_PACKS,
 };
+
+/// Inspect `path`'s GGUF architecture and construct the matching pure-Rust
+/// in-process [`NativeCausalModel`] engine.
+pub(crate) fn open_native_model(
+    path: &Path,
+    ctx_size: usize,
+    kv_precision: Option<KvPrecision>,
+) -> Result<Box<dyn NativeCausalModel>> {
+    let preflight = inspect_gguf_file(path)?;
+    match preflight.architecture.trim().to_ascii_lowercase().as_str() {
+        "gemma3" => Ok(Box::new(NativeGemma3Engine::load_with_kv(
+            path,
+            ctx_size,
+            kv_precision,
+        )?)),
+        arch => bail!(
+            "pure-Rust in-process engine does not yet support GGUF architecture `{arch}` (file: {}); currently supported in-process architectures: gemma3",
+            path.display()
+        ),
+    }
+}
+
+async fn wait_for_serve_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn run_async_for_cli<F>(fut: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            }
+            _ => std::thread::Builder::new()
+                .name("selfware-engine-serve-rt".into())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| anyhow::anyhow!("failed to start Tokio runtime: {e}"))?;
+                    rt.block_on(fut)
+                })
+                .map_err(|e| anyhow::anyhow!("failed to spawn serve runtime thread: {e}"))?
+                .join()
+                .map_err(|_| anyhow::anyhow!("native serve runtime thread panicked"))?,
+        },
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| anyhow::anyhow!("failed to start Tokio runtime: {e}"))?;
+            rt.block_on(fut)
+        }
+    }
+}
 
 /// Execute `selfware engine <subcommand>`.
 pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
@@ -244,6 +320,105 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
             }
             Ok(())
         }
+        EngineCommands::Run {
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+            ctx_size,
+            kv,
+            json: as_json,
+        } => {
+            let mut engine = open_native_model(model, *ctx_size, kv.to_kv_precision())?;
+            let cpu_isa = engine.cpu_isa();
+            let opts = NativeGenOptions::default();
+            let result = engine.generate_streaming(
+                prompt,
+                *max_tokens,
+                *temperature,
+                opts.top_k,
+                opts.top_p,
+                opts.seed,
+                &mut |_| true,
+            )?;
+            let kv_stats = &result.kv_stats;
+            if *as_json {
+                let payload = json!({
+                    "text": result.text,
+                    "token_ids": result.token_ids,
+                    "prompt_tokens": result.prompt_tokens,
+                    "prefill_ms": result.prefill_ms,
+                    "decode_ms": result.decode_ms,
+                    "prompt_tps": result.prompt_tps,
+                    "decode_tps": result.decode_tps,
+                    "finish_reason": result.finish_reason,
+                    "engine_kind": EngineKind::InProcessRust,
+                    "cpu_isa": cpu_isa,
+                    "kv_stats": kv_stats,
+                    "kv_cache": kv_stats,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("{}", result.text);
+                let alloc_mib = kv_stats.allocated_bytes as f64 / (1024.0 * 1024.0);
+                let swa_saved_mib = kv_stats.swa_saved_bytes as f64 / (1024.0 * 1024.0);
+                eprintln!(
+                    "[engine={} | isa={} | prompt={} tok ({:.1} tok/s, {:.1} ms) | gen={} tok ({:.1} tok/s, {:.1} ms)]",
+                    EngineKind::InProcessRust.as_str(),
+                    cpu_isa.label(),
+                    result.prompt_tokens,
+                    result.prompt_tps,
+                    result.prefill_ms,
+                    result.token_ids.len(),
+                    result.decode_tps,
+                    result.decode_ms,
+                );
+                eprintln!(
+                    "KV Cache: {} | {:.2} MiB alloc ({:.2}x vs F32, {:.2} MiB SWA saved)",
+                    kv_stats.precision, alloc_mib, kv_stats.compression_ratio, swa_saved_mib,
+                );
+            }
+            Ok(())
+        }
+        EngineCommands::Serve {
+            model,
+            host,
+            port,
+            ctx_size,
+            kv,
+        } => {
+            let native_model = open_native_model(model, *ctx_size, kv.to_kv_precision())?;
+            let kv_stats = native_model.kv_stats();
+            let max_ctx = native_model.max_context();
+            let bind_host = host.clone();
+            let bind_port = *port;
+            run_async_for_cli(async move {
+                let handle =
+                    spawn_native_openai_server(native_model, &bind_host, bind_port).await?;
+                println!(
+                    "Selfware Native Pure-Rust Inference Server ({})",
+                    EngineKind::InProcessRust.as_str()
+                );
+                println!(
+                    "  Model        : {} ({})",
+                    handle.model_id(),
+                    handle.architecture()
+                );
+                println!("  CPU ISA      : {}", handle.cpu_isa().label());
+                println!(
+                    "  Context / KV : {} tokens (precision: {})",
+                    max_ctx, kv_stats.precision
+                );
+                println!("  OpenAI URL   : {}", handle.base_url());
+                println!("  Health URL   : {}", handle.health_url());
+                println!("  Press Ctrl+C to stop.");
+
+                wait_for_serve_shutdown().await;
+                eprintln!("Shutting down native inference server...");
+                handle.shutdown().await;
+                Ok(())
+            })
+        }
     }
 }
 
@@ -292,14 +467,20 @@ fn detect_installed_external_runtimes() -> Vec<serde_json::Value> {
     .collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DiskFitState {
+    measured: bool,
+    ok: bool,
+    required_mb: u64,
+    available_mb: u64,
+}
+
 fn describe_model_fit_reason(
     hw: &HardwareProfile,
     model_id: &str,
     req_mb: u64,
     memory_ok: bool,
-    disk_ok: bool,
-    required_disk_mb: u64,
-    avail_disk_mb: u64,
+    disk: DiskFitState,
 ) -> String {
     let accel_mb = hw.effective_accelerator_memory_mb();
     let backend = hw.preferred_backend();
@@ -310,11 +491,27 @@ fn describe_model_fit_reason(
         0
     };
 
-    if !disk_ok {
+    if !hw.ram_available_measured && discrete_vram < req_mb {
+        return "Host available RAM was not measured; refusing to claim fit.".to_string();
+    }
+
+    if !disk.measured && memory_ok {
+        return "Free disk space was not measured; refusing to claim fit without a disk measurement."
+            .to_string();
+    }
+
+    if disk.measured && !disk.ok {
         return format!(
-            "Insufficient free disk space ({avail_disk_mb} MiB free < {required_disk_mb} MiB needed including atomic download buffer)."
+            "Insufficient free disk space ({} MiB free < {} MiB needed including atomic download buffer).",
+            disk.available_mb, disk.required_mb
         );
     }
+
+    let disk_unmeasured_suffix = if !disk.measured {
+        " Free disk space was also not measured."
+    } else {
+        ""
+    };
 
     if memory_ok {
         if discrete_vram >= req_mb {
@@ -347,31 +544,90 @@ fn describe_model_fit_reason(
         };
         if hw.cpu_cores < 8 {
             format!(
-                "CPU-only host has {} cores (< 8 cores needed for responsive 27B/MoE prefill).",
+                "CPU-only host has {} cores (< 8 cores needed for responsive 27B/MoE prefill).{disk_unmeasured_suffix}",
                 hw.cpu_cores
             )
         } else {
             format!(
-                "CPU-only host has {} MiB free RAM (< {cpu_floor} MiB safe CPU floor including OS/scratch headroom).",
+                "CPU-only host has {} MiB free RAM (< {cpu_floor} MiB safe CPU floor including OS/scratch headroom).{disk_unmeasured_suffix}",
                 hw.ram_available_mb
             )
         }
     } else if discrete_vram > 0 {
         format!(
-            "Needs {req_mb} MiB VRAM (have {discrete_vram} MiB usable discrete VRAM and {} MiB free host RAM).",
+            "Needs {req_mb} MiB VRAM (have {discrete_vram} MiB usable discrete VRAM and {} MiB free host RAM).{disk_unmeasured_suffix}",
             hw.ram_available_mb
         )
     } else if has_unified {
         format!(
-            "Needs {req_mb} MiB unified working set (have {accel_mb} MiB usable working set / {} MiB free RAM).",
+            "Needs {req_mb} MiB unified working set (have {accel_mb} MiB usable working set / {} MiB free RAM).{disk_unmeasured_suffix}",
             hw.ram_available_mb
         )
     } else {
         format!(
-            "Needs {req_mb} MiB free RAM (have {} MiB free RAM).",
+            "Needs {req_mb} MiB free RAM (have {} MiB free RAM).{disk_unmeasured_suffix}",
             hw.ram_available_mb
         )
     }
+}
+
+fn evaluate_models_fit_cohort(
+    hw: &HardwareProfile,
+    avail_disk_mb: u64,
+    disk_measured: bool,
+    is_downloaded: impl Fn(&crate::boot::model::BootModelSpec) -> bool,
+) -> Vec<serde_json::Value> {
+    let has_discrete_gpu = hw.preferred_backend().is_gpu()
+        && hw
+            .primary_gpu()
+            .is_some_and(|g| !g.unified_memory && g.vram_total_mb > 0);
+    let mut rows = Vec::with_capacity(BOOT_MODELS.len());
+    for spec in BOOT_MODELS {
+        let ctx = resolve_boot_model_context(Some(spec.id), None);
+        let downloaded = !hw.simulated && is_downloaded(spec);
+        let req_ram_mb = required_ram_mb_for_spec(spec, ctx);
+        let model_mb = spec.size_bytes.div_ceil(1024 * 1024);
+        let req_disk_mb = if downloaded {
+            64
+        } else {
+            model_mb.saturating_add(64)
+        };
+        let fits_hw = hw.can_fit_cohort_model(spec.id, ctx);
+        let memory_ok = (hw.ram_available_measured || has_discrete_gpu) && fits_hw;
+        let disk_ok = disk_measured && (downloaded || avail_disk_mb >= req_disk_mb);
+        let ready = memory_ok && disk_ok;
+        let fit_reason = describe_model_fit_reason(
+            hw,
+            spec.id,
+            req_ram_mb,
+            memory_ok,
+            DiskFitState {
+                measured: disk_measured,
+                ok: disk_ok,
+                required_mb: req_disk_mb,
+                available_mb: avail_disk_mb,
+            },
+        );
+
+        rows.push(json!({
+            "id": spec.id,
+            "file_name": spec.file_name,
+            "context_length": ctx,
+            "required_ram_mb": req_ram_mb,
+            "available_ram_mb": hw.ram_available_mb,
+            "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
+            "memory_ok": memory_ok,
+            "ram_ok": memory_ok,
+            "disk_measured": disk_measured,
+            "required_disk_mb": req_disk_mb,
+            "available_disk_mb": avail_disk_mb,
+            "disk_ok": disk_ok,
+            "ready": ready,
+            "downloaded": downloaded,
+            "fit_reason": fit_reason,
+        }));
+    }
+    rows
 }
 
 fn build_realistic_expectations(hw: &HardwareProfile, recommended_id: &str) -> serde_json::Value {
@@ -506,23 +762,20 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
                 }
             }
             let dir = boot_dir();
-            let (avail_disk_mb, disk_measured, simulated_disk_omitted) = if hw.simulated {
+            let (avail_disk_mb, disk_measured) = if hw.simulated {
                 match hw.disk_available_mb {
-                    Some(mb) => (mb, true, false),
-                    None => (0, false, true),
+                    Some(mb) => (mb, true),
+                    None => (0, false),
                 }
             } else {
-                let (mb, measured) = crate::boot::detect_available_disk_measured(&dir);
-                (mb, measured, false)
+                crate::boot::detect_available_disk_measured(&dir)
             };
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_path_buf));
             let env_model = std::env::var("SELFWARE_BOOT_MODEL").ok();
 
-            let mut rows = Vec::new();
-            for spec in BOOT_MODELS {
-                let ctx = resolve_boot_model_context(Some(spec.id), None);
+            let rows = evaluate_models_fit_cohort(&hw, avail_disk_mb, disk_measured, |spec| {
                 let has_sized_file = |p: &Path| {
                     std::fs::symlink_metadata(p)
                         .map(|m| {
@@ -532,52 +785,11 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
                         })
                         .unwrap_or(false)
                 };
-                let downloaded = !hw.simulated
-                    && (has_sized_file(&dir.join(spec.file_name))
-                        || bundled_model_candidates(exe_dir.as_deref(), env_model.as_deref())
-                            .into_iter()
-                            .any(|p| has_sized_file(&p)));
-                let req_ram_mb = required_ram_mb_for_spec(spec, ctx);
-                let model_mb = spec.size_bytes.div_ceil(1024 * 1024);
-                let req_disk_mb = if downloaded {
-                    64
-                } else {
-                    model_mb.saturating_add(64)
-                };
-                let memory_ok = hw.can_fit_cohort_model(spec.id, ctx);
-                let disk_ok = if simulated_disk_omitted {
-                    true
-                } else if downloaded {
-                    !disk_measured || avail_disk_mb >= req_disk_mb
-                } else {
-                    disk_measured && avail_disk_mb >= req_disk_mb
-                };
-                let ready = memory_ok && disk_ok;
-                let fit_reason = describe_model_fit_reason(
-                    &hw,
-                    spec.id,
-                    req_ram_mb,
-                    memory_ok,
-                    disk_ok,
-                    req_disk_mb,
-                    avail_disk_mb,
-                );
-
-                rows.push(json!({
-                    "id": spec.id,
-                    "file_name": spec.file_name,
-                    "context_length": ctx,
-                    "required_ram_mb": req_ram_mb,
-                    "available_ram_mb": hw.ram_available_mb,
-                    "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
-                    "memory_ok": memory_ok,
-                    "ram_ok": memory_ok,
-                    "disk_ok": disk_ok,
-                    "ready": ready,
-                    "downloaded": downloaded,
-                    "fit_reason": fit_reason,
-                }));
-            }
+                has_sized_file(&dir.join(spec.file_name))
+                    || bundled_model_candidates(exe_dir.as_deref(), env_model.as_deref())
+                        .into_iter()
+                        .any(|p| has_sized_file(&p))
+            });
 
             let recommended_id = hw.recommended_cohort_model_id();
             let hardware_explanation = hw.recommendation_rationale();
@@ -588,6 +800,7 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
             if *as_json {
                 let payload = json!({
                     "hardware": hw,
+                    "disk_measured": disk_measured,
                     "recommended_model_id": recommended_id,
                     "hardware_explanation": hardware_explanation,
                     "realistic_expectations": realistic_expectations,
@@ -600,6 +813,9 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
                 println!("Cohort Fit Check — {}", hw.summary_line());
                 println!("  Recommended model : {recommended_id}");
                 println!("  Why               : {hardware_explanation}");
+                if !disk_measured {
+                    println!("  Disk status       : UNMEASURED (free disk space was not measured)");
+                }
                 println!(
                     "  Expected speed    : {}",
                     realistic_expectations["speed_class"].as_str().unwrap_or("")
@@ -619,6 +835,8 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
                 for row in &rows {
                     let ok = if row["ready"].as_bool().unwrap_or(false) {
                         "FIT"
+                    } else if !row["disk_measured"].as_bool().unwrap_or(true) {
+                        "DISK UNMEASURED"
                     } else {
                         "LOW"
                     };
@@ -658,5 +876,82 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
             ctx: 32_768,
             json: *as_json,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_fit_cohort_never_claims_disk_ok_or_ready_when_disk_unmeasured() {
+        // 1. Simulated hardware omitting `disk_available_mb` -> `disk_measured = false`, `disk_ok = false`, `ready = false`
+        let sim_no_disk = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000}"#,
+        )
+        .unwrap();
+        assert!(sim_no_disk.disk_available_mb.is_none());
+        let rows_no_disk = evaluate_models_fit_cohort(&sim_no_disk, 0, false, |_| false);
+        for row in &rows_no_disk {
+            assert_eq!(row["disk_measured"], json!(false));
+            assert_eq!(row["disk_ok"], json!(false));
+            assert_eq!(row["ready"], json!(false));
+            assert!(
+                row["fit_reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("not measured"),
+                "fit_reason must state disk was not measured: {row}"
+            );
+        }
+
+        // 2. Non-simulated host with cached GGUF (`is_downloaded = true`) when mount is unknown (`disk_measured = false`):
+        //    must STILL set `disk_ok = false` and `ready = false`.
+        let mut live_unknown_mount = sim_no_disk.clone();
+        live_unknown_mount.simulated = false;
+        let rows_cached_unmeasured =
+            evaluate_models_fit_cohort(&live_unknown_mount, 0, false, |_| true);
+        for row in &rows_cached_unmeasured {
+            assert_eq!(row["downloaded"], json!(true));
+            assert_eq!(row["disk_measured"], json!(false));
+            assert_eq!(row["disk_ok"], json!(false));
+            assert_eq!(row["ready"], json!(false));
+        }
+
+        // 3. Measured sufficient disk (`disk_measured = true`, 30 GiB) -> `disk_ok = true` and `ready = memory_ok`.
+        let rows_measured =
+            evaluate_models_fit_cohort(&live_unknown_mount, 30_720, true, |_| false);
+        for row in &rows_measured {
+            assert_eq!(row["disk_measured"], json!(true));
+            assert_eq!(row["disk_ok"], json!(true));
+            assert_eq!(row["ready"], row["memory_ok"]);
+        }
+    }
+
+    #[test]
+    fn open_native_model_rejects_unwired_architecture_with_typed_error() {
+        use crate::engine::{encode_synthetic_gguf_v3, GgmlType, SyntheticGgufSpec};
+
+        let spec = SyntheticGgufSpec {
+            architecture: "lfm3".into(),
+            name: "synthetic-lfm3".into(),
+            u32_kvs: vec![("lfm3.block_count".into(), 1)],
+            bool_kvs: vec![],
+            u32_array_kvs: vec![],
+            string_array_kvs: vec![],
+            tensors: vec![("output_norm.weight".into(), vec![32], GgmlType::F32)],
+        };
+        let tmp = tempfile::NamedTempFile::new().expect("temp gguf");
+        std::fs::write(tmp.path(), encode_synthetic_gguf_v3(&spec)).unwrap();
+
+        let err = match open_native_model(tmp.path(), 512, None) {
+            Ok(_) => panic!("unwired architecture `lfm3` must return typed error"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("lfm3") && msg.contains("gemma3"),
+            "unexpected error message: {msg}"
+        );
     }
 }

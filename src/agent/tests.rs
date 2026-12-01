@@ -1151,6 +1151,10 @@ async fn test_history_trim_compacts_huge_results_in_place_and_reports_it() {
         .await
         .unwrap()
         .with_progress_emitter(recorder.clone());
+    // Serialize with any test that mutates `SELFWARE_MODEL` / `set_configured_model`
+    // so `before`, `trim_message_history`, and `after` share one active tokenizer.
+    let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_MODEL"]);
+    crate::token_count::set_configured_model("mock-model");
     let task = "Review src/agent read-only and cite path:line.";
     let body = |stem: &str| {
         (0..700)

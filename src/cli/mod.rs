@@ -2029,6 +2029,28 @@ pub fn resolve_endpoint_upgrade_target(arg: &str) -> Option<(&'static str, usize
     }
 }
 
+/// Compute the outer safety backstop for `Agent::teardown_session_resources` on
+/// TUI exit: `(per_resource_deadline + force_grace + 1s) * live_resource_count.max(1) + 2s`,
+/// so sequential per-resource drains (`TeardownPolicy::with_deadline`) are never cut off
+/// inside their legitimate polite-stop + 3s force-grace window.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub(crate) fn tui_session_teardown_backstop(
+    teardown_deadline_secs: u64,
+    drainable_resource_count: usize,
+) -> std::time::Duration {
+    let policy = crate::resources::TeardownPolicy::with_deadline(std::time::Duration::from_secs(
+        teardown_deadline_secs,
+    ));
+    let per_resource = policy
+        .deadline
+        .saturating_add(policy.force_grace)
+        .saturating_add(std::time::Duration::from_secs(1));
+    let count = u32::try_from(drainable_resource_count.max(1)).unwrap_or(u32::MAX);
+    per_resource
+        .saturating_mul(count)
+        .saturating_add(std::time::Duration::from_secs(2))
+}
+
 #[cfg(feature = "tui")]
 async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     apply_interactive_default_yolo(&mut config);
@@ -3003,23 +3025,28 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     }
 
     // Session end: drain what the session still owns, printed after the TUI
-    // left the alternate screen so the line survives. Give teardown at least
-    // 3s (or configured `teardown_deadline_secs` + 1s grace) with a clear
-    // fallback notice if it times out.
-    let teardown_budget = std::time::Duration::from_secs(
-        agent
-            .config()
-            .resources
-            .teardown_deadline_secs
-            .max(3)
-            .saturating_add(1),
+    // left the alternate screen so the line survives. Bound the outer backstop
+    // above `(deadline + force_grace)` per live session resource so sequential
+    // drains inside `teardown_session_resources` are never aborted mid-grace.
+    let live_session_resources = {
+        let registry = crate::resources::ResourceRegistry::global();
+        let session_id = registry.session().id.clone();
+        registry
+            .unreleased()
+            .into_iter()
+            .filter(|r| r.session == session_id && r.kind.is_drainable())
+            .count()
+    };
+    let teardown_budget = tui_session_teardown_backstop(
+        agent.config().resources.teardown_deadline_secs,
+        live_session_resources,
     );
     if tokio::time::timeout(teardown_budget, agent.teardown_session_resources())
         .await
         .is_err()
     {
         eprintln!(
-            "resources: session teardown exceeded {}s budget on TUI exit",
+            "resources: session teardown exceeded {}s backstop on TUI exit",
             teardown_budget.as_secs()
         );
     }
@@ -6116,10 +6143,6 @@ pub(crate) fn config_show(config: &Config, json: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "tests.rs"]
-mod tests;
-
 /// Resolve a `run` invocation's task text: `--preset <id>` renders the evolve
 /// preset's task + invariants; otherwise the positional task is used.
 fn resolve_preset_task(preset: Option<String>, task: Option<String>) -> Result<String> {
@@ -6136,5 +6159,34 @@ fn resolve_preset_task(preset: Option<String>, task: Option<String>) -> Result<S
         }
         (None, Some(task)) => Ok(task),
         (None, None) => anyhow::bail!("a task or --preset <id> is required"),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod tui_teardown_tests {
+    use super::tui_session_teardown_backstop;
+    use std::time::Duration;
+
+    #[test]
+    fn tui_session_teardown_backstop_exceeds_per_resource_polite_and_force_grace() {
+        // Default 10s deadline + 3s force_grace = 13s for one resource; backstop is (10 + 4) * 1 + 2 = 16s.
+        let one_default = tui_session_teardown_backstop(10, 1);
+        assert_eq!(one_default, Duration::from_secs(16));
+        assert!(one_default > Duration::from_secs(13));
+
+        // Zero live resources still reserves at least 1 resource slot (`max(1)`) -> 16s.
+        assert_eq!(
+            tui_session_teardown_backstop(10, 0),
+            Duration::from_secs(16)
+        );
+
+        // 3 sequential resources at 10s deadline may legitimately take up to 3 * 13s = 39s; backstop is 44s.
+        let three_default = tui_session_teardown_backstop(10, 3);
+        assert_eq!(three_default, Duration::from_secs(44));
+        assert!(three_default > Duration::from_secs(39));
     }
 }

@@ -831,41 +831,13 @@ impl GardenView {
             ""
         };
 
-        let title = if self.focused {
-            if area.width >= 96 && scan_truncated {
-                format!(
-                    " 🌳 Garden View {}{} [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] ",
-                    season_glyph, cap_suffix
-                )
-            } else if area.width >= 76 {
-                format!(
-                    " 🌳 Garden View {} [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] ",
-                    season_glyph
-                )
-            } else if area.width >= 52 {
-                format!(
-                    " 🌳 Garden View {} [FOCUSED: ↑↓ · Enter · z zoom · Esc] ",
-                    season_glyph
-                )
-            } else {
-                format!(" 🌳 Garden View {} [FOCUSED: ↑↓·Enter·z] ", season_glyph)
-            }
-        } else if area.width >= 74 && scan_truncated {
-            format!(
-                " 🌳 Garden View {} ({} files{} · Tab or Ctrl+G to explore) ",
-                season_glyph, total_plants, cap_suffix
-            )
-        } else if area.width >= 58 {
-            format!(
-                " 🌳 Garden View {} ({} files · Tab or Ctrl+G to explore) ",
-                season_glyph, total_plants
-            )
-        } else {
-            format!(
-                " 🌳 Garden View {} ({}f · Tab/Ctrl+G) ",
-                season_glyph, total_plants
-            )
-        };
+        let title = select_garden_block_title(
+            area.width,
+            self.focused,
+            season_glyph,
+            total_plants,
+            scan_truncated,
+        );
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1342,11 +1314,226 @@ impl Default for GardenView {
     }
 }
 
+/// Truncate `s` to at most `max_cols` Unicode display columns without splitting
+/// multi-byte codepoints or exceeding `max_cols`.
+fn truncate_to_display_width(s: &str, max_cols: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > max_cols {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out
+}
+
+/// Choose a Garden View block title whose actual Unicode display width fits inside
+/// `area_width.saturating_sub(2)` (accounting for left and right block borders),
+/// preserving focus hints and the `(capped)` / `(cap)` indicator across narrow panes.
+pub(crate) fn select_garden_block_title(
+    area_width: u16,
+    focused: bool,
+    season_glyph: &str,
+    total_plants: usize,
+    scan_truncated: bool,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let max_cols = area_width.saturating_sub(2) as usize;
+    if max_cols == 0 {
+        return String::new();
+    }
+
+    let candidates: Vec<String> = match (focused, scan_truncated) {
+        (true, true) => vec![
+            format!(
+                " 🌳 Garden View {season_glyph} (capped at 2,500 files) [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] "
+            ),
+            format!(
+                " 🌳 Garden View {season_glyph} (capped 2,500) [FOCUSED · ↑↓/jk · Enter · a all · z zoom · Esc] "
+            ),
+            format!(
+                " 🌳 Garden View {season_glyph} (capped) [FOCUSED · ↑↓/jk · Enter · a · z zoom · Esc] "
+            ),
+            format!(
+                " 🌳 Garden View {season_glyph} (capped) [FOCUSED · ↑↓/jk · Enter · z · Esc] "
+            ),
+            " 🌳 Garden View (capped) [FOCUSED: ↑↓·Enter·Esc] ".to_string(),
+            " 🌳 Garden (capped) [FOCUSED: ↑↓·Enter·Esc] ".to_string(),
+            "*Garden View (cap) [↑↓·Esc]*".to_string(),
+            "*Garden (cap)*".to_string(),
+            "*Garden*".to_string(),
+        ],
+        (true, false) => vec![
+            format!(
+                " 🌳 Garden View {season_glyph} [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] "
+            ),
+            format!(
+                " 🌳 Garden View {season_glyph} [FOCUSED · ↑↓/jk · Enter open · a all · z zoom · Esc] "
+            ),
+            format!(
+                " 🌳 Garden View {season_glyph} [FOCUSED · ↑↓/jk · Enter · a · z zoom · Esc] "
+            ),
+            format!(" 🌳 Garden View {season_glyph} [FOCUSED: ↑↓·Enter·z·Esc] "),
+            " 🌳 Garden View [FOCUSED: ↑↓·Enter·z·Esc] ".to_string(),
+            "*Garden View [↑↓·Enter·Esc]*".to_string(),
+            "*Garden [↑↓]*".to_string(),
+            "*Garden*".to_string(),
+        ],
+        (false, true) => vec![
+            format!(
+                " 🌳 Garden View {season_glyph} ({total_plants} files (capped at 2,500 files) · Tab or Ctrl+G to explore) "
+            ),
+            format!(
+                " 🌳 Garden View {season_glyph} ({total_plants} files, capped at 2,500 · Tab/Ctrl+G) "
+            ),
+            format!(" 🌳 Garden View {season_glyph} ({total_plants}f, capped · Tab/Ctrl+G) "),
+            format!(" 🌳 Garden {season_glyph} ({total_plants}f, capped · Tab/Ctrl+G) "),
+            " Garden View (capped·Ctrl+G) ".to_string(),
+            format!(" Garden View ({total_plants}f, cap) "),
+            " Garden (cap) ".to_string(),
+            " Garden ".to_string(),
+        ],
+        (false, false) => vec![
+            format!(
+                " 🌳 Garden View {season_glyph} ({total_plants} files · Tab or Ctrl+G to explore) "
+            ),
+            format!(" 🌳 Garden View {season_glyph} ({total_plants}f · Tab/Ctrl+G) "),
+            format!(" 🌳 Garden View ({total_plants}f · Ctrl+G) "),
+            format!(" Garden View ({total_plants}f · Ctrl+G) "),
+            format!(" Garden View ({total_plants}f) "),
+            format!(" Garden ({total_plants}f) "),
+            " Garden ".to_string(),
+        ],
+    };
+
+    if let Some(chosen) = candidates
+        .into_iter()
+        .find(|cand| UnicodeWidthStr::width(cand.as_str()) <= max_cols)
+    {
+        return chosen;
+    }
+
+    let fallback = match (focused, scan_truncated) {
+        (true, true) => "*Garden (cap)*",
+        (true, false) => "*Garden*",
+        (false, true) => " Garden (cap) ",
+        (false, false) => " Garden ",
+    };
+    truncate_to_display_width(fallback, max_cols)
+}
+
 /// Render the garden view pane (standalone function for integration)
 pub fn render_garden_view(frame: &mut Frame, area: Rect, view: &mut GardenView, focused: bool) {
     view.set_focused(focused);
     view.tick();
     view.render(frame, area);
+}
+
+#[cfg(test)]
+mod title_width_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn garden_titles_fit_display_width_across_all_panes_and_states() {
+        let widths = [0u16, 1, 4, 10, 20, 32, 48, 52, 74, 80, 96, 120];
+        let glyphs = ["🌱", "☀️", "🍂", "❄️"];
+        let counts = [0usize, 2, 2_500];
+
+        for &width in &widths {
+            let max_cols = width.saturating_sub(2) as usize;
+            for &focused in &[false, true] {
+                for &scan_truncated in &[false, true] {
+                    for &glyph in &glyphs {
+                        for &count in &counts {
+                            let title = select_garden_block_title(
+                                width,
+                                focused,
+                                glyph,
+                                count,
+                                scan_truncated,
+                            );
+                            let actual_w = UnicodeWidthStr::width(title.as_str());
+                            assert!(
+                                actual_w <= max_cols,
+                                "title {title:?} display width {actual_w} > max_cols {max_cols} (area.width={width}, focused={focused}, scan_truncated={scan_truncated})"
+                            );
+                            if width >= 20 && scan_truncated {
+                                assert!(
+                                    title.contains("cap"),
+                                    "capped garden title at width {width} must retain cap indicator: {title:?}"
+                                );
+                            }
+                            if width >= 32 && focused {
+                                assert!(
+                                    title.contains("↑↓") && title.contains("Esc"),
+                                    "focused garden title at width {width} must retain unclipped key hints: {title:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify Ratatui renders the 32-col dashboard pane and 80-col zoom pane without clipping.
+        for &(width, focused, scan_truncated) in &[
+            (32u16, false, true),
+            (32u16, true, true),
+            (80u16, false, true),
+            (80u16, true, true),
+            (80u16, true, false),
+        ] {
+            let mut garden = DigitalGarden {
+                project_name: "p".into(),
+                beds: std::collections::HashMap::new(),
+                total_plants: 2_500,
+                total_lines: 50_000,
+                season: crate::ui::garden::Season::Summer,
+                scan_truncated,
+            };
+            let mut bed = crate::ui::garden::GardenBed::new("src");
+            bed.add_plant(GardenPlant {
+                path: "src/lib.rs".into(),
+                name: "lib.rs".into(),
+                extension: "rs".into(),
+                lines: 42,
+                age_days: 1,
+                last_tended_days: 0,
+                growth_stage: GrowthStage::Seedling,
+                plant_type: PlantType::Flower,
+            });
+            garden.beds.insert("src".into(), bed);
+
+            let mut view = GardenView::new();
+            view.set_garden(garden);
+            let mut term = Terminal::new(TestBackend::new(width, 8)).unwrap();
+            term.draw(|f| render_garden_view(f, f.area(), &mut view, focused))
+                .unwrap();
+            let top_row: String = (0..width)
+                .map(|x| term.backend().buffer()[(x, 0)].symbol())
+                .collect();
+            if scan_truncated {
+                assert!(
+                    top_row.contains("cap"),
+                    "top border at width={width} focused={focused} clipped cap note: {top_row:?}"
+                );
+            }
+            if focused {
+                assert!(
+                    top_row.contains("Esc]") || top_row.contains("Esc]*"),
+                    "top border at width={width} clipped closing key hint: {top_row:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

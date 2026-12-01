@@ -173,14 +173,16 @@ pub fn detect_installed_local_runtimes() -> InstalledLocalRuntimes {
     }
 }
 
-/// Probe host hardware, memory, disk space, installed runtimes, and cohort readiness
-/// across all pinned models in [`model::BOOT_MODELS`].
-pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
-    let hw = crate::engine::probe_hardware();
-    let memory = model::measure_memory_snapshot();
-    let (disk_available_mb, disk_measured) = model::detect_available_disk_measured(boot_dir);
-    let runtimes = detect_installed_local_runtimes();
-
+/// Assemble a [`BootChatEnvironment`] from explicit hardware, memory, disk, and
+/// runtime snapshots (used by [`probe_boot_chat_environment`] and hermetic unit tests).
+pub fn build_boot_chat_environment_from_parts(
+    hw: crate::engine::HardwareProfile,
+    memory: model::BootMemorySnapshot,
+    disk_available_mb: u64,
+    disk_measured: bool,
+    boot_dir: &Path,
+    runtimes: InstalledLocalRuntimes,
+) -> BootChatEnvironment {
     let ordered_ids = [
         model::SHIPPED_BOOT_MODEL_ID,
         "lfm3-1.7b-gsq-1gb",
@@ -200,9 +202,10 @@ pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
             model::resolve_boot_model_context(Some(spec.id), None)
         };
         let cached_path = boot_dir.join(spec.file_name);
-        let cached_on_disk = std::fs::symlink_metadata(&cached_path)
-            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == spec.size_bytes)
-            .unwrap_or(false);
+        let cached_on_disk = !hw.simulated
+            && std::fs::symlink_metadata(&cached_path)
+                .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == spec.size_bytes)
+                .unwrap_or(false);
         let readiness = model::evaluate_model_resource_readiness_with_measurement(
             spec,
             context_length,
@@ -230,6 +233,124 @@ pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
         boot_dir: boot_dir.to_path_buf(),
         runtimes,
         tiers,
+    }
+}
+
+/// Probe host hardware, memory, disk space, installed runtimes, and cohort readiness
+/// across all pinned models in [`model::BOOT_MODELS`].
+pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
+    let hw = crate::engine::probe_hardware();
+    let memory = if hw.simulated {
+        model::BootMemorySnapshot {
+            selfware_rss_mb: 48,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 48,
+            system_available_mb: hw.ram_available_mb,
+            system_total_mb: hw.ram_total_mb,
+            measured: hw.ram_available_measured,
+        }
+    } else {
+        model::measure_memory_snapshot()
+    };
+    let (disk_available_mb, disk_measured) = if hw.simulated {
+        match hw.disk_available_mb {
+            Some(mb) => (mb, true),
+            None => (0, false),
+        }
+    } else {
+        model::detect_available_disk_measured(boot_dir)
+    };
+    let runtimes = detect_installed_local_runtimes();
+    build_boot_chat_environment_from_parts(
+        hw,
+        memory,
+        disk_available_mb,
+        disk_measured,
+        boot_dir,
+        runtimes,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CohortFitVerdict {
+    Fits,
+    CpuSlowOrTight,
+    MemoryUnmeasured,
+    DiskUnmeasured,
+    InsufficientDisk,
+    InsufficientMemory,
+}
+
+impl CohortFitVerdict {
+    const fn banner_badge(self) -> &'static str {
+        match self {
+            Self::Fits => "FITS",
+            Self::CpuSlowOrTight => "CPU-SLOW/TIGHT",
+            Self::MemoryUnmeasured => "UNMEASURED",
+            Self::DiskUnmeasured => "DISK UNMEASURED",
+            Self::InsufficientDisk => "LOW DISK",
+            Self::InsufficientMemory => "TOO LARGE",
+        }
+    }
+
+    const fn brief_label(self) -> &'static str {
+        match self {
+            Self::Fits => "FITS",
+            Self::CpuSlowOrTight => "TIGHT_OR_CPU_BOUND",
+            Self::MemoryUnmeasured => "MEMORY_UNMEASURED",
+            Self::DiskUnmeasured => "DISK UNMEASURED",
+            Self::InsufficientDisk => "INSUFFICIENT_DISK",
+            Self::InsufficientMemory => "INSUFFICIENT_MEMORY",
+        }
+    }
+
+    const fn recommend_badge(self) -> &'static str {
+        match self {
+            Self::Fits => "FITS",
+            Self::CpuSlowOrTight => "TIGHT / CPU-SLOW",
+            Self::MemoryUnmeasured => "UNMEASURED",
+            Self::DiskUnmeasured => "DISK UNMEASURED",
+            Self::InsufficientDisk => "LOW DISK",
+            Self::InsufficientMemory => "EXCEEDS RAM/VRAM",
+        }
+    }
+}
+
+fn has_measured_discrete_vram_fit(
+    hw: &crate::engine::HardwareProfile,
+    t: &CohortTierAssessment,
+) -> bool {
+    t.hardware_fits
+        && hw.preferred_backend().is_gpu()
+        && hw
+            .primary_gpu()
+            .is_some_and(|g| !g.unified_memory && g.vram_total_mb > 0)
+}
+
+fn classify_cohort_tier_fit(
+    hw: &crate::engine::HardwareProfile,
+    t: &CohortTierAssessment,
+) -> CohortFitVerdict {
+    if !t.readiness.ram_measured && !has_measured_discrete_vram_fit(hw, t) {
+        return CohortFitVerdict::MemoryUnmeasured;
+    }
+    if !t.hardware_fits && !t.readiness.ram_ok {
+        return CohortFitVerdict::InsufficientMemory;
+    }
+    if !t.cached_on_disk {
+        if !t.readiness.disk_measured {
+            return CohortFitVerdict::DiskUnmeasured;
+        }
+        if !t.readiness.disk_ok {
+            return CohortFitVerdict::InsufficientDisk;
+        }
+    }
+    if t.hardware_fits {
+        CohortFitVerdict::Fits
+    } else {
+        CohortFitVerdict::CpuSlowOrTight
     }
 }
 
@@ -271,13 +392,7 @@ pub fn format_boot_chat_welcome_banner(env: &BootChatEnvironment, base_url: &str
 
     let mut fit_badges = Vec::new();
     for t in &env.tiers {
-        let status = if t.hardware_fits && t.readiness.ram_ok {
-            "FITS"
-        } else if t.readiness.ram_ok {
-            "CPU-SLOW/TIGHT"
-        } else {
-            "TOO LARGE"
-        };
+        let status = classify_cohort_tier_fit(&env.hw, t).banner_badge();
         let cached = if t.cached_on_disk { " [cached]" } else { "" };
         fit_badges.push(format!("{}: {status}{cached}", t.spec.id));
     }
@@ -372,7 +487,7 @@ pub fn build_hardware_capability_brief(env: &BootChatEnvironment) -> String {
         format!("- Disk: {disk_line}"),
         format!("- Installed local runtimes: {}", env.runtimes.summary_line()),
         format!(
-            "- Best local model for this host: `{}` ({})",
+            "- Recommended model for this host: `{}` ({})",
             env.hw.recommended_cohort_model_id(),
             env.hw.recommendation_rationale()
         ),
@@ -380,13 +495,7 @@ pub fn build_hardware_capability_brief(env: &BootChatEnvironment) -> String {
     ];
 
     for t in &env.tiers {
-        let fit_str = if t.hardware_fits && t.readiness.ram_ok {
-            "FITS"
-        } else if t.readiness.ram_ok {
-            "TIGHT_OR_CPU_BOUND"
-        } else {
-            "INSUFFICIENT_MEMORY"
-        };
+        let fit_str = classify_cohort_tier_fit(&env.hw, t).brief_label();
         let disk_str = if t.cached_on_disk {
             "cached on disk"
         } else if !t.readiness.disk_measured {
@@ -503,20 +612,14 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                 format!("  • Why: {}", env.hw.recommendation_rationale()),
             ];
             for t in &env.tiers {
-                let badge = if t.hardware_fits && t.readiness.ram_ok {
-                    "FITS"
-                } else if t.readiness.ram_ok {
-                    "TIGHT / CPU-SLOW"
-                } else {
-                    "EXCEEDS RAM/VRAM"
-                };
+                let badge = classify_cohort_tier_fit(&env.hw, t).recommend_badge();
                 let marker = if t.spec.id == rec_id {
                     " <-- RECOMMENDED"
                 } else {
                     ""
                 };
                 out.push(format!(
-                    "  • `{}` [{badge}]{marker}: {:.2} GiB GGUF, needs {} MiB RAM @ {} ctx ({})",
+                    "  • `{}` [{badge}]{marker}: {:.2} GiB GGUF, needs {} MiB RAM/VRAM @ {} ctx ({})",
                     t.spec.id,
                     t.spec.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     t.readiness.required_ram_mb,
@@ -546,6 +649,21 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
         }
         BootChatAction::ShowDownloadCommands => {
             let rec_id = env.hw.recommended_cohort_model_id();
+            if rec_id == "openrouter-free" {
+                return [
+                    "Commands to Configure & Verify Remote Inference (host below 520 MiB local RAM floor):",
+                    "  1. Configure a remote provider recipe card (`openrouter-free` or `selfware-design`):",
+                    "     selfware boot",
+                    "     selfware boot --cards",
+                    "     selfware llm-doctor",
+                    "  2. Inspect measured host hardware & cohort fit:",
+                    "     selfware engine probe",
+                    "     selfware models fit",
+                    "  3. Connect an existing LAN or remote OpenAI-compatible server in TUI:",
+                    "     /endpoint scout",
+                ]
+                .join("\n");
+            }
             let short = match rec_id {
                 model::INKLING_2_MINI_MODEL_ID => "inkling",
                 model::BONSAI_27B_MODEL_ID => "bonsai",
@@ -566,7 +684,7 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                 "  3. Inspect hardware & exact memory/KV execution plan:".to_string(),
                 "     selfware engine probe".to_string(),
                 "     selfware models fit".to_string(),
-                format!("     selfware engine plan {}", if rec_id == "openrouter-free" { "boot-assistant" } else { rec_id }),
+                format!("     selfware engine plan {rec_id}"),
                 "  4. External local servers (if preferred):".to_string(),
                 "     • Ollama:      ollama pull qwen3:8b && ollama serve   (then choose `ollama` in `selfware boot`)"
                     .to_string(),

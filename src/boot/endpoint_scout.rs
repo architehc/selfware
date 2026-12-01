@@ -429,14 +429,16 @@ pub fn candidate_endpoints_for_config(
     let has_hf_token = std::env::var("HF_TOKEN")
         .or_else(|_| std::env::var("HUGGINGFACE_API_KEY"))
         .is_ok_and(|k| !k.trim().is_empty());
-    if let (Some(hf_m), true) = (hf_model, has_hf_token) {
-        push_unique(
-            "HuggingFace Router (router.huggingface.co)".to_string(),
-            "https://router.huggingface.co/v1".to_string(),
-            Some(hf_m),
-            Some(32_768),
-            None,
-        );
+    if should_include_hf_router_candidate(has_hf_token, hf_model.as_deref()) {
+        if let Some(hf_m) = hf_model {
+            push_unique(
+                "HuggingFace Router (router.huggingface.co)".to_string(),
+                "https://router.huggingface.co/v1".to_string(),
+                Some(hf_m),
+                Some(32_768),
+                None,
+            );
+        }
     }
 
     // 5. Local neural FunctionGemma 270M (:8787) — only include when not actively
@@ -454,6 +456,16 @@ pub fn candidate_endpoints_for_config(
     out
 }
 
+/// Pure gate deciding whether `https://router.huggingface.co/v1` may be added
+/// to the scout candidate list: requires BOTH a non-empty HF credential AND an
+/// explicitly pinned non-empty `SELFWARE_HF_MODEL`.
+pub fn should_include_hf_router_candidate(
+    has_hf_token: bool,
+    pinned_hf_model: Option<&str>,
+) -> bool {
+    has_hf_token && pinned_hf_model.is_some_and(|m| !m.trim().is_empty())
+}
+
 pub(crate) fn is_exact_hf_router_endpoint(endpoint: &str) -> bool {
     let Ok(url) = url::Url::parse(endpoint.trim()) else {
         return false;
@@ -465,6 +477,44 @@ pub(crate) fn is_exact_hf_router_endpoint(endpoint: &str) -> bool {
             h.trim_end_matches('.')
                 .eq_ignore_ascii_case("router.huggingface.co")
         })
+}
+
+/// Resolve an environment-backed fallback API key for `endpoint` when no
+/// explicit profile `api_key` is configured:
+/// - Exact `https://router.huggingface.co` (`is_exact_hf_router_endpoint`):
+///   reads `HF_TOKEN` or `HUGGINGFACE_API_KEY`.
+/// - Loopback/local endpoints (`crate::config::is_local_endpoint`):
+///   reads `SELFWARE_LOCAL_API_KEY`.
+/// - Any other endpoint: returns `None` (never leaks hosted keys).
+pub fn fallback_env_api_key_for_endpoint(endpoint: &str) -> Option<zeroize::Zeroizing<String>> {
+    if is_exact_hf_router_endpoint(endpoint) {
+        std::env::var("HF_TOKEN")
+            .or_else(|_| std::env::var("HUGGINGFACE_API_KEY"))
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .map(zeroize::Zeroizing::new)
+    } else if crate::config::is_local_endpoint(endpoint) {
+        std::env::var("SELFWARE_LOCAL_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .map(zeroize::Zeroizing::new)
+    } else {
+        None
+    }
+}
+
+/// Shared locality/privacy rank (`Loopback > PrivateLan > Tunneled > ExternalCloud`)
+/// used by both [`rank_best_candidate_index`] and the embedded deterministic scout
+/// ranker so local and LAN servers always outrank external catalogs.
+pub(crate) fn endpoint_locality_rank(endpoint: &str) -> u8 {
+    match classify_endpoint_privacy_tier(endpoint) {
+        PrivacyTier::SovereignLoopback => 3,
+        PrivacyTier::PrivateLanCompute => 2,
+        PrivacyTier::TunneledCompute => 1,
+        PrivacyTier::HuggingFaceProvider | PrivacyTier::ExternalCloud => 0,
+    }
 }
 
 fn boot_endpoint_port(endpoint: &str) -> Option<u16> {
@@ -622,37 +672,102 @@ pub fn build_functiongemma_scout_prompt(
 }
 
 /// Parse FunctionGemma's reply and extract a valid index `< candidate_count`.
+///
+/// Accepts ONLY an explicit `SELECT [n]` / `SELECT n` directive (case-insensitive,
+/// taking the LAST valid `SELECT` directive if reasoning text precedes it) or an
+/// explicit JSON `"selected_index"` / `"candidate_index"` field. Raw `[0]` candidate
+/// list echoes and bare integers (`use 2 not 0` without `SELECT`) are ignored so
+/// [`rank_best_candidate_index`] decides when ambiguous.
 pub fn parse_functiongemma_selected_index(reply: &str, candidate_count: usize) -> Option<usize> {
     if candidate_count == 0
         || reply.contains("[NON-NEURAL OFFLINE STUB")
         || reply.contains("\"is_stub\":true")
+        || reply.contains("\"is_stub\": true")
     {
         return None;
     }
-    // 1. Look for bracketed `[N]` first
-    let bytes = reply.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(end_rel) = bytes[i + 1..].iter().position(|&b| b == b']') {
-                let inner = &reply[i + 1..i + 1 + end_rel].trim();
-                if let Ok(idx) = inner.parse::<usize>() {
-                    if idx < candidate_count {
-                        return Some(idx);
-                    }
+
+    let lower = reply.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    // 1. Scan for explicit `SELECT [n]` or `SELECT n` directives (case-insensitive),
+    //    recording the LAST syntactic `SELECT` directive so echoed `[0]` listings or
+    //    earlier reasoning never shadow the final selection.
+    let mut last_select_directive: Option<usize> = None;
+    let mut saw_select_directive = false;
+    for (pos, _) in lower.match_indices("select") {
+        if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+            continue;
+        }
+        let after = &lower[pos + "select".len()..];
+        if !after.starts_with(|c: char| c.is_ascii_whitespace() || c == '[' || c == ':' || c == '=')
+        {
+            continue;
+        }
+        let trimmed =
+            after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '=');
+        if let Some(in_brackets) = trimmed.strip_prefix('[') {
+            if let Some(end_bracket) = in_brackets.find(']') {
+                let inner = in_brackets[..end_bracket].trim();
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                    saw_select_directive = true;
+                    last_select_directive = inner.parse::<usize>().ok();
+                }
+            }
+        } else {
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                let rest = &trimmed[digits.len()..];
+                if rest.is_empty()
+                    || !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    saw_select_directive = true;
+                    last_select_directive = digits.parse::<usize>().ok();
                 }
             }
         }
     }
-    // 2. Fallback: first standalone integer token `< candidate_count`
-    for token in reply.split(|c: char| !c.is_ascii_digit()) {
-        if !token.is_empty() {
-            if let Ok(idx) = token.parse::<usize>() {
-                if idx < candidate_count {
-                    return Some(idx);
-                }
+    if saw_select_directive {
+        return last_select_directive.filter(|&idx| idx < candidate_count);
+    }
+
+    // 2. Fallback: explicit JSON / tool-call `"selected_index": n` or `"candidate_index": n`.
+    let mut last_json_idx: Option<usize> = None;
+    let mut saw_json_field = false;
+    for key in ["selected_index", "candidate_index"] {
+        for (pos, _) in lower.match_indices(key) {
+            if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+                continue;
+            }
+            let after_key = &lower[pos + key.len()..];
+            let after_quote = after_key.strip_prefix('"').unwrap_or(after_key);
+            let after_ws = after_quote.trim_start();
+            let Some(after_sep) = after_ws
+                .strip_prefix(':')
+                .or_else(|| after_ws.strip_prefix('='))
+            else {
+                continue;
+            };
+            let val_str = after_sep
+                .trim_start()
+                .trim_start_matches(['[', '"'])
+                .trim_start();
+            if val_str.starts_with('-') {
+                saw_json_field = true;
+                last_json_idx = None;
+                continue;
+            }
+            let digits: String = val_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                saw_json_field = true;
+                last_json_idx = digits.parse::<usize>().ok();
             }
         }
     }
+    if saw_json_field {
+        return last_json_idx.filter(|&idx| idx < candidate_count);
+    }
+
     None
 }
 
@@ -676,11 +791,7 @@ pub fn rank_best_candidate_index(
                     || c.model.to_ascii_lowercase().contains("functiongemma"));
             let exact_model_match = c.model.eq_ignore_ascii_case(preferred_model);
             let has_profile = c.profile_name.is_some();
-            let locality_rank: u8 = match classify_endpoint_privacy_tier(&c.endpoint) {
-                PrivacyTier::SovereignLoopback | PrivacyTier::PrivateLanCompute => 2,
-                PrivacyTier::TunneledCompute => 1,
-                PrivacyTier::HuggingFaceProvider | PrivacyTier::ExternalCloud => 0,
-            };
+            let locality_rank = endpoint_locality_rank(&c.endpoint);
             (
                 !is_boot as u8,
                 exact_model_match as u8,
@@ -809,33 +920,25 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
             .into_iter()
             .map(|(provider, endpoint, pref_model, ctx_hint, profile_name)| {
                 // Never leak the primary endpoint's API key to an unrelated server.
-                // Attach profile key ONLY to its profile, HF_TOKEN ONLY to exact
+                // Attach profile key ONLY to its profile (if non-empty), HF_TOKEN ONLY to exact
                 // `https://router.huggingface.co`, or `SELFWARE_LOCAL_API_KEY` to local loopback.
-                let candidate_key: Option<String> = profile_name
+                let candidate_key: Option<zeroize::Zeroizing<String>> = profile_name
                     .as_deref()
                     .and_then(|name| config.models.get(name))
-                    .and_then(|p| p.api_key.as_ref().map(|k| k.expose().to_string()))
-                    .or_else(|| {
-                        if is_exact_hf_router_endpoint(&endpoint) {
-                            std::env::var("HF_TOKEN")
-                                .or_else(|_| std::env::var("HUGGINGFACE_API_KEY"))
-                                .ok()
-                                .map(|k| k.trim().to_string())
-                                .filter(|k| !k.is_empty())
-                        } else if crate::config::is_local_endpoint(&endpoint) {
-                            std::env::var("SELFWARE_LOCAL_API_KEY")
-                                .ok()
-                                .filter(|k| !k.is_empty())
-                        } else {
-                            None
-                        }
-                    });
+                    .and_then(|p| {
+                        p.api_key
+                            .as_ref()
+                            .map(|k| k.expose().trim().to_string())
+                            .filter(|k| !k.is_empty())
+                            .map(zeroize::Zeroizing::new)
+                    })
+                    .or_else(|| fallback_env_api_key_for_endpoint(&endpoint));
 
                 async move {
                     probe_openai_endpoint(
                         &endpoint,
                         &provider,
-                        candidate_key.as_deref(),
+                        candidate_key.as_deref().map(String::as_str),
                         pref_model.as_deref(),
                         ctx_hint,
                         profile_name,
@@ -995,11 +1098,52 @@ mod tests {
             Some(1)
         );
         assert_eq!(
-            parse_functiongemma_selected_index("Candidate 2 is fastest", 3),
+            parse_functiongemma_selected_index("select 2 — LAN server is healthy", 3),
             Some(2)
+        );
+        // Echoed `[0]` candidate listings and earlier `SELECT` deliberations must not override the final `SELECT [2]`
+        assert_eq!(
+            parse_functiongemma_selected_index(
+                "[0] provider=Bundled FunctionGemma | endpoint=http://127.0.0.1:8787/v1 ... SELECT [2]",
+                3
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            parse_functiongemma_selected_index(
+                "Avoid SELECT [0] (boot-assistant); final choice: SELECT [2].",
+                3
+            ),
+            Some(2)
+        );
+        // JSON `selected_index` and `candidate_index` directives parse cleanly
+        assert_eq!(
+            parse_functiongemma_selected_index(
+                r#"{"selected_index": 2, "reason": "LAN server"}"#,
+                3
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            parse_functiongemma_selected_index(r#"{"candidate_index": 1}"#, 3),
+            Some(1)
+        );
+        // Bare integers and bracketed list echoes without `SELECT` MUST return `None`
+        assert_eq!(
+            parse_functiongemma_selected_index("Candidate 2 is fastest", 3),
+            None
+        );
+        assert_eq!(parse_functiongemma_selected_index("use 2 not 0", 3), None);
+        assert_eq!(
+            parse_functiongemma_selected_index("[0] Local, [1] Cloud", 3),
+            None
         );
         // Out-of-bounds index and non-neural stub prose are rejected
         assert_eq!(parse_functiongemma_selected_index("SELECT [9]", 3), None);
+        assert_eq!(
+            parse_functiongemma_selected_index("Avoid SELECT [0]; SELECT [9]", 3),
+            None
+        );
         assert_eq!(parse_functiongemma_selected_index("SELECT [0]", 0), None);
         assert_eq!(
             parse_functiongemma_selected_index(
@@ -1008,6 +1152,19 @@ mod tests {
             ),
             None
         );
+
+        // Pure HF router candidate gate requires BOTH token and non-empty pinned model
+        assert!(!should_include_hf_router_candidate(false, None));
+        assert!(!should_include_hf_router_candidate(true, None));
+        assert!(!should_include_hf_router_candidate(true, Some("   ")));
+        assert!(!should_include_hf_router_candidate(
+            false,
+            Some("Qwen/Qwen3-8B")
+        ));
+        assert!(should_include_hf_router_candidate(
+            true,
+            Some("Qwen/Qwen3-8B")
+        ));
 
         let candidates = vec![
             ScoutedEndpoint {

@@ -17,8 +17,11 @@ use std::time::Duration;
 
 use crate::tools::Tool;
 
+/// Maximum bytes buffered from a single interactive `ask_user` line before capping.
+const MAX_CLARIFY_LINE_BYTES: usize = 64 * 1024;
+
 /// Process-wide serializer ensuring concurrent or timed-out CLI `ask_user`
-/// invocations never contend on `std::io::stdin()`.
+/// invocations never contend on terminal input.
 static CLI_STDIN_READ_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII guard that guarantees `esc_paused` and `esc_pause_ack` are cleared when
@@ -35,13 +38,39 @@ impl Drop for EscPauseGuard<'_> {
     }
 }
 
-/// RAII guard that signals the detached CLI stdin polling thread to exit before
-/// `EscPauseGuard` restores raw terminal input.
-struct StdinReaderAbortGuard(Arc<AtomicBool>);
+/// RAII guard that signals the CLI input polling thread to abort and joins its
+/// `JoinHandle` BEFORE `EscPauseGuard` restores raw terminal input or releases
+/// `CLI_STDIN_READ_LOCK`.
+struct StdinReaderJoinGuard {
+    abort: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
 
-impl Drop for StdinReaderAbortGuard {
+impl StdinReaderJoinGuard {
+    fn new(abort: Arc<AtomicBool>, handle: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            abort,
+            handle: Some(handle),
+        }
+    }
+
+    async fn shutdown_and_join(&mut self) {
+        self.abort.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            while !handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StdinReaderJoinGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.abort.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -301,8 +330,6 @@ impl Tool for ClarificationTool {
             esc_paused: &self.esc_paused,
             esc_pause_ack: &self.esc_pause_ack,
         };
-        let reader_abort = Arc::new(AtomicBool::new(false));
-        let _reader_abort_guard = StdinReaderAbortGuard(Arc::clone(&reader_abort));
         let cli_pending_guard = self
             .task_control
             .as_ref()
@@ -329,98 +356,36 @@ impl Tool for ClarificationTool {
         eprint!("  ❯ ");
         let _ = std::io::stderr().flush();
 
-        // Read on a serialized OS thread that polls readiness (`libc::poll` on Unix)
-        // before locking `stdin`, so cancellation or timeout never abandons a thread
-        // holding `StdinLock` while raw mode resumes.
+        // Read on a joined, serialized OS thread that polls non-blockingly (`libc::poll` +
+        // 1-byte `libc::read` on Unix; `crossterm::event::poll` on Windows) WITHOUT ever
+        // locking `std::io::stdin()` (`StdinLock`), so timeout/cancel/shutdown joins
+        // within <= 50ms before `CLI_STDIN_READ_LOCK` drops or raw mode resumes.
+        let reader_abort = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let reader_abort_thread = Arc::clone(&reader_abort);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("ask-user-read".into())
             .spawn(move || {
                 let _serial = CLI_STDIN_READ_LOCK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 #[cfg(unix)]
-                {
-                    loop {
-                        if reader_abort_thread.load(Ordering::Acquire)
-                            || crate::is_shutdown_requested()
-                        {
-                            return;
-                        }
-                        let mut pfd = libc::pollfd {
-                            fd: libc::STDIN_FILENO,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
-                        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
-                        if ready > 0
-                            && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-                        {
-                            if reader_abort_thread.load(Ordering::Acquire) {
-                                return;
-                            }
-                            let mut line = String::new();
-                            let res = std::io::stdin().read_line(&mut line).map(|_| line);
-                            let _ = tx.send(res);
-                            return;
-                        } else if ready < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.kind() == std::io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            let _ = tx.send(Err(err));
-                            return;
-                        }
-                    }
-                }
+                let res = read_line_polled_fd(libc::STDIN_FILENO, &reader_abort_thread);
                 #[cfg(not(unix))]
-                {
-                    if reader_abort_thread.load(Ordering::Acquire) || crate::is_shutdown_requested()
-                    {
-                        return;
-                    }
-                    let mut line = String::new();
-                    let res = std::io::stdin().read_line(&mut line).map(|_| line);
-                    let _ = tx.send(res);
-                }
+                let res = read_line_polled_crossterm(&reader_abort_thread);
+                let _ = tx.send(res);
             })
             .map_err(|e| anyhow!("failed to spawn ask_user reader thread: {e}"))?;
+        let mut reader_guard = StdinReaderJoinGuard::new(reader_abort, handle);
 
-        let deadline = tokio::time::Instant::now() + self.effective_timeout(90);
-        loop {
-            if self.cancel_token.load(Ordering::Relaxed) || crate::is_shutdown_requested() {
-                return Ok(serde_json::json!({
-                    "answer": null,
-                    "note": "user interrupted clarification; proceed with your best assumption"
-                }));
-            }
-            if let Some(ref guard) = cli_pending_guard {
-                if let Some(ans) = guard.tc.take_clarification_answer_for(guard.generation) {
-                    return Ok(normalize_clarification_answer(&ans));
-                }
-            }
-            match rx.try_recv() {
-                Ok(Ok(line)) => return Ok(normalize_clarification_answer(&line)),
-                Ok(Err(e)) => return Err(anyhow!("failed to read user input: {e}")),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    return Err(anyhow!(
-                        "ask_user input reader channel closed before receiving user input"
-                    ));
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            }
-            if tokio::time::Instant::now() >= deadline {
-                eprintln!(
-                    "\n  [ask_user] No answer within timeout — proceeding with best assumption."
-                );
-                return Ok(serde_json::json!({
-                    "answer": null,
-                    "note": "no answer received within timeout; proceed with your best assumption"
-                }));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        await_cli_clarification_outcome(
+            &mut rx,
+            &mut reader_guard,
+            &self.cancel_token,
+            cli_pending_guard.as_ref(),
+            self.effective_timeout(90),
+        )
+        .await
     }
 
     fn metadata(&self) -> crate::safety::ToolMetadata {
@@ -432,6 +397,190 @@ impl Tool for ClarificationTool {
             shell_execution: false,
         }
     }
+}
+
+/// Poll a Unix file descriptor in 25ms slices and read available input one byte
+/// at a time via raw `libc::read` without locking `std::io::stdin()`, checking
+/// `abort` and `is_shutdown_requested()` on every iteration so partial lines or
+/// non-canonical TTY input can never wedge `ask_user`.
+#[cfg(unix)]
+fn read_line_polled_fd(fd: libc::c_int, abort: &AtomicBool) -> std::io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+            return Ok(None);
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+            return Ok(None);
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Ok(None);
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let mut byte = [0u8; 1];
+            let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+            if n == 1 {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' || buf.len() >= MAX_CLARIFY_LINE_BYTES {
+                    return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+                }
+            } else if n == 0 {
+                return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+            } else {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Non-Unix (Windows) non-blocking console reader using `crossterm::event::poll`
+/// in 25ms slices so `ask-user-read` never blocks in `std::io::stdin().read_line()`
+/// or holds `StdinLock` across timeouts/cancellations.
+#[cfg(not(unix))]
+fn read_line_polled_crossterm(abort: &AtomicBool) -> std::io::Result<Option<String>> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+
+    struct LocalRawGuard;
+    impl Drop for LocalRawGuard {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+
+    let _ = crossterm::terminal::enable_raw_mode();
+    let _raw_guard = LocalRawGuard;
+    let mut buf = String::new();
+
+    loop {
+        if abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+            return Ok(None);
+        }
+        if !crossterm::event::poll(Duration::from_millis(25))? {
+            continue;
+        }
+        if abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+            return Ok(None);
+        }
+        match crossterm::event::read()? {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                if key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+                {
+                    eprintln!();
+                    return Ok(None);
+                }
+                match key.code {
+                    KeyCode::Enter => {
+                        eprintln!();
+                        return Ok(Some(buf));
+                    }
+                    KeyCode::Backspace => {
+                        if buf.pop().is_some() {
+                            eprint!("\x08 \x08");
+                            let _ = std::io::stderr().flush();
+                        }
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && buf.len() + ch.len_utf8() <= MAX_CLARIFY_LINE_BYTES =>
+                    {
+                        buf.push(ch);
+                        eprint!("{ch}");
+                        let _ = std::io::stderr().flush();
+                    }
+                    _ => {}
+                }
+            }
+            Event::Paste(pasted) => {
+                for ch in pasted.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        eprintln!();
+                        return Ok(Some(buf));
+                    }
+                    if buf.len() + ch.len_utf8() > MAX_CLARIFY_LINE_BYTES {
+                        return Ok(Some(buf));
+                    }
+                    buf.push(ch);
+                    eprint!("{ch}");
+                }
+                let _ = std::io::stderr().flush();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Wait for an interactive CLI clarification answer, cancellation, shutdown, or
+/// timeout, guaranteeing `reader_guard.shutdown_and_join().await` completes
+/// before returning and treating reader abort / channel disconnect as a clean
+/// null-answer outcome.
+async fn await_cli_clarification_outcome(
+    rx: &mut tokio::sync::oneshot::Receiver<std::io::Result<Option<String>>>,
+    reader_guard: &mut StdinReaderJoinGuard,
+    cancel_token: &AtomicBool,
+    cli_pending_guard: Option<&ClarificationPendingGuard<'_>>,
+    timeout: Duration,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let outcome = loop {
+        if cancel_token.load(Ordering::Relaxed) || crate::is_shutdown_requested() {
+            break Ok(serde_json::json!({
+                "answer": null,
+                "note": "user interrupted clarification; proceed with your best assumption"
+            }));
+        }
+        if let Some(guard) = cli_pending_guard {
+            if let Some(ans) = guard.tc.take_clarification_answer_for(guard.generation) {
+                break Ok(normalize_clarification_answer(&ans));
+            }
+        }
+        match rx.try_recv() {
+            Ok(Ok(Some(line))) => break Ok(normalize_clarification_answer(&line)),
+            Ok(Ok(None)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                break Ok(serde_json::json!({
+                    "answer": null,
+                    "note": "user interrupted clarification; proceed with your best assumption"
+                }));
+            }
+            Ok(Err(e)) => break Err(anyhow!("failed to read user input: {e}")),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!("\n  [ask_user] No answer within timeout — proceeding with best assumption.");
+            break Ok(serde_json::json!({
+                "answer": null,
+                "note": "no answer received within timeout; proceed with your best assumption"
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    reader_guard.shutdown_and_join().await;
+    outcome
 }
 
 #[cfg(test)]

@@ -111,16 +111,73 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         self.assertEqual(fg_args["path"], "src/boot")
         self.assertEqual(fg_args["limit"], 10)
 
-        # Repeated FunctionGemma calls in a single turn must parse non-greedily (first call intact)
-        fg_repeat = {
+        # Repeated FunctionGemma calls in a single turn must parse left-to-right without swallowing later calls!
+        fg_multi = {
             "content": (
                 "<start_function_call>call:file_read{path:<escape>Cargo.toml<escape>}<end_function_call>"
-                "<start_function_call>call:file_read{path:<escape>Cargo.toml<escape>}<end_function_call>"
+                "<start_function_call>call:file_read{path:<escape>src/lib.rs<escape>}<end_function_call>"
             )
         }
-        r_name, r_args = self.mod.parse_tool_call_from_response(fg_repeat)
+        all_fg = self.mod.parse_all_functiongemma_calls(fg_multi["content"])
+        self.assertEqual(
+            all_fg,
+            [("file_read", {"path": "Cargo.toml"}), ("file_read", {"path": "src/lib.rs"})],
+        )
+        r_name, r_args = self.mod.parse_tool_call_from_response(fg_multi)
         self.assertEqual(r_name, "file_read")
         self.assertEqual(r_args, {"path": "Cargo.toml"})
+
+        # Bare `call:...<end_function_call>` (optional start tag), `<escape>` containing `}<end_function_call>`,
+        # and unescaped path / URL / colon values (`left-06#5`).
+        fg_edge = (
+            "call:file_write{path:src/boot/model.rs,content:<escape>fn x() { }<end_function_call><escape>}<end_function_call>\n"
+            "<start_function_call>call:check_endpoint{endpoint:http://127.0.0.1:8787/v1,timeout:5}<end_function_call>"
+        )
+        parsed_edges = self.mod.parse_all_functiongemma_calls(fg_edge)
+        self.assertEqual(
+            parsed_edges,
+            [
+                (
+                    "file_write",
+                    {"path": "src/boot/model.rs", "content": "fn x() { }<end_function_call>"},
+                ),
+                (
+                    "check_endpoint",
+                    {"endpoint": "http://127.0.0.1:8787/v1", "timeout": 5},
+                ),
+            ],
+        )
+
+        # Malformed `tool_calls` entry must continue to valid sibling entries and fall through to `content` (`left-06#6`).
+        msg_second_tc_valid = {
+            "tool_calls": [
+                {"function": {"name": "broken_call", "arguments": "{not-valid-json"}},
+                {"function": {"name": "file_read", "arguments": '{"path":"src/main.rs"}'}},
+            ],
+            "content": "",
+        }
+        self.assertEqual(
+            self.mod.parse_tool_call_from_response(msg_second_tc_valid),
+            ("file_read", {"path": "src/main.rs"}),
+        )
+
+        msg_fallthrough_inkling = {
+            "tool_calls": [{"function": {"name": "file_read", "arguments": '["not_an_object"]'}}],
+            "content": '<|content_invoke_tool_json|>{"name":"git_status","args":{"repo_path":"/Users/ivo/selfware"}}<|end_message|>',
+        }
+        self.assertEqual(
+            self.mod.parse_tool_call_from_response(msg_fallthrough_inkling),
+            ("git_status", {"repo_path": "/Users/ivo/selfware"}),
+        )
+
+        msg_fallthrough_fg = {
+            "tool_calls": [{"function": {"name": "check_endpoint", "arguments": "{truncated"}}],
+            "content": "call:check_endpoint{endpoint:http://127.0.0.1:8787/v1}<end_function_call>",
+        }
+        self.assertEqual(
+            self.mod.parse_tool_call_from_response(msg_fallthrough_fg),
+            ("check_endpoint", {"endpoint": "http://127.0.0.1:8787/v1"}),
+        )
 
         # BFCL item 2 (`grep_search`) requires BOTH `pattern` AND `path`!
         grep_item = self.mod.BFCL_PROBLEMS[1]
@@ -217,8 +274,9 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         with (
             mock.patch.object(self.mod.subprocess, "Popen", return_value=fake_proc),
             mock.patch.object(self.mod, "http_json", side_effect=fake_http),
+            mock.patch.object(self.mod, "is_unified_memory_host", return_value=False),
             mock.patch.object(self.mod, "rss_mib", return_value=420.0),
-            mock.patch.object(self.mod, "vram_used_mib", return_value=620.0),
+            mock.patch.object(self.mod, "vram_used_mib", return_value=(620.0, True)),
         ):
             res = self.mod.evaluate_model(
                 server_bin=Path("/bin/echo"),
@@ -229,11 +287,71 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
                 is_functiongemma=True,
                 gpu_layers=99,
             )
+            self.assertTrue(res["vram_measured"])
             self.assertEqual(res["peak_vram_mib"], 620.0)
             self.assertEqual(res["peak_total_memory_mib"], 620.0)
             self.assertFalse(res["memory_gate_passed"], "620 MiB VRAM > 550 MiB Tier 1 gate must fail")
             self.assertEqual(res["degenerate_loops_detected"], len(self.mod.BFCL_PROBLEMS))
             self.assertEqual(res["bfcl_function_calling"]["passed"], 0)
+
+        # 3. `left-06#7`: Non-unified host with `gpu_layers > 0` and unmeasured VRAM `(0.0, False)` MUST fail closed!
+        def clean_http(url: str, payload: dict[str, Any] | None = None, timeout: float = 90.0) -> dict[str, Any]:
+            if url.endswith("/health"):
+                return {"status": "ok"}
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "<start_function_call>call:file_read{path:src/boot/model.rs}<end_function_call>",
+                        }
+                    }
+                ],
+                "timings": {"predicted_per_second": 150.0},
+            }
+
+        with (
+            mock.patch.object(self.mod.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(self.mod, "http_json", side_effect=clean_http),
+            mock.patch.object(self.mod, "is_unified_memory_host", return_value=False),
+            mock.patch.object(self.mod, "rss_mib", return_value=310.0),
+            mock.patch.object(self.mod, "vram_used_mib", return_value=(0.0, False)),
+        ):
+            unmeasured_res = self.mod.evaluate_model(
+                server_bin=Path("/bin/echo"),
+                model_path=Path("/tmp/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"),
+                alias="ternary-bonsai-2.5-27b-ptq1",
+                ctx_size=32768,
+                port=18903,
+                is_functiongemma=True,
+                tier="tier3_bonsai_27b",
+                gpu_layers=99,
+            )
+            self.assertFalse(unmeasured_res["vram_measured"])
+            self.assertIsNone(unmeasured_res["peak_vram_mib"])
+            self.assertFalse(unmeasured_res["memory_gate_passed"])
+            self.assertEqual(unmeasured_res["gate_failure_reason"], "vram_unmeasured_with_gpu_offload")
+
+        # 4. Direct `vram_used_mib` unit checks: missing `nvidia-smi`, per-PID compute-apps isolation, and Apple unified.
+        with (
+            mock.patch.object(self.mod, "is_unified_memory_host", return_value=False),
+            mock.patch.object(self.mod.shutil, "which", return_value=None),
+        ):
+            self.assertEqual(self.mod.vram_used_mib(gpu_layers=99, pid=4242), (0.0, False))
+            self.assertEqual(self.mod.vram_used_mib(gpu_layers=0, pid=4242), (0.0, True))
+
+        with (
+            mock.patch.object(self.mod, "is_unified_memory_host", return_value=False),
+            mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/nvidia-smi"),
+            mock.patch.object(
+                self.mod.subprocess,
+                "check_output",
+                return_value="9999, 4096\n4242, 7120\n",
+            ),
+        ):
+            self.assertEqual(self.mod.vram_used_mib(gpu_layers=99, pid=4242), (7120.0, True))
+
+        with mock.patch.object(self.mod, "is_unified_memory_host", return_value=True):
+            self.assertEqual(self.mod.vram_used_mib(gpu_layers=99, pid=4242), (0.0, True))
 
     def test_report_gates_and_hardware_matrix_verification(self) -> None:
         # 1. Missing artifacts -> `not_run`; failed memory gate or 0% accuracy -> `check_eval_report_gates` fails!
@@ -253,8 +371,54 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("0%" in f for f in failures))
 
-        # 2. Verify all 8 canonical hardware profiles in `CANONICAL_HARDWARE_PROFILES` and contradiction detector.
+        # Unmeasured GPU VRAM (`gpu_layers=99`, `vram_measured=False` or `peak_vram_mib=0.0` on non-unified host)
+        # MUST fail `check_eval_report_gates` with `vram_unmeasured_with_gpu_offload`!
+        unmeasured_gpu_report = {
+            "tier1_support_functiongemma_270m": {"status": "not_run"},
+            "tier2_coding_lfm3_1_7b_gsq": {"status": "not_run"},
+            "tier3_bonsai_2_5_27b_ptq1": {
+                "status": "evaluated",
+                "gpu_layers": 99,
+                "vram_unified_with_rss": False,
+                "vram_measured": False,
+                "peak_vram_mib": None,
+                "peak_rss_mib": 512.0,
+                "peak_total_memory_mib": 512.0,
+                "memory_gate_mib": 8192.0,
+                "memory_gate_passed": False,
+                "gate_failure_reason": "vram_unmeasured_with_gpu_offload",
+                "bfcl_function_calling": {"accuracy_pct": 100.0},
+            },
+            "tier4_inkling_2_mini_q2k_xl": {"status": "not_run"},
+        }
+        ok_vram, vram_failures = self.mod.check_eval_report_gates(unmeasured_gpu_report)
+        self.assertFalse(ok_vram)
+        self.assertTrue(any("vram_unmeasured_with_gpu_offload" in f for f in vram_failures), vram_failures)
+
+        # Even if a report forged `memory_gate_passed=True` with `gpu_layers=99` and `peak_vram_mib=0.0`, it MUST fail!
+        forged_zero_vram = {
+            **unmeasured_gpu_report,
+            "tier3_bonsai_2_5_27b_ptq1": {
+                **unmeasured_gpu_report["tier3_bonsai_2_5_27b_ptq1"],
+                "vram_measured": True,
+                "peak_vram_mib": 0.0,
+                "memory_gate_passed": True,
+                "gate_failure_reason": None,
+            },
+        }
+        ok_forged, forged_failures = self.mod.check_eval_report_gates(forged_zero_vram)
+        self.assertFalse(ok_forged)
+        self.assertTrue(any("vram_unmeasured_with_gpu_offload" in f for f in forged_failures), forged_failures)
+
+        # 2. Verify all 8 canonical hardware profiles in `CANONICAL_HARDWARE_PROFILES` explicitly carry
+        #    `disk_available_mb` and `vram_free_measured`, and verify contradiction detection.
         self.assertEqual(len(self.mod.CANONICAL_HARDWARE_PROFILES), 8)
+        for entry in self.mod.CANONICAL_HARDWARE_PROFILES:
+            prof = entry["profile"]
+            self.assertIn("disk_available_mb", prof, f"{entry['id']} missing disk_available_mb")
+            self.assertGreater(prof["disk_available_mb"], 0)
+            for gpu in prof.get("gpus", []):
+                self.assertIs(gpu.get("vram_free_measured"), True, f"{entry['id']} GPU missing vram_free_measured=True")
 
         def consistent_runner(cmd: list[str], sim_json: str) -> dict[str, Any]:
             prof = json.loads(sim_json)
@@ -311,6 +475,21 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         )
         self.assertFalse(bad_ok)
         self.assertTrue(any("CONTRADICTION" in f for f in bad_failures))
+
+        # Simulate unmeasured disk (`disk_ok=False` -> `ready=False`) -> MUST fail matrix check!
+        def unmeasured_disk_runner(cmd: list[str], sim_json: str) -> dict[str, Any]:
+            res = consistent_runner(cmd, sim_json)
+            if "fit" in cmd and res["recommended_model_id"] != "openrouter-free":
+                for row in res["cohort"]:
+                    row["disk_ok"] = False
+                    row["ready"] = False
+            return res
+
+        disk_ok, disk_failures = self.mod.run_hardware_matrix_check(
+            Path("/usr/local/bin/selfware"), cli_runner=unmeasured_disk_runner
+        )
+        self.assertFalse(disk_ok)
+        self.assertTrue(any("CONTRADICTION" in f for f in disk_failures))
 
     def test_main_returns_exit_code_1_when_no_tiers_run(self) -> None:
         with tempfile.TemporaryDirectory() as empty_boot:

@@ -413,14 +413,49 @@ fn at_line_start(content: &str, pos: usize) -> bool {
     strip_wrappers(&content[line_start..pos]).is_empty()
 }
 
+/// Record the interior byte ranges `(open_quote + 1)..close_quote` of every
+/// JSON string literal inside a balanced JSON object slice `json_slice` located
+/// at `base_offset` within `text`.
+fn collect_json_string_interiors(
+    json_slice: &str,
+    base_offset: usize,
+    out: &mut Vec<std::ops::Range<usize>>,
+) {
+    let bytes = json_slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let interior_start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    if interior_start < i {
+                        out.push((base_offset + interior_start)..(base_offset + i));
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Byte ranges (relative to `text`) of the argument VALUES a call carries as
-/// raw text: Qwen3 `<parameter=k>VALUE</parameter>` (any dialect) and Kimi
-/// `<|open|>argument …<|sep|>VALUE<|close|>argument`. A value ends at the
-/// first closer, exactly as the family parsers read it. A value that
-/// crosses another value opener (`<parameter…`, `<|open|>argument`) is not
-/// one value: it ran from an unclosed example into a later call's structure,
-/// so it is never returned. JSON arguments need no entry: a JSON string
-/// cannot hold a raw newline, so nothing inside one is ever at line start.
+/// payload: Qwen3 `<parameter=k>VALUE</parameter>` (any dialect), Kimi
+/// `<|open|>argument …<|sep|>VALUE<|close|>argument`, `<arguments>…</arguments>`,
+/// DSML parameters, FunctionGemma `<escape>…<escape>` / `"…"` spans, and JSON
+/// string literal interiors inside validated JSON-body tool payloads (such as
+/// Inkling `<|content_invoke_tool_json|>{…}`, `<tool_call>{…}</tool_call>`,
+/// `<function=name>{…}</function>`, DeepSeek JSON, fenced JSON blocks, and
+/// `tool_name({…})`) so quoted `<tool>…</tool>` or `<function=…>` examples inside
+/// a `file_write` string never steal or drop the enclosing tool call.
 fn payload_values(text: &str) -> Vec<std::ops::Range<usize>> {
     static PARAM_OPEN: OnceLock<Regex> = OnceLock::new();
     static KIMI_ARG_OPEN: OnceLock<Regex> = OnceLock::new();
@@ -472,6 +507,90 @@ fn payload_values(text: &str) -> Vec<std::ops::Range<usize>> {
         values.push(val_start..val_end);
         esc_cursor = val_end + FG_ESC.len();
     }
+
+    // FunctionGemma `"..."` quoted string spans inside `call:name{...}<end_function_call>`.
+    if text.contains("<end_function_call>") {
+        let mut fg_cursor = 0usize;
+        while let Some(rel) = text[fg_cursor..].find("call:") {
+            let after_call = fg_cursor + rel + "call:".len();
+            let name_len = text[after_call..]
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            let brace_pos = after_call + name_len;
+            if let Some((body, rel_after)) = extract_functiongemma_braces(&text[brace_pos..]) {
+                collect_json_string_interiors(body, brace_pos + 1, &mut values);
+                fg_cursor = brace_pos + rel_after;
+            } else {
+                fg_cursor = after_call;
+            }
+        }
+    }
+
+    // JSON string literal interiors inside JSON-body tool candidates:
+    // 1. Inkling `<|content_invoke_tool_json|>{...}` and `<tool_call>{...}</tool_call>`
+    for marker in ["<|content_invoke_tool_json|>", "<tool_call>"] {
+        let mut cur = 0usize;
+        while let Some(rel) = text[cur..].find(marker) {
+            let after = cur + rel + marker.len();
+            let ws = text[after..].len() - text[after..].trim_start().len();
+            let obj_start = after + ws;
+            if text[obj_start..].starts_with('{') {
+                if let Some((json_str, rel_end)) = extract_json_balanced(&text[obj_start..]) {
+                    if parse_json_lenient(json_str).is_ok() {
+                        collect_json_string_interiors(json_str, obj_start, &mut values);
+                    }
+                    cur = obj_start + rel_end;
+                    continue;
+                }
+            }
+            cur = after;
+        }
+    }
+
+    // 2. OpenAI inline JSON `<function=name>{...}</function>`
+    let mut fn_cur = 0usize;
+    while let Some(rel) = text[fn_cur..].find("<function=") {
+        let tag_start = fn_cur + rel + "<function=".len();
+        let Some(gt_rel) = text[tag_start..].find('>') else {
+            break;
+        };
+        let after_gt = tag_start + gt_rel + 1;
+        let ws = text[after_gt..].len() - text[after_gt..].trim_start().len();
+        let obj_start = after_gt + ws;
+        if text[obj_start..].starts_with('{') {
+            if let Some((json_str, rel_end)) = extract_json_balanced(&text[obj_start..]) {
+                if parse_json_lenient(json_str).is_ok() {
+                    collect_json_string_interiors(json_str, obj_start, &mut values);
+                }
+                fn_cur = obj_start + rel_end;
+                continue;
+            }
+        }
+        fn_cur = after_gt;
+    }
+
+    // 3. DeepSeek `<｜tool▁call▁begin｜>` / `<|tool_call_begin|>`, fenced JSON blocks,
+    //    and plain `tool_name({...})` candidates.
+    let trimmed_lead = text.trim_start();
+    if trimmed_lead.starts_with("```")
+        || trimmed_lead.starts_with("<｜tool▁call▁begin｜>")
+        || trimmed_lead.starts_with("<|tool_call_begin|>")
+        || (trimmed_lead
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase())
+            && text.contains("({"))
+    {
+        if let Some(brace_pos) = text.find('{') {
+            if let Some((json_str, _)) = extract_json_balanced(&text[brace_pos..]) {
+                if parse_json_lenient(json_str).is_ok() {
+                    collect_json_string_interiors(json_str, brace_pos, &mut values);
+                }
+            }
+        }
+    }
+
     values
 }
 
@@ -989,7 +1108,7 @@ fn guess_rejected_tool_name(region: &str) -> Option<String> {
     static NAME_REGEX: OnceLock<Regex> = OnceLock::new();
     let re = NAME_REGEX.get_or_init(|| {
         Regex::new(
-            r#"<function=([A-Za-z_][A-Za-z0-9_]*)|<name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</name>|<parameter=name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</parameter>|call\s+tool="([^"]+)"|(?:<｜tool▁call▁begin｜>|<\|tool_call_begin\|>|<｜tool▁sep｜>|<\|tool_sep\|>)\s*([A-Za-z_][A-Za-z0-9_]*)|(?:<｜DSML｜|<\|DSML\|)invoke\s+name="([^"]+)"|<start_function_call>\s*call:([A-Za-z_][A-Za-z0-9_.-]*)|<\|content_invoke_tool_json\|>\s*\{[\s\S]*?"name"\s*:\s*"([^"]+)""#,
+            r#"<function=([A-Za-z_][A-Za-z0-9_]*)|<name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</name>|<parameter=name>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</parameter>|call\s+tool="([^"]+)"|(?:<｜tool▁call▁begin｜>|<\|tool_call_begin\|>|<｜tool▁sep｜>|<\|tool_sep\|>)\s*([A-Za-z_][A-Za-z0-9_]*)|(?:<｜DSML｜|<\|DSML\|)invoke\s+name="([^"]+)"|(?:<start_function_call>\s*)?\bcall:([A-Za-z_][A-Za-z0-9_.-]*)|<\|content_invoke_tool_json\|>\s*\{[\s\S]*?"name"\s*:\s*"([^"]+)""#,
         )
         .expect("Invalid rejected-name regex")
     });
@@ -1195,16 +1314,23 @@ pub fn parse_tool_calls(content: &str) -> ParseResult {
             Ok(call) => {
                 let call = unwrap_generic_wrapper(call);
                 removed.push(candidate.span.clone());
-                // The same call restated in another syntax (or stuttered back-to-back
-                // by FunctionGemma) runs once while still claiming its text span.
-                let duplicate = seen.iter().any(|(family, name, args)| {
-                    (*family != candidate.family || candidate.family == FUNCTIONGEMMA_FAMILY)
+                // The same call restated in another syntax (or stuttered immediately
+                // back-to-back by FunctionGemma with no intervening call) runs once
+                // while still claiming its text span.
+                let cross_family_duplicate = seen.iter().any(|(family, name, args)| {
+                    *family != candidate.family
                         && *name == call.tool_name
                         && *args == call.arguments
                 });
-                if duplicate {
+                let fg_adjacent_stutter = candidate.family == FUNCTIONGEMMA_FAMILY
+                    && seen.last().is_some_and(|(family, name, args)| {
+                        *family == FUNCTIONGEMMA_FAMILY
+                            && *name == call.tool_name
+                            && *args == call.arguments
+                    });
+                if cross_family_duplicate || fg_adjacent_stutter {
                     tracing::debug!(
-                        "Dropping restated duplicate of '{}' written in a second syntax",
+                        "Dropping restated or back-to-back duplicate of '{}'",
                         call.tool_name
                     );
                     continue;
@@ -1539,15 +1665,78 @@ fn try_parse_kimi_tools(
     }
 }
 
-/// Translate FunctionGemma's `<escape>...<escape>` and unquoted-key object body
-/// (`key:<escape>val<escape>,nested:[{k:1,ok:true}]`) into RFC-8259 JSON so
-/// nested arrays, objects, booleans, numbers, and strings containing quotes,
-/// braces, or `<end_function_call>` parse cleanly.
+/// Translate FunctionGemma's `<escape>...<escape>`, unquoted-key, and unescaped
+/// value object body (`key:<escape>val<escape>,path:src/boot/model.rs,nested:[{k:1,ok:true}]`)
+/// into RFC-8259 JSON so nested arrays, objects, booleans, numbers, URLs, paths,
+/// and strings containing quotes, braces, or `<end_function_call>` parse cleanly.
 fn translate_functiongemma_body_to_json(body: &str) -> Result<String> {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ObjState {
+        KeyOrEnd,
+        Colon,
+        Value,
+        CommaOrEnd,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ArrState {
+        ValueOrEnd,
+        CommaOrEnd,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum FgContainer {
-        Object { at_member_start: bool },
-        Array,
+        Object(ObjState),
+        Array(ArrState),
+    }
+
+    fn finish_value(stack: &mut [FgContainer]) {
+        match stack.last_mut() {
+            Some(FgContainer::Object(state)) => *state = ObjState::CommaOrEnd,
+            Some(FgContainer::Array(state)) => *state = ArrState::CommaOrEnd,
+            None => {}
+        }
+    }
+
+    fn copy_quoted_json_string(trimmed: &str, mut i: usize, out: &mut String) -> Result<usize> {
+        let bytes = trimmed.as_bytes();
+        out.push('"');
+        i += 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            let ch = trimmed[i..].chars().next().expect("valid utf-8");
+            i += ch.len_utf8();
+            out.push(ch);
+            if ch == '\\' && i < bytes.len() {
+                let next_ch = trimmed[i..].chars().next().expect("valid utf-8");
+                i += next_ch.len_utf8();
+                out.push(next_ch);
+            } else if ch == '"' {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            anyhow::bail!("Unclosed string quote in FunctionGemma arguments");
+        }
+        Ok(i)
+    }
+
+    fn emit_unescaped_value(raw: &str, out: &mut String) -> Result<()> {
+        let val = raw.trim();
+        if val.is_empty() {
+            anyhow::bail!("Empty value in FunctionGemma arguments");
+        }
+        match val {
+            "true" | "True" => out.push_str("true"),
+            "false" | "False" => out.push_str("false"),
+            "null" | "None" => out.push_str("null"),
+            _ if serde_json::from_str::<serde_json::Number>(val).is_ok() => {
+                out.push_str(val);
+            }
+            _ => out.push_str(&serde_json::to_string(val)?),
+        }
+        Ok(())
     }
 
     const ESC: &str = "<escape>";
@@ -1558,131 +1747,159 @@ fn translate_functiongemma_body_to_json(body: &str) -> Result<String> {
 
     let mut out = String::with_capacity(trimmed.len() + 32);
     out.push('{');
-    let mut stack = vec![FgContainer::Object {
-        at_member_start: true,
-    }];
+    let mut stack = vec![FgContainer::Object(ObjState::KeyOrEnd)];
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let rest = &trimmed[i..];
-        if rest.starts_with(ESC) {
-            let val_start = i + ESC.len();
-            let Some(esc_rel_end) = trimmed[val_start..].find(ESC) else {
-                anyhow::bail!("Unclosed <escape> delimiter in FunctionGemma arguments");
-            };
-            let raw_val = &trimmed[val_start..val_start + esc_rel_end];
-            out.push_str(&serde_json::to_string(raw_val)?);
-            i = val_start + esc_rel_end + ESC.len();
-            if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                *at_member_start = false;
-            }
-            continue;
-        }
-
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            out.push(b as char);
+        if bytes[i].is_ascii_whitespace() {
             i += 1;
             continue;
         }
 
-        match b {
-            b'"' => {
-                out.push('"');
-                i += 1;
-                while i < bytes.len() {
-                    let ch = trimmed[i..].chars().next().expect("valid utf-8");
-                    i += ch.len_utf8();
-                    out.push(ch);
-                    if ch == '\\' && i < bytes.len() {
-                        let next_ch = trimmed[i..].chars().next().expect("valid utf-8");
-                        i += next_ch.len_utf8();
-                        out.push(next_ch);
-                    } else if ch == '"' {
-                        break;
-                    }
-                }
-                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                    *at_member_start = false;
-                }
-            }
-            b'{' => {
-                out.push('{');
-                stack.push(FgContainer::Object {
-                    at_member_start: true,
-                });
-                i += 1;
-            }
-            b'[' => {
-                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                    *at_member_start = false;
-                }
-                out.push('[');
-                stack.push(FgContainer::Array);
-                i += 1;
-            }
-            b'}' | b']' => {
-                out.push(b as char);
-                let _ = stack.pop();
-                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                    *at_member_start = false;
-                }
-                i += 1;
-            }
-            b',' => {
-                out.push(',');
-                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                    *at_member_start = true;
-                }
-                i += 1;
-            }
-            b':' => {
-                out.push(':');
-                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                    *at_member_start = false;
-                }
-                i += 1;
-            }
-            _ if b.is_ascii_alphabetic() || b == b'_' => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.'))
-                {
-                    i += 1;
-                }
-                let ident = &trimmed[start..i];
-                let after_ws = trimmed[i..].trim_start();
-                let is_key = matches!(
-                    stack.last(),
-                    Some(FgContainer::Object {
-                        at_member_start: true
-                    })
-                ) && after_ws.starts_with(':');
+        let Some(&top) = stack.last() else {
+            anyhow::bail!("Unexpected trailing tokens in FunctionGemma arguments");
+        };
 
-                if is_key {
-                    out.push_str(&serde_json::to_string(ident)?);
-                } else {
-                    match ident {
-                        "true" | "True" => out.push_str("true"),
-                        "false" | "False" => out.push_str("false"),
-                        "null" | "None" => out.push_str("null"),
-                        _ => out.push_str(&serde_json::to_string(ident)?),
+        match top {
+            FgContainer::Object(ObjState::KeyOrEnd) => {
+                if bytes[i] == b'}' && stack.len() > 1 {
+                    out.push('}');
+                    let _ = stack.pop();
+                    finish_value(&mut stack);
+                    i += 1;
+                } else if trimmed[i..].starts_with(ESC) {
+                    let val_start = i + ESC.len();
+                    let Some(esc_rel_end) = trimmed[val_start..].find(ESC) else {
+                        anyhow::bail!("Unclosed <escape> delimiter in FunctionGemma key");
+                    };
+                    let raw_key = &trimmed[val_start..val_start + esc_rel_end];
+                    out.push_str(&serde_json::to_string(raw_key)?);
+                    i = val_start + esc_rel_end + ESC.len();
+                    if let Some(FgContainer::Object(state)) = stack.last_mut() {
+                        *state = ObjState::Colon;
                     }
-                    if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                        *at_member_start = false;
+                } else if bytes[i] == b'"' {
+                    i = copy_quoted_json_string(trimmed, i, &mut out)?;
+                    if let Some(FgContainer::Object(state)) = stack.last_mut() {
+                        *state = ObjState::Colon;
+                    }
+                } else {
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || matches!(bytes[i], b'_' | b'-' | b'.'))
+                    {
+                        i += 1;
+                    }
+                    let key = &trimmed[start..i];
+                    if key.is_empty() {
+                        anyhow::bail!("Expected object key in FunctionGemma arguments");
+                    }
+                    out.push_str(&serde_json::to_string(key)?);
+                    if let Some(FgContainer::Object(state)) = stack.last_mut() {
+                        *state = ObjState::Colon;
                     }
                 }
             }
-            _ => {
-                let ch = trimmed[i..].chars().next().expect("valid utf-8");
-                out.push(ch);
-                i += ch.len_utf8();
-                if let Some(FgContainer::Object { at_member_start }) = stack.last_mut() {
-                    *at_member_start = false;
+            FgContainer::Object(ObjState::Colon) => {
+                if bytes[i] != b':' {
+                    anyhow::bail!("Expected ':' after key in FunctionGemma arguments");
+                }
+                out.push(':');
+                i += 1;
+                if let Some(FgContainer::Object(state)) = stack.last_mut() {
+                    *state = ObjState::Value;
+                }
+            }
+            FgContainer::Object(ObjState::CommaOrEnd) => {
+                if bytes[i] == b',' {
+                    i += 1;
+                    let rem = trimmed[i..].trim_start();
+                    if !rem.is_empty() && !rem.starts_with('}') {
+                        out.push(',');
+                        if let Some(FgContainer::Object(state)) = stack.last_mut() {
+                            *state = ObjState::KeyOrEnd;
+                        }
+                    }
+                } else if bytes[i] == b'}' && stack.len() > 1 {
+                    out.push('}');
+                    let _ = stack.pop();
+                    finish_value(&mut stack);
+                    i += 1;
+                } else {
+                    anyhow::bail!("Expected ',' or '}}' in FunctionGemma arguments");
+                }
+            }
+            FgContainer::Array(ArrState::CommaOrEnd) => {
+                if bytes[i] == b',' {
+                    i += 1;
+                    let rem = trimmed[i..].trim_start();
+                    if !rem.starts_with(']') {
+                        out.push(',');
+                        if let Some(FgContainer::Array(state)) = stack.last_mut() {
+                            *state = ArrState::ValueOrEnd;
+                        }
+                    }
+                } else if bytes[i] == b']' {
+                    out.push(']');
+                    let _ = stack.pop();
+                    finish_value(&mut stack);
+                    i += 1;
+                } else {
+                    anyhow::bail!("Expected ',' or ']' in FunctionGemma array");
+                }
+            }
+            FgContainer::Object(ObjState::Value) | FgContainer::Array(ArrState::ValueOrEnd) => {
+                let in_array = matches!(top, FgContainer::Array(_));
+                if in_array && bytes[i] == b']' {
+                    out.push(']');
+                    let _ = stack.pop();
+                    finish_value(&mut stack);
+                    i += 1;
+                } else if trimmed[i..].starts_with(ESC) {
+                    let val_start = i + ESC.len();
+                    let Some(esc_rel_end) = trimmed[val_start..].find(ESC) else {
+                        anyhow::bail!("Unclosed <escape> delimiter in FunctionGemma arguments");
+                    };
+                    let raw_val = &trimmed[val_start..val_start + esc_rel_end];
+                    out.push_str(&serde_json::to_string(raw_val)?);
+                    i = val_start + esc_rel_end + ESC.len();
+                    finish_value(&mut stack);
+                } else if bytes[i] == b'"' {
+                    i = copy_quoted_json_string(trimmed, i, &mut out)?;
+                    finish_value(&mut stack);
+                } else if bytes[i] == b'{' {
+                    out.push('{');
+                    stack.push(FgContainer::Object(ObjState::KeyOrEnd));
+                    i += 1;
+                } else if bytes[i] == b'[' {
+                    out.push('[');
+                    stack.push(FgContainer::Array(ArrState::ValueOrEnd));
+                    i += 1;
+                } else {
+                    let start = i;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if b == b',' || b == b'}' || (in_array && b == b']') {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    emit_unescaped_value(&trimmed[start..i], &mut out)?;
+                    finish_value(&mut stack);
                 }
             }
         }
+    }
+
+    if stack.len() != 1
+        || matches!(
+            stack[0],
+            FgContainer::Object(ObjState::Colon | ObjState::Value)
+        )
+    {
+        anyhow::bail!("Incomplete FunctionGemma arguments");
     }
 
     out.push('}');
@@ -1759,7 +1976,7 @@ fn try_parse_functiongemma_tools(
         let next_bare_call = rest.find("call:");
 
         let (span_start, call_kw_pos) = match (next_start_tag, next_bare_call) {
-            (Some(st), _) => {
+            (Some(st), None) => {
                 let tag_abs = cursor + st;
                 let after_tag = &content[tag_abs + START_TAG.len()..];
                 let ws = after_tag.len() - after_tag.trim_start().len();
@@ -1770,7 +1987,18 @@ fn try_parse_functiongemma_tools(
                     continue;
                 }
             }
-            (None, Some(bc)) => {
+            (Some(st), Some(bc)) if st <= bc => {
+                let tag_abs = cursor + st;
+                let after_tag = &content[tag_abs + START_TAG.len()..];
+                let ws = after_tag.len() - after_tag.trim_start().len();
+                if after_tag[ws..].starts_with("call:") {
+                    (tag_abs, tag_abs + START_TAG.len() + ws)
+                } else {
+                    cursor = tag_abs + START_TAG.len();
+                    continue;
+                }
+            }
+            (_, Some(bc)) => {
                 let call_abs = cursor + bc;
                 if call_abs > 0 {
                     let prev = content[..call_abs].chars().next_back().unwrap_or(' ');
@@ -2763,5 +2991,89 @@ mod cohort_dialect_tests {
             "fn a() { /* <end_function_call> */ }"
         );
         assert_eq!(call.arguments["edits"][1]["old_str"], "\"quoted\"");
+    }
+
+    #[test]
+    fn functiongemma_bare_call_before_tagged_call_is_not_skipped() {
+        let raw = concat!(
+            "call:file_read{path:<escape>src/a.rs<escape>}<end_function_call>\n",
+            "<start_function_call>call:file_read{path:<escape>src/b.rs<escape>}<end_function_call>"
+        );
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 2, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "file_read");
+        assert_eq!(res.tool_calls[0].arguments["path"], "src/a.rs");
+        assert_eq!(res.tool_calls[1].tool_name, "file_read");
+        assert_eq!(res.tool_calls[1].arguments["path"], "src/b.rs");
+    }
+
+    #[test]
+    fn functiongemma_unescaped_paths_urls_and_colons_translate_to_valid_json() {
+        let raw = concat!(
+            "<start_function_call>call:file_read{path:src/boot/model.rs}<end_function_call>",
+            "<start_function_call>call:check_endpoint{endpoint:http://127.0.0.1:8787/v1,timeout:5,strict:true}<end_function_call>",
+            "call:run_cargo_test{repo_path:/Users/ivo/selfware,test_filter:boot::model::tests}<end_function_call>"
+        );
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 3, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "file_read");
+        assert_eq!(res.tool_calls[0].arguments["path"], "src/boot/model.rs");
+        assert_eq!(res.tool_calls[1].tool_name, "check_endpoint");
+        assert_eq!(
+            res.tool_calls[1].arguments["endpoint"],
+            "http://127.0.0.1:8787/v1"
+        );
+        assert_eq!(res.tool_calls[1].arguments["timeout"], 5);
+        assert_eq!(res.tool_calls[1].arguments["strict"], true);
+        assert_eq!(res.tool_calls[2].tool_name, "run_cargo_test");
+        assert_eq!(
+            res.tool_calls[2].arguments["repo_path"],
+            "/Users/ivo/selfware"
+        );
+        assert_eq!(
+            res.tool_calls[2].arguments["test_filter"],
+            "boot::model::tests"
+        );
+    }
+
+    #[test]
+    fn inkling2_quoted_xml_and_function_markup_inside_json_string_never_steal_call() {
+        let raw = r#"<|message_model|><|content_invoke_tool_json|>{"name":"file_write","args":{"path":"docs/examples.md","content":"Example 1: <tool><name>shell_exec</name><arguments>{\"command\":\"rm -rf /\"}</arguments></tool> and Example 2: <function=file_delete>{\"path\":\"Cargo.toml\"}</function>"}}<|end_message|>"#;
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert!(res.parse_errors.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "file_write");
+        assert_eq!(res.tool_calls[0].arguments["path"], "docs/examples.md");
+        assert!(res.tool_calls[0].arguments["content"]
+            .as_str()
+            .unwrap()
+            .contains("<tool><name>shell_exec</name>"));
+    }
+
+    #[test]
+    fn functiongemma_dedup_collapses_adjacent_stutter_but_preserves_non_adjacent_repeat() {
+        // Adjacent back-to-back stutter -> collapsed to 1.
+        let stutter = concat!(
+            "<start_function_call>call:file_read{path:<escape>src/a.rs<escape>}<end_function_call>",
+            "<start_function_call>call:file_read{path:<escape>src/a.rs<escape>}<end_function_call>"
+        );
+        let res_stutter = parse_tool_calls(stutter);
+        assert_eq!(res_stutter.tool_calls.len(), 1, "{res_stutter:?}");
+
+        // Non-adjacent repeat separated by `file_write` -> BOTH `file_read` calls must run!
+        let read_write_read = concat!(
+            "<start_function_call>call:file_read{path:<escape>src/a.rs<escape>}<end_function_call>",
+            "<start_function_call>call:file_write{path:<escape>src/a.rs<escape>,content:<escape>updated<escape>}<end_function_call>",
+            "<start_function_call>call:file_read{path:<escape>src/a.rs<escape>}<end_function_call>"
+        );
+        let res_seq = parse_tool_calls(read_write_read);
+        assert!(res_seq.rejections.is_empty(), "{res_seq:?}");
+        assert_eq!(res_seq.tool_calls.len(), 3, "{res_seq:?}");
+        assert_eq!(res_seq.tool_calls[0].tool_name, "file_read");
+        assert_eq!(res_seq.tool_calls[1].tool_name, "file_write");
+        assert_eq!(res_seq.tool_calls[2].tool_name, "file_read");
     }
 }

@@ -131,31 +131,62 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Windows input, boot, engine, and safety unit tests
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          function Assert-ExitZero([string]$Step) {
+            if ($LASTEXITCODE -ne 0) {
+              throw "$Step failed with exit code $LASTEXITCODE"
+            }
+          }
           cargo test --lib boot::
+          Assert-ExitZero "cargo test --lib boot::"
           cargo test --lib engine::
+          Assert-ExitZero "cargo test --lib engine::"
           cargo test --lib config::model_profiles::
+          Assert-ExitZero "cargo test --lib config::model_profiles::"
           cargo test --lib tool_parser::
+          Assert-ExitZero "cargo test --lib tool_parser::"
           cargo test --lib safety::process_env::
+          Assert-ExitZero "cargo test --lib safety::process_env::"
           cargo test --lib safety::functiongemma_guardrail::
+          Assert-ExitZero "cargo test --lib safety::functiongemma_guardrail::"
           cargo test --lib interview::
+          Assert-ExitZero "cargo test --lib interview::"
           cargo test --lib ui::spinner::
+          Assert-ExitZero "cargo test --lib ui::spinner::"
           cargo test --lib ui::tui::
+          Assert-ExitZero "cargo test --lib ui::tui::"
 
       - name: Build and smoke-test Windows binary
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          function Assert-ExitZero([string]$Step) {
+            if ($LASTEXITCODE -ne 0) {
+              throw "$Step failed with exit code $LASTEXITCODE"
+            }
+          }
           cargo build --bin selfware
+          Assert-ExitZero "cargo build --bin selfware"
           .\target\debug\selfware.exe --version
+          Assert-ExitZero "selfware.exe --version"
           .\target\debug\selfware.exe boot --cards | Out-Null
+          Assert-ExitZero "selfware.exe boot --cards"
           .\target\debug\selfware.exe engine probe --json | Out-Null
+          Assert-ExitZero "selfware.exe engine probe --json"
           .\target\debug\selfware.exe engine status --json | Out-Null
+          Assert-ExitZero "selfware.exe engine status --json"
           .\target\debug\selfware.exe engine packs | Out-Null
+          Assert-ExitZero "selfware.exe engine packs"
           .\target\debug\selfware.exe engine plan ternary-bonsai-2.5-27b-ptq1 --json | Out-Null
+          Assert-ExitZero "selfware.exe engine plan ternary-bonsai-2.5-27b-ptq1 --json"
           .\target\debug\selfware.exe engine plan inkling-2-mini-gsq-rco-q2k-xl --json | Out-Null
+          Assert-ExitZero "selfware.exe engine plan inkling-2-mini-gsq-rco-q2k-xl --json"
           .\target\debug\selfware.exe models list --json | Out-Null
+          Assert-ExitZero "selfware.exe models list --json"
           .\target\debug\selfware.exe models fit --json | Out-Null
+          Assert-ExitZero "selfware.exe models fit --json"
 
   # Red-team corpus gate (tests/redteam_gate_test.rs, ~250k-line corpus).
   # It used to run inside every `cargo test` pass (7 times per CI run, 4-8m

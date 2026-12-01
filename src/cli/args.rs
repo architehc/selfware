@@ -800,6 +800,38 @@ pub(crate) enum Commands {
     },
 }
 
+/// KV-cache precision mode for `selfware engine run --kv` and `selfware engine serve --kv`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum EngineKvMode {
+    /// Hardware-adaptive precision (Q8_0 when RAM is plentiful, RotatedQ4_0 on low-RAM hosts)
+    #[default]
+    Auto,
+    /// 8-bit block-quantized KV cache (~3.76x smaller than F32)
+    #[value(name = "q8_0")]
+    Q8_0,
+    /// Walsh-Hadamard rotated 4-bit KV cache (~7.11x smaller than F32)
+    #[value(name = "q4_rot")]
+    Q4Rot,
+    /// IEEE-754 half-precision KV cache (2.0x smaller than F32)
+    #[value(name = "f16")]
+    F16,
+    /// Uncompressed 32-bit float KV cache (parity reference)
+    #[value(name = "f32")]
+    F32,
+}
+
+impl EngineKvMode {
+    pub(crate) fn to_kv_precision(self) -> Option<crate::engine::KvPrecision> {
+        match self {
+            Self::Auto => None,
+            Self::Q8_0 => Some(crate::engine::KvPrecision::Q8_0),
+            Self::Q4Rot => Some(crate::engine::KvPrecision::RotatedQ4_0),
+            Self::F16 => Some(crate::engine::KvPrecision::F16),
+            Self::F32 => Some(crate::engine::KvPrecision::F32),
+        }
+    }
+}
+
 /// Subcommands of `selfware engine`.
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum EngineCommands {
@@ -845,6 +877,48 @@ pub(crate) enum EngineCommands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Run pure-Rust in-process neural inference on a local GGUF model
+    Run {
+        /// Path to the local GGUF model file
+        #[arg(id = "gguf_model", value_name = "MODEL_PATH")]
+        model: std::path::PathBuf,
+        /// Input prompt text to complete
+        #[arg(long)]
+        prompt: String,
+        /// Maximum number of new tokens to generate (default: 64)
+        #[arg(long, default_value_t = 64)]
+        max_tokens: usize,
+        /// Sampling temperature (`0.0` = deterministic greedy decoding)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Maximum KV-cache context window in tokens (default: 4096)
+        #[arg(long, default_value_t = 4096)]
+        ctx_size: usize,
+        /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
+        #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
+        kv: EngineKvMode,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve a local GGUF model over an in-process pure-Rust OpenAI-compatible HTTP server
+    Serve {
+        /// Path to the local GGUF model file
+        #[arg(id = "gguf_model", value_name = "MODEL_PATH")]
+        model: std::path::PathBuf,
+        /// Host/interface to bind (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port to listen on (default: 8787)
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        /// Maximum KV-cache context window in tokens (default: 4096)
+        #[arg(long, default_value_t = 4096)]
+        ctx_size: usize,
+        /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
+        #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
+        kv: EngineKvMode,
     },
 }
 

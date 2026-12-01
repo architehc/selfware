@@ -32,6 +32,17 @@ pub enum AppState {
     GardenView,
 }
 
+/// Destination where [`App::on_paste_target`] routed pasted text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteTarget {
+    /// Inserted `usize` characters into `App::input`.
+    ChatInput(usize),
+    /// Inserted `usize` characters into the open Command Palette filter (`AppState::Palette`).
+    PaletteFilter(usize),
+    /// Paste was ignored (empty after normalization or current `AppState` is not editable).
+    Ignored,
+}
+
 /// A chat message for display
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
@@ -636,6 +647,12 @@ impl App {
         )
     }
 
+    /// Whether a paste operation right now will insert into `self.input`
+    /// (rather than the Command Palette filter or a non-editable view).
+    pub fn accepts_chat_input_paste(&self) -> bool {
+        self.state != AppState::Palette && self.is_input_editable()
+    }
+
     /// Handle character input
     pub fn on_char(&mut self, c: char) {
         if matches!(self.state, AppState::Confirming(_)) {
@@ -653,8 +670,9 @@ impl App {
 
     /// Paste a block of text into the current input buffer (or palette filter),
     /// normalizing embedded newlines/CRs into spaces so multi-line pastes never
-    /// prematurely submit partial lines. Returns the number of characters inserted.
-    pub fn on_paste(&mut self, text: &str) -> usize {
+    /// prematurely submit partial lines. Returns a [`PasteTarget`] distinguishing
+    /// `App::input` insertion from `AppState::Palette` filter insertion.
+    pub fn on_paste_target(&mut self, text: &str) -> PasteTarget {
         if matches!(self.state, AppState::Confirming(_)) {
             self.state = AppState::Chatting;
             self.status = "Ready".into();
@@ -669,21 +687,31 @@ impl App {
             .collect();
         let trimmed = normalized.trim_matches('\0');
         if trimmed.is_empty() {
-            return 0;
+            return PasteTarget::Ignored;
         }
         if self.state == AppState::Palette {
             for ch in trimmed.chars() {
                 self.palette.on_char(ch);
             }
-            trimmed.chars().count()
+            PasteTarget::PaletteFilter(trimmed.chars().count())
         } else if self.is_input_editable() {
             let byte_idx = self.cursor_byte_offset();
             self.input.insert_str(byte_idx, trimmed);
             let count = trimmed.chars().count();
             self.cursor += count;
-            count
+            PasteTarget::ChatInput(count)
         } else {
-            0
+            PasteTarget::Ignored
+        }
+    }
+
+    /// Paste a block of text into the current input buffer (or palette filter),
+    /// normalizing embedded newlines/CRs into spaces so multi-line pastes never
+    /// prematurely submit partial lines. Returns the number of characters inserted.
+    pub fn on_paste(&mut self, text: &str) -> usize {
+        match self.on_paste_target(text) {
+            PasteTarget::ChatInput(n) | PasteTarget::PaletteFilter(n) => n,
+            PasteTarget::Ignored => 0,
         }
     }
 

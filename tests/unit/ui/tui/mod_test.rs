@@ -1591,11 +1591,34 @@ fn deep_test_data_io_copy_select_paste_image_export_import() {
         &shared_state,
     ));
 
-    // 6. Test Paste Image Path & Windows backslash image path detection
+    // 6. Test Paste Image Path & Windows backslash image path detection (real files only!)
     assert_eq!(
         detect_image_path_in_text("\"C:\\Users\\ivo\\Pictures\\ui_bug.png\"", tmp.path()),
-        Some("C:/Users/ivo/Pictures/ui_bug.png".to_string())
+        None,
+        "nonexistent Windows image path must NOT be reported as attached"
     );
+    app.input.clear();
+    app.cursor = 0;
+    let missing_win_msg = paste_clipboard_or_image(
+        "C:\\Users\\ivo\\Pictures\\ui_bug.png",
+        tmp.path(),
+        &mut app,
+        &shared_state,
+    );
+    assert!(
+        !missing_win_msg.contains("Attached image"),
+        "missing explicit path must not announce 'Attached image': {missing_win_msg}"
+    );
+    assert!(app.input.is_empty());
+
+    std::fs::create_dir_all(tmp.path().join("Pictures")).unwrap();
+    let real_sub_img = tmp.path().join("Pictures").join("ui_bug.png");
+    std::fs::write(&real_sub_img, b"\x89PNG\r\n\x1a\nfake_png_bytes").unwrap();
+    assert_eq!(
+        detect_image_path_in_text("\"Pictures\\ui_bug.png\"", tmp.path()),
+        Some("Pictures/ui_bug.png".to_string())
+    );
+
     app.input.clear();
     app.cursor = 0;
     let paste_img_msg =
@@ -1833,7 +1856,7 @@ fn test_honest_widgets_palette_scroll_clarify_survey_redaction_and_garden_fixes(
         "render_terminal_pane must honor state.log_scroll:\n{term_rendered}"
     );
 
-    // 6. `detect_image_path_in_text`, `extract_last_code_block` unclosed fence, `prune_clipboard_pngs`
+    // 6. `detect_image_path_in_text` (existing files only), `extract_last_code_block` unclosed fence, `prune_clipboard_pngs`
     assert_eq!(
         detect_image_path_in_text("nonexistent_bare_icon.png", tmp.path()),
         None,
@@ -1841,7 +1864,28 @@ fn test_honest_widgets_palette_scroll_clarify_survey_redaction_and_garden_fixes(
     );
     assert_eq!(
         detect_image_path_in_text("/tmp/explicit_shot.png", tmp.path()),
-        Some("/tmp/explicit_shot.png".to_string())
+        None,
+        "nonexistent explicit path /tmp/explicit_shot.png must return None"
+    );
+    let mut missing_paste_app = App::new("test-model");
+    let missing_explicit_msg = paste_clipboard_or_image(
+        "/tmp/explicit_shot.png",
+        tmp.path(),
+        &mut missing_paste_app,
+        &shared_state,
+    );
+    assert!(
+        !missing_explicit_msg.contains("Attached image"),
+        "nonexistent /tmp/explicit_shot.png must not announce 'Attached image': {missing_explicit_msg}"
+    );
+    assert!(missing_paste_app.input.is_empty());
+
+    let real_explicit_shot = tmp.path().join("explicit_shot.png");
+    std::fs::write(&real_explicit_shot, b"\x89PNG\r\n\x1a\nreal").unwrap();
+    let expected_real_shot = real_explicit_shot.to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        detect_image_path_in_text(real_explicit_shot.to_str().unwrap(), tmp.path()),
+        Some(expected_real_shot)
     );
 
     let mut fence_app = App::new("test-model");
@@ -2029,4 +2073,199 @@ fn test_honest_widgets_palette_scroll_clarify_survey_redaction_and_garden_fixes(
         help_rendered.contains("q / Ctrl+C"),
         "24-row terminal help overlay must fit the bottom Quit row: {help_rendered}"
     );
+}
+
+#[test]
+fn test_phi_survey_upgrade_dispatch_palette_paste_and_garden_title_widths() {
+    use std::sync::{atomic::AtomicBool, mpsc, Arc, Mutex};
+    use unicode_width::UnicodeWidthStr;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real_png = tmp.path().join("real_palette_shot.png");
+    std::fs::write(&real_png, b"\x89PNG\r\n\x1a\npalette_test").unwrap();
+
+    let shared_state: SharedDashboardState =
+        Arc::new(Mutex::new(DashboardState::new("functiongemma-270m-it")));
+    let tc = crate::lifecycle::control::TaskControl::new(Arc::new(AtomicBool::new(false)));
+    let (tx, rx) = mpsc::channel::<String>();
+
+    // 1. `/phi survey 2` and `/phi q4` MUST dispatch `/endpoint upgrade lfm3-1.7b-gsq-1gb`!
+    let mut app = App::new("functiongemma-270m-it");
+    assert!(is_phi_survey_or_upgrade_subcommand("survey"));
+    assert!(is_phi_survey_or_upgrade_subcommand("q4"));
+    assert!(is_phi_survey_or_upgrade_subcommand("upgrade"));
+    assert!(is_phi_survey_or_upgrade_subcommand("lfm3"));
+    assert!(is_phi_survey_or_upgrade_subcommand("bonsai"));
+    assert!(is_phi_survey_or_upgrade_subcommand("inkling"));
+
+    assert!(execute_survey_or_upgrade_command(
+        "/phi",
+        "survey 2",
+        &mut app,
+        &tc,
+        &tx,
+        &shared_state,
+    ));
+    assert_eq!(
+        rx.try_recv().expect("`/phi survey 2` must emit upgrade"),
+        "/endpoint upgrade lfm3-1.7b-gsq-1gb"
+    );
+
+    assert!(execute_survey_or_upgrade_command(
+        "/phi",
+        "q4",
+        &mut app,
+        &tc,
+        &tx,
+        &shared_state,
+    ));
+    assert_eq!(
+        rx.try_recv().expect("`/phi q4` must emit upgrade"),
+        "/endpoint upgrade lfm3-1.7b-gsq-1gb"
+    );
+
+    assert!(execute_survey_or_upgrade_command(
+        "/phi",
+        "upgrade bonsai",
+        &mut app,
+        &tc,
+        &tx,
+        &shared_state,
+    ));
+    assert_eq!(
+        rx.try_recv()
+            .expect("`/phi upgrade bonsai` must emit upgrade"),
+        "/endpoint upgrade ternary-bonsai-2.5-27b-ptq1"
+    );
+
+    assert!(execute_survey_or_upgrade_command(
+        "/phi",
+        "inkling",
+        &mut app,
+        &tc,
+        &tx,
+        &shared_state,
+    ));
+    assert_eq!(
+        rx.try_recv().expect("`/phi inkling` must emit upgrade"),
+        "/endpoint upgrade inkling-2-mini-gsq-rco-q2k-xl"
+    );
+
+    // `/phi survey 1` and `/phi survey boot-assistant` stay on base model without dispatching!
+    let mut stay_app = App::new("functiongemma-270m-it");
+    assert!(!execute_survey_or_upgrade_command(
+        "/phi",
+        "survey 1",
+        &mut stay_app,
+        &tc,
+        &tx,
+        &shared_state,
+    ));
+    assert!(rx.try_recv().is_err());
+    let stay_msg = &stay_app.messages.last().unwrap().content;
+    assert!(stay_msg.contains("Staying on Base Model"));
+    assert!(!stay_msg.contains("Selected `"));
+
+    // While a task is running, `/phi q4` enqueues into `TaskControl` instead of `user_input_tx`.
+    let mut running_app = App::new("functiongemma-270m-it");
+    running_app.state = AppState::RunningTask;
+    assert!(execute_survey_or_upgrade_command(
+        "/phi",
+        "q4",
+        &mut running_app,
+        &tc,
+        &tx,
+        &shared_state,
+    ));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        tc.take_queued_messages(),
+        vec!["/endpoint upgrade lfm3-1.7b-gsq-1gb".to_string()]
+    );
+
+    // When `user_input_tx` is disconnected, NEVER render "Selected ..."!
+    let (closed_tx, closed_rx) = mpsc::channel::<String>();
+    drop(closed_rx);
+    let mut closed_app = App::new("functiongemma-270m-it");
+    assert!(!execute_survey_or_upgrade_command(
+        "/phi",
+        "q4",
+        &mut closed_app,
+        &tc,
+        &closed_tx,
+        &shared_state,
+    ));
+    for m in &closed_app.messages {
+        assert!(
+            !m.content.contains("Selected `"),
+            "disconnected channel must withhold 'Selected ...' claim: {}",
+            m.content
+        );
+    }
+
+    // 2. Palette paste honesty: pasting a real `.png` path while `AppState::Palette` is open
+    //    routes into the Command Palette filter, leaves `app.input` empty, and NEVER claims
+    //    "Attached image ... to Chat input"!
+    let mut pal_app = App::new("functiongemma-270m-it");
+    pal_app.toggle_palette();
+    assert_eq!(pal_app.state, AppState::Palette);
+    let msgs_before = pal_app.messages.len();
+
+    assert!(handle_bracketed_paste(
+        real_png.to_str().unwrap(),
+        tmp.path(),
+        &mut pal_app,
+        &shared_state,
+    ));
+    assert!(
+        pal_app.input.is_empty(),
+        "bracketed paste in Palette must not modify app.input"
+    );
+    assert_eq!(
+        pal_app.messages.len(),
+        msgs_before,
+        "bracketed paste in Palette must not emit fake 'Attached pasted image' system message"
+    );
+    let last_log = dashboard_state_snapshot(&shared_state)
+        .logs
+        .last()
+        .unwrap()
+        .message
+        .clone();
+    assert!(
+        last_log.contains("Command Palette") && !last_log.contains("Attached"),
+        "Palette bracketed paste log must be honest: {last_log}"
+    );
+
+    let pal_paste_msg = paste_clipboard_or_image(
+        "real_palette_shot.png",
+        tmp.path(),
+        &mut pal_app,
+        &shared_state,
+    );
+    assert!(
+        pal_paste_msg.contains("Command Palette") && !pal_paste_msg.contains("Attached"),
+        "/paste <png> while Palette is open must not claim Chat attachment: {pal_paste_msg}"
+    );
+    assert!(pal_app.input.is_empty());
+
+    // 3. Garden View Unicode display width <= `area.width.saturating_sub(2)` across widths!
+    for width in [20u16, 32, 48, 52, 74, 80, 96, 120] {
+        let max_cols = width.saturating_sub(2) as usize;
+        for focused in [false, true] {
+            for scan_truncated in [false, true] {
+                let title = garden_view::select_garden_block_title(
+                    width,
+                    focused,
+                    "🌳",
+                    2_500,
+                    scan_truncated,
+                );
+                assert!(
+                    UnicodeWidthStr::width(title.as_str()) <= max_cols,
+                    "title {title:?} exceeded {max_cols} cols at width={width}"
+                );
+            }
+        }
+    }
 }

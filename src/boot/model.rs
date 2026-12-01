@@ -264,36 +264,21 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
 /// - `functiongemma*` aliases default to `32_768` (32k native context)
 /// - `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`) defaults to `8_192`
 pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option<usize>) -> usize {
-    let lower = model_id.unwrap_or("").trim().to_ascii_lowercase();
-    if lower.ends_with("-256k") {
-        return configured_ctx
-            .filter(|&c| c >= LFM3_CTX_64K)
-            .unwrap_or(LFM3_CTX_256K);
-    }
-    if lower.ends_with("-128k") {
-        return configured_ctx
-            .filter(|&c| c >= LFM3_CTX_64K)
-            .unwrap_or(LFM3_CTX_128K);
-    }
-    if lower.ends_with("-64k") {
-        return configured_ctx
-            .filter(|&c| c >= LFM3_CTX_64K)
-            .unwrap_or(LFM3_CTX_64K);
-    }
-    if lower.ends_with("-32k") {
-        return configured_ctx
-            .filter(|&c| c >= BONSAI_CTX_16K)
-            .unwrap_or(BONSAI_CTX_32K);
-    }
-    if lower.ends_with("-16k") {
-        return configured_ctx
-            .filter(|&c| c >= BONSAI_CTX_16K)
-            .unwrap_or(BONSAI_CTX_16K);
-    }
     if let Some(ctx) = configured_ctx.filter(|&c| c > 0) {
         return ctx;
     }
-    if lower.starts_with("lfm3") {
+    let lower = model_id.unwrap_or("").trim().to_ascii_lowercase();
+    if lower.ends_with("-256k") {
+        LFM3_CTX_256K
+    } else if lower.ends_with("-128k") {
+        LFM3_CTX_128K
+    } else if lower.ends_with("-64k") {
+        LFM3_CTX_64K
+    } else if lower.ends_with("-32k") {
+        BONSAI_CTX_32K
+    } else if lower.ends_with("-16k") {
+        BONSAI_CTX_16K
+    } else if lower.starts_with("lfm3") {
         LFM3_CTX_64K
     } else if lower.contains("bonsai") || lower.contains("ptq1") {
         BONSAI_CTX_32K
@@ -515,16 +500,180 @@ fn write_runtime_marker(bin_dir: &Path, sha256: &str) -> Result<()> {
         .with_context(|| format!("writing runtime marker {}", marker.display()))
 }
 
+fn is_usable_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+async fn stage_and_install_llama_runtime(
+    dir: &Path,
+    bin_dir: &Path,
+    expected_bin: &Path,
+    legacy_root_bin: &Path,
+    spec: &LlamaServerRuntimeSpec,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let stage_dir = dir.join(format!(".llama-stage-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&stage_dir)
+        .with_context(|| format!("creating staging directory {}", stage_dir.display()))?;
+
+    let stage_result = async {
+        let archive_path = stage_dir.join(spec.archive_name);
+        download_verified_archive(&stage_dir, &archive_path, spec).await?;
+
+        let staged_extract_dir = stage_dir.join("extracted");
+        std::fs::create_dir_all(&staged_extract_dir)
+            .with_context(|| format!("creating {}", staged_extract_dir.display()))?;
+        extract_llama_runtime_archive(&archive_path, &staged_extract_dir, spec)?;
+        let _ = std::fs::remove_file(&archive_path);
+
+        let Some(found_staged_bin) = crate::engine::runtime_catalog::find_extracted_runtime_binary(
+            &staged_extract_dir,
+            LLAMA_SERVER_BIN_NAME,
+        ) else {
+            bail!(
+                "extracted {} into {} but {} was not found",
+                spec.archive_name,
+                staged_extract_dir.display(),
+                LLAMA_SERVER_BIN_NAME
+            );
+        };
+        if !is_usable_executable_file(&found_staged_bin) {
+            bail!(
+                "extracted {} at {} is empty or not executable",
+                LLAMA_SERVER_BIN_NAME,
+                found_staged_bin.display()
+            );
+        }
+
+        let source_dir = found_staged_bin.parent().unwrap_or(&staged_extract_dir);
+        if bin_dir.exists() {
+            let backup_dir = dir.join(format!(".llama-backup-{}", uuid::Uuid::new_v4()));
+            std::fs::rename(bin_dir, &backup_dir)
+                .with_context(|| format!("backing up {} before runtime swap", bin_dir.display()))?;
+            if let Err(err) = std::fs::rename(source_dir, bin_dir) {
+                let _ = std::fs::rename(&backup_dir, bin_dir);
+                return Err(err).with_context(|| {
+                    format!("swapping staged runtime into {}", bin_dir.display())
+                });
+            }
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        } else {
+            std::fs::rename(source_dir, bin_dir)
+                .with_context(|| format!("moving staged runtime into {}", bin_dir.display()))?;
+        }
+
+        let _ = std::fs::remove_file(legacy_root_bin);
+        if !is_usable_executable_file(expected_bin) {
+            bail!(
+                "swapped {} into {} but {} was not found",
+                spec.archive_name,
+                bin_dir.display(),
+                expected_bin.display()
+            );
+        }
+        write_runtime_marker(bin_dir, spec.sha256)?;
+        Ok(expected_bin.to_path_buf())
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    stage_result
+}
+
+/// Inner implementation of [`ensure_llama_server`] parameterized over the
+/// platform [`LlamaServerRuntimeSpec`] and `PATH` environment for hermetic testing.
+pub(crate) async fn ensure_llama_server_with_spec(
+    dir: &Path,
+    spec_opt: Option<&LlamaServerRuntimeSpec>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    let bin_dir = dir.join("bin");
+    let expected_bin = bin_dir.join(LLAMA_SERVER_BIN_NAME);
+    let legacy_root_bin = dir.join(LLAMA_SERVER_BIN_NAME);
+
+    if expected_bin.is_file() {
+        match spec_opt {
+            Some(spec) if runtime_marker_matches(&bin_dir, spec.sha256) => {
+                return Ok(expected_bin);
+            }
+            None => {
+                return Ok(expected_bin);
+            }
+            Some(spec) => {
+                eprintln!(
+                    "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
+                    bin_dir.display(),
+                    spec.archive_name
+                );
+            }
+        }
+    } else if legacy_root_bin.is_file() {
+        if spec_opt.is_none() {
+            return Ok(legacy_root_bin);
+        }
+    } else if let Some(path_hit) = find_llama_server_in_path(path_env) {
+        return Ok(path_hit);
+    }
+
+    let Some(spec) = spec_opt else {
+        bail!("{}", LLAMA_INSTALL_HINT);
+    };
+
+    match stage_and_install_llama_runtime(dir, &bin_dir, &expected_bin, &legacy_root_bin, spec)
+        .await
+    {
+        Ok(installed) => Ok(installed),
+        Err(err) => {
+            if let Some(path_hit) = find_llama_server_in_path(path_env) {
+                eprintln!(
+                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); falling back to PATH binary {}.",
+                    path_hit.display()
+                );
+                return Ok(path_hit);
+            }
+            if is_usable_executable_file(&expected_bin) {
+                eprintln!(
+                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
+                    expected_bin.display()
+                );
+                return Ok(expected_bin);
+            }
+            if is_usable_executable_file(&legacy_root_bin) {
+                eprintln!(
+                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
+                    legacy_root_bin.display()
+                );
+                return Ok(legacy_root_bin);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Ensure `llama-server` is available for the current platform:
 /// 1. Honors an explicit `LLAMA_SERVER` environment override immediately.
 /// 2. Uses a release-bundled `<exe_dir>/bin/llama-server` when present.
 /// 3. Reuses `dir/bin/llama-server` ONLY when its `.runtime-sha256` marker
 ///    matches the pinned `ggml-org/llama.cpp` `b12859` digest (refreshing stale
-///    cached binaries such as `b12110` automatically).
-/// 4. Falls back to `PATH` lookup if no cached binary is installed yet, or
-///    downloads, SHA-256-verifies, and extracts the pinned `b12859` archive
-///    for the host OS/arch (`macos-arm64`, `macos-x64`, `linux-x64`,
-///    `linux-arm64`, `windows-x64`, `windows-arm64`) into `dir/bin/`.
+///    cached binaries such as `b12110` automatically via an atomic staging dir
+///    so an existing binary is never deleted before replacement succeeds).
+/// 4. Falls back to `PATH` lookup if no cached binary is installed yet (or if a
+///    refresh fails offline), or downloads, SHA-256-verifies, and extracts the
+///    pinned `b12859` archive for the host OS/arch into `dir/bin/`.
 pub async fn ensure_llama_server(dir: &Path) -> Result<PathBuf> {
     if let Ok(env_val) = std::env::var("LLAMA_SERVER") {
         let trimmed = env_val.trim();
@@ -551,57 +700,12 @@ pub async fn ensure_llama_server(dir: &Path) -> Result<PathBuf> {
         }
     }
 
-    let bin_dir = dir.join("bin");
-    let expected_bin = bin_dir.join(LLAMA_SERVER_BIN_NAME);
-    let legacy_root_bin = dir.join(LLAMA_SERVER_BIN_NAME);
-    let spec_opt = current_platform_llama_runtime_spec();
-
-    if expected_bin.is_file() {
-        match spec_opt {
-            Some(spec) if runtime_marker_matches(&bin_dir, spec.sha256) => {
-                return Ok(expected_bin);
-            }
-            None => {
-                return Ok(expected_bin);
-            }
-            Some(spec) => {
-                eprintln!(
-                    "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
-                    bin_dir.display(),
-                    spec.archive_name
-                );
-                let _ = std::fs::remove_file(&expected_bin);
-                let _ = std::fs::remove_file(&legacy_root_bin);
-            }
-        }
-    } else if legacy_root_bin.is_file() {
-        if spec_opt.is_some() {
-            let _ = std::fs::remove_file(&legacy_root_bin);
-        } else {
-            return Ok(legacy_root_bin);
-        }
-    } else if let Some(path_hit) = find_llama_server_in_path(std::env::var_os("PATH").as_deref()) {
-        return Ok(path_hit);
-    }
-
-    let Some(spec) = spec_opt else {
-        bail!("{}", LLAMA_INSTALL_HINT);
-    };
-    std::fs::create_dir_all(&bin_dir).with_context(|| format!("creating {}", bin_dir.display()))?;
-    let archive_path = dir.join(spec.archive_name);
-    download_verified_archive(dir, &archive_path, spec).await?;
-    extract_llama_runtime_archive(&archive_path, &bin_dir, spec)?;
-    let _ = std::fs::remove_file(&archive_path);
-    if expected_bin.is_file() {
-        write_runtime_marker(&bin_dir, spec.sha256)?;
-        return Ok(expected_bin);
-    }
-    bail!(
-        "extracted {} into {} but {} was not found",
-        spec.archive_name,
-        bin_dir.display(),
-        expected_bin.display()
+    ensure_llama_server_with_spec(
+        dir,
+        current_platform_llama_runtime_spec(),
+        std::env::var_os("PATH").as_deref(),
     )
+    .await
 }
 
 async fn download_verified_archive(
@@ -1132,11 +1236,15 @@ pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
 pub(crate) fn path_matches_disk_mount(path: &Path, mount_point: &Path) -> bool {
     let clean_path = strip_windows_verbatim_prefix(path);
     let clean_mount = strip_windows_verbatim_prefix(mount_point);
-    if clean_path.starts_with(&clean_mount) {
-        return true;
+    #[cfg(not(windows))]
+    {
+        clean_path.starts_with(&clean_mount)
     }
     #[cfg(windows)]
     {
+        if clean_path.starts_with(&clean_mount) {
+            return true;
+        }
         let p = clean_path
             .to_string_lossy()
             .replace('/', "\\")
@@ -1151,11 +1259,8 @@ pub(crate) fn path_matches_disk_mount(path: &Path, mount_point: &Path) -> bool {
             }
             m.push('\\');
         }
-        if !m.is_empty() && p.starts_with(&m) {
-            return true;
-        }
+        !m.is_empty() && p.starts_with(&m)
     }
-    false
 }
 
 /// Detect `(available_disk_mb, measured)` on the mount point containing
@@ -1840,8 +1945,20 @@ pub async fn is_stub_server_healthy(port: u16) -> bool {
         .unwrap_or(false)
 }
 
+struct NativeBootServerGuard {
+    handle: crate::engine::NativeServerHandle,
+    alias: String,
+    ctx_size: usize,
+}
+
 static BACKGROUND_BOOT_SERVER: std::sync::OnceLock<std::sync::Mutex<Option<LlamaServerGuard>>> =
     std::sync::OnceLock::new();
+
+static BACKGROUND_NATIVE_SERVER: std::sync::OnceLock<
+    std::sync::Mutex<Option<NativeBootServerGuard>>,
+> = std::sync::OnceLock::new();
+
+static BACKGROUND_NATIVE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
 static EMBEDDED_FUNCTIONGEMMA_PORT: std::sync::atomic::AtomicU16 =
     std::sync::atomic::AtomicU16::new(0);
@@ -1856,6 +1973,29 @@ static EMBEDDED_SERVER_SHUTDOWN: std::sync::OnceLock<
 static ACTIVE_BOOT_SERVER_KIND: std::sync::OnceLock<
     std::sync::Mutex<Option<crate::engine::EngineKind>>,
 > = std::sync::OnceLock::new();
+
+fn background_native_server_slot() -> &'static std::sync::Mutex<Option<NativeBootServerGuard>> {
+    BACKGROUND_NATIVE_SERVER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Return the currently bound port of the in-process pure-Rust neural server
+/// (`0` when inactive).
+pub fn native_boot_server_port() -> u16 {
+    BACKGROUND_NATIVE_PORT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn take_native_boot_server() -> Option<NativeBootServerGuard> {
+    BACKGROUND_NATIVE_PORT.store(0, std::sync::atomic::Ordering::SeqCst);
+    BACKGROUND_NATIVE_SERVER
+        .get()
+        .and_then(|mutex| mutex.lock().ok().and_then(|mut slot| slot.take()))
+}
+
+async fn shutdown_native_boot_server_async() {
+    if let Some(guard) = take_native_boot_server() {
+        guard.handle.shutdown().await;
+    }
+}
 
 fn embedded_init_lock() -> &'static tokio::sync::Mutex<()> {
     EMBEDDED_SERVER_INIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -1891,7 +2031,8 @@ fn set_active_boot_server_kind(kind: Option<crate::engine::EngineKind>) {
 
 /// Honestly report which local inference engine kind is currently backing the
 /// process-managed boot server (`None` if not started, `StubHarness` if running
-/// the non-neural offline fallback, or `ManagedLlamaUpstream` / `ManagedLlamaPrism`).
+/// the non-neural offline fallback, `InProcessRust` if running the pure-Rust
+/// in-process neural server, or `ManagedLlamaUpstream` / `ManagedLlamaPrism`).
 pub fn active_boot_server_kind() -> Option<crate::engine::EngineKind> {
     active_kind_slot().lock().ok().and_then(|s| *s)
 }
@@ -2369,6 +2510,33 @@ fn parse_scout_choice_token(words: &[String]) -> Option<&'static str> {
     None
 }
 
+fn parse_scout_metric_usize(haystack: &str, key: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(key) {
+        if idx > 0 {
+            let prev = bytes[idx - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+                continue;
+            }
+        }
+        let after = &haystack[idx + key.len()..];
+        let rest = after.trim_start_matches(' ');
+        let rest = rest
+            .strip_prefix('=')
+            .or_else(|| rest.strip_prefix(':'))
+            .map(|s| s.trim_start_matches(' '))
+            .unwrap_or(rest);
+        if rest.len() == after.len() {
+            continue;
+        }
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(val) = digits.parse::<usize>() {
+            return Some(val);
+        }
+    }
+    None
+}
+
 fn build_embedded_functiongemma_reply(user_prompt: &str) -> String {
     // 1. Endpoint Scout selection prompt (`Verified live candidates:` or `Probed healthy endpoints:`)
     if user_prompt.contains("Verified live candidates:")
@@ -2377,15 +2545,16 @@ fn build_embedded_functiongemma_reply(user_prompt: &str) -> String {
         let preferred_model = user_prompt
             .lines()
             .find_map(|l| {
-                let t = l.trim();
-                t.strip_prefix("Preferred model:")
-                    .or_else(|| t.strip_prefix("Configured preferred model:"))
+                let lower = l.to_ascii_lowercase();
+                lower
+                    .find("preferred model:")
+                    .map(|pos| lower[pos + "preferred model:".len()..].trim().to_string())
             })
-            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
         let mut best_idx: Option<usize> = None;
-        let mut best_score = (0u8, 0u8, 0u8, 0usize, std::cmp::Reverse(u64::MAX));
+        let mut best_score = (0u8, 0u8, 0u8, 0u8, 0usize, std::cmp::Reverse(u64::MAX));
         for line in user_prompt.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix('[') {
@@ -2397,27 +2566,49 @@ fn build_embedded_functiongemma_reply(user_prompt: &str) -> String {
                             || details_lower.contains("bundled functiongemma"))
                             && (details_lower.contains("boot-assistant")
                                 || details_lower.contains("functiongemma"));
-                        let model_field = details
+                        let exact_model_match = if preferred_model.is_empty() {
+                            0u8
+                        } else if let Some(m) = details
                             .split("model=")
                             .nth(1)
                             .and_then(|s| s.split('|').next())
                             .map(|s| s.trim().to_ascii_lowercase())
-                            .or_else(|| {
-                                details
-                                    .split("models:")
-                                    .nth(1)
-                                    .and_then(|s| s.split('"').nth(1))
-                                    .map(|s| s.trim().to_ascii_lowercase())
-                            })
-                            .unwrap_or_default();
-                        let exact_model_match =
-                            (!preferred_model.is_empty() && model_field == preferred_model) as u8;
-                        let has_profile = details.contains("provider=Profile [") as u8;
-                        let ctx = details
-                            .split("context_length=")
+                        {
+                            u8::from(m == preferred_model)
+                        } else if let Some(models_part) = details_lower.split("models:").nth(1) {
+                            let matched = models_part
+                                .split('"')
+                                .skip(1)
+                                .step_by(2)
+                                .any(|m| m.trim() == preferred_model);
+                            u8::from(matched)
+                        } else {
+                            0u8
+                        };
+                        let has_profile = u8::from(details.contains("provider=Profile ["));
+                        let endpoint_url = details
+                            .split("endpoint=")
                             .nth(1)
-                            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-                            .and_then(|s| s.parse::<usize>().ok())
+                            .and_then(|s| s.split('|').next())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                let start = details
+                                    .find("https://")
+                                    .or_else(|| details.find("http://"))?;
+                                details[start..]
+                                    .split(|c: char| {
+                                        c.is_ascii_whitespace()
+                                            || matches!(c, ')' | ']' | ',' | '|' | '"' | '\'')
+                                    })
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .unwrap_or("");
+                        let locality_rank =
+                            crate::boot::endpoint_scout::endpoint_locality_rank(endpoint_url);
+                        let ctx = parse_scout_metric_usize(&details_lower, "context_length")
+                            .or_else(|| parse_scout_metric_usize(&details_lower, "ctx"))
                             .unwrap_or(0);
                         let latency_ms = details
                             .split("latency_ms=")
@@ -2433,9 +2624,10 @@ fn build_embedded_functiongemma_reply(user_prompt: &str) -> String {
                             })
                             .unwrap_or(1_000);
                         let score = (
-                            !is_boot as u8,
+                            u8::from(!is_boot),
                             exact_model_match,
                             has_profile,
+                            locality_rank,
                             ctx,
                             std::cmp::Reverse(latency_ms),
                         );
@@ -2516,11 +2708,96 @@ pub async fn ensure_background_boot_server_for_model(model_id: Option<&str>) -> 
     ensure_background_boot_server_for_model_with_context(model_id, None).await
 }
 
-/// Ensure a real neural `llama-server` is running for the requested `model_id`
-/// and `ctx_size` (`65536` / 64k, `131072` / 128k, `262144` / 256k).
+fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Return `true` when `arch` (from GGUF `general.architecture`) is supported
+/// directly by Selfware's zero-dependency in-process pure-Rust neural engine
+/// (`EngineKind::InProcessRust`).
+pub fn is_natively_supported_architecture(arch: &str) -> bool {
+    matches!(arch.trim().to_ascii_lowercase().as_str(), "gemma3")
+}
+
+/// Decide whether `selfware boot` should launch the in-process pure-Rust neural
+/// engine (`EngineKind::InProcessRust`) instead of spawning an external
+/// `llama-server` binary.
+pub(crate) fn should_use_in_process_rust_boot(
+    force_native_env: bool,
+    force_llama_download_env: bool,
+    has_external_llama_server: bool,
+    gguf_arch_natively_supported: bool,
+) -> bool {
+    if !gguf_arch_natively_supported {
+        return false;
+    }
+    force_native_env || (!has_external_llama_server && !force_llama_download_env)
+}
+
+/// Load a natively supported GGUF model in-process (on a blocking thread so the
+/// Tokio reactor stays responsive) and launch Selfware's pure-Rust OpenAI HTTP
+/// server on `127.0.0.1:<target_port>`, recording `EngineKind::InProcessRust`.
+pub(crate) async fn spawn_native_boot_server(
+    model_path: &Path,
+    alias: &str,
+    target_port: u16,
+    effective_ctx: usize,
+) -> Result<String> {
+    shutdown_native_boot_server_async().await;
+    let path_owned = model_path.to_path_buf();
+    let engine = tokio::task::spawn_blocking(move || -> Result<Box<dyn crate::engine::NativeCausalModel>> {
+        let pf = crate::engine::inspect_gguf_file(&path_owned)?;
+        match pf.architecture.trim().to_ascii_lowercase().as_str() {
+            "gemma3" => Ok(Box::new(crate::engine::NativeGemma3Engine::load_with_kv(
+                &path_owned,
+                effective_ctx,
+                None,
+            )?)),
+            other => bail!(
+                "GGUF architecture `{other}` is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3)"
+            ),
+        }
+    })
+    .await
+    .context("in-process pure-Rust engine loader task panicked")??;
+
+    let handle =
+        crate::engine::spawn_native_openai_server(engine, "127.0.0.1", target_port).await?;
+    let bound_port = handle.port();
+    let base_url = handle.base_url();
+    if let Ok(mut slot) = background_native_server_slot().lock() {
+        *slot = Some(NativeBootServerGuard {
+            handle,
+            alias: alias.to_string(),
+            ctx_size: effective_ctx,
+        });
+    }
+    BACKGROUND_NATIVE_PORT.store(bound_port, std::sync::atomic::Ordering::SeqCst);
+    set_active_boot_server_kind(Some(crate::engine::EngineKind::InProcessRust));
+    Ok(base_url)
+}
+
+/// Ensure a real neural local server (`llama-server` or in-process pure-Rust
+/// [`EngineKind::InProcessRust`](crate::engine::EngineKind::InProcessRust)) is
+/// running for the requested `model_id` and `ctx_size` (`65536` / 64k,
+/// `131072` / 128k, `262144` / 256k).
+///
+/// Zero-outside-component support:
+/// - When `SELFWARE_NATIVE_ENGINE=1` is set, OR when no external `llama-server`
+///   binary is available (`find_llama_server()` is `None` and external download
+///   is not forced via `SELFWARE_FORCE_LLAMA_DOWNLOAD=1`) and the verified local
+///   GGUF uses a natively supported architecture (e.g. `gemma3` /
+///   `functiongemma-270m-it-UD-Q6_K_XL.gguf`), boots `NativeGemma3Engine`
+///   in-process via `spawn_native_openai_server` and records
+///   `EngineKind::InProcessRust`.
 ///
 /// Honest failure semantics (`AGENTS.md` Rule 3): if downloading/verifying the
-/// model, fetching the runtime pack, or spawning `llama-server` fails, this
+/// model, fetching the runtime pack, or spawning the neural server fails, this
 /// function returns `Err` instead of silently masking the failure behind the
 /// non-neural `StubHarness` (unless `SELFWARE_EMBEDDED_FUNCTIONGEMMA=1` was
 /// explicitly requested). Interactive cold-start callers that want an explicit
@@ -2531,6 +2808,29 @@ pub async fn ensure_background_boot_server_for_model_with_context(
 ) -> Result<String> {
     let target_ctx = resolve_boot_model_context(model_id, ctx_size);
     let requested_alias = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let force_native = env_flag_enabled("SELFWARE_NATIVE_ENGINE");
+    let force_llama_download = env_flag_enabled("SELFWARE_FORCE_LLAMA_DOWNLOAD");
+
+    let existing_native_info = background_native_server_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref()
+                .map(|g| (g.handle.port(), g.alias.clone(), g.ctx_size))
+        });
+    if let Some((native_port, native_alias, native_ctx)) = existing_native_info {
+        if is_boot_server_healthy(native_port).await {
+            let alias_mismatch =
+                requested_alias.is_some_and(|req| !native_alias.eq_ignore_ascii_case(req));
+            let ctx_mismatch = native_ctx != target_ctx;
+            if !alias_mismatch && !ctx_mismatch {
+                set_active_boot_server_kind(Some(crate::engine::EngineKind::InProcessRust));
+                return Ok(format!("http://127.0.0.1:{}/v1", native_port));
+            }
+        }
+        shutdown_native_boot_server_async().await;
+        set_active_boot_server_kind(None);
+    }
 
     let existing_guard_info = background_server_slot()
         .lock()
@@ -2538,7 +2838,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         .and_then(|slot| slot.as_ref().map(|g| (g.port, g.alias.clone(), g.ctx_size)));
 
     if let Some((guard_port, guard_alias, guard_ctx)) = existing_guard_info {
-        if is_boot_server_healthy(guard_port).await {
+        if !force_native && is_boot_server_healthy(guard_port).await {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !guard_alias.eq_ignore_ascii_case(req));
             let ctx_mismatch = guard_ctx != target_ctx;
@@ -2547,21 +2847,20 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             }
         }
         shutdown_background_boot_server();
-    } else if requested_alias.is_none()
+    } else if !force_native
+        && requested_alias.is_none()
         && ctx_size.is_none()
         && is_boot_server_healthy(SERVER_PORT).await
     {
         return Ok(format!("http://127.0.0.1:{}/v1", SERVER_PORT));
     }
 
-    let force_embedded = std::env::var("SELFWARE_EMBEDDED_FUNCTIONGEMMA")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+    let force_embedded = env_flag_enabled("SELFWARE_EMBEDDED_FUNCTIONGEMMA");
     if force_embedded {
         return ensure_embedded_functiongemma_server().await;
     }
 
-    // Free any active in-process StubHarness listener before binding real llama-server.
+    // Free any active in-process StubHarness listener before binding a real neural server.
     if embedded_stub_port() != 0 {
         shutdown_embedded_functiongemma_server();
     }
@@ -2583,6 +2882,32 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         let alias = requested_alias.unwrap_or(spec_id);
         let effective_ctx = resolve_boot_model_context(Some(alias), ctx_size);
         let target_port = find_available_boot_port().unwrap_or(SERVER_PORT);
+
+        let gguf_arch = crate::engine::inspect_gguf_file(&model_path)
+            .ok()
+            .map(|pf| pf.architecture);
+        let arch_supported = gguf_arch
+            .as_deref()
+            .is_some_and(is_natively_supported_architecture);
+
+        if force_native && !arch_supported {
+            bail!(
+                "SELFWARE_NATIVE_ENGINE=1 requested, but `{alias}` (architecture `{}`) is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3)",
+                gguf_arch.as_deref().unwrap_or("unknown")
+            );
+        }
+
+        let has_external_llama = find_llama_server().is_some();
+        if should_use_in_process_rust_boot(
+            force_native,
+            force_llama_download,
+            has_external_llama,
+            arch_supported,
+        ) {
+            let base_url =
+                spawn_native_boot_server(&model_path, alias, target_port, effective_ctx).await?;
+            return Ok((base_url, crate::engine::EngineKind::InProcessRust));
+        }
 
         // Route Tier 3 (Bonsai PTQ1_0) and Tier 4 (Inkling-2-Mini) through the
         // hardware-aware cohort execution planner (selects PrismML fork for
@@ -2620,7 +2945,16 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             };
             (bin, plan.server_args, plan.extra_env, kind)
         } else {
-            let bin = ensure_llama_server(&boot_dir()).await?;
+            let bin = match ensure_llama_server(&boot_dir()).await {
+                Ok(bin) => bin,
+                Err(_) if arch_supported => {
+                    let base_url =
+                        spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
+                            .await?;
+                    return Ok((base_url, crate::engine::EngineKind::InProcessRust));
+                }
+                Err(err) => return Err(err),
+            };
             let args =
                 build_server_args_with_context(&model_path, alias, target_port, effective_ctx);
             (
@@ -2660,15 +2994,19 @@ pub async fn ensure_background_boot_server_for_model_with_context(
     }
 }
 
-/// Cleanly terminate both any background `llama-server` child started by
-/// [`ensure_background_boot_server`] AND any in-process `StubHarness` TCP
+/// Cleanly terminate any background `llama-server` child started by
+/// [`ensure_background_boot_server`], any in-process pure-Rust neural server
+/// (`EngineKind::InProcessRust`), AND any in-process `StubHarness` TCP
 /// listener started by [`ensure_embedded_functiongemma_server`], resetting
-/// `EMBEDDED_FUNCTIONGEMMA_PORT` to `0`.
+/// `EMBEDDED_FUNCTIONGEMMA_PORT` and `BACKGROUND_NATIVE_PORT` to `0`.
 pub fn shutdown_background_boot_server() {
     if let Some(mutex) = BACKGROUND_BOOT_SERVER.get() {
         if let Ok(mut slot) = mutex.lock() {
             let _ = slot.take();
         }
+    }
+    if let Some(guard) = take_native_boot_server() {
+        drop(guard);
     }
     shutdown_embedded_functiongemma_server();
     set_active_boot_server_kind(None);
