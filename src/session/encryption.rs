@@ -5,7 +5,7 @@ use aes_gcm::{
 use anyhow::{Context, Result};
 use rand::Rng;
 use sha2::Sha256;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Manager for at-rest encryption of sensitive data.
@@ -28,98 +28,140 @@ fn salt_file_path() -> PathBuf {
         .join("encryption_salt")
 }
 
-/// Load or generate the per-installation salt.
-///
-/// On first use, a cryptographically random salt is generated and persisted.
-/// Subsequent calls read the existing salt. This ensures each installation
-/// has a unique salt, preventing rainbow-table attacks.
-fn load_or_create_salt() -> Result<Vec<u8>> {
-    let path = salt_file_path();
+/// Securely open an existing regular salt file without following symlinks
+/// (`O_NOFOLLOW` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), verify
+/// `metadata()?.file_type().is_file()` via the opened file descriptor, and
+/// validate its exact byte length. Returns `Ok(None)` when `path` does not
+/// exist yet.
+fn try_read_regular_salt(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
 
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "Refusing to use symlinked encryption salt file: {}",
-                    path.display()
-                );
-            }
-            if !meta.is_file() {
-                anyhow::bail!(
-                    "Refusing to use non-regular encryption salt path: {}",
-                    path.display()
-                );
-            }
-            let data = std::fs::read(&path).context("Failed to read encryption salt file")?;
-            if data.len() != SALT_LEN {
-                anyhow::bail!(
-                    "Corrupt encryption salt file {} (expected {} bytes, found {}); refusing to overwrite",
-                    path.display(),
-                    SALT_LEN,
-                    data.len()
-                );
-            }
-            return Ok(data);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).context("Failed to inspect encryption salt file");
-        }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("Failed to create selfware data directory")?;
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            anyhow::bail!(
+                "Refusing to use symlinked encryption salt file: {}",
+                path.display()
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed to securely open encryption salt file {}",
+                    path.display()
+                )
+            });
+        }
+    };
+
+    let metadata = file.metadata().with_context(|| {
+        format!(
+            "Failed to inspect opened encryption salt file {}",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        anyhow::bail!(
+            "Refusing to use symlink or non-regular encryption salt path: {}",
+            path.display()
+        );
+    }
+
+    let mut data = Vec::with_capacity(SALT_LEN);
+    file.take((SALT_LEN + 1) as u64)
+        .read_to_end(&mut data)
+        .with_context(|| format!("Failed to read encryption salt file {}", path.display()))?;
+    if data.len() != SALT_LEN {
+        anyhow::bail!(
+            "Corrupt encryption salt file {} (expected {} bytes, found {}); refusing to overwrite",
+            path.display(),
+            SALT_LEN,
+            data.len()
+        );
+    }
+    Ok(Some(data))
+}
+
+/// Load or generate the per-installation salt at `path`.
+///
+/// Acquires an exclusive advisory [`crate::session::checkpoint::FileLock`]
+/// around the check/create/read sequence, opens with `O_NOFOLLOW` and checks
+/// `metadata()?.is_file()` on the opened descriptor, and re-opens + reads back
+/// the durable salt bytes from disk under the lock before returning `Ok` so
+/// concurrent callers converge on the exact salt persisted on disk.
+pub(crate) fn load_or_create_salt_at(path: &Path) -> Result<Vec<u8>> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::session::checkpoint::ensure_private_checkpoint_dir(parent).with_context(|| {
+            format!(
+                "Failed to secure selfware data directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let _salt_lock = crate::session::checkpoint::FileLock::acquire(path).with_context(|| {
+        format!(
+            "Failed to acquire encryption salt lock at {}",
+            path.display()
+        )
+    })?;
+
+    if let Some(existing) = try_read_regular_salt(path)? {
+        return Ok(existing);
     }
 
     let mut salt = vec![0u8; SALT_LEN];
     rand::rng().fill_bytes(&mut salt);
 
-    crate::session::checkpoint::write_bytes_atomically(&path, &salt, 0o600)
+    crate::session::checkpoint::write_bytes_atomically(path, &salt, 0o600)
         .context("Failed to atomically write encryption salt")?;
 
-    Ok(salt)
-}
-
-/// Static holder for ephemeral salt (used when salt file I/O fails).
-/// This ensures salt consistency across multiple key derivation calls within a session.
-static EPHEMERAL_SALT: OnceLock<Vec<u8>> = OnceLock::new();
-
-/// Get or create the per-installation salt.
-///
-/// If salt file I/O fails, uses a session-scoped ephemeral salt stored in
-/// EPHEMERAL_SALT to ensure consistency across multiple key derivation calls.
-fn get_salt() -> Result<Vec<u8>> {
-    // Try to load from file first
-    match load_or_create_salt() {
-        Ok(salt) => Ok(salt),
-        Err(e) => {
-            tracing::warn!(
-                "Failed to persist salt: {}. Using ephemeral salt for this session.",
-                e
-            );
-            // Use or create ephemeral salt in memory
-            Ok(EPHEMERAL_SALT
-                .get_or_init(|| {
-                    let mut salt = vec![0u8; SALT_LEN];
-                    rand::rng().fill_bytes(&mut salt);
-                    salt
-                })
-                .clone())
-        }
+    // Re-open with O_NOFOLLOW and read back the durable salt bytes from disk
+    // under the lock before returning `Ok`.
+    let read_back = try_read_regular_salt(path)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Encryption salt file missing after atomic write: {}",
+            path.display()
+        )
+    })?;
+    if read_back.len() != SALT_LEN {
+        anyhow::bail!(
+            "Durable encryption salt verification failed for {} (expected {} bytes, found {})",
+            path.display(),
+            SALT_LEN,
+            read_back.len()
+        );
     }
+    Ok(read_back)
 }
 
 /// Derive a 256-bit encryption key from a password using PBKDF2-HMAC-SHA256
-/// with a per-installation random salt.
-fn derive_key(password: &str) -> [u8; 32] {
-    let salt = get_salt().unwrap_or_else(|_| {
-        // Double-fallback: if everything fails, use a static fallback
-        tracing::error!("All salt sources failed. Using static fallback salt.");
-        vec![0u8; SALT_LEN]
-    });
+/// with the salt stored at `salt_path`.
+pub(crate) fn derive_key_at(password: &str, salt_path: &Path) -> Result<[u8; 32]> {
+    let salt = load_or_create_salt_at(salt_path)?;
     let mut key = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, KDF_ITERATIONS, &mut key);
-    key
+    Ok(key)
+}
+
+/// Derive a 256-bit encryption key from a password using PBKDF2-HMAC-SHA256
+/// with a durable per-installation random salt.
+fn derive_key(password: &str) -> Result<[u8; 32]> {
+    derive_key_at(password, &salt_file_path())
 }
 
 use zeroize::Zeroize;
@@ -150,21 +192,33 @@ impl EncryptionManager {
     /// Create a new per-session encryption manager from a password.
     ///
     /// Convenience wrapper around [`new_instance`](Self::new_instance)
-    /// that derives a 256-bit key via PBKDF2-HMAC-SHA256 with the
-    /// installation salt.
+    /// that derives a 256-bit key via PBKDF2-HMAC-SHA256 with the durable
+    /// installation salt. Fails if the installation salt cannot be read or
+    /// atomically persisted.
     #[allow(dead_code)] // multi-session API, not yet wired to a caller
-    pub fn new_from_password(password: &str) -> Self {
-        let key = derive_key(password);
-        Self::new_instance(key)
+    pub fn new_from_password(password: &str) -> Result<Self> {
+        let key = derive_key(password)?;
+        Ok(Self::new_instance(key))
+    }
+
+    /// Create a per-session encryption manager deriving the key against an
+    /// explicit salt file path.
+    #[allow(dead_code)]
+    pub(crate) fn new_from_password_with_salt_path(
+        password: &str,
+        salt_path: &Path,
+    ) -> Result<Self> {
+        let key = derive_key_at(password, salt_path)?;
+        Ok(Self::new_instance(key))
     }
 
     /// Initialize the global encryption manager with a password.
     ///
-    /// This is the legacy entry-point.  For per-session usage prefer
-    /// [`new_from_password`](Self::new_from_password) or
-    /// [`new_instance`](Self::new_instance).
+    /// Fails without setting the global instance if the installation salt
+    /// cannot be read from or atomically written to disk, ensuring
+    /// `EncryptionManager::get()` never exposes an ephemeral session-only key.
     pub fn init(password: &str) -> Result<()> {
-        let key = derive_key(password);
+        let key = derive_key(password)?;
 
         let manager = EncryptionManager { key };
         INSTANCE
@@ -231,10 +285,17 @@ impl EncryptionManager {
         }
     }
 
-    /// Create an EncryptionManager directly (test only, bypasses OnceLock)
+    /// Create an EncryptionManager directly (test only, bypasses OnceLock and host disk)
     #[cfg(test)]
     pub fn new_for_test(password: &str) -> Self {
-        Self::new_from_password(password)
+        let mut key = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(
+            password.as_bytes(),
+            &[0x53u8; SALT_LEN],
+            KDF_ITERATIONS,
+            &mut key,
+        );
+        Self::new_instance(key)
     }
 }
 

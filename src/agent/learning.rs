@@ -431,8 +431,7 @@ impl Agent {
             // Bounded side call: a one-paragraph reflection needs neither
             // the session's reasoning effort nor its 64k output budget.
             let reflection = self
-                .client
-                .side_chat(
+                .cancelable_side_chat(
                     messages,
                     crate::api::client::SideCall::new("reflection")
                         .max_tokens(1024)
@@ -444,18 +443,20 @@ impl Agent {
                 // and a reflection that keeps failing is not retried every
                 // 5 steps for the rest of the task.
                 self.sync_api_usage();
-                self.reflection_failures += 1;
-                warn!(
-                    "reflection side call failed ({}/{}): {e}",
-                    self.reflection_failures,
-                    super::MAX_SIDE_CALL_FAILURES_PER_TASK
-                );
-                if self.reflection_failures == super::MAX_SIDE_CALL_FAILURES_PER_TASK {
-                    self.note_side_call_disabled(
-                        "reflection",
+                if !self.is_cancelled() && !super::is_cancellation_or_hard_budget_error(e) {
+                    self.reflection_failures += 1;
+                    warn!(
+                        "reflection side call failed ({}/{}): {e}",
                         self.reflection_failures,
-                        "the task continues without periodic self-reflection",
+                        super::MAX_SIDE_CALL_FAILURES_PER_TASK
                     );
+                    if self.reflection_failures == super::MAX_SIDE_CALL_FAILURES_PER_TASK {
+                        self.note_side_call_disabled(
+                            "reflection",
+                            self.reflection_failures,
+                            "the task continues without periodic self-reflection",
+                        );
+                    }
                 }
             }
             if let Ok(response) = reflection {

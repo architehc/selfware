@@ -4152,6 +4152,94 @@ pub(crate) fn contained_path(base: &Path, candidate: &Path) -> Option<PathBuf> {
     result.starts_with(base).then_some(result)
 }
 
+/// Resolve `candidate` inside `base` AND verify via `symlink_metadata` that no
+/// existing component along the path is a symlink and that every existing
+/// prefix canonicalizes inside `base`.
+pub(crate) fn contained_nonsymlink_path(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    let resolved = contained_path(base, candidate)?;
+    let base_meta = std::fs::symlink_metadata(base).ok()?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return None;
+    }
+    let canon_base = base.canonicalize().ok()?;
+    let rel = resolved.strip_prefix(base).ok()?;
+
+    let mut probe = base.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        probe.push(seg);
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                let canon_probe = probe.canonicalize().ok()?;
+                if !canon_probe.starts_with(&canon_base) {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(resolved)
+}
+
+/// Returns `true` if a unified diff introduces, modifies, or references a
+/// disallowed git file mode (symlinks `120xxx`, gitlinks/submodules `160xxx`,
+/// unparseable modes, or any mode other than regular file `100644` / `100755`).
+///
+/// Fails closed on any unrecognized or malformed mode token.
+pub(crate) fn diff_contains_symlink_mode(patch: &str) -> bool {
+    let is_disallowed_mode = |raw: &str| -> bool {
+        let Some(token) = raw.split_whitespace().next() else {
+            return true;
+        };
+        let token = token.strip_prefix('+').unwrap_or(token);
+        if token.is_empty() || !token.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return true;
+        }
+        let Ok(mode) = u64::from_str_radix(token, 8) else {
+            return true;
+        };
+        let file_type = mode & 0o170000;
+        if file_type == 0o120000 || file_type == 0o160000 {
+            return true;
+        }
+        !matches!(mode, 0o100644 | 0o100755)
+    };
+    fn strip_mode_prefix(trimmed: &str) -> Option<&str> {
+        for prefix in ["new file mode", "deleted file mode", "old mode", "new mode"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    return Some(rest);
+                }
+            }
+        }
+        None
+    }
+    patch.lines().any(|line| {
+        let trimmed = line.trim();
+        if let Some(rest) = strip_mode_prefix(trimmed) {
+            return is_disallowed_mode(rest);
+        }
+        if trimmed.starts_with("index ") {
+            let mut parts = trimmed.split_whitespace();
+            let _index_kw = parts.next();
+            let rev_range = parts.next();
+            let mode_tok = parts.next();
+            if rev_range.is_some_and(|r| r.contains("..")) {
+                return mode_tok.is_some_and(is_disallowed_mode);
+            }
+        }
+        false
+    })
+}
+
 /// Returns the dedicated target directory used for evolution sandbox evaluations.
 /// Reusing this directory allows all candidates to share pre-compiled dependencies,
 /// dropping incremental test compilation times from minutes to seconds while
@@ -4565,6 +4653,7 @@ async fn call_llm(
     });
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
@@ -4781,27 +4870,59 @@ fn sanitize_patch(patch: &str) -> String {
 /// 1. Search-and-replace JSON edits: every entry's `file` field.
 /// 2. Unified diffs: every `+++ b/<path>` header, plus `--- a/<path>` for
 ///    pure deletions (whose `+++` target is `/dev/null`).
-fn push_unique_diff_path(paths: &mut Vec<PathBuf>, raw: &str, prefix: &str) {
+///
+/// Strip a single leading path component using `-p1` semantics (matching
+/// `git apply` and `patch -p1`).
+fn strip_p1_component(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let without_leading = trimmed.trim_start_matches(['/', '\\']);
+    let idx = without_leading.find(['/', '\\'])?;
+    let rest = without_leading[idx + 1..]
+        .trim_start_matches(['/', '\\'])
+        .trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: &str) {
+    let candidate = candidate.trim();
+    if !candidate.is_empty() && candidate != "/dev/null" {
+        let path = PathBuf::from(candidate);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+}
+
+fn push_unique_diff_path(paths: &mut Vec<PathBuf>, raw: &str, prefix: &str, strip_p1: bool) {
     let without_ts = raw.split('\t').next().unwrap_or("").trim();
     if without_ts.is_empty() || without_ts == "/dev/null" {
         return;
     }
-    // Preserve C-quoted paths so `is_protected` rejects them immediately;
-    // also unquote and strip prefix so `a/...` / `b/...` inside quotes cannot
-    // hide a protected path.
-    let candidate = if without_ts.starts_with('"') {
-        without_ts.to_string()
-    } else {
-        without_ts
-            .strip_prefix(prefix)
-            .unwrap_or(without_ts)
-            .trim()
-            .to_string()
-    };
-    if !candidate.is_empty() && candidate != "/dev/null" {
-        let path = PathBuf::from(&candidate);
-        if !paths.contains(&path) {
-            paths.push(path);
+    // Preserve C-quoted paths so `is_protected` rejects them immediately.
+    if without_ts.starts_with('"') {
+        push_unique_path(paths, without_ts);
+        return;
+    }
+    if !prefix.is_empty() {
+        if let Some(stripped) = without_ts.strip_prefix(prefix) {
+            push_unique_path(paths, stripped);
+            // Collapse extra slashes after `a/` or `b/` (e.g. `a//src/linked/victim.rs`)
+            // because `-p1` collapses consecutive slashes after the stripped component.
+            let collapsed = stripped.trim_start_matches(['/', '\\']);
+            if collapsed != stripped {
+                push_unique_path(paths, collapsed);
+            }
+            return;
+        }
+    }
+    // Non-standard diff prefix (e.g. `--- x/src/linked/victim.rs` / `+++ y/...`):
+    // emit BOTH the raw path AND the `-p1`-stripped path (stripping any single
+    // leading component, matching `git apply` and `patch -p1`) so custom
+    // prefixes can never bypass `is_protected` or `contained_nonsymlink_path`.
+    push_unique_path(paths, without_ts);
+    if strip_p1 {
+        if let Some(p1) = strip_p1_component(without_ts) {
+            push_unique_path(paths, p1);
         }
     }
 }
@@ -4821,24 +4942,34 @@ pub(crate) fn patch_edited_paths(patch: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for line in patch.lines() {
         if let Some(rest) = line.strip_prefix("+++ ") {
-            push_unique_diff_path(&mut paths, rest, "b/");
+            push_unique_diff_path(&mut paths, rest, "b/", true);
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            push_unique_diff_path(&mut paths, rest, "a/");
+            push_unique_diff_path(&mut paths, rest, "a/", true);
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
             let trimmed = rest.trim();
             if trimmed.contains('"') {
-                push_unique_diff_path(&mut paths, trimmed, "");
+                push_unique_diff_path(&mut paths, trimmed, "", false);
             } else if let Some((left, right)) = trimmed.split_once(" b/") {
-                push_unique_diff_path(&mut paths, left, "a/");
-                push_unique_diff_path(&mut paths, right, "");
+                push_unique_diff_path(&mut paths, left, "a/", true);
+                push_unique_diff_path(&mut paths, right, "", false);
+            } else {
+                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                if tokens.len() == 2 {
+                    push_unique_diff_path(&mut paths, tokens[0], "a/", true);
+                    push_unique_diff_path(&mut paths, tokens[1], "b/", true);
+                } else {
+                    push_unique_diff_path(&mut paths, trimmed, "", true);
+                }
             }
+        } else if let Some(rest) = line.strip_prefix("Index: ") {
+            push_unique_diff_path(&mut paths, rest, "", true);
         } else if let Some(rest) = line
             .strip_prefix("rename from ")
             .or_else(|| line.strip_prefix("rename to "))
             .or_else(|| line.strip_prefix("copy from "))
             .or_else(|| line.strip_prefix("copy to "))
         {
-            push_unique_diff_path(&mut paths, rest, "");
+            push_unique_diff_path(&mut paths, rest, "", false);
         }
     }
     paths
@@ -4902,11 +5033,11 @@ fn apply_search_replace(dir: &Path, edits: &[serde_json::Value]) -> bool {
             log_warning(&format!("Refusing edit to protected path: {}", file));
             return false;
         }
-        // Contain the model-produced edit path inside the working dir: an
-        // absolute or `../` path must not read or overwrite host files.
-        let Some(path) = contained_path(dir, Path::new(file)) else {
+        // Contain the model-produced edit path inside the working dir and
+        // reject any path that traverses a symlink component.
+        let Some(path) = contained_nonsymlink_path(dir, Path::new(file)) else {
             log_warning(&format!(
-                "Refusing edit to path outside the working directory: {}",
+                "Refusing edit to symlink or path outside the working directory: {}",
                 file
             ));
             return false;
@@ -4956,6 +5087,14 @@ fn apply_search_replace(dir: &Path, edits: &[serde_json::Value]) -> bool {
 
         if modified == content {
             log_warning(&format!("  No changes made to {}", file));
+            return false;
+        }
+
+        if contained_nonsymlink_path(dir, Path::new(file)).is_none() {
+            log_warning(&format!(
+                "Refusing write through symlink or out-of-bounds path: {}",
+                file
+            ));
             return false;
         }
 
@@ -5087,10 +5226,14 @@ fn leading_whitespace(line: &str) -> &str {
 /// 2. `git apply --ignore-whitespace -C1`
 /// 3. `patch -p1 -F3` (fuzz factor 3)
 fn apply_unified_diff(dir: &Path, patch: &str) -> bool {
+    if diff_contains_symlink_mode(patch) {
+        log_warning("Refusing unified diff containing symlink mode 120000");
+        return false;
+    }
     for edited in patch_edited_paths(patch) {
-        if is_protected(&edited) || contained_path(dir, &edited).is_none() {
+        if is_protected(&edited) || contained_nonsymlink_path(dir, &edited).is_none() {
             log_warning(&format!(
-                "Refusing unified diff touching protected or out-of-bounds path: {}",
+                "Refusing unified diff touching protected, symlink, or out-of-bounds path: {}",
                 edited.display()
             ));
             return false;
@@ -5150,16 +5293,20 @@ fn apply_patch_to_worktree(worktree: &Path, patch: &str) -> bool {
 
 #[allow(dead_code)] // safety gate reserved for the direct repo-apply path
 fn apply_patch_to_repo(repo_root: &Path, patch: &str) -> bool {
+    if diff_contains_symlink_mode(patch) {
+        log_error("Refusing to apply patch to repo: diff contains symlink mode 120000");
+        return false;
+    }
     // Final protected-path gate at the highest-blast-radius point: refuse
     // to apply ANY patch that edits protected files or paths outside the repo,
     // even if a future caller bypasses the hypothesis safety filter.
     let edited = patch_edited_paths(patch);
     if let Some(p) = edited
         .iter()
-        .find(|f| is_protected(f) || contained_path(repo_root, f).is_none())
+        .find(|f| is_protected(f) || contained_nonsymlink_path(repo_root, f).is_none())
     {
         log_error(&format!(
-            "Refusing to apply patch to repo: edits protected or out-of-bounds path {}",
+            "Refusing to apply patch to repo: edits protected, symlink, or out-of-bounds path {}",
             p.display()
         ));
         return false;
@@ -5309,13 +5456,17 @@ pub(crate) async fn commit_winner_to_repo(
 /// the tested byte content exactly or fails (and failure skips the commit).
 /// The protected-path gate runs on the tested diff itself.
 fn apply_tested_diff_to_repo(repo_root: &Path, tested_diff: &str) -> bool {
+    if diff_contains_symlink_mode(tested_diff) {
+        log_error("Refusing to apply tested diff to repo: diff contains symlink mode 120000");
+        return false;
+    }
     let edited = patch_edited_paths(tested_diff);
     if let Some(p) = edited
         .iter()
-        .find(|f| is_protected(f) || contained_path(repo_root, f).is_none())
+        .find(|f| is_protected(f) || contained_nonsymlink_path(repo_root, f).is_none())
     {
         log_error(&format!(
-            "Refusing to apply tested diff to repo: edits protected or out-of-bounds path {}",
+            "Refusing to apply tested diff to repo: edits protected, symlink, or out-of-bounds path {}",
             p.display()
         ));
         return false;

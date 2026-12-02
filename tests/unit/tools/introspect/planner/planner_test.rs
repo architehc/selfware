@@ -477,11 +477,14 @@ fn test_impact_analysis_serialization() {
         tests_affected: vec!["test_my_fn".to_string()],
         estimated_files_to_update: 0,
         suggested_order: vec!["Update callers".to_string()],
+        match_precision: HEURISTIC_MATCH_PRECISION.to_string(),
+        note: HEURISTIC_IMPACT_NOTE.to_string(),
     };
     let json = serde_json::to_string(&analysis).unwrap();
     assert!(json.contains("src/lib.rs"));
     assert!(json.contains("my_fn"));
     assert!(json.contains("test_my_fn"));
+    assert!(json.contains("heuristic_lexical"));
 }
 
 /// The impact walk never reads a denied file: "contains <symbol>" would be
@@ -504,4 +507,139 @@ async fn impact_walk_skips_denied_files() {
         .collect();
     assert!(files.iter().all(|f| !f.ends_with(".env")), "{files:?}");
     assert!(files.iter().any(|f| f.ends_with("user.rs")), "{files:?}");
+}
+
+#[tokio::test]
+async fn impact_analysis_uses_identifier_boundaries_and_import_syntax_not_substrings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let target = root.join("utils.rs");
+    std::fs::write(&target, "pub fn id() -> u32 { 1 }\n").unwrap();
+
+    // False-positive candidates: substring `valid` (contains `id`), comments,
+    // string literals, and unimported identifier `utils` in prose/locals.
+    std::fs::write(
+        root.join("unrelated.rs"),
+        "// id from utils\npub fn validate(valid: bool) -> &'static str {\n    let utils = \"id in utils\";\n    if valid { utils } else { \"ok\" }\n}\n",
+    )
+    .unwrap();
+
+    // True caller using identifier `id` / qualified `utils::id()`.
+    std::fs::write(
+        root.join("real_caller.rs"),
+        "pub fn call() -> u32 {\n    crate::utils::id()\n}\n",
+    )
+    .unwrap();
+
+    // False-positive transitive dep mentioning `real_caller` only in a comment/string/substring.
+    std::fs::write(
+        root.join("noise_downstream.rs"),
+        "// real_caller note\npub fn real_caller_count() -> &'static str { \"real_caller\" }\n",
+    )
+    .unwrap();
+
+    // Real transitive module consumer importing `real_caller`.
+    std::fs::write(
+        root.join("true_downstream.rs"),
+        "use crate::real_caller;\npub fn top() -> u32 { real_caller::call() }\n",
+    )
+    .unwrap();
+
+    let analysis = analyze_impact(&target, Some("id"), &root).await.unwrap();
+    assert_eq!(analysis.match_precision, HEURISTIC_MATCH_PRECISION);
+    assert!(analysis.note.contains("heuristic"));
+
+    let callers: Vec<&str> = analysis
+        .direct_callers
+        .iter()
+        .map(|c| c.file.as_str())
+        .collect();
+    assert_eq!(callers.len(), 1, "unexpected callers: {callers:?}");
+    assert!(callers[0].ends_with("real_caller.rs"));
+
+    assert_eq!(
+        analysis.transitive_deps.len(),
+        1,
+        "unexpected transitive_deps: {:?}",
+        analysis.transitive_deps
+    );
+    assert!(analysis.transitive_deps[0].ends_with("true_downstream.rs"));
+}
+
+#[test]
+fn js_ts_module_stem_ignores_comments_and_non_module_strings_on_import_lines() {
+    use super::super::parser::{mask_code_preserving_layout, Language};
+
+    for lang in [Language::TypeScript, Language::JavaScript] {
+        for non_match in [
+            r#"import { foo } from "other"; // widget"#,
+            r#"import { foo } from "other"; /* widget */"#,
+            r#"import { foo } from "other"; const s = "widget";"#,
+            r#"import { foo } from "other"; const s = 'from "./widget"';"#,
+            r#"export { foo } from "other"; // widget"#,
+            r#"export { foo } from "other"; const s = "widget";"#,
+            r#"const x = require("other"); // widget"#,
+            r#"const x = require("other"); const s = "widget";"#,
+            r#"// import { foo } from "./widget";"#,
+            r#"const msg = 'import { foo } from "./widget"';"#,
+            r#"import { widget_helper } from "./other";"#,
+            r#"import { foo } from "./widget_helper";"#,
+        ] {
+            let masked = mask_code_preserving_layout(non_match, lang);
+            assert!(
+                !line_references_module_stem(non_match, &masked, "widget", lang),
+                "expected {lang:?} line NOT to match stem 'widget': {non_match}"
+            );
+        }
+
+        for expected_match in [
+            r#"import { widget } from "./other";"#,
+            r#"import { foo } from "./widget";"#,
+            r#"import { foo } from '../ui/widget.ts';"#,
+            r#"import "./widget";"#,
+            r#"export { foo } from "./widget";"#,
+            r#"export { widget } from "./other";"#,
+            r#"const w = require("./widget");"#,
+            r#"const w = await import("./widget");"#,
+        ] {
+            let masked = mask_code_preserving_layout(expected_match, lang);
+            assert!(
+                line_references_module_stem(expected_match, &masked, "widget", lang),
+                "expected {lang:?} line to match stem 'widget': {expected_match}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn impact_analysis_js_ts_ignores_comment_and_string_stems_on_import_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let target = root.join("widget.ts");
+    std::fs::write(&target, "export function renderWidget() { return 1; }\n").unwrap();
+
+    // Comment-only and non-module-string mentions of `widget` on import lines must not match.
+    std::fs::write(
+        root.join("noise.ts"),
+        "import { foo } from \"other\"; // widget\nimport { bar } from \"other\"; const label = \"widget\";\n",
+    )
+    .unwrap();
+
+    // Genuine module import from `./widget` must match.
+    std::fs::write(
+        root.join("consumer.ts"),
+        "import { foo } from \"./widget\";\nexport const x = foo;\n",
+    )
+    .unwrap();
+
+    let analysis = analyze_impact(&target, Some("nonexistent_sym"), &root)
+        .await
+        .unwrap();
+    let callers: Vec<&str> = analysis
+        .direct_callers
+        .iter()
+        .map(|c| c.file.as_str())
+        .collect();
+    assert_eq!(callers.len(), 1, "unexpected callers: {callers:?}");
+    assert!(callers[0].ends_with("consumer.ts"), "{callers:?}");
 }

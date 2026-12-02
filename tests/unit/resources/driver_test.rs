@@ -82,11 +82,13 @@ mod unix {
         let mut child = spawn_sleeper();
         let pid = child.id().unwrap();
         let reg = ResourceRegistry::in_memory();
-        let id = reg.register_owned(
-            sleeper_resource(&child, process_start_time(pid)),
-            "t".into(),
-            None,
-        );
+        let id = reg
+            .register_owned(
+                sleeper_resource(&child, process_start_time(pid)),
+                "t".into(),
+                None,
+            )
+            .unwrap();
         let policy = crate::resources::TeardownPolicy::with_deadline(Duration::from_secs(5));
         let report =
             crate::resources::teardown::teardown_task(&reg, &SystemDriver::default(), "t", policy)
@@ -110,12 +112,16 @@ mod unix {
         let driver = SystemDriver::default();
         let reg = ResourceRegistry::in_memory();
 
-        let mismatched = reg.register_owned(
-            sleeper_resource(&child, Some(start + 100)),
-            "a".into(),
-            None,
-        );
-        let unrecorded = reg.register_owned(sleeper_resource(&child, None), "b".into(), None);
+        let mismatched = reg
+            .register_owned(
+                sleeper_resource(&child, Some(start + 100)),
+                "a".into(),
+                None,
+            )
+            .unwrap();
+        let unrecorded = reg
+            .register_owned(sleeper_resource(&child, None), "b".into(), None)
+            .unwrap();
         let policy = TeardownPolicy {
             deadline: Duration::from_millis(50),
             force_grace: Duration::from_millis(50),

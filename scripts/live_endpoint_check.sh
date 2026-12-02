@@ -44,13 +44,21 @@ cp "$CONFIG" "$WORK/live.toml"
 
 PROMPT='Read src/agent/llm_wait.rs. Report the three most important functions or types it defines. For each, give one sentence on what it does and cite it as `name` (path:line) using the exact line where it is defined. Do not modify any files.'
 
-"$BIN" trust "$WORK/live.toml" -q > /dev/null 2>&1 || true
+if ! "$BIN" trust "$WORK/live.toml" -q > /dev/null 2>&1; then
+    fail "selfware trust failed for $WORK/live.toml"
+fi
+BEFORE_STATUS="$(cd "$WORK" && git status --porcelain)"
 set +e
-(cd "$WORK" && "$BIN" --config live.toml --mode yolo --no-color \
+(cd "$WORK" && "$BIN" --config live.toml --mode normal --no-color \
     --output-format json --max-wall-secs "$WALL" -p "$PROMPT") \
     > "$OUT_DIR/result.json" 2> "$OUT_DIR/stderr.txt"
 CODE=$?
 set -e
+
+AFTER_STATUS="$(cd "$WORK" && git status --porcelain)"
+if [ "$AFTER_STATUS" != "$BEFORE_STATUS" ]; then
+    fail "read-only review dirtied git worktree: $AFTER_STATUS"
+fi
 
 # 3. Structured checks on the result object (scripts/live_endpoint_validate.py:
 #    exactly one result, non-empty answer, >=3 verified citations, none wrong).

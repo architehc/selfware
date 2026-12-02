@@ -1155,3 +1155,302 @@ fn yolo_floor_asks_before_a_recursive_read_of_a_denied_root() {
         );
     }
 }
+
+#[test]
+fn yolo_case_insensitive_denies_ansi_c_reads_and_audit_redaction() {
+    let audit_dir = tempfile::tempdir().unwrap();
+    let audit_path = audit_dir.path().join("yolo_audit.jsonl");
+    let config = YoloConfig {
+        enabled: true,
+        denied_paths: default_denied(),
+        audit_log_path: Some(audit_path.clone()),
+        ..YoloConfig::fully_autonomous()
+    };
+    let mgr = YoloManager::new(config.clone());
+
+    // Case-insensitive protected & denied paths.
+    for blocked in [
+        ".ENV",
+        ".SSH/id_rsa",
+        ".GIT",
+        "sub/.GIT",
+        ".GIT/config",
+        ".GIT/hooks/pre-commit",
+        ".Selfware/skills/x.md",
+        ".Selfware/active_policy.json",
+    ] {
+        assert!(
+            config.is_protected_path(blocked) || config.matches_denied_path(blocked).is_some(),
+            "YOLO config must flag `{blocked}`"
+        );
+        let decision = mgr.should_auto_approve(
+            "file_write",
+            &serde_json::json!({ "path": blocked, "content": "x" }),
+        );
+        assert!(
+            matches!(decision, YoloDecision::Block(_)),
+            "YOLO should_auto_approve must block `{blocked}`, got {decision:?}"
+        );
+    }
+
+    // ANSI-C and case-varied shell reads are flagged.
+    for cmd in [
+        "cat $'.ssh/authorized_keys'",
+        "cat $'.git/config'",
+        "cat .GIT/config",
+        "cat .Selfware/active_policy.json",
+        "cat $'.ssh/unterminated",
+    ] {
+        assert!(
+            reads_denied_path(cmd, &default_denied()).is_some()
+                || reads_sensitive_path(cmd).is_some(),
+            "YOLO shell read guard must catch `{cmd}`"
+        );
+    }
+
+    // Audit log redacts secrets (tokens, Authorization Bearer, DSNs, sensitive keys) before persisting.
+    let gh_tok = concat!("ghp_", "1234567890abcdef1234567890abcdef1234");
+    let bearer = "Bearer super_secret_live_token_9876543210";
+    let dsn = "postgres://admin:s3cr3tP4ssw0rd@db.example.com:5432/prod";
+    let secret_args = serde_json::json!({
+        "command": format!("curl -H 'Authorization: {bearer}' https://example.com/{gh_tok}"),
+        "dsn": dsn,
+        "api_key": "raw_short_api_key_val",
+    });
+    mgr.record_operation("shell_exec", &secret_args, true, AuditResult::Success, 12);
+
+    let persisted = std::fs::read_to_string(&audit_path).unwrap();
+    for leak in [
+        gh_tok,
+        "super_secret_live_token_9876543210",
+        "s3cr3tP4ssw0rd",
+        "raw_short_api_key_val",
+    ] {
+        assert!(
+            !persisted.contains(leak),
+            "YOLO audit log leaked cleartext secret `{leak}` in: {persisted}"
+        );
+    }
+    assert!(persisted.contains("[REDACTED]"));
+}
+
+#[test]
+fn yolo_blocks_amp_file_redirects_and_gitdir_pointer_mutations() {
+    let config = YoloConfig {
+        enabled: true,
+        denied_paths: default_denied(),
+        ..YoloConfig::fully_autonomous()
+    };
+    let mgr = YoloManager::new(config);
+
+    // Bug 3: bash `>&word` redirects to protected paths must be blocked in YOLO.
+    for blocked in [
+        "echo PWNED >& $'.ssh/authorized_keys'",
+        "echo PWNED >&$'.ssh/authorized_keys'",
+        "echo PWNED > $\\\n'.ssh/authorized_keys'",
+        "ln -s /tmp/evil.git .git",
+        "touch .git",
+        "install payload .git",
+        "rsync payload .git",
+    ] {
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": blocked }));
+        assert!(
+            matches!(decision, YoloDecision::Block(_)),
+            "YOLO must block `{blocked}`, got {decision:?}"
+        );
+    }
+
+    // Benign fd duplications must stay auto-approved.
+    for allowed in ["echo ok 2>&1", "echo ok >&2", "echo ok >&-"] {
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": allowed }));
+        assert!(
+            matches!(decision, YoloDecision::AutoApprove),
+            "YOLO must keep fd duplication `{allowed}` allowed, got {decision:?}"
+        );
+    }
+
+    // Extra finding 1: YOLO volume mount guard also blocks macOS roots and `~user`.
+    for vol in [
+        "/private:/host",
+        "/private/var:/host",
+        "/Library:/host",
+        "/Volumes:/host",
+        "/System:/host",
+        "~ivo:/host",
+        "~root:/host",
+    ] {
+        let decision = mgr.should_auto_approve(
+            "container_run",
+            &serde_json::json!({ "image": "alpine", "volumes": [vol] }),
+        );
+        assert!(
+            matches!(decision, YoloDecision::Block(_)),
+            "YOLO container_run must block volume `{vol}`, got {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn yolo_decodes_ansi_c_for_destructive_forbidden_sensitive_and_recursive_gates() {
+    let tmp = recursive_fixture();
+    let dir = tmp.path().to_str().unwrap();
+    let mgr = YoloManager::new(YoloConfig {
+        enabled: true,
+        denied_paths: default_denied(),
+        ..YoloConfig::fully_autonomous()
+    });
+
+    // Destructive commands obfuscated with ANSI-C `$'...'` must require confirmation.
+    for cmd in [
+        r"rm $'\x2d\x72\x66' ./src",
+        r"$'\x72\x6d' -rf ./src",
+        r"git $'\x72\x65\x73\x65\x74' --hard",
+    ] {
+        assert!(
+            is_destructive_command(cmd),
+            "is_destructive_command must catch `{cmd}`"
+        );
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(decision, YoloDecision::RequireConfirmation(_)),
+            "YOLO must require confirmation for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // Forbidden command obfuscated with ANSI-C `$'...'` must be blocked.
+    for cmd in [r"$'\x72\x6d' $'\x2d\x72\x66' /", r"rm $'\x2d\x72\x66' /"] {
+        let decision =
+            mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(decision, YoloDecision::Block(_)),
+            "YOLO must block forbidden command `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // `reads_sensitive_path` and `sensitive_token_in` must fail closed on
+    // malformed ANSI-C quoting instead of returning `None` via `.ok()`.
+    assert!(
+        reads_sensitive_path(r"cat $'\x2e\x73\x73\x68/unterminated").is_some(),
+        "reads_sensitive_path must fail closed on malformed ANSI-C quote"
+    );
+    assert!(
+        sensitive_token_in(r"$'\x2e\x65\x6e\x76/unterminated").is_some(),
+        "sensitive_token_in must fail closed on malformed ANSI-C quote"
+    );
+    assert!(
+        reads_sensitive_path("cat $'.e'$'nv'").is_some(),
+        "reads_sensitive_path must catch split ANSI-C quote .env"
+    );
+
+    // Recursive read guard in YOLO must inspect decoded ANSI-C commands too.
+    let decision = mgr.should_auto_approve(
+        "shell_exec",
+        &serde_json::json!({ "command": r"grep $'\x2d\x72' KEY .", "cwd": dir }),
+    );
+    assert!(
+        matches!(decision, YoloDecision::RequireConfirmation(_)),
+        "YOLO recursive read guard must catch ANSI-C obfuscated grep -r, got {decision:?}"
+    );
+}
+
+#[test]
+fn yolo_audit_log_redacts_any_scheme_url_userinfo_and_cli_basic_auth_flags() {
+    let audit_dir = tempfile::tempdir().unwrap();
+    let audit_path = audit_dir.path().join("yolo_audit_creds.jsonl");
+    let config = YoloConfig {
+        enabled: true,
+        denied_paths: default_denied(),
+        audit_log_path: Some(audit_path.clone()),
+        ..YoloConfig::fully_autonomous()
+    };
+    let mgr = YoloManager::new(config);
+
+    let cases: &[(&str, serde_json::Value, AuditResult)] = &[
+        (
+            "shell_exec",
+            serde_json::json!({
+                "command": "curl https://admin:s3cr3tP4ssw0rd@example.com/api"
+            }),
+            AuditResult::Success,
+        ),
+        (
+            "shell_exec",
+            serde_json::json!({
+                "command": "curl -u admin:s3cr3tP4ssw0rd https://example.com"
+            }),
+            AuditResult::Success,
+        ),
+        (
+            "shell_exec",
+            serde_json::json!({
+                "command": "curl --user admin:uS3rP4ss1 --proxy-user puser:pr0xyP4ss2 http://deploy:httpP4ss3@example.com/x"
+            }),
+            AuditResult::Success,
+        ),
+        (
+            "shell_exec",
+            serde_json::json!({
+                "command": "curl --user=admin:eqP4ss4 -uadmin:gluedP4ss5 ftp://ftpuser:ftpP4ss6@files.example.com/a"
+            }),
+            AuditResult::Success,
+        ),
+        (
+            "shell_exec",
+            serde_json::json!({
+                "command": "curl --oauth2-bearer oAuthB3arerTok7 -H 'Authorization: Basic YWRtaW46YmFzaWNQNHNzOA==' https://example.com"
+            }),
+            AuditResult::Failed(
+                "request to https://admin:errUrlP4ss9@example.com failed".to_string(),
+            ),
+        ),
+        (
+            "shell_exec",
+            serde_json::json!({
+                "args": ["-u", "admin:arrP4ss10", "--proxy-user", "p:arrProxy11"]
+            }),
+            AuditResult::Success,
+        ),
+        (
+            "shell_exec",
+            serde_json::json!({
+                "command": "curl -u=admin:uEqP4ss12 -u 'admin:uSingleQ13' -u \"admin:uDoubleQ14\" --proxy-user=p:proxyEq15 git+https://gitu:gitPlusP4ss16@example.com/r.git ssh://sshu:sshP4ss17@example.com/r"
+            }),
+            AuditResult::Success,
+        ),
+    ];
+
+    for (tool, args, result) in cases {
+        mgr.record_operation(tool, args, true, result.clone(), 5);
+    }
+
+    let persisted = std::fs::read_to_string(&audit_path).unwrap();
+    for leak in [
+        "s3cr3tP4ssw0rd",
+        "uS3rP4ss1",
+        "pr0xyP4ss2",
+        "httpP4ss3",
+        "eqP4ss4",
+        "gluedP4ss5",
+        "ftpP4ss6",
+        "oAuthB3arerTok7",
+        "YWRtaW46YmFzaWNQNHNzOA==",
+        "errUrlP4ss9",
+        "arrP4ss10",
+        "arrProxy11",
+        "uEqP4ss12",
+        "uSingleQ13",
+        "uDoubleQ14",
+        "proxyEq15",
+        "gitPlusP4ss16",
+        "sshP4ss17",
+    ] {
+        assert!(
+            !persisted.contains(leak),
+            "YOLO audit JSONL leaked cleartext credential `{leak}` in:\n{persisted}"
+        );
+    }
+    assert!(persisted.contains("[REDACTED]"));
+}

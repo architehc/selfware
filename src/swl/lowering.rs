@@ -1,4 +1,5 @@
 use crate::errors::{Result, SelfwareError};
+use crate::swl::guardrails::{GuardrailType, ViolationAction};
 use crate::swl::parser::ast::{
     AgentDefinition, AggregateStage, GuardCondition, Guardrail, ParallelStage, ReduceStage,
     SwlDocument, WorkflowDefinition, WorkflowStep as SwlWorkflowStep, WorkflowType,
@@ -50,6 +51,78 @@ pub fn lower_document(doc: &SwlDocument) -> Result<LoweredSwl> {
         warnings,
         budgets,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardTiming {
+    Pre,
+    Post,
+}
+
+impl GuardTiming {
+    fn tag(self) -> &'static str {
+        match self {
+            GuardTiming::Pre => "pre",
+            GuardTiming::Post => "post",
+        }
+    }
+}
+
+enum AttachedStepGuardPlan<'a> {
+    Pre {
+        condition: GuardCondition,
+        on_violation: &'a str,
+    },
+    Post {
+        condition: GuardCondition,
+        on_violation: &'a str,
+    },
+}
+
+/// Classify a step-attached `Guardrail`:
+/// - `pre_*` lowers BEFORE the step with `GuardTiming::Pre`.
+/// - `post_*` or untyped (`None`) lowers AFTER the step with `GuardTiming::Post`.
+/// - Any unrecognized `guardrail_type` fails closed BEFORE the step (`false` / `block`).
+fn classify_attached_step_guard(guard: &Guardrail) -> AttachedStepGuardPlan<'_> {
+    match guard.guardrail_type.as_deref() {
+        Some(raw_type) => match GuardrailType::parse_str(raw_type) {
+            Some(GuardrailType::PreAgent | GuardrailType::PreTool | GuardrailType::PreWorkflow) => {
+                AttachedStepGuardPlan::Pre {
+                    condition: guard.condition.clone(),
+                    on_violation: guard.on_violation.as_str(),
+                }
+            }
+            Some(
+                GuardrailType::PostAgent | GuardrailType::PostTool | GuardrailType::PostWorkflow,
+            ) => AttachedStepGuardPlan::Post {
+                condition: guard.condition.clone(),
+                on_violation: guard.on_violation.as_str(),
+            },
+            None => AttachedStepGuardPlan::Pre {
+                condition: GuardCondition::Inline("false".to_string()),
+                on_violation: "block",
+            },
+        },
+        None => AttachedStepGuardPlan::Post {
+            condition: guard.condition.clone(),
+            on_violation: guard.on_violation.as_str(),
+        },
+    }
+}
+
+fn is_standalone_guard_step(step: &SwlWorkflowStep) -> bool {
+    step.guard.is_some()
+        && step.delegate.is_none()
+        && step.agent.is_none()
+        && step.parallel.is_none()
+}
+
+fn condition_references_tool_target(condition: &GuardCondition) -> bool {
+    let raw = match condition {
+        GuardCondition::Inline(s) => s.as_str(),
+        GuardCondition::Code(b) => b.code.as_str(),
+    };
+    raw.contains("tool_input") || raw.contains("current_tool") || raw.contains("tool_name")
 }
 
 struct LoweringContext<'a> {
@@ -109,19 +182,38 @@ impl<'a> LoweringContext<'a> {
         let mut steps = Vec::new();
         let mut available = initial_available_vars(self.doc);
 
+        // Unknown/missing top-level guardrail type fails closed before workflow steps.
+        let pre_wf_guards =
+            self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PreWorkflow) | None));
+        let initial_incoming =
+            self.lower_guardrail_refs(&pre_wf_guards, GuardTiming::Pre, Vec::new(), &mut steps);
+
         let exit_ids = match self.workflow.workflow_type {
-            WorkflowType::Sequential => {
-                self.lower_sequential_steps(&self.workflow.steps, &[], &mut available, &mut steps)?
+            WorkflowType::Sequential => self.lower_sequential_steps(
+                &self.workflow.steps,
+                &initial_incoming,
+                &mut available,
+                &mut steps,
+            )?,
+            WorkflowType::Parallel => self.lower_parallel_steps(
+                &self.workflow.steps,
+                &initial_incoming,
+                &mut available,
+                &mut steps,
+            )?,
+            WorkflowType::MapReduce => {
+                self.lower_map_reduce(&initial_incoming, &mut available, &mut steps)?
             }
-            WorkflowType::Parallel => {
-                self.lower_parallel_steps(&self.workflow.steps, &[], &mut available, &mut steps)?
-            }
-            WorkflowType::MapReduce => self.lower_map_reduce(&mut available, &mut steps)?,
             WorkflowType::Conditional => {
                 // Conditional workflows are sequential with guard steps that can
                 // block downstream execution.  We reuse lower_sequential_steps
-                // which already handles per-step guards via lower_step / lower_guard_warning.
-                self.lower_sequential_steps(&self.workflow.steps, &[], &mut available, &mut steps)?
+                // which already handles per-step guards via lower_step.
+                self.lower_sequential_steps(
+                    &self.workflow.steps,
+                    &initial_incoming,
+                    &mut available,
+                    &mut steps,
+                )?
             }
         };
 
@@ -133,11 +225,14 @@ impl<'a> LoweringContext<'a> {
             self.record_agent_output(&merge.agent, &mut available);
         }
 
-        let _final_exits = if !self.doc.guardrails.is_empty() {
-            self.lower_guardrail_enforcements(&self.doc.guardrails, current_exits, &mut steps)
-        } else {
-            current_exits
-        };
+        let post_wf_guards =
+            self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PostWorkflow)));
+        let _final_exits = self.lower_guardrail_refs(
+            &post_wf_guards,
+            GuardTiming::Post,
+            current_exits,
+            &mut steps,
+        );
 
         let outputs = self
             .outputs
@@ -169,6 +264,7 @@ impl<'a> LoweringContext<'a> {
 
     fn lower_map_reduce(
         &mut self,
+        incoming: &[String],
         available: &mut Vec<String>,
         steps: &mut Vec<WorkflowStep>,
     ) -> Result<Vec<String>> {
@@ -180,7 +276,7 @@ impl<'a> LoweringContext<'a> {
         })?;
 
         let exits = if let Some(parallel) = &map.parallel {
-            self.lower_parallel_branches(parallel, &[], available, steps)?
+            self.lower_parallel_branches(parallel, incoming, available, steps)?
         } else {
             let synthetic_steps = map
                 .targets
@@ -196,7 +292,7 @@ impl<'a> LoweringContext<'a> {
                 })
                 .collect::<Vec<_>>();
 
-            self.lower_parallel_steps(&synthetic_steps, &[], available, steps)?
+            self.lower_parallel_steps(&synthetic_steps, incoming, available, steps)?
         };
 
         if let Some(ReduceStage::Aggregate(stage)) = &self.workflow.reduce {
@@ -217,9 +313,24 @@ impl<'a> LoweringContext<'a> {
         steps: &mut Vec<WorkflowStep>,
     ) -> Result<Vec<String>> {
         let mut current = incoming.to_vec();
+        let mut has_prior_step = false;
 
-        for step in swl_steps {
-            current = self.lower_step(step, &current, available, steps)?;
+        for (idx, step) in swl_steps.iter().enumerate() {
+            let has_downstream = swl_steps[idx + 1..]
+                .iter()
+                .any(|s| !is_standalone_guard_step(s));
+            if is_standalone_guard_step(step) {
+                current = self.lower_standalone_guard_step(
+                    step,
+                    has_prior_step,
+                    has_downstream,
+                    &current,
+                    steps,
+                )?;
+            } else {
+                current = self.lower_step(step, &current, available, steps)?;
+                has_prior_step = true;
+            }
         }
 
         Ok(current)
@@ -232,25 +343,53 @@ impl<'a> LoweringContext<'a> {
         available: &mut Vec<String>,
         steps: &mut Vec<WorkflowStep>,
     ) -> Result<Vec<String>> {
-        let mut exits = Vec::new();
-        let base_available = available.clone();
-        let mut new_outputs = Vec::new();
+        let mut current_incoming = incoming.to_vec();
+        let mut has_prior_wave = false;
+        let mut idx = 0;
 
-        for step in swl_steps {
-            let mut branch_available = base_available.clone();
-            let branch_exits = self.lower_step(step, incoming, &mut branch_available, steps)?;
-            exits.extend(branch_exits);
-
-            for var in branch_available {
-                if !base_available.contains(&var) && !new_outputs.contains(&var) {
-                    new_outputs.push(var);
+        while idx < swl_steps.len() {
+            if is_standalone_guard_step(&swl_steps[idx]) {
+                let has_downstream = swl_steps[idx + 1..]
+                    .iter()
+                    .any(|s| !is_standalone_guard_step(s));
+                current_incoming = self.lower_standalone_guard_step(
+                    &swl_steps[idx],
+                    has_prior_wave,
+                    has_downstream,
+                    &current_incoming,
+                    steps,
+                )?;
+                idx += 1;
+            } else {
+                let wave_start = idx;
+                while idx < swl_steps.len() && !is_standalone_guard_step(&swl_steps[idx]) {
+                    idx += 1;
                 }
+                let base_available = available.clone();
+                let mut new_outputs = Vec::new();
+                let mut wave_exits = Vec::new();
+
+                for step in &swl_steps[wave_start..idx] {
+                    let mut branch_available = base_available.clone();
+                    let branch_exits =
+                        self.lower_step(step, &current_incoming, &mut branch_available, steps)?;
+                    wave_exits.extend(branch_exits);
+
+                    for var in branch_available {
+                        if !base_available.contains(&var) && !new_outputs.contains(&var) {
+                            new_outputs.push(var);
+                        }
+                    }
+                }
+
+                available.extend(new_outputs);
+                dedupe_strings(available);
+                current_incoming = wave_exits;
+                has_prior_wave = true;
             }
         }
 
-        available.extend(new_outputs);
-        dedupe_strings(available);
-        Ok(exits)
+        Ok(current_incoming)
     }
 
     fn lower_parallel_branches(
@@ -261,6 +400,72 @@ impl<'a> LoweringContext<'a> {
         steps: &mut Vec<WorkflowStep>,
     ) -> Result<Vec<String>> {
         self.lower_parallel_steps(&parallel.branches, incoming, available, steps)
+    }
+
+    fn lower_standalone_guard_step(
+        &mut self,
+        step: &SwlWorkflowStep,
+        has_prior_step: bool,
+        has_downstream_step: bool,
+        incoming: &[String],
+        steps: &mut Vec<WorkflowStep>,
+    ) -> Result<Vec<String>> {
+        let guard = step
+            .guard
+            .as_ref()
+            .ok_or_else(|| SelfwareError::Internal("expected standalone guard step".to_string()))?;
+        let guard_label = format!(
+            "step_guard_{}",
+            step.name
+                .clone()
+                .or_else(|| guard.name.clone())
+                .unwrap_or_else(|| "unnamed".to_string())
+        );
+
+        let (timing, condition, effective_violation) = match guard.guardrail_type.as_deref() {
+            Some(raw_type) => match GuardrailType::parse_str(raw_type) {
+                Some(
+                    GuardrailType::PreAgent | GuardrailType::PreTool | GuardrailType::PreWorkflow,
+                ) => (
+                    GuardTiming::Pre,
+                    guard.condition.clone(),
+                    guard.on_violation.as_str(),
+                ),
+                Some(
+                    GuardrailType::PostAgent
+                    | GuardrailType::PostTool
+                    | GuardrailType::PostWorkflow,
+                ) => (
+                    GuardTiming::Post,
+                    guard.condition.clone(),
+                    guard.on_violation.as_str(),
+                ),
+                None => (
+                    GuardTiming::Pre,
+                    GuardCondition::Inline("false".to_string()),
+                    "block",
+                ),
+            },
+            None => {
+                let timing = if !has_prior_step
+                    || (has_downstream_step && condition_references_tool_target(&guard.condition))
+                {
+                    GuardTiming::Pre
+                } else {
+                    GuardTiming::Post
+                };
+                (timing, guard.condition.clone(), guard.on_violation.as_str())
+            }
+        };
+
+        Ok(self.lower_guard_enforcement(
+            &guard_label,
+            &condition,
+            effective_violation,
+            timing,
+            incoming.to_vec(),
+            steps,
+        ))
     }
 
     fn lower_step(
@@ -279,20 +484,48 @@ impl<'a> LoweringContext<'a> {
         }
 
         if let Some(parallel) = &step.parallel {
-            return self.lower_parallel_branches(parallel, incoming, available, steps);
+            let mut pre_exits = incoming.to_vec();
+            let guard_plan = step.guard.as_ref().map(classify_attached_step_guard);
+            if let Some(AttachedStepGuardPlan::Pre {
+                ref condition,
+                on_violation,
+            }) = guard_plan
+            {
+                pre_exits = self.lower_guard_enforcement(
+                    &format!("{}_pre_guard", step.name.as_deref().unwrap_or("parallel")),
+                    condition,
+                    on_violation,
+                    GuardTiming::Pre,
+                    pre_exits,
+                    steps,
+                );
+            }
+            let mut exits = self.lower_parallel_branches(parallel, &pre_exits, available, steps)?;
+            if let Some(AttachedStepGuardPlan::Post {
+                ref condition,
+                on_violation,
+            }) = guard_plan
+            {
+                exits = self.lower_guard_enforcement(
+                    &format!("{}_post_guard", step.name.as_deref().unwrap_or("parallel")),
+                    condition,
+                    on_violation,
+                    GuardTiming::Post,
+                    exits,
+                    steps,
+                );
+            }
+            return Ok(exits);
         }
 
-        if let Some(guard) = &step.guard {
-            return Ok(self.lower_guard_enforcement(
-                &format!(
-                    "step_guard_{}",
-                    step.name.clone().unwrap_or_else(|| "unnamed".to_string())
-                ),
-                &guard.condition,
-                &guard.on_violation,
-                incoming.to_vec(),
+        if step.guard.is_some() {
+            return self.lower_standalone_guard_step(
+                step,
+                !incoming.is_empty(),
+                false,
+                incoming,
                 steps,
-            ));
+            );
         }
 
         Err(SelfwareError::Internal(format!(
@@ -316,12 +549,38 @@ impl<'a> LoweringContext<'a> {
             ))
         })?;
 
-        let step_id = self.next_step_id(
-            step.name
-                .as_deref()
-                .or(step.delegate.as_deref())
-                .unwrap_or(agent_name),
-        );
+        let step_hint = step
+            .name
+            .as_deref()
+            .or(step.delegate.as_deref())
+            .unwrap_or(agent_name);
+
+        let mut pre_exits = incoming.to_vec();
+
+        // Pre-step guardrails from document (`pre_agent` and `pre_tool`) run BEFORE the step.
+        let doc_pre_guards = self.guardrails_matching(|gt| {
+            matches!(gt, Some(GuardrailType::PreAgent | GuardrailType::PreTool))
+        });
+        pre_exits = self.lower_guardrail_refs(&doc_pre_guards, GuardTiming::Pre, pre_exits, steps);
+
+        // Step-level pre-guard (or invalid-type fail-closed guard) runs BEFORE the step.
+        let guard_plan = step.guard.as_ref().map(classify_attached_step_guard);
+        if let Some(AttachedStepGuardPlan::Pre {
+            ref condition,
+            on_violation,
+        }) = guard_plan
+        {
+            pre_exits = self.lower_guard_enforcement(
+                &format!("{}_pre_guard", step_hint),
+                condition,
+                on_violation,
+                GuardTiming::Pre,
+                pre_exits,
+                steps,
+            );
+        }
+
+        let step_id = self.next_step_id(step_hint);
         let llm_step = WorkflowStep {
             id: step_id.clone(),
             name: step
@@ -336,7 +595,7 @@ impl<'a> LoweringContext<'a> {
             required: true,
             retry: RetryConfig::default(),
             timeout_secs: Some(240),
-            depends_on: incoming.to_vec(),
+            depends_on: pre_exits,
         };
         steps.push(llm_step);
 
@@ -356,12 +615,23 @@ impl<'a> LoweringContext<'a> {
             self.outputs.insert(output_key.to_string());
         }
 
-        // Handle guard attached to delegate step
-        if let Some(guard) = &step.guard {
+        // Document post-step guardrails (`post_tool`, `post_agent`) run IMMEDIATELY AFTER the step.
+        let doc_post_guards = self.guardrails_matching(|gt| {
+            matches!(gt, Some(GuardrailType::PostTool | GuardrailType::PostAgent))
+        });
+        exits = self.lower_guardrail_refs(&doc_post_guards, GuardTiming::Post, exits, steps);
+
+        // Step-level post-guard (or untyped attached guard) runs IMMEDIATELY AFTER the step.
+        if let Some(AttachedStepGuardPlan::Post {
+            ref condition,
+            on_violation,
+        }) = guard_plan
+        {
             exits = self.lower_guard_enforcement(
                 &format!("{}_guard", step_id),
-                &guard.condition,
-                &guard.on_violation,
+                condition,
+                on_violation,
+                GuardTiming::Post,
                 exits,
                 steps,
             );
@@ -379,6 +649,29 @@ impl<'a> LoweringContext<'a> {
         steps: &mut Vec<WorkflowStep>,
     ) -> Result<Vec<String>> {
         if step.action.as_deref() == Some("echo") {
+            let mut pre_exits = incoming.to_vec();
+            let doc_pre_guards = self.guardrails_matching(|gt| {
+                matches!(gt, Some(GuardrailType::PreAgent | GuardrailType::PreTool))
+            });
+            pre_exits =
+                self.lower_guardrail_refs(&doc_pre_guards, GuardTiming::Pre, pre_exits, steps);
+
+            let guard_plan = step.guard.as_ref().map(classify_attached_step_guard);
+            if let Some(AttachedStepGuardPlan::Pre {
+                ref condition,
+                on_violation,
+            }) = guard_plan
+            {
+                pre_exits = self.lower_guard_enforcement(
+                    &format!("{}_pre_guard", step.name.as_deref().unwrap_or(agent_name)),
+                    condition,
+                    on_violation,
+                    GuardTiming::Pre,
+                    pre_exits,
+                    steps,
+                );
+            }
+
             let step_id = self.next_step_id(step.name.as_deref().unwrap_or(agent_name));
             let message = step
                 .input
@@ -401,10 +694,30 @@ impl<'a> LoweringContext<'a> {
                 required: true,
                 retry: RetryConfig::default(),
                 timeout_secs: Some(30),
-                depends_on: incoming.to_vec(),
+                depends_on: pre_exits,
             });
 
-            return Ok(vec![step_id]);
+            let mut exits = vec![step_id.clone()];
+            let doc_post_guards = self.guardrails_matching(|gt| {
+                matches!(gt, Some(GuardrailType::PostTool | GuardrailType::PostAgent))
+            });
+            exits = self.lower_guardrail_refs(&doc_post_guards, GuardTiming::Post, exits, steps);
+            if let Some(AttachedStepGuardPlan::Post {
+                ref condition,
+                on_violation,
+            }) = guard_plan
+            {
+                exits = self.lower_guard_enforcement(
+                    &format!("{}_guard", step_id),
+                    condition,
+                    on_violation,
+                    GuardTiming::Post,
+                    exits,
+                    steps,
+                );
+            }
+
+            return Ok(exits);
         }
 
         self.lower_delegate_step(
@@ -416,7 +729,7 @@ impl<'a> LoweringContext<'a> {
                 action: None,
                 input: step.input.clone(),
                 parallel: None,
-                guard: None,
+                guard: step.guard.clone(),
             },
             incoming,
             available,
@@ -438,6 +751,12 @@ impl<'a> LoweringContext<'a> {
                 self.workflow_name, stage.agent
             ))
         })?;
+
+        let doc_pre_guards = self.guardrails_matching(|gt| {
+            matches!(gt, Some(GuardrailType::PreAgent | GuardrailType::PreTool))
+        });
+        let pre_exits =
+            self.lower_guardrail_refs(&doc_pre_guards, GuardTiming::Pre, incoming, steps);
 
         let stage_id = self.next_step_id(&format!("{}_{}", stage_kind, stage.agent));
         let mut context = stage
@@ -467,7 +786,7 @@ impl<'a> LoweringContext<'a> {
             required: true,
             retry: RetryConfig::default(),
             timeout_secs: Some(240),
-            depends_on: incoming,
+            depends_on: pre_exits,
         });
 
         let mut exits = vec![stage_id.clone()];
@@ -475,6 +794,11 @@ impl<'a> LoweringContext<'a> {
             exits = self.capture_output(output_key, &stage_id, steps);
             self.outputs.insert(output_key.to_string());
         }
+
+        let doc_post_guards = self.guardrails_matching(|gt| {
+            matches!(gt, Some(GuardrailType::PostTool | GuardrailType::PostAgent))
+        });
+        exits = self.lower_guardrail_refs(&doc_post_guards, GuardTiming::Post, exits, steps);
 
         Ok(exits)
     }
@@ -516,9 +840,27 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
-    fn lower_guardrail_enforcements(
+    fn guardrails_matching(
+        &self,
+        pred: impl Fn(Option<GuardrailType>) -> bool,
+    ) -> Vec<&'a Guardrail> {
+        self.doc
+            .guardrails
+            .iter()
+            .filter(|g| {
+                let parsed = g
+                    .guardrail_type
+                    .as_deref()
+                    .and_then(GuardrailType::parse_str);
+                pred(parsed)
+            })
+            .collect()
+    }
+
+    fn lower_guardrail_refs(
         &mut self,
-        guardrails: &[Guardrail],
+        guardrails: &[&Guardrail],
+        timing: GuardTiming,
         incoming: Vec<String>,
         steps: &mut Vec<WorkflowStep>,
     ) -> Vec<String> {
@@ -528,10 +870,28 @@ impl<'a> LoweringContext<'a> {
                 .name
                 .clone()
                 .unwrap_or_else(|| "unnamed_guardrail".to_string());
+            // If a top-level guardrail has an unrecognized/missing type (bypassing validator),
+            // force blocking action so it fails closed before execution proceeds.
+            let has_valid_type = guardrail
+                .guardrail_type
+                .as_deref()
+                .and_then(GuardrailType::parse_str)
+                .is_some();
+            let effective_violation = if has_valid_type {
+                guardrail.on_violation.as_str()
+            } else {
+                "block"
+            };
+            let condition = if has_valid_type {
+                guardrail.condition.clone()
+            } else {
+                GuardCondition::Inline("false".to_string())
+            };
             current = self.lower_guard_enforcement(
                 &name,
-                &guardrail.condition,
-                &guardrail.on_violation,
+                &condition,
+                effective_violation,
+                timing,
                 current,
                 steps,
             );
@@ -544,6 +904,7 @@ impl<'a> LoweringContext<'a> {
         name: &str,
         condition: &GuardCondition,
         on_violation: &str,
+        timing: GuardTiming,
         incoming: Vec<String>,
         steps: &mut Vec<WorkflowStep>,
     ) -> Vec<String> {
@@ -556,22 +917,18 @@ impl<'a> LoweringContext<'a> {
             }
         };
 
-        // Normalize on_violation to lowercase
-        let action = on_violation.to_lowercase();
-
-        // Determine severity based on action
-        let severity = match action.as_str() {
-            "block" => "critical",
-            "alert" => "high",
-            "warn" => "medium",
-            "log" => "low",
-            _ => "medium",
-        }
-        .to_string();
-
-        // Determine if this guardrail is required (blocking)
-        // Only "block" action causes workflow failure
-        let required = action == "block";
+        // Parse action case-insensitively; unrecognized actions fail closed as critical blocking.
+        let (action, severity, required) = match ViolationAction::parse_str(on_violation) {
+            Some(ViolationAction::Block) => ("block".to_string(), "critical".to_string(), true),
+            Some(ViolationAction::Alert) => ("alert".to_string(), "high".to_string(), false),
+            Some(ViolationAction::Warn) => ("warn".to_string(), "medium".to_string(), false),
+            Some(ViolationAction::Log) => ("log".to_string(), "low".to_string(), false),
+            None => (
+                on_violation.trim().to_ascii_lowercase(),
+                "critical".to_string(),
+                true,
+            ),
+        };
 
         // Add warning that guardrail will be enforced at runtime
         self.warnings.push(format!(
@@ -592,7 +949,11 @@ impl<'a> LoweringContext<'a> {
                 condition: condition_str,
                 on_violation: action,
                 severity,
-                description: format!("Guardrail '{}' enforcement step", name),
+                description: format!(
+                    "Guardrail '{}' enforcement step [guard_timing={}]",
+                    name,
+                    timing.tag()
+                ),
             },
             required,
             retry: RetryConfig::default(),

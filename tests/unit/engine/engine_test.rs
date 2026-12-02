@@ -660,6 +660,7 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
             vram_free_measured: false,
             ..amd_unmeasured.clone()
         }],
+        cuda_driver_version: None,
         vulkan_available: true,
         metal_tensor_disable_quirk: false,
         metal_working_set_mb: None,
@@ -703,6 +704,7 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
             unified_memory: false,
             arch_tag: Some("gfx1036".into()),
         }],
+        cuda_driver_version: None,
         vulkan_available: true,
         metal_tensor_disable_quirk: false,
         metal_working_set_mb: None,
@@ -735,6 +737,7 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
             unified_memory: false,
             arch_tag: Some("sm_86".into()),
         }],
+        cuda_driver_version: None,
         vulkan_available: true,
         metal_tensor_disable_quirk: false,
         metal_working_set_mb: None,
@@ -846,6 +849,7 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
             unified_memory: true,
             arch_tag: Some("apple-m5-max".into()),
         }],
+        cuda_driver_version: None,
         vulkan_available: false,
         metal_tensor_disable_quirk: true,
         metal_working_set_mb: None,
@@ -2784,6 +2788,7 @@ fn cli_engine_run_parses_without_colliding_with_global_model_arg() {
                     temperature,
                     ctx_size,
                     kv,
+                    device,
                     json,
                 },
         }) => {
@@ -2793,6 +2798,7 @@ fn cli_engine_run_parses_without_colliding_with_global_model_arg() {
             assert!((temperature - 0.2).abs() < 1e-6);
             assert_eq!(ctx_size, 2048);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
+            assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
             assert!(json);
         }
         other => panic!("unexpected parsed command: {other:?}"),
@@ -2851,6 +2857,9 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
                     port,
                     ctx_size,
                     kv,
+                    device,
+                    prefix_cache,
+                    prefix_cache_idle_secs,
                 },
         }) => {
             assert_eq!(model, Path::new("model.gguf"));
@@ -2858,6 +2867,9 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(port, 18787);
             assert_eq!(ctx_size, 4096);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Q4Rot);
+            assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
+            assert!(!prefix_cache);
+            assert_eq!(prefix_cache_idle_secs, 300);
         }
         other => panic!("unexpected parsed command: {other:?}"),
     }
@@ -2874,6 +2886,9 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
                     port,
                     ctx_size,
                     kv,
+                    device,
+                    prefix_cache,
+                    prefix_cache_idle_secs,
                 },
         }) => {
             assert_eq!(model, Path::new("/tmp/gemma3.gguf"));
@@ -2881,8 +2896,36 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(port, 8787);
             assert_eq!(ctx_size, 4096);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
+            assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
+            assert!(!prefix_cache);
+            assert_eq!(prefix_cache_idle_secs, 300);
         }
         other => panic!("unexpected default serve command: {other:?}"),
+    }
+
+    let parsed_prefix = crate::cli::args::Cli::try_parse_from([
+        "selfware",
+        "engine",
+        "serve",
+        "/tmp/gemma3.gguf",
+        "--prefix-cache",
+        "--prefix-cache-idle-secs",
+        "45",
+    ])
+    .expect("`selfware engine serve --prefix-cache` must parse cleanly");
+    match parsed_prefix.command {
+        Some(crate::cli::args::Commands::Engine {
+            command:
+                crate::cli::args::EngineCommands::Serve {
+                    prefix_cache,
+                    prefix_cache_idle_secs,
+                    ..
+                },
+        }) => {
+            assert!(prefix_cache);
+            assert_eq!(prefix_cache_idle_secs, 45);
+        }
+        other => panic!("unexpected prefix-cache serve command: {other:?}"),
     }
 }
 
@@ -3198,4 +3241,362 @@ async fn native_openai_server_serves_micro_gemma3_health_chat_streaming_and_stat
     .await
     .expect("post-shutdown probe");
     assert_ne!(post_shutdown.kind, EngineKind::InProcessRust);
+}
+
+#[test]
+fn probe_local_engine_status_rejects_bare_health_without_model_and_stub_models_list() {
+    let hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+    )
+    .unwrap();
+
+    // 1. Bare `{"status":"ok"}` on `/health` + 404 on `/v1/models` -> StandbyNoServer, neural_inference=false!
+    let bare_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let bare_port = bare_listener.local_addr().unwrap().port();
+    let bare_srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = bare_listener.accept() {
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = r#"{"status":"ok"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let bare_rep =
+        probe_local_engine_status(&hw, [bare_port], None, None, Duration::from_millis(250));
+    bare_srv.join().unwrap();
+    assert_eq!(bare_rep.kind, EngineKind::StandbyNoServer);
+    assert!(!bare_rep.neural_inference);
+    assert!(bare_rep.endpoint.is_none());
+    assert!(bare_rep.model_id.is_none());
+    assert!(!bare_rep.detail.contains("serving `unknown`"));
+
+    // 2. `/health` omits `is_stub` (`{"status":"ok"}`), while `/v1/models` advertises `is_stub: true`
+    // -> MUST classify as `StubHarness` with `neural_inference: false`!
+    let hidden_stub_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let hidden_stub_port = hidden_stub_listener.local_addr().unwrap().port();
+    let hidden_stub_srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = hidden_stub_listener.accept() {
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","is_stub":true,"neural_inference":false,"data":[{"id":"boot-assistant","is_stub":true}]}"#
+                } else {
+                    r#"{"status":"ok"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let hidden_stub_rep = probe_local_engine_status(
+        &hw,
+        [hidden_stub_port],
+        None,
+        None,
+        Duration::from_millis(250),
+    );
+    hidden_stub_srv.join().unwrap();
+    assert_eq!(hidden_stub_rep.kind, EngineKind::StubHarness);
+    assert!(!hidden_stub_rep.neural_inference);
+}
+
+#[test]
+fn cuda_driver_version_routing_and_multi_gpu_execution_plans() {
+    use crate::engine::hardware_probe::decode_nvml_cuda_driver_version;
+    use crate::engine::runtime_catalog::{
+        append_env_search_paths, discover_cuda_toolkit_lib_dirs_from_sources,
+        min_cuda_version_for_pack, select_runtime_pack_for_hardware,
+    };
+
+    // 1. NVML integer CUDA version decoding & `min_cuda_version_for_pack` catalog coverage.
+    assert_eq!(decode_nvml_cuda_driver_version(0), None);
+    assert_eq!(decode_nvml_cuda_driver_version(-1), None);
+    assert_eq!(decode_nvml_cuda_driver_version(11080), Some((11, 8)));
+    assert_eq!(decode_nvml_cuda_driver_version(12040), Some((12, 4)));
+    assert_eq!(decode_nvml_cuda_driver_version(12080), Some((12, 8)));
+    assert_eq!(decode_nvml_cuda_driver_version(13050), Some((13, 5)));
+
+    for pack in RUNTIME_PACKS {
+        let min_ver = min_cuda_version_for_pack(pack);
+        if pack.backend == AcceleratorBackend::NvidiaCuda {
+            assert!(
+                min_ver.is_some(),
+                "every NvidiaCuda pack must declare min CUDA version: {}",
+                pack.archive_name
+            );
+            if pack.archive_name.contains("cuda-13.5") {
+                assert_eq!(min_ver, Some((13, 5)));
+            } else if pack.archive_name.contains("cuda13") {
+                assert_eq!(min_ver, Some((13, 0)));
+            } else if pack.archive_name.contains("cuda-12.8") {
+                assert_eq!(min_ver, Some((12, 8)));
+            } else if pack.archive_name.contains("cuda-12.4") {
+                assert_eq!(min_ver, Some((12, 4)));
+            } else if pack.archive_name.contains("cuda12") {
+                assert_eq!(min_ver, Some((12, 0)));
+            }
+        } else {
+            assert_eq!(min_ver, None);
+        }
+    }
+
+    // 2. PC with CUDA 11.8 driver + Vulkan available -> routes from incompatible `cuda-12.8` /
+    //    `cuda-12.4` pack to `Vulkan` (`gpu_layers = 99`) with an honest diagnostic note!
+    let hw_cuda118_vk = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Xeon","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"cuda_driver_version":[11,8],"vulkan_available":true,"gpus":[{"vendor":"Nvidia","name":"RTX 3090","vram_total_mb":24576,"vram_free_mb":22500,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_86"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(hw_cuda118_vk.cuda_driver_version, Some((11, 8)));
+
+    let plan_cuda118_vk = plan_cohort_execution(
+        INKLING_2_MINI_MODEL_ID,
+        Path::new("/tmp/Inkling-2-Mini.gguf"),
+        8787,
+        32_768,
+        &hw_cuda118_vk,
+        None,
+        true, // even with prefer_strata_ipc=true, Strata cuda12 is rejected on CUDA 11.8!
+    )
+    .unwrap();
+    assert_eq!(plan_cuda118_vk.family, RuntimeFamily::LlamaUpstream);
+    assert_eq!(plan_cuda118_vk.backend, AcceleratorBackend::Vulkan);
+    assert_eq!(plan_cuda118_vk.gpu_layers, 99);
+    assert!(plan_cuda118_vk
+        .server_args
+        .windows(2)
+        .any(|w| w == ["-ngl", "99"]));
+    assert!(
+        plan_cuda118_vk.notes.iter().any(|n| n.contains(
+            "CUDA driver 11.8 is older than prebuilt pack requirement CUDA 12.8; routing to vulkan"
+        )),
+        "expected honest CUDA->Vulkan fallback note, got {:?}",
+        plan_cuda118_vk.notes
+    );
+
+    // Windows CUDA 11.8 + Vulkan available -> routes `cuda-12.4` to Windows `Vulkan` (`gpu_layers = 99`).
+    let mut hw_win_cuda118_vk = hw_cuda118_vk.clone();
+    hw_win_cuda118_vk.os = "windows".into();
+    let plan_win_cuda118_vk = plan_cohort_execution(
+        BONSAI_27B_MODEL_ID,
+        Path::new("C:/models/Bonsai.gguf"),
+        8787,
+        32_768,
+        &hw_win_cuda118_vk,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_win_cuda118_vk.backend, AcceleratorBackend::Vulkan);
+    assert_eq!(plan_win_cuda118_vk.gpu_layers, 99);
+    assert!(plan_win_cuda118_vk.notes.iter().any(|n| n.contains(
+        "CUDA driver 11.8 is older than prebuilt pack requirement CUDA 12.4; routing to vulkan"
+    )));
+
+    // 3. PC with CUDA 11.8 driver + NO Vulkan -> routes cleanly to CPU pack (`gpu_layers = 0`)
+    //    instead of crashing on `cuda-12.8`!
+    let mut hw_cuda118_no_vk = hw_cuda118_vk.clone();
+    hw_cuda118_no_vk.vulkan_available = false;
+    let plan_cuda118_cpu = plan_cohort_execution(
+        INKLING_2_MINI_MODEL_ID,
+        Path::new("/tmp/Inkling-2-Mini.gguf"),
+        8787,
+        32_768,
+        &hw_cuda118_no_vk,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_cuda118_cpu.backend, AcceleratorBackend::CpuX86Avx2);
+    assert_eq!(plan_cuda118_cpu.gpu_layers, 0);
+    assert!(!plan_cuda118_cpu.server_args.iter().any(|a| a == "-ngl"));
+    assert!(plan_cuda118_cpu
+        .server_args
+        .iter()
+        .any(|a| a == "--no-repack"));
+    assert!(
+        plan_cuda118_cpu.notes.iter().any(|n| n.contains(
+            "CUDA driver 11.8 is older than prebuilt pack requirement CUDA 12.8; routing to cpu-x86-avx2"
+        )),
+        "expected honest CUDA->CPU fallback note, got {:?}",
+        plan_cuda118_cpu.notes
+    );
+
+    // 4. PC with CUDA 12.8 driver -> selects `NvidiaCuda` pack as expected!
+    let mut hw_cuda128 = hw_cuda118_vk.clone();
+    hw_cuda128.cuda_driver_version = Some((12, 8));
+    let (sel_128, note_128) = select_runtime_pack_for_hardware(
+        RuntimeFamily::LlamaUpstream,
+        &hw_cuda128,
+        AcceleratorBackend::NvidiaCuda,
+    );
+    assert_eq!(
+        sel_128.map(|p| p.backend),
+        Some(AcceleratorBackend::NvidiaCuda)
+    );
+    assert!(note_128.is_none());
+    let plan_cuda128 = plan_cohort_execution(
+        INKLING_2_MINI_MODEL_ID,
+        Path::new("/tmp/Inkling-2-Mini.gguf"),
+        8787,
+        32_768,
+        &hw_cuda128,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_cuda128.backend, AcceleratorBackend::NvidiaCuda);
+    assert_eq!(plan_cuda128.gpu_layers, 99);
+
+    // 5. Heterogeneous dual-CUDA PC (GPU 0 = GTX 1060 6 GiB, GPU 1 = RTX 4090 24 GiB) running
+    //    Bonsai-27B (~7.6 GiB) -> selects `--main-gpu 1 --split-mode none`!
+    let hw_hetero_dual = HardwareProfile::from_json_str(
+        r#"{"os":"windows","arch":"x86_64","cpu_brand":"Core i9","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"cuda_driver_version":[12,8],"vulkan_available":true,"gpus":[{"vendor":"Nvidia","name":"GTX 1060 6GB","vram_total_mb":6144,"vram_free_mb":5500,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_61"},{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22500,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_89"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(hw_hetero_dual.nvidia_gpus_indexed().len(), 2);
+    assert_eq!(
+        hw_hetero_dual.primary_gpu().map(|g| g.name.as_str()),
+        Some("RTX 4090")
+    );
+    assert_eq!(hw_hetero_dual.best_single_nvidia_gpu_for(7_600), Some(1));
+
+    for os_name in ["windows", "linux"] {
+        let mut hw_case = hw_hetero_dual.clone();
+        hw_case.os = os_name.into();
+        let hetero_plan = plan_cohort_execution(
+            BONSAI_27B_MODEL_ID,
+            Path::new("/tmp/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"),
+            8787,
+            32_768,
+            &hw_case,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hetero_plan.gpu_layers, 99);
+        assert!(
+            hetero_plan
+                .server_args
+                .windows(4)
+                .any(|w| w == ["--main-gpu", "1", "--split-mode", "none"]),
+            "heterogeneous dual-GPU on {os_name} must pin `--main-gpu 1 --split-mode none`, got: {:?}",
+            hetero_plan.server_args
+        );
+        assert!(!hetero_plan
+            .server_args
+            .iter()
+            .any(|a| a == "--tensor-split"));
+    }
+
+    // Also verify `primary_gpu()` prefers measured free discrete VRAM over busy larger total VRAM.
+    let hw_busy_primary = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"Busy 24GB","vram_total_mb":24576,"vram_free_mb":2000,"vram_free_measured":true,"unified_memory":false},{"vendor":"Nvidia","name":"Idle 12GB","vram_total_mb":12288,"vram_free_mb":11500,"vram_free_measured":true,"unified_memory":false}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        hw_busy_primary.primary_gpu().map(|g| g.name.as_str()),
+        Some("Idle 12GB")
+    );
+
+    // 6. Dual 12 GiB RTX 3060 PC (`2x 11 GiB` free = `22 GiB` pooled) running Inkling-2-Mini
+    //    (~11.2 GiB at 64k ctx, where neither 11 GiB card fits alone) -> selects
+    //    `--main-gpu 0 --split-mode layer --tensor-split 11000,11000`!
+    let hw_dual_3060 = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 9","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"cuda_driver_version":[12,8],"vulkan_available":true,"gpus":[{"vendor":"Nvidia","name":"RTX 3060 #0","vram_total_mb":12288,"vram_free_mb":11000,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_86"},{"vendor":"Nvidia","name":"RTX 3060 #1","vram_total_mb":12288,"vram_free_mb":11000,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_86"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(hw_dual_3060.usable_discrete_vram_mb(), 22_000);
+    assert_eq!(hw_dual_3060.best_single_nvidia_gpu_for(11_200), None);
+
+    let pooled_plan = plan_cohort_execution(
+        INKLING_2_MINI_MODEL_ID,
+        Path::new("/tmp/Inkling-2-Mini.gguf"),
+        8787,
+        65_536, // spec_req_mb at 64k ctx > 11,000 MiB, so neither 11,000 MiB card fits alone!
+        &hw_dual_3060,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(pooled_plan.backend, AcceleratorBackend::NvidiaCuda);
+    assert_eq!(pooled_plan.gpu_layers, 99);
+    assert!(
+        pooled_plan.server_args.windows(6).any(|w| {
+            w == [
+                "--main-gpu",
+                "0",
+                "--split-mode",
+                "layer",
+                "--tensor-split",
+                "11000,11000",
+            ]
+        }),
+        "expected pooled layer split across 2x RTX 3060, got: {:?}",
+        pooled_plan.server_args
+    );
+
+    // 7. Side-by-side CUDA Toolkit discovery (`v11.8` + `v12.4` + `v12.8` + `v13.0`) & safe env append.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let win_root = tmp.path().join("win_cuda");
+    let win_v118_bin = win_root.join("v11.8").join("bin");
+    let win_v124_bin = win_root.join("v12.4").join("bin");
+    let win_v128_bin = win_root.join("v12.8").join("bin");
+    let win_v130_bin = win_root.join("v13.0").join("bin");
+    for d in [&win_v118_bin, &win_v124_bin, &win_v128_bin, &win_v130_bin] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // Even if `CUDA_PATH` points to `v11.8`, `min_major = Some(12)` picks `v12.8\bin` then `v12.4\bin`!
+    let win_found = discover_cuda_toolkit_lib_dirs_from_sources(
+        "windows",
+        Some(12),
+        &[("CUDA_PATH".into(), win_root.join("v11.8"))],
+        std::slice::from_ref(&win_root),
+    );
+    assert_eq!(win_found, vec![win_v128_bin.clone(), win_v124_bin.clone()]);
+
+    let linux_root = tmp.path().join("usr_local");
+    let lin_118 = linux_root.join("cuda-11.8").join("lib64");
+    let lin_128 = linux_root.join("cuda-12.8").join("lib64");
+    let lin_130 = linux_root.join("cuda-13.0").join("lib64");
+    for d in [&lin_118, &lin_128, &lin_130] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let lin_found = discover_cuda_toolkit_lib_dirs_from_sources(
+        "linux",
+        Some(12),
+        &[("CUDA_HOME".into(), linux_root.join("cuda-13.0"))],
+        std::slice::from_ref(&linux_root),
+    );
+    assert_eq!(lin_found, vec![lin_128.clone()]);
+
+    // Empty `LD_LIBRARY_PATH` must NEVER get a leading `:` (which ld.so treats as CWD `.`).
+    let merged_empty = append_env_search_paths(Some(""), &lin_found, ':').unwrap();
+    assert!(!merged_empty.starts_with(':'));
+    assert_eq!(merged_empty, lin_128.to_string_lossy());
+
+    let merged_existing =
+        append_env_search_paths(Some("/usr/lib/x86_64-linux-gnu"), &lin_found, ':').unwrap();
+    assert_eq!(
+        merged_existing,
+        format!("/usr/lib/x86_64-linux-gnu:{}", lin_128.display())
+    );
 }

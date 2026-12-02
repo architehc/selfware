@@ -2279,11 +2279,20 @@ impl Agent {
         progress: Option<&'a mut output::TaskProgress>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
+            if self.is_cancelled() {
+                return false;
+            }
             let done_check = Box::pin(self.done_check_at_cap()).await;
+            if self.is_cancelled() {
+                return false;
+            }
             if !done_check {
                 if !(self.cap_hit_with_fresh_green_verification()
                     && self.check_completion_gate().await.is_none())
                 {
+                    return false;
+                }
+                if self.is_cancelled() {
                     return false;
                 }
                 self.emit_progress(super::progress::ProgressEvent::TurnDecision {
@@ -2299,6 +2308,9 @@ impl Agent {
                 progress.finish_all();
             }
             self.finalize_natural_completion(task_description).await;
+            if self.is_cancelled() {
+                return false;
+            }
             if let Err(e) = self.complete_checkpoint() {
                 warn!("Failed to save completed checkpoint: {}", e);
             }
@@ -2556,6 +2568,34 @@ impl Agent {
         Ok(())
     }
 
+    /// Record the task's cancellation/shutdown exit once and return the
+    /// shared typed cancellation error (`AgentError::for_current_shutdown()`).
+    fn cancellation_loop_exit(&mut self, task_description: &str) -> anyhow::Error {
+        let err = crate::errors::AgentError::for_current_shutdown();
+        let (user_msg, outcome_msg) = match &err {
+            crate::errors::AgentError::Terminated(_) => {
+                ("[Task terminated by SIGTERM]", "Task terminated by SIGTERM")
+            }
+            crate::errors::AgentError::CancelledWithReason(_) => {
+                ("[Task cancelled by timeout]", "Task cancelled by timeout")
+            }
+            _ => ("[Task interrupted by user]", "Task interrupted by user"),
+        };
+        cli_println!(
+            "{}",
+            format!("\n⚡ Interrupted ({outcome_msg})").bright_yellow()
+        );
+        self.messages.push(Message::user(user_msg));
+        // An external stop is the run's outcome, not an error the
+        // agent made: a status, so it never reaches the error learner.
+        self.record_task_outcome(
+            task_description,
+            Outcome::Abandoned,
+            OutcomeDetail::Status(outcome_msg),
+        );
+        err.into()
+    }
+
     async fn run_execution_loop_inner(
         &mut self,
         task_description: &str,
@@ -2667,6 +2707,9 @@ impl Agent {
             // PARTIAL label for every task class, never "Completed" with
             // exit 0 (review D-b, 0.9.1).
             self.enforce_hard_budgets(task_description).await?;
+            if self.is_cancelled() {
+                return Err(self.cancellation_loop_exit(task_description));
+            }
             if let Some(draft) = self.take_rejected_draft_at_limit() {
                 // The draft never reached the requirements audit (the citation
                 // gate runs first). No turn fits, so the audit steps aside
@@ -2678,12 +2721,18 @@ impl Agent {
                     .await
                     .is_none()
                 {
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
+                    }
                     output::final_answer(&draft);
                     record_state_transition("Executing", "Completed");
                     if mode == LoopMode::NewTask {
                         progress.finish_all();
                     }
                     self.finalize_natural_completion(task_description).await;
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
+                    }
                     if let Err(e) = self.complete_checkpoint() {
                         warn!("Failed to save completed checkpoint: {}", e);
                     }
@@ -2710,38 +2759,12 @@ impl Agent {
             }
 
             if self.is_cancelled() {
-                // One shared mapping (AgentError::for_current_shutdown) for
-                // every shutdown-latch exit, so the loop-top check and the
-                // mid-call aborts (assistant_response, run_supervisor) can
-                // never disagree on Terminated vs Cancelled.
-                let err = crate::errors::AgentError::for_current_shutdown();
-                let (user_msg, outcome_msg) = match &err {
-                    crate::errors::AgentError::Terminated(_) => {
-                        ("[Task terminated by SIGTERM]", "Task terminated by SIGTERM")
-                    }
-                    crate::errors::AgentError::CancelledWithReason(_) => {
-                        ("[Task cancelled by timeout]", "Task cancelled by timeout")
-                    }
-                    _ => ("[Task interrupted by user]", "Task interrupted by user"),
-                };
-                cli_println!(
-                    "{}",
-                    format!("\n⚡ Interrupted ({outcome_msg})").bright_yellow()
-                );
-                self.messages.push(Message::user(user_msg));
-                // An external stop is the run's outcome, not an error the
-                // agent made: a status, so it never reaches the error learner.
-                self.record_task_outcome(
-                    task_description,
-                    Outcome::Abandoned,
-                    OutcomeDetail::Status(outcome_msg),
-                );
                 // Return a typed cancellation. `run_execution_loop` maps errors
                 // to the single authoritative terminal Error event AND saves the
                 // resumable checkpoint (one save for every cancellation exit);
                 // returning Ok here would emit a misleading Completed event and
                 // make headless callers exit 0.
-                return Err(err.into());
+                return Err(self.cancellation_loop_exit(task_description));
             }
 
             match state {
@@ -2935,7 +2958,7 @@ impl Agent {
                     };
 
                     if self.is_cancelled() {
-                        continue;
+                        return Err(self.cancellation_loop_exit(task_description));
                     }
 
                     // A planning response with no tool calls may already BE the
@@ -2951,6 +2974,9 @@ impl Agent {
                             // stop the run rather than report success over budget
                             // (same post-step enforcement the Executing arm applies).
                             self.enforce_hard_budgets(task_description).await?;
+                            if self.is_cancelled() {
+                                return Err(self.cancellation_loop_exit(task_description));
+                            }
                             output::final_answer(&answer);
                             self.last_assistant_response = answer;
                             record_state_transition("Planning", "Completed");
@@ -2958,10 +2984,16 @@ impl Agent {
                                 progress.complete_phase();
                             }
                             self.finalize_natural_completion(task_description).await;
+                            if self.is_cancelled() {
+                                return Err(self.cancellation_loop_exit(task_description));
+                            }
                             if let Err(e) = self.complete_checkpoint() {
                                 warn!("Failed to save completed checkpoint: {}", e);
                             }
                             return Ok(());
+                        }
+                        if self.is_cancelled() {
+                            return Err(self.cancellation_loop_exit(task_description));
                         }
                         // Bounded planning guard: if planning returned no tool calls,
                         // count it as a no-progress turn. After a small cap, force a
@@ -3012,10 +3044,18 @@ impl Agent {
                         .execute_planned_tool_calls_if_any(task_description, has_tool_calls, 1)
                         .await
                     {
-                        Ok(PlannedToolExecution::Interrupted) => continue,
+                        Ok(PlannedToolExecution::Interrupted) => {
+                            return Err(self.cancellation_loop_exit(task_description));
+                        }
                         Ok(PlannedToolExecution::Completed) => {
+                            if self.is_cancelled() {
+                                return Err(self.cancellation_loop_exit(task_description));
+                            }
                             record_state_transition("Executing", "Completed");
                             let fm = self.finalize_natural_completion(task_description).await;
+                            if self.is_cancelled() {
+                                return Err(self.cancellation_loop_exit(task_description));
+                            }
                             // A failure-classified completion (e.g. a required
                             // edit never landed) must not emit `Completed`:
                             // the wrapper turns it into a typed error and
@@ -3043,6 +3083,9 @@ impl Agent {
                         }
                         Ok(PlannedToolExecution::NoToolCalls) => {}
                         Err(e) => {
+                            if self.is_cancelled() {
+                                return Err(self.cancellation_loop_exit(task_description));
+                            }
                             warn!("Initial execution failed: {}", e);
 
                             if is_confirmation_error(&e) {
@@ -3156,19 +3199,12 @@ impl Agent {
                                         super::execution::extract_code_and_path(&answer).await
                                     {
                                         info!("Synthesis produced code — auto-writing to {}", path);
-                                        let calls: Vec<super::execution::CollectedToolCall> =
-                                            vec![(
-                                                "file_write".to_string(),
-                                                serde_json::json!({"path": path, "content": code})
-                                                    .to_string(),
-                                                None,
-                                            )];
-                                        self.consecutive_read_only_steps = 0;
-                                        self.seen_read_targets.clear();
-                                        self.terminal_guard_hits = 0;
-                                        match self.execute_tool_batch(calls).await {
-                                            Ok(()) => {
+                                        match self.execute_auto_write_batch(&path, &code).await {
+                                            Ok(Ok(())) => {
+                                                self.consecutive_read_only_steps = 0;
+                                                self.seen_read_targets.clear();
                                                 self.has_written_any_file = true;
+                                                self.terminal_guard_hits = 0;
                                                 let verify_directive = auto_write_verification_directive(
                                                     super::verification_scope::cargo_applies_to_task(
                                                         &self.verification_task_root(),
@@ -3184,7 +3220,36 @@ impl Agent {
                                                     .to_string(),
                                                 ));
                                             }
+                                            Ok(Err(reason)) => {
+                                                if self.is_cancelled() {
+                                                    return Err(self
+                                                        .cancellation_loop_exit(task_description));
+                                                }
+                                                warn!(
+                                                    "Auto-write from synthesis did not write file: {}",
+                                                    reason
+                                                );
+                                                let verify_directive = auto_write_verification_directive(
+                                                    super::verification_scope::cargo_applies_to_task(
+                                                        &self.verification_task_root(),
+                                                    ),
+                                                );
+                                                self.messages.push(Message::user(format!(
+                                                    "<selfware_system_directive>\n\
+                                                     Auto-writing the code from your response FAILED: {reason}. \
+                                                     Nothing was written to disk. Write the code yourself \
+                                                     with file_write, then {verify_directive}\n\
+                                                     </selfware_system_directive>"
+                                                )));
+                                            }
                                             Err(e) => {
+                                                if self.is_cancelled() {
+                                                    return Err(self
+                                                        .cancellation_loop_exit(task_description));
+                                                }
+                                                if super::is_cancellation_or_hard_budget_error(&e) {
+                                                    return Err(e);
+                                                }
                                                 // Honest status (AGENTS.md rule 3): the write
                                                 // did not happen, so say so — do NOT claim the
                                                 // code is on disk or credit a file write.
@@ -3233,7 +3298,14 @@ impl Agent {
                                     continue;
                                 }
                                 Box::pin(self.attribute_blocking_failures()).await;
-                                if let Some(gate_msg) = self.check_completion_gate().await {
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
+                                let gate_verdict = self.check_completion_gate().await;
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
+                                if let Some(gate_msg) = gate_verdict {
                                     info!(
                                         "Synthesis answer rejected by completion gate: {}",
                                         gate_msg
@@ -3253,6 +3325,9 @@ impl Agent {
                                 // (the post-step check on the normal path does
                                 // not cover this synthesis-completion branch).
                                 self.enforce_hard_budgets(task_description).await?;
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
                                 output::final_answer(&answer);
                                 self.last_assistant_response = answer;
                                 record_state_transition("Executing", "Completed");
@@ -3260,6 +3335,9 @@ impl Agent {
                                     progress.complete_phase();
                                 }
                                 self.finalize_natural_completion(task_description).await;
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
                                 if let Err(e) = self.complete_checkpoint() {
                                     warn!("Failed to save completed checkpoint: {}", e);
                                 }
@@ -3269,6 +3347,12 @@ impl Agent {
                                 info!("Synthesis returned empty — continuing normal loop");
                             }
                             Err(e) => {
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
+                                if super::is_cancellation_or_hard_budget_error(&e) {
+                                    return Err(e);
+                                }
                                 warn!("Synthesis failed: {} — continuing normal loop", e);
                             }
                         }
@@ -3277,7 +3361,7 @@ impl Agent {
                     match self.execute_step_with_logging(task_description).await {
                         Ok(completed) => {
                             if self.is_cancelled() {
-                                continue;
+                                return Err(self.cancellation_loop_exit(task_description));
                             }
                             #[cfg(feature = "resilience")]
                             {
@@ -3293,11 +3377,17 @@ impl Agent {
                             // let a final response that overshot the budget still report success.
                             self.enforce_hard_budgets(task_description).await?;
                             if completed {
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
                                 record_state_transition("Executing", "Completed");
                                 if mode == LoopMode::NewTask {
                                     progress.complete_phase();
                                 }
                                 self.finalize_natural_completion(task_description).await;
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
                                 if let Err(e) = self.complete_checkpoint() {
                                     warn!("Failed to save completed checkpoint: {}", e);
                                 }
@@ -3311,6 +3401,9 @@ impl Agent {
                             }
                         }
                         Err(e) => {
+                            if self.is_cancelled() {
+                                return Err(self.cancellation_loop_exit(task_description));
+                            }
                             warn!("Step failed: {}", e);
 
                             if mode == LoopMode::NewTask {
@@ -3741,6 +3834,9 @@ impl Agent {
                     })?;
                 }
                 AgentState::Completed => {
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
+                    }
                     record_state_transition("Executing", "Completed");
                     if mode == LoopMode::NewTask {
                         // Close any phase the run never explicitly completed, so
@@ -3748,6 +3844,9 @@ impl Agent {
                         progress.finish_all();
                     }
                     self.finalize_natural_completion(task_description).await;
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
+                    }
                     if let Err(e) = self.complete_checkpoint() {
                         warn!("Failed to save completed checkpoint: {}", e);
                     }
@@ -3783,7 +3882,13 @@ impl Agent {
                             )
                             .await
                     {
+                        if self.is_cancelled() {
+                            return Err(self.cancellation_loop_exit(task_description));
+                        }
                         return Ok(());
+                    }
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
                     }
                     if reason == super::loop_control::MAX_ITERATIONS_STOP_REASON {
                         if self.loop_control.auto_continue_count()
@@ -3849,10 +3954,17 @@ impl Agent {
             }
         }
 
+        if self.is_cancelled() {
+            return Err(self.cancellation_loop_exit(task_description));
+        }
+
         // Classify the outcome for instrumentation. Use the canonical
         // `FailureMode::classify` so the partial-exit log line matches the
         // structured artifact and CLI banner emitted just below.
-        let fm = FailureMode::classify(self, RunOutcome::Partial);
+        let fm = self.finalize_failure_mode(RunOutcome::Partial).await;
+        if self.is_cancelled() {
+            return Err(self.cancellation_loop_exit(task_description));
+        }
         let detail = format!(
             "Execution stopped: {} (step {})",
             fm.kind.tag(),
@@ -3864,7 +3976,6 @@ impl Agent {
             OutcomeDetail::Failure(&detail)
         };
         self.record_task_outcome(task_description, Outcome::Partial, detail);
-        self.finalize_failure_mode(RunOutcome::Partial).await;
         Ok(())
     }
 
@@ -3916,6 +4027,9 @@ impl Agent {
         let fm = self
             .finalize_failure_mode(RunOutcome::NaturalCompletion)
             .await;
+        if self.is_cancelled() {
+            return fm;
+        }
         let (outcome, detail) = natural_completion_record(&fm);
         // Success and NoChange carry a completion STATUS; only a failure
         // verdict is an error for the learner (val083: every completed run's
@@ -3953,7 +4067,15 @@ impl Agent {
                 return mode;
             }
         }
-        self.failure_mode_finalized = true;
+        let is_failed = matches!(outcome, RunOutcome::Failed { .. });
+        if !is_failed && self.is_cancelled() {
+            return FailureMode::classify(
+                self,
+                RunOutcome::Failed {
+                    reason: "Task cancelled by user".to_string(),
+                },
+            );
+        }
         // A post-edit failure recorded before the tree moved on (e.g. before
         // the model installed the test runner) must not decide the verdict
         // of the final tree: re-run it once so the verdict reads the final
@@ -3966,14 +4088,39 @@ impl Agent {
         // The mirror case: a stale PASS with no later check covering the
         // final tree is re-run too, so ✅ never rests on an earlier revision;
         // a pass at the final revision is not re-run (no extra cost).
-        if !matches!(outcome, RunOutcome::Failed { .. }) {
+        if !is_failed {
             Box::pin(self.recheck_stale_post_edit_failure()).await;
+            if self.is_cancelled() {
+                return FailureMode::classify(
+                    self,
+                    RunOutcome::Failed {
+                        reason: "Task cancelled by user".to_string(),
+                    },
+                );
+            }
             Box::pin(self.recheck_stale_post_edit_pass()).await;
+            if self.is_cancelled() {
+                return FailureMode::classify(
+                    self,
+                    RunOutcome::Failed {
+                        reason: "Task cancelled by user".to_string(),
+                    },
+                );
+            }
             // A failure the re-checks just recorded on the final tree is
             // judged like any other: pre-existing, new, or unknown — so the
             // verdict reports a failure that was already there as such.
             Box::pin(self.attribute_blocking_failures()).await;
+            if self.is_cancelled() {
+                return FailureMode::classify(
+                    self,
+                    RunOutcome::Failed {
+                        reason: "Task cancelled by user".to_string(),
+                    },
+                );
+            }
         }
+        self.failure_mode_finalized = true;
         let mode = FailureMode::classify(self, outcome);
         self.last_run_failure_mode = Some(mode.clone());
         // Wire the classified verdict/advice into the recovery path: set it

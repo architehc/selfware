@@ -132,9 +132,7 @@ fn neighborhood(graph: &Graph, target: &str, project_root: &Path) -> Vec<Selecte
                     continue;
                 }
                 let resolved = project_root.join(rel_path);
-                if let Ok(content) = super::graph::read_broad_discovery_utf8(&resolved)
-                    .or_else(|_| super::graph::read_broad_discovery_utf8(rel_path))
-                {
+                if let Ok(content) = super::graph::read_broad_discovery_utf8(&resolved) {
                     if needles.iter().any(|n| content.contains(n.as_str())) {
                         seeds.insert(node.id.as_str());
                     }
@@ -218,4 +216,32 @@ fn cleanup_files(root: &Path) -> Result<Vec<SelectedFile>> {
             reason: format!("{n} dead symbol(s)"),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evolve::Node;
+
+    #[test]
+    fn neighborhood_does_not_fallback_to_process_cwd_on_missing_project_file() {
+        // `src/evolve/context_selector.rs` exists in the repo cwd and defines
+        // `enum TaskKind`. Pointing `project_root` at an empty TempDir where
+        // that relative path does NOT exist must skip the missing file rather
+        // than reading from process cwd.
+        let empty_root = tempfile::tempdir().unwrap();
+        let graph = Graph {
+            nodes: vec![Node::code(
+                "crate::unrelated_id",
+                "src/evolve/context_selector.rs",
+            )],
+            edges: vec![],
+        };
+        let sel = select(TaskKind::Understand, "TaskKind", &graph, empty_root.path()).unwrap();
+        assert!(
+            sel.files.is_empty(),
+            "missing project_root file must not fall back to reading from process cwd: {:?}",
+            sel.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+    }
 }

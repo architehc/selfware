@@ -366,3 +366,32 @@ fn chat_save_holds_advisory_lock_against_foreign_writer() {
     assert_eq!(updated.messages.len(), 1);
     assert_eq!(updated.messages[0].content.text(), "updated");
 }
+
+#[test]
+fn sync_chat_dir_succeeds_for_valid_dir_and_errors_for_missing_dir() {
+    let (_store, dir) = test_store();
+    super::sync_chat_dir(dir.path()).expect("fsync on valid chat directory should succeed");
+
+    #[cfg(unix)]
+    {
+        let missing = dir.path().join("missing_subdir");
+        assert!(
+            super::sync_chat_dir(&missing).is_err(),
+            "fsync on missing directory must return Err"
+        );
+
+        let regular_file = dir.path().join("not_a_dir.txt");
+        std::fs::write(&regular_file, "x").unwrap();
+        assert!(
+            super::sync_chat_dir(&regular_file).is_err(),
+            "O_DIRECTORY must reject regular files"
+        );
+
+        let symlink_dir = dir.path().join("dir_link");
+        std::os::unix::fs::symlink(dir.path(), &symlink_dir).unwrap();
+        assert!(
+            super::sync_chat_dir(&symlink_dir).is_err(),
+            "O_NOFOLLOW must reject symlinked directories"
+        );
+    }
+}

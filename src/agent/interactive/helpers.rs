@@ -324,14 +324,17 @@ pub(crate) struct EscListenerGuard {
 impl EscListenerGuard {
     /// Signal the background listener to exit and wait (briefly) for it to
     /// restore terminal raw-mode before returning control to reedline.
-    pub(crate) async fn stop(self) -> Vec<PendingMessage> {
+    pub(crate) async fn stop(mut self) -> Vec<PendingMessage> {
         use std::sync::atomic::Ordering;
         self.stop.store(true, Ordering::Relaxed);
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), self.handle).await;
-        self.queued
-            .lock()
-            .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
+        if tokio::time::timeout(std::time::Duration::from_millis(200), &mut self.handle)
+            .await
+            .is_err()
+        {
+            self.handle.abort();
+        }
+        let mut q = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
     }
 }
 
@@ -750,10 +753,7 @@ impl<S: InputEventSource> EscListenerLoop<S> {
     /// Up-arrow recall: pop the most recent queued message back into the
     /// edit buffer.
     fn recall_queued_message(&mut self) -> ListenerAction {
-        let popped = match self.queued.lock() {
-            Ok(mut q) => q.pop(),
-            Err(_) => None,
-        };
+        let popped = self.queued.lock().unwrap_or_else(|e| e.into_inner()).pop();
         match popped {
             Some(msg) => {
                 self.state.load_buffer(msg.content);
@@ -779,16 +779,14 @@ impl<S: InputEventSource> EscListenerLoop<S> {
                 false
             }
             ListenerAction::QueueMessage(msg) => {
-                let count = match self.queued.lock() {
-                    Ok(mut q) => {
-                        q.push(PendingMessage::new(
-                            msg.clone(),
-                            PendingMessageOrigin::InteractiveQueue,
-                            Instant::now(),
-                        ));
-                        q.len()
-                    }
-                    Err(_) => 0,
+                let count = {
+                    let mut q = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+                    q.push(PendingMessage::new(
+                        msg.clone(),
+                        PendingMessageOrigin::InteractiveQueue,
+                        Instant::now(),
+                    ));
+                    q.len()
                 };
                 let notice = format!(
                     "\r\x1b[2K\x1b[36m  ▸ Queued: \x1b[0m{}\x1b[90m ({})\x1b[0m\r\n",
@@ -1113,5 +1111,102 @@ mod tests {
             assert_eq!(state.on_event(&release, false), ListenerAction::None);
         }
         assert_eq!(state.buffer(), "hi");
+    }
+
+    #[tokio::test]
+    async fn poisoned_input_queue_recovers_in_queue_recall_and_stop() {
+        struct EmptySource;
+        impl InputEventSource for EmptySource {
+            fn poll_ready(&mut self, _timeout: Duration) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn read_event(&mut self) -> std::io::Result<crossterm::event::Event> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof",
+                ))
+            }
+            fn set_raw_mode(&mut self, _enable: bool) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let queued: InputQueue = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let poison_ref = Arc::clone(&queued);
+        let _ = std::panic::catch_unwind(move || {
+            let mut guard = poison_ref.lock().unwrap();
+            guard.push(PendingMessage::new(
+                "pre_panic",
+                PendingMessageOrigin::InteractiveQueue,
+                Instant::now(),
+            ));
+            panic!("intentional poison");
+        });
+        assert!(queued.lock().is_err(), "mutex should be poisoned");
+
+        let mut listener = EscListenerLoop::new(
+            EmptySource,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&queued),
+        );
+
+        assert!(!listener.apply(ListenerAction::QueueMessage("after_poison".to_string())));
+        assert_eq!(
+            listener.recall_queued_message(),
+            ListenerAction::RenderPrompt
+        );
+        assert_eq!(listener.state.buffer(), "after_poison");
+
+        assert!(!listener.apply(ListenerAction::QueueMessage("kept_on_stop".to_string())));
+        let guard = EscListenerGuard {
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: tokio::spawn(async {}),
+            queued,
+        };
+        let drained = guard.stop().await;
+        let texts: Vec<&str> = drained.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, vec!["pre_panic", "kept_on_stop"]);
+    }
+
+    #[tokio::test]
+    async fn esc_listener_guard_stop_aborts_hung_task_on_timeout() {
+        use std::sync::atomic::Ordering;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_flag = DropFlag(Arc::clone(&dropped));
+        let handle = tokio::spawn(async move {
+            let _guard = drop_flag;
+            std::future::pending::<()>().await;
+        });
+
+        let guard = EscListenerGuard {
+            stop: Arc::new(AtomicBool::new(false)),
+            handle,
+            queued: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let drained = guard.stop().await;
+        assert!(drained.is_empty());
+
+        // Yield briefly so the aborted task runs its Drop impl.
+        for _ in 0..20 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "hung listener task must be aborted on stop() timeout instead of leaking"
+        );
     }
 }

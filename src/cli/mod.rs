@@ -2579,19 +2579,18 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                         "stash" => {
                             let res = std::process::Command::new("git")
                                 .sanitized_git(".", GitScope::Internal)
+                                .env("LC_ALL", "C")
                                 .args(["stash", "push", "-u", "-m", "selfware-tui-rollback"])
                                 .output();
                             match res {
                                 Ok(out) => {
                                     let stdout = String::from_utf8_lossy(&out.stdout);
                                     let stderr = String::from_utf8_lossy(&out.stderr);
-                                    let msg = if !stdout.trim().is_empty() {
-                                        stdout.trim().to_string()
-                                    } else {
-                                        stderr.trim().to_string()
-                                    };
-                                    log_line(format!(
-                                        "/rollback stash: {msg} (recover anytime with `!git stash pop`)"
+                                    log_line(format_rollback_stash_outcome(
+                                        out.status.success(),
+                                        out.status.code(),
+                                        &stdout,
+                                        &stderr,
                                     ));
                                 }
                                 Err(e) => log_line(format!("/rollback stash failed: {e}")),
@@ -3103,8 +3102,41 @@ fn status_probe_url(endpoint: &str) -> String {
     format!("{}/models", endpoint.trim_end_matches('/'))
 }
 
+#[cfg(any(feature = "tui", test))]
+fn format_rollback_stash_outcome(
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let detail = if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+
+    if !success {
+        let code_str = exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+        let reason = if detail.is_empty() {
+            "git stash push exited non-zero without output"
+        } else {
+            detail
+        };
+        return format!("/rollback stash failed (exit {code_str}, no stash created): {reason}");
+    }
+
+    if stdout.contains("No local changes to save") || stderr.contains("No local changes to save") {
+        return "/rollback stash: No local changes to save (no stash created)".to_string();
+    }
+
+    format!(
+        "/rollback stash: {detail} (includes untracked worktree files via `-u`; recover anytime with `!git stash pop`)"
+    )
+}
+
 async fn probe_status_endpoint(config: &Config) -> (bool, String) {
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(2))
         .connect_timeout(std::time::Duration::from_secs(2));
     if crate::config::api_key::is_local_endpoint(&config.endpoint) {
@@ -4881,10 +4913,23 @@ max_recovery_attempts = 3
                         cwd.join(".selfware").join("skills")
                     };
 
+                    // Pass only operator-added denied patterns as `extra_denied`:
+                    // `admit_candidate_with_denied` already applies `default_denied_paths()`
+                    // (with the built-in exemption for `.selfware/skills` / `skill-candidates`),
+                    // while enforcing every operator-added entry verbatim.
+                    let default_denied: std::collections::HashSet<String> =
+                        crate::config::default_denied_paths().into_iter().collect();
+                    let operator_denied: Vec<String> = config
+                        .safety
+                        .denied_paths
+                        .iter()
+                        .filter(|p| !default_denied.contains(*p))
+                        .cloned()
+                        .collect();
                     let res = SkillRegistry::admit_candidate_with_denied(
                         &c_path,
                         &t_dir,
-                        Some(config.safety.denied_paths.as_slice()),
+                        Some(operator_denied.as_slice()),
                     );
                     match res {
                         Ok(admitted) => {
@@ -6188,5 +6233,67 @@ mod tui_teardown_tests {
         let three_default = tui_session_teardown_backstop(10, 3);
         assert_eq!(three_default, Duration::from_secs(44));
         assert!(three_default > Duration::from_secs(39));
+    }
+}
+
+#[cfg(test)]
+mod rollback_and_probe_tests {
+    use super::{format_rollback_stash_outcome, probe_status_endpoint};
+    use crate::config::Config;
+
+    #[test]
+    fn rollback_stash_reports_failure_and_empty_worktree_honestly() {
+        let failed_empty = format_rollback_stash_outcome(false, Some(128), "", "");
+        assert!(failed_empty.contains("failed"));
+        assert!(failed_empty.contains("no stash created"));
+        assert!(!failed_empty.contains("git stash pop"));
+
+        let failed_stderr =
+            format_rollback_stash_outcome(false, Some(128), "", "fatal: not a git repository");
+        assert!(failed_stderr.contains("fatal: not a git repository"));
+        assert!(!failed_stderr.contains("git stash pop"));
+
+        let nothing_saved =
+            format_rollback_stash_outcome(true, Some(0), "No local changes to save\n", "");
+        assert!(nothing_saved.contains("no stash created"));
+        assert!(!nothing_saved.contains("git stash pop"));
+
+        let created = format_rollback_stash_outcome(
+            true,
+            Some(0),
+            "Saved working directory and index state On main: selfware-tui-rollback\n",
+            "",
+        );
+        assert!(created.contains("includes untracked worktree files via `-u`"));
+        assert!(created.contains("`!git stash pop`"));
+    }
+
+    #[tokio::test]
+    async fn probe_status_endpoint_does_not_follow_redirects() {
+        use axum::{response::Redirect, routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Redirect::temporary("http://127.0.0.1:1/leaked") }),
+            )
+            .route("/leaked", get(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = Config {
+            endpoint: format!("http://{addr}/v1"),
+            api_key: Some(crate::config::RedactedString::new("secret-probe-token")),
+            ..Config::default()
+        };
+        let (reachable, detail) = probe_status_endpoint(&cfg).await;
+        assert!(
+            !reachable,
+            "redirect from /models must not be followed as Connected: {detail}"
+        );
+        assert!(detail.contains("307"), "expected 307 status, got: {detail}");
     }
 }

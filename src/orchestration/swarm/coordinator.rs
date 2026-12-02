@@ -526,20 +526,9 @@ impl Swarm {
         assigned
     }
 
-    /// Complete task for an agent, recording the actual per-agent `success`
-    /// flag so trust scores and `tasks_failed` reflect reality (the flag was
-    /// previously hardcoded to `true`, so failures could never be counted).
-    ///
-    /// Once every assigned agent has reported, the task status is derived
-    /// from the recorded success flags — never from the result count alone
-    /// (previously any all-reported task became `Completed`, so a failed
-    /// phase read as overall success):
-    /// all succeeded → `Completed`, mixed → `Partial`, all failed → `Failed`.
-    ///
-    /// The agent is returned to the idle pool so it can be assigned to
-    /// subsequent tasks — `assign_task` only considers `Idle` agents, and
-    /// previously agents stayed `Completed` forever, so no agent could ever
-    /// take a second task.
+    /// Record `agent_id`'s completion outcome (`success`), derive task status
+    /// from the per-agent success flags once all assigned agents report, and
+    /// return the agent to `Idle`.
     pub fn complete_task(
         &mut self,
         task_id: &str,

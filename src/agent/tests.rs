@@ -823,11 +823,12 @@ fn test_tool_call_with_invalid_json_uses_fallback() {
         "#;
 
     let result = parse_tool_calls(content);
-    // Parser uses fallback - wraps invalid JSON in {"input": "..."}
-    assert_eq!(result.tool_calls.len(), 1);
-    assert_eq!(result.tool_calls[0].tool_name, "file_read");
-    // The fallback wraps plain text in {"input": "..."}
-    assert!(result.tool_calls[0].arguments.get("input").is_some());
+    // Plain-text `<arguments>` that are neither JSON nor XML elements are rejected
+    // rather than wrapped in a synthetic `{"input": ...}` object.
+    assert!(result.tool_calls.is_empty());
+    assert_eq!(result.rejections.len(), 1);
+    assert_eq!(result.rejections[0].tool_name.as_deref(), Some("file_read"));
+    assert!(!result.parse_errors.is_empty());
 }
 
 #[test]
@@ -3067,4 +3068,97 @@ async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_
     );
 
     server.stop().await;
+}
+
+#[tokio::test]
+async fn absorb_post_edit_report_does_not_override_overall_passed_false() {
+    let config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
+    let mut agent = Agent::new(config).await.expect("agent builds");
+    agent.mutation_sequence = 3;
+
+    let report = crate::testing::verification::VerificationReport {
+        triggered_by: "file_edit:src/lib.rs".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_duration_ms: 10,
+        checks: vec![
+            crate::testing::verification::CheckResult {
+                check_type: crate::testing::verification::CheckType::TypeCheck,
+                passed: true,
+                not_run: false,
+                duration_ms: 5,
+                output: "ok".to_string(),
+                errors: vec![],
+                warnings: vec![],
+                suggestions: vec![],
+            },
+            crate::testing::verification::CheckResult {
+                check_type: crate::testing::verification::CheckType::Test,
+                passed: true,
+                not_run: true,
+                duration_ms: 0,
+                output: "skipped".to_string(),
+                errors: vec![],
+                warnings: vec![],
+                suggestions: vec![],
+            },
+        ],
+        overall_passed: false,
+        affected_files: vec!["src/lib.rs".to_string()],
+        side_effects: vec![],
+        suggested_next_steps: vec!["Verification incomplete".to_string()],
+    };
+
+    let verdict = agent.absorb_post_edit_report("file_edit", "src/lib.rs", &report);
+    assert!(
+        matches!(verdict, super::verification::PostEditVerdict::Failed(_)),
+        "overall_passed == false must never be upgraded to Passed, got: {verdict:?}"
+    );
+    assert_eq!(
+        agent.last_successful_verification_mutation_sequence, 0,
+        "overall_passed == false must not credit verification"
+    );
+}
+
+#[tokio::test]
+async fn insert_missing_latest_assistant_tool_results_precedes_trailing_user_notice() {
+    let config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
+    let mut agent = Agent::new(config).await.expect("agent builds");
+
+    let mut assistant = Message::assistant("");
+    assistant.tool_calls = Some(vec![
+        crate::api::types::ToolCall {
+            id: "call_ok".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_edit".to_string(),
+                arguments: "{}".to_string(),
+            },
+        },
+        crate::api::types::ToolCall {
+            id: "call_missing".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "shell_exec".to_string(),
+                arguments: "{}".to_string(),
+            },
+        },
+    ]);
+    agent.messages.push(assistant);
+    agent
+        .messages
+        .push(Message::tool(r#"{"ok":true}"#, "call_ok"));
+    agent.messages.push(Message::user(
+        "<selfware_system_directive>\nStale citation notice\n</selfware_system_directive>",
+    ));
+
+    agent.insert_missing_latest_assistant_tool_results("not dispatched: cancelled");
+
+    let tail = &agent.messages[agent.messages.len() - 4..];
+    assert_eq!(tail[0].role, "assistant");
+    assert_eq!(tail[1].role, "tool");
+    assert_eq!(tail[1].tool_call_id.as_deref(), Some("call_ok"));
+    assert_eq!(tail[2].role, "tool");
+    assert_eq!(tail[2].tool_call_id.as_deref(), Some("call_missing"));
+    assert_eq!(tail[3].role, "user");
+    assert!(tail[3].content.text().contains("Stale citation notice"));
 }

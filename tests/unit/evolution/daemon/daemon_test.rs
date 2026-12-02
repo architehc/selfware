@@ -1807,6 +1807,90 @@ fn test_apply_unified_diff_invalid_patch() {
     assert!(!apply_unified_diff(tmp, "garbage patch content"));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_apply_unified_diff_and_search_replace_reject_symlinks_and_mode_120000() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let tmp = temp.path();
+    std::fs::write(outside.path().join("victim.rs"), "pub fn victim() {}\n").unwrap();
+
+    let _ = Command::new("git").args(["init"]).current_dir(tmp).output();
+    let _ = Command::new("git")
+        .args(["config", "user.email", "evo@test"])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Evo Test"])
+        .current_dir(tmp)
+        .output();
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(tmp.join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(tmp)
+        .output();
+
+    // 1. Unified diff creating a git symlink (mode 120000) must be rejected before git apply.
+    let symlink_diff = "\
+diff --git a/src/escape_dir b/src/escape_dir
+new file mode 120000
+index 0000000..1111111
+--- /dev/null
++++ b/src/escape_dir
+@@ -0,0 +1 @@
++/tmp
+\\ No newline at end of file
+";
+    assert!(
+        !apply_unified_diff(tmp, symlink_diff),
+        "apply_unified_diff must reject symlink mode 120000"
+    );
+    assert!(
+        !apply_tested_diff_to_repo(tmp, symlink_diff),
+        "apply_tested_diff_to_repo must reject symlink mode 120000"
+    );
+    assert!(tmp.join("src/escape_dir").symlink_metadata().is_err());
+
+    // 2. Plant an intermediate directory symlink `src/linked -> outside`:
+    // both search-replace and unified diff traversing `src/linked/victim.rs` must fail closed!
+    std::os::unix::fs::symlink(outside.path(), tmp.join("src/linked")).unwrap();
+    let sr_edits = serde_json::json!([{
+        "file": "src/linked/victim.rs",
+        "search": "pub fn victim() {}",
+        "replace": "pub fn pwned() {}"
+    }])
+    .to_string();
+    assert!(
+        !apply_edits(tmp, &sr_edits),
+        "apply_edits search-replace must reject intermediate directory symlink"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("victim.rs")).unwrap(),
+        "pub fn victim() {}\n"
+    );
+
+    let traverse_diff = "\
+--- a/src/linked/victim.rs
++++ b/src/linked/victim.rs
+@@ -1 +1 @@
+-pub fn victim() {}
++pub fn pwned() {}
+";
+    assert!(
+        !apply_unified_diff(tmp, traverse_diff),
+        "apply_unified_diff must reject path traversing intermediate symlink directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("victim.rs")).unwrap(),
+        "pub fn victim() {}\n"
+    );
+}
+
 // ── parse_hypotheses edge cases ──
 
 #[test]
@@ -4754,4 +4838,116 @@ fn test_compute_run_outcome_permutations() {
     let (outcome, reason) = compute_run_outcome(false, None, 2, 1);
     assert_eq!(outcome, "completed");
     assert!(reason.is_none());
+}
+
+#[test]
+fn test_diff_contains_symlink_mode_octal_and_fail_closed_variants() {
+    // Disallowed modes: symlink permission variants, leading '+', trailing tokens,
+    // high-bit variants, index line mode, gitlink/submodule 160000, malformed/non-standard modes.
+    for disallowed in [
+        "new file mode 120777\n",
+        "new file mode +120000\n",
+        "new file mode 120000 trailing\n",
+        "new file mode 4120000\n",
+        "index 000..111 120777\n",
+        "new file mode 160000\n",
+        "old mode 120755\n",
+        "new mode +120777\n",
+        "deleted file mode 120000\n",
+        "index abc123..def456 160000\n",
+        "index abc123..def456 notoctal\n",
+        "new file mode notoctal\n",
+        "new file mode 100600\n",
+        "new file mode\n",
+    ] {
+        assert!(
+            diff_contains_symlink_mode(disallowed),
+            "disallowed diff mode line must be rejected: {disallowed:?}"
+        );
+    }
+
+    // Legitimate regular file modes (100644, 100755, 0100644) and 2-token index lines pass.
+    let valid_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+old mode 100644
+new mode 100755
+index 0000000..1111111 100755
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-pub fn a() {}
++pub fn b() {}
+";
+    assert!(
+        !diff_contains_symlink_mode(valid_diff),
+        "valid regular file diff with 100644/100755 must be allowed"
+    );
+    assert!(
+        !diff_contains_symlink_mode("new file mode 0100644\nindex 0000000..1111111\n"),
+        "canonicalized 0100644 and 2-token index line must be allowed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_nonstandard_p1_diff_prefixes_cannot_bypass_symlink_or_protected_gates() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let tmp = temp.path();
+    std::fs::write(outside.path().join("victim.rs"), "pub fn victim() {}\n").unwrap();
+
+    git_ok(tmp, &["init"]);
+    git_ok(tmp, &["config", "user.email", "evo@test"]);
+    git_ok(tmp, &["config", "user.name", "Evo Test"]);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(tmp.join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+    git_ok(tmp, &["add", "."]);
+    git_ok(tmp, &["commit", "-m", "init"]);
+
+    std::os::unix::fs::symlink(outside.path(), tmp.join("src/linked")).unwrap();
+
+    // Non-a/b prefixes (`x/` and `y/`): `git apply` and `patch -p1` strip the first component!
+    let symlink_bypass_diff = "\
+--- x/src/linked/victim.rs
++++ y/src/linked/victim.rs
+@@ -1 +1 @@
+-pub fn victim() {}
++pub fn pwned() {}
+";
+    let extracted = patch_edited_paths(symlink_bypass_diff);
+    assert!(
+        extracted.contains(&PathBuf::from("src/linked/victim.rs")),
+        "patch_edited_paths must include -p1-stripped path: {extracted:?}"
+    );
+    assert!(
+        !apply_unified_diff(tmp, symlink_bypass_diff),
+        "apply_unified_diff must reject non-a/b prefix diff targeting symlink"
+    );
+    assert!(
+        !apply_tested_diff_to_repo(tmp, symlink_bypass_diff),
+        "apply_tested_diff_to_repo must reject non-a/b prefix diff targeting symlink"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("victim.rs")).unwrap(),
+        "pub fn victim() {}\n",
+        "outside victim file must remain unmodified"
+    );
+
+    // Non-a/b prefix targeting a protected path must also be rejected.
+    let protected_bypass_diff = "\
+--- x/src/safety/foo.rs
++++ y/src/safety/foo.rs
+@@ -1 +1 @@
+-pub fn safe() {}
++pub fn pwned() {}
+";
+    let h = make_hypothesis(protected_bypass_diff, &[]);
+    assert!(
+        hypothesis_touches_protected(&h),
+        "hypothesis_touches_protected must reject `--- x/src/safety/foo.rs`"
+    );
+    assert!(
+        !apply_unified_diff(tmp, protected_bypass_diff),
+        "apply_unified_diff must reject `--- x/src/safety/foo.rs`"
+    );
 }

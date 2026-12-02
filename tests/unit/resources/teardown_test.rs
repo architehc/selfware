@@ -38,7 +38,7 @@ fn container(id: &str) -> NewResource {
 }
 
 fn register(reg: &ResourceRegistry, new: NewResource, task: &str) -> String {
-    reg.register_owned(new, task.to_string(), None)
+    reg.register_owned(new, task.to_string(), None).unwrap()
 }
 
 #[tokio::test]

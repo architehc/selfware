@@ -228,6 +228,17 @@ impl Tool for ContainerRun {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        self.execute_with_registry(args, crate::resources::ResourceRegistry::global())
+            .await
+    }
+}
+
+impl ContainerRun {
+    async fn execute_with_registry(
+        &self,
+        args: Value,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
         let image = args
             .get("image")
             .and_then(|v| v.as_str())
@@ -258,9 +269,8 @@ impl Tool for ContainerRun {
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.arg("run");
 
-        // Isolation profile (default: hardened). A bare `docker run` is root,
-        // full-caps and unlimited — see docs/redteam_boundary_lab.md. Applied
-        // before user-supplied flags so an explicit `network`/`user` still wins.
+        // Apply the isolation profile (default: hardened) before user-supplied
+        // flags so explicit `network` or `user` overrides still take precedence.
         for flag in security_flags(&args)? {
             cmd.arg(flag);
         }
@@ -376,10 +386,8 @@ impl Tool for ContainerRun {
         // is killed but the container lives on in the daemon, and it must
         // still be drained at task end (session end outside a task).
         use crate::resources::{
-            NewResource, ResourceEvent, ResourceHandle, ResourceKind, ResourceRegistry,
-            ResourceState,
+            NewResource, ResourceEvent, ResourceHandle, ResourceKind, ResourceState,
         };
-        let registry = ResourceRegistry::global();
         let runtime_name = runtime.command().to_string();
         let mut entry = NewResource::new(
             ResourceKind::Container,
@@ -395,7 +403,10 @@ impl Tool for ContainerRun {
             },
         );
         entry.state = ResourceState::Starting;
-        let entry_id = registry.register(entry);
+        // Fail before spawning the runtime so we never launch an untracked container.
+        let entry_id = registry
+            .register(entry)
+            .context("Failed to persist container_run resource entry")?;
 
         // A spawn/wait error leaves the `starting` entry: teardown looks the
         // container up by its run label and releases the entry if none exists.
@@ -413,15 +424,33 @@ impl Tool for ContainerRun {
             .unwrap_or_default();
         let removed_itself = auto_remove && !detach;
         if !full_id.is_empty() && !removed_itself {
-            registry.set_handle(
+            if !registry.set_handle(
                 &entry_id,
                 ResourceHandle::Container {
                     runtime: runtime_name,
-                    id: full_id,
+                    id: full_id.clone(),
                     task_label: owner_task,
                     run_label: Some(run_label),
                 },
-            );
+            ) {
+                let mut rm_cmd = Command::new(runtime.command());
+                rm_cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+                crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut rm_cmd);
+                rm_cmd
+                    .args(["rm", "-f", &full_id])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let _ = run_container_cmd(
+                    rm_cmd,
+                    DEFAULT_CONTAINER_CMD_TIMEOUT_SECS,
+                    "Failed to remove untracked container after registry persist error",
+                )
+                .await;
+                anyhow::bail!(
+                    "Failed to persist started container '{}' in resource registry; container removed",
+                    full_id
+                );
+            }
             let _ = registry.transition(
                 &entry_id,
                 ResourceEvent::Ready,
@@ -1439,6 +1468,17 @@ impl Tool for ComposeUp {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        self.execute_with_registry(args, crate::resources::ResourceRegistry::global())
+            .await
+    }
+}
+
+impl ComposeUp {
+    async fn execute_with_registry(
+        &self,
+        args: Value,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         validate_container_path("compose_up", "path", path)?;
         if let Some(file) = args.get("file").and_then(|v| v.as_str()) {
@@ -1510,10 +1550,8 @@ impl Tool for ComposeUp {
         // process group is killed) can already have started services, and
         // they must still be taken down at task end.
         use crate::resources::{
-            NewResource, ResourceEvent, ResourceHandle, ResourceKind, ResourceRegistry,
-            ResourceState,
+            NewResource, ResourceEvent, ResourceHandle, ResourceKind, ResourceState,
         };
-        let registry = ResourceRegistry::global();
         let dir = compose_project_dir(path);
         let mut entry = NewResource::new(
             ResourceKind::Container,
@@ -1525,7 +1563,10 @@ impl Tool for ComposeUp {
             format!("compose project {}", dir.display()),
         );
         entry.state = ResourceState::Starting;
-        let entry_id = registry.register(entry);
+        // Fail before spawning compose so we never launch untracked services.
+        let entry_id = registry
+            .register(entry)
+            .context("Failed to persist compose_up resource entry")?;
 
         const COMPOSE_UP_TIMEOUT_SECS: u64 = 300;
         let output = run_command_bounded(

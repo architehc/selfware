@@ -394,12 +394,10 @@ async fn test_code_map_focus_obeys_workspace_path_policy() {
         );
     }
 
-    // In-workspace focuses — a directory, a file and a missing module (which
-    // falls back to the whole src tree) — still answer as before.
+    // Existing in-workspace focuses resolve to their focused subtree/file.
     for (focus, key) in [
         ("widgets", "src/widgets/widget.rs"),
         ("alpha", "src/alpha.rs"),
-        ("does::not::exist", "src/alpha.rs"),
     ] {
         let out = crate::tools::workspace_root::scope(
             root.clone(),
@@ -407,9 +405,79 @@ async fn test_code_map_focus_obeys_workspace_path_policy() {
         )
         .await
         .unwrap_or_else(|e| panic!("focus {focus:?} should pass the policy: {e}"));
+        assert_eq!(out["focus_found"], true, "{out}");
         let nodes = out["nodes"].as_object().expect("nodes object");
         assert!(nodes.contains_key(key), "focus {focus:?}: {nodes:?}");
     }
+
+    // A missing in-workspace focus must NOT silently fall back to `src/`:
+    // it returns an empty map with `focus_found: false` and an explicit message.
+    let missing_json = crate::tools::workspace_root::scope(
+        root.clone(),
+        tool.execute(serde_json::json!({"focus": "does::not::exist", "format": "json"})),
+    )
+    .await
+    .expect("missing in-workspace focus passes path policy");
+    assert_eq!(missing_json["focus_found"], false, "{missing_json}");
+    assert_eq!(missing_json["node_count"], 0, "{missing_json}");
+    assert!(
+        missing_json["nodes"].as_object().unwrap().is_empty(),
+        "{missing_json}"
+    );
+    assert!(
+        missing_json["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("not found")),
+        "{missing_json}"
+    );
+
+    let missing_summary = crate::tools::workspace_root::scope(
+        root.clone(),
+        tool.execute(serde_json::json!({"focus": "does::not::exist", "format": "summary"})),
+    )
+    .await
+    .expect("missing focus summary");
+    assert!(
+        missing_summary["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("not found") && !s.contains("src/alpha.rs")),
+        "{missing_summary}"
+    );
+}
+
+#[tokio::test]
+async fn test_code_map_reports_truncated_when_depth_cuts_subdirectories() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("src/a/b/c")).expect("mkdir");
+    std::fs::write(temp.path().join("src/top.rs"), "pub fn top() {}\n").expect("write");
+    std::fs::write(temp.path().join("src/a/b/c/deep.rs"), "pub fn deep() {}\n").expect("write");
+
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(temp.path());
+    let tool = CodeMapTool;
+
+    let shallow = crate::tools::workspace_root::scope(
+        root.clone(),
+        tool.execute(serde_json::json!({"depth": 1, "format": "json"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shallow["truncated"], true, "{shallow}");
+    assert!(!shallow["nodes"]
+        .as_object()
+        .unwrap()
+        .contains_key("src/a/b/c/deep.rs"));
+
+    let deep = crate::tools::workspace_root::scope(
+        root,
+        tool.execute(serde_json::json!({"depth": 3, "format": "json"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deep["truncated"], false, "{deep}");
+    assert!(deep["nodes"]
+        .as_object()
+        .unwrap()
+        .contains_key("src/a/b/c/deep.rs"));
 }
 
 #[tokio::test]
@@ -445,5 +513,96 @@ async fn test_context_action_module_target_obeys_workspace_path_policy() {
         .await
         .unwrap_or_else(|e| panic!("target {target:?} should pass the policy: {e}"));
         assert!(out["estimated_tokens"].as_u64().is_some(), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn test_code_map_focus_blocks_whitespace_src_prefix_and_hard_link_bypasses() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = temp.path();
+    std::fs::create_dir_all(ws.join("src/internal")).expect("mkdir internal");
+    std::fs::write(ws.join("src/public.rs"), "pub fn public() {}\n").expect("write public");
+    std::fs::write(ws.join("src/secret.rs"), "pub fn secret() {}\n").expect("write secret");
+    std::fs::write(ws.join("src/internal/mod.rs"), "pub fn hidden() {}\n").expect("write internal");
+
+    #[cfg(unix)]
+    let _outside = {
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_rs = outside.path().join("outside_secret.rs");
+        std::fs::write(&outside_rs, "pub fn leaked() {}\n").expect("write outside");
+        std::fs::hard_link(&outside_rs, ws.join("src/linked.rs")).expect("hard link");
+        outside
+    };
+
+    let mut safety = crate::config::SafetyConfig::default();
+    safety.denied_paths.push("src/secret.rs".to_string());
+    safety.denied_paths.push("src/internal/**".to_string());
+
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws);
+    let tool = CodeMapTool;
+
+    for denied_focus in [
+        "secret ",
+        " secret",
+        "secret.rs ",
+        "src/secret",
+        "src::secret",
+        "src/internal",
+        "src::internal",
+        " src/internal ",
+    ] {
+        let err = crate::tools::workspace_root::scope(
+            root.clone(),
+            tool.execute_with_safety_config(
+                serde_json::json!({"focus": denied_focus, "format": "json"}),
+                Some(&safety),
+            ),
+        )
+        .await
+        .expect_err(&format!(
+            "focus {denied_focus:?} must be refused by denied_paths"
+        ));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("denied") || msg.contains("Denied") || path_policy_refused(&msg),
+            "unexpected error for focus {denied_focus:?}: {msg}"
+        );
+    }
+
+    // Legitimate in-workspace focuses with or without `src/` / `src::` prefix still work.
+    for allowed_focus in ["public", "src/public", "src::public"] {
+        let out = crate::tools::workspace_root::scope(
+            root.clone(),
+            tool.execute_with_safety_config(
+                serde_json::json!({"focus": allowed_focus, "format": "json"}),
+                Some(&safety),
+            ),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("focus {allowed_focus:?} should succeed: {e}"));
+        assert_eq!(out["focus_found"], true, "{out}");
+        assert!(
+            out["nodes"]
+                .as_object()
+                .unwrap()
+                .contains_key("src/public.rs"),
+            "{out}"
+        );
+    }
+
+    // Single-file focus on a hard-linked `.rs` file must omit it (enforcing nlink == 1).
+    #[cfg(unix)]
+    {
+        let out = crate::tools::workspace_root::scope(
+            root,
+            tool.execute_with_safety_config(
+                serde_json::json!({"focus": "linked", "format": "json"}),
+                Some(&safety),
+            ),
+        )
+        .await
+        .expect("hard-link focus returns empty not_found");
+        assert_eq!(out["focus_found"], false, "{out}");
+        assert!(out["nodes"].as_object().unwrap().is_empty(), "{out}");
     }
 }

@@ -1013,14 +1013,26 @@ fn project_inventories_omit_hard_links_but_exact_resource_reads_remain_available
     assert!(tree.contains("visible.txt"), "{tree}");
     assert!(!tree.contains("linked.txt"), "{tree}");
 
+    // `resources/read` must enforce the same `broad_discovery_file_is_safe`
+    // (`nlink == 1`) gate as `list_project_files` so an out-of-root or
+    // private-tree file hard-linked into the project root cannot be read.
     let (resource, error) =
         server.read_project_file("selfware://project/file/linked.txt", "linked.txt");
-    assert!(error.is_none(), "{error:?}");
-    assert!(resource
-        .as_ref()
-        .and_then(|value| value.pointer("/contents/0/text"))
-        .and_then(Value::as_str)
-        .is_some_and(|text| text.contains("HARD_LINK_SECRET")));
+    assert!(resource.is_none(), "{resource:?}");
+    let err = error.expect("hard-linked resource read must be refused");
+    assert_eq!(err.code, INVALID_PARAMS);
+    assert!(!err.message.contains("HARD_LINK_SECRET"));
+
+    let (ok_resource, ok_error) =
+        server.read_project_file("selfware://project/file/visible.txt", "visible.txt");
+    assert!(ok_error.is_none(), "{ok_error:?}");
+    assert_eq!(
+        ok_resource
+            .as_ref()
+            .and_then(|value| value.pointer("/contents/0/text"))
+            .and_then(Value::as_str),
+        Some("visible")
+    );
 }
 
 /// Verify that a cloned `McpServer` (as used by per-request tasks)
@@ -2242,4 +2254,87 @@ fn test_build_directory_tree_skips_symlinks() {
     let tree = server.build_directory_tree(root.path(), 0, 2);
     assert!(tree.contains("regular.txt"), "{tree}");
     assert!(!tree.contains("symlinked.txt"), "{tree}");
+}
+
+#[tokio::test]
+async fn test_resources_read_refuses_private_discovery_trees_and_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("src_ok.rs"), "pub fn ok() {}\n").unwrap();
+
+    for rel in [
+        ".claude/settings.json",
+        ".codex/auth.json",
+        ".agents/notes.md",
+        ".qwen/session.json",
+        ".superpowers/plan.md",
+        ".git/COMMIT_EDITMSG",
+        ".selfware/tech_debt.json",
+    ] {
+        let full = root.path().join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, format!("PRIVATE_SECRET_FOR_{rel}")).unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            root.path().join(".claude/settings.json"),
+            root.path().join("innocent_link.json"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.path().join(".selfware"), root.path().join("state_dir"))
+            .unwrap();
+    }
+
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+    initialize_server(&server).await;
+
+    let read_uri = |rel: &str| JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(Value::from(1)),
+        method: "resources/read".to_string(),
+        params: Some(serde_json::json!({
+            "uri": format!("selfware://project/file/{rel}")
+        })),
+    };
+
+    let ok_resp = server.handle_request(&read_uri("src_ok.rs")).await.unwrap();
+    assert!(ok_resp.error.is_none(), "{ok_resp:?}");
+
+    let mut blocked = vec![
+        ".claude/settings.json",
+        ".codex/auth.json",
+        ".agents/notes.md",
+        ".qwen/session.json",
+        ".superpowers/plan.md",
+        ".git/COMMIT_EDITMSG",
+        ".selfware/tech_debt.json",
+    ];
+    #[cfg(unix)]
+    {
+        blocked.push("innocent_link.json");
+        blocked.push("state_dir/tech_debt.json");
+    }
+
+    for rel in blocked {
+        let resp = server.handle_request(&read_uri(rel)).await.unwrap();
+        assert!(
+            resp.result.is_none(),
+            "private path {rel} must not return content: {resp:?}"
+        );
+        let err = resp
+            .error
+            .unwrap_or_else(|| panic!("expected error for {rel}"));
+        assert_eq!(err.code, INVALID_PARAMS, "for {rel}: {err:?}");
+        assert!(
+            !err.message.contains("PRIVATE_SECRET_FOR_"),
+            "error leaked content for {rel}: {err:?}"
+        );
+    }
 }

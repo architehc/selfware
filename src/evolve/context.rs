@@ -69,6 +69,11 @@ pub struct ContextModeSize {
     pub mode: String,
     pub nodes: usize,
     pub tokens: usize,
+    /// True when one or more nodes in this mode fell back to a fractional
+    /// heuristic (`SIGNATURE_FRACTION` / `COMMENT_STRIPPED_FRACTION`) because
+    /// its source file could not be read.
+    #[serde(default)]
+    pub used_fallback: bool,
 }
 
 /// Aggregate cost of one node layer in the active context selection.
@@ -78,6 +83,10 @@ pub struct ContextLayerSummary {
     pub nodes: usize,
     pub tokens: usize,
     pub files: usize,
+    /// True when one or more nodes in this layer fell back to a fractional
+    /// heuristic because its source file could not be read.
+    #[serde(default)]
+    pub used_fallback: bool,
 }
 
 /// Aggregate cost for one source category in the active context.
@@ -86,6 +95,10 @@ pub struct ContextSourceSummary {
     pub nodes: usize,
     pub tokens: usize,
     pub files: usize,
+    /// True when one or more nodes in this bucket fell back to a fractional
+    /// heuristic because its source file could not be read.
+    #[serde(default)]
+    pub used_fallback: bool,
 }
 
 /// Serializable snapshot of the composer's current selection and cost.
@@ -94,6 +107,11 @@ pub struct ContextSummary {
     pub mode: ContextMode,
     pub included: Vec<String>,
     pub estimated_tokens: usize,
+    /// True when one or more included nodes fell back to a fractional
+    /// heuristic (`SIGNATURE_FRACTION` / `COMMENT_STRIPPED_FRACTION`) because
+    /// its source file could not be read.
+    #[serde(default)]
+    pub used_fallback: bool,
     pub production: ContextSourceSummary,
     pub tests: ContextSourceSummary,
     pub examples: ContextSourceSummary,
@@ -113,10 +131,11 @@ pub struct ContextComposer {
     /// server runs from the project root (same convention as
     /// `envelope::build_envelope`).
     root: PathBuf,
-    /// Measured per-node projections, cached per (projection class, node id)
-    /// for the composer's lifetime (one graph revision) so repeated estimates
-    /// do not re-read sources — mirrors `TierMeasurer`.
-    projection_cache: Mutex<HashMap<(ProjectionClass, String), usize>>,
+    /// Measured per-node `(tokens, used_fallback)` projections, cached per
+    /// (projection class, node id) for the composer's lifetime (one graph
+    /// revision) so repeated estimates do not re-read sources — mirrors
+    /// `TierMeasurer`.
+    projection_cache: Mutex<HashMap<(ProjectionClass, String), (usize, bool)>>,
 }
 
 impl ContextComposer {
@@ -199,17 +218,23 @@ impl ContextComposer {
         .into_iter()
         .map(|mode| {
             let included = self.included_for(&mode);
-            let tokens = self
+            let mut tokens = 0usize;
+            let mut used_fallback = false;
+            for node in self
                 .graph
                 .nodes
                 .iter()
                 .filter(|node| included.contains(&node.id))
-                .map(|node| self.projected_tokens(node, &mode))
-                .sum();
+            {
+                let (node_tokens, fallback) = self.projected_tokens_with_fallback(node, &mode);
+                tokens += node_tokens;
+                used_fallback |= fallback;
+            }
             ContextModeSize {
                 mode: mode.name().to_string(),
                 nodes: included.len(),
                 tokens,
+                used_fallback,
             }
         })
         .collect()
@@ -230,15 +255,31 @@ impl ContextComposer {
     /// the envelope renders); per-node fallbacks only when a source cannot be
     /// read (included content never estimates to zero).
     pub fn estimate_tokens(&self) -> usize {
+        self.estimate_tokens_with_fallback().0
+    }
+
+    /// Estimated token cost plus whether any included node used a fractional
+    /// fallback because its source file could not be read.
+    pub fn estimate_tokens_with_fallback(&self) -> (usize, bool) {
         if matches!(self.mode, ContextMode::Map) {
-            return super::map::build_map(&self.graph, &self.root).map_tokens;
+            return (
+                super::map::build_map(&self.graph, &self.root).map_tokens,
+                false,
+            );
         }
-        self.graph
+        let mut total = 0usize;
+        let mut used_fallback = false;
+        for node in self
+            .graph
             .nodes
             .iter()
             .filter(|n| self.included.contains(&n.id))
-            .map(|node| self.projected_tokens(node, &self.mode))
-            .sum()
+        {
+            let (tokens, fallback) = self.projected_tokens_with_fallback(node, &self.mode);
+            total += tokens;
+            used_fallback |= fallback;
+        }
+        (total, used_fallback)
     }
 
     pub fn included_nodes(&self) -> Vec<String> {
@@ -262,18 +303,31 @@ impl ContextComposer {
                 .iter()
                 .filter(|node| node.layer == layer && self.included.contains(&node.id))
                 .collect();
-            (!nodes.is_empty()).then(|| ContextLayerSummary {
-                layer,
-                nodes: nodes.len(),
-                tokens: if matches!(self.mode, ContextMode::Map) && layer == NodeLayer::Code {
-                    super::map::build_map(&self.graph, &self.root).map_tokens
-                } else {
-                    nodes
-                        .iter()
-                        .map(|node| self.projected_tokens(node, &self.mode))
-                        .sum()
-                },
-                files: nodes.iter().map(|node| node.files).sum(),
+            (!nodes.is_empty()).then(|| {
+                let (tokens, used_fallback) =
+                    if matches!(self.mode, ContextMode::Map) && layer == NodeLayer::Code {
+                        (
+                            super::map::build_map(&self.graph, &self.root).map_tokens,
+                            false,
+                        )
+                    } else {
+                        let mut total = 0usize;
+                        let mut fallback = false;
+                        for node in &nodes {
+                            let (node_tokens, node_fallback) =
+                                self.projected_tokens_with_fallback(node, &self.mode);
+                            total += node_tokens;
+                            fallback |= node_fallback;
+                        }
+                        (total, fallback)
+                    };
+                ContextLayerSummary {
+                    layer,
+                    nodes: nodes.len(),
+                    tokens,
+                    files: nodes.iter().map(|node| node.files).sum(),
+                    used_fallback,
+                }
             })
         })
         .collect()
@@ -302,9 +356,12 @@ impl ContextComposer {
             } else {
                 continue;
             };
+            let (node_tokens, node_fallback) =
+                self.projected_tokens_with_fallback(node, &self.mode);
             bucket.nodes += 1;
-            bucket.tokens += self.projected_tokens(node, &self.mode);
+            bucket.tokens += node_tokens;
             bucket.files += node.files;
+            bucket.used_fallback |= node_fallback;
             if node.layer == NodeLayer::Code && node.inline_test_ranges > 0 {
                 production_files_with_inline_tests += 1;
                 inline_test_ranges += node.inline_test_ranges;
@@ -312,15 +369,17 @@ impl ContextComposer {
             }
         }
 
-        let estimated_tokens = self.estimate_tokens();
+        let (estimated_tokens, used_fallback) = self.estimate_tokens_with_fallback();
         if matches!(self.mode, ContextMode::Map) {
             production.tokens = estimated_tokens;
+            production.used_fallback = false;
         }
 
         ContextSummary {
             mode: self.mode.clone(),
             included: self.included.clone(),
             estimated_tokens,
+            used_fallback,
             production,
             tests,
             examples,
@@ -347,14 +406,14 @@ impl ContextComposer {
     /// `COMMENT_STRIPPED_FRACTION`) are now per-node fallbacks only,
     /// consulted when a node's source file cannot be read — the same
     /// fallback-only role they play in `context_fit::TierMeasurer`.
-    fn projected_tokens(&self, node: &Node, mode: &ContextMode) -> usize {
+    fn projected_tokens_with_fallback(&self, node: &Node, mode: &ContextMode) -> (usize, bool) {
         let total = estimate_node_tokens(node.tokens, node.lines);
         let code_tokens = total.saturating_sub(node.inline_test_tokens);
         match mode {
             // Map: a compiled component-index artifact, not a per-node projection.
             // Its real resident cost is measured by `evolve::map` in
             // `estimate_tokens` / `summary`; per node it contributes 0.
-            ContextMode::Map => 0,
+            ContextMode::Map => (0, false),
             // Lite: interface signatures only — the smallest useful tier.
             // Custom selections also load at skeleton detail, so they cost the
             // same. Exception: non-.rs sources have no skeleton and ship verbatim
@@ -373,7 +432,7 @@ impl ContextComposer {
                         (code_tokens as f64 * SIGNATURE_FRACTION).round() as usize,
                     )
                 } else {
-                    code_tokens
+                    (code_tokens, false)
                 }
             }
             // Compact: full code with comments stripped, for smaller models.
@@ -383,8 +442,8 @@ impl ContextComposer {
                 |_, src| estimate_content_tokens(&reduce_source(src)),
                 (code_tokens as f64 * COMMENT_STRIPPED_FRACTION).round() as usize,
             ),
-            ContextMode::Full => code_tokens,
-            _ => total,
+            ContextMode::Full => (code_tokens, false),
+            _ => (total, false),
         }
     }
 
@@ -398,7 +457,7 @@ impl ContextComposer {
         class: ProjectionClass,
         project: impl FnOnce(&Path, &str) -> usize,
         fallback: usize,
-    ) -> usize {
+    ) -> (usize, bool) {
         let key = (class, node.id.clone());
         if let Some(cached) = self.cache_lock().get(&key).copied() {
             return cached;
@@ -411,11 +470,11 @@ impl ContextComposer {
                         .all(|c| matches!(c, std::path::Component::Normal(_))) =>
             {
                 match super::graph::read_broad_discovery_utf8(&self.root.join(rel)) {
-                    Ok(src) => project(Path::new(rel), &src),
-                    Err(_) => fallback,
+                    Ok(src) => (project(Path::new(rel), &src), false),
+                    Err(_) => (fallback, true),
                 }
             }
-            _ => fallback,
+            _ => (fallback, true),
         };
         self.cache_lock().insert(key, value);
         value
@@ -423,7 +482,7 @@ impl ContextComposer {
 
     /// Lock the measurement cache, tolerating a panicked prior holder: the
     /// cache is disposable, so a poisoned lock must never wedge estimates.
-    fn cache_lock(&self) -> MutexGuard<'_, HashMap<(ProjectionClass, String), usize>> {
+    fn cache_lock(&self) -> MutexGuard<'_, HashMap<(ProjectionClass, String), (usize, bool)>> {
         self.projection_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -444,7 +503,7 @@ fn estimate_node_tokens(tokens: usize, lines: usize) -> usize {
 /// Per-node fallback: fraction of a file's implementation tokens that its
 /// public-signature skeleton occupies (measured tree-wide at ~18%). Used ONLY
 /// when a `.rs` node's source cannot be read for the measured skeleton —
-/// never as a live projection (see [`ContextComposer::projected_tokens`]).
+/// never as a live projection (see [`ContextComposer::projected_tokens_with_fallback`]).
 const SIGNATURE_FRACTION: f64 = 0.18;
 /// Per-node fallback: fraction remaining after stripping comments (measured
 /// at ~82%). Used ONLY when a node's source cannot be read for the measured

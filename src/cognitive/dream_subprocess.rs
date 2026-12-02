@@ -27,7 +27,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::cognitive::dream::{
-    DreamConfig, DreamPhase, DreamResult, DreamState, MemoryEntry, MemoryStore,
+    DreamConfig, DreamLockGuard, DreamPhase, DreamResult, DreamState, MemoryEntry, MemoryStore,
 };
 
 /// Configuration for the autoDream subprocess
@@ -110,8 +110,8 @@ impl AutoDreamConfig {
 
 /// AutoDream background-task handle
 pub struct AutoDreamHandle {
-    /// The spawned background consolidation task
-    task: tokio::task::JoinHandle<Result<DreamResult>>,
+    /// The spawned background consolidation task (owns `DreamLockGuard` until completion/cancel)
+    task: Option<tokio::task::JoinHandle<Result<DreamResult>>>,
     /// Project key for this dream
     project_key: String,
     /// Start time
@@ -121,12 +121,18 @@ pub struct AutoDreamHandle {
 impl AutoDreamHandle {
     /// Check if the dream task is still running
     pub async fn is_running(&mut self) -> bool {
-        !self.task.is_finished()
+        self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
 
     /// Wait for the dream to complete with timeout
     pub async fn wait_with_timeout(&mut self, timeout: Duration) -> Result<DreamResult> {
-        match tokio::time::timeout(timeout, &mut self.task).await {
+        let Some(mut task) = self.task.take() else {
+            return Err(anyhow!("Dream task already awaited or killed"));
+        };
+        // Lock release happens ONCE inside the task's `DreamLockGuard::drop`
+        // (generation-checked) after `run_dream_consolidation` finishes or
+        // after abort cancellation has been observed via `task.await`.
+        match tokio::time::timeout(timeout, &mut task).await {
             Ok(Ok(Ok(result))) => {
                 let duration = self.start_time.elapsed().as_secs();
                 if result.success {
@@ -155,16 +161,23 @@ impl AutoDreamHandle {
             }
             Err(_) => {
                 warn!("AutoDream timed out for {}", self.project_key);
-                self.task.abort();
+                task.abort();
+                // Bounded wait for the aborted task to stop polling and drop its
+                // `DreamLockGuard`, so the lock is released once from the guard
+                // (never deleting a newer dream's lock if it unwinds later).
+                let _ = tokio::time::timeout(Duration::from_millis(200), &mut task).await;
                 Ok(DreamResult::failure("Dream process timed out"))
             }
         }
     }
 
-    /// Kill the dream task
+    /// Kill the dream task and wait briefly for cancellation and lock guard drop
     pub async fn kill(&mut self) -> Result<()> {
         info!("Killing autoDream task for {}", self.project_key);
-        self.task.abort();
+        if let Some(mut task) = self.task.take() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), &mut task).await;
+        }
         Ok(())
     }
 }
@@ -181,6 +194,19 @@ pub async fn spawn_autodream(
     config: &AutoDreamConfig,
     dream_config: &DreamConfig,
 ) -> Result<AutoDreamHandle> {
+    let lock_path = dream_config.state_path().join("dream.lock");
+    let lock_guard = crate::cognitive::dream::acquire_dream_lock_guard(&lock_path)
+        .ok_or_else(|| anyhow!("Dream consolidation lock already held for {}", project_key))?;
+    spawn_autodream_with_guard(project_path, project_key, config, dream_config, lock_guard).await
+}
+
+async fn spawn_autodream_with_guard(
+    project_path: &Path,
+    project_key: &str,
+    config: &AutoDreamConfig,
+    dream_config: &DreamConfig,
+    lock_guard: DreamLockGuard,
+) -> Result<AutoDreamHandle> {
     info!(
         "Spawning autoDream background task for {} at {:?}",
         project_key, project_path
@@ -192,11 +218,12 @@ pub async fn spawn_autodream(
     let dream_config = dream_config.clone();
 
     let task = tokio::spawn(async move {
+        let _lock_guard = lock_guard;
         run_dream_consolidation(&project_path, &project_key_owned, &config, &dream_config).await
     });
 
     Ok(AutoDreamHandle {
-        task,
+        task: Some(task),
         project_key: project_key.to_string(),
         start_time: std::time::Instant::now(),
     })
@@ -294,7 +321,9 @@ pub async fn run_dream_consolidation(
     let consolidate_failed = !memories.is_empty() && consolidation.is_none();
     let success = !consolidate_failed && errors.is_empty();
 
-    // Update persisted state and release the consolidation lock file
+    // Update persisted state. Do NOT blindly unlink `dream.lock` here: lock
+    // ownership belongs to the caller's `DreamLockGuard` (which releases once
+    // with generation checking after this function returns).
     let state_dir = dream_config.state_path();
     if let Ok(mut state) = DreamState::load(&state_dir) {
         if success {
@@ -305,10 +334,7 @@ pub async fn run_dream_consolidation(
             state.sessions_since_last_dream = 0;
             state.dream_count += 1;
         }
-        state.release_consolidation_lock();
         let _ = state.save(&state_dir);
-    } else {
-        let _ = std::fs::remove_file(state_dir.join("dream.lock"));
     }
 
     info!(
@@ -632,13 +658,22 @@ pub async fn check_and_spawn_autodream(
         return Ok(None);
     }
 
-    // Save state before spawning background task, and transfer lock ownership
-    // to the spawned task so dropping `state` here does not delete `dream.lock`.
+    // Save state before spawning background task, and transfer the acquired
+    // lock guard (carrying its generation token) directly into the spawned task.
     state.save(&dream_config.state_path())?;
-    state.detach_consolidation_lock();
+    let lock_guard = state
+        .take_consolidation_lock_guard()
+        .ok_or_else(|| anyhow!("Dream consolidation lock was not acquired"))?;
 
     // Spawn the autoDream background task
-    let handle = spawn_autodream(project_path, project_key, auto_config, dream_config).await?;
+    let handle = spawn_autodream_with_guard(
+        project_path,
+        project_key,
+        auto_config,
+        dream_config,
+        lock_guard,
+    )
+    .await?;
 
     info!("AutoDream spawned for {}", project_key);
     Ok(Some(handle))

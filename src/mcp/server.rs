@@ -1032,55 +1032,52 @@ impl McpServer {
         uri: &str,
         relative_path: &str,
     ) -> (Option<Value>, Option<JsonRpcError>) {
-        let relative_clean = relative_path.trim().trim_start_matches("./");
-        if relative_clean.is_empty()
-            || self.safety.is_path_denied(Path::new(relative_clean))
-            || self.safety.check_path(relative_clean).is_err()
-        {
-            return (
+        let access_denied = || {
+            (
                 None,
                 Some(JsonRpcError {
                     code: INVALID_PARAMS,
                     message: format!("Access denied: path '{}' is not permitted", relative_path),
                     data: None,
                 }),
-            );
+            )
+        };
+
+        let relative_clean = relative_path.trim().trim_start_matches("./");
+        let relative_path_obj = Path::new(relative_clean);
+        if relative_clean.is_empty()
+            || crate::safety::source_context::discovery_root_is_private(&self.project_root)
+            || crate::safety::source_context::path_contains_private_discovery_state(
+                relative_path_obj,
+            )
+            || self.safety.is_path_denied(relative_path_obj)
+            || self.safety.check_path(relative_clean).is_err()
+        {
+            return access_denied();
+        }
+
+        // Refuse symlinked intermediate directories under project_root so
+        // `resources/read` matches the non-symlink discovery policy of
+        // `list_project_files` and `build_directory_tree_bounded`.
+        {
+            let mut cursor = self.project_root.clone();
+            for component in relative_path_obj.components() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(seg) => {
+                        cursor.push(seg);
+                        if std::fs::symlink_metadata(&cursor)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                        {
+                            return access_denied();
+                        }
+                    }
+                    _ => return access_denied(),
+                }
+            }
         }
 
         let full_path = self.project_root.join(relative_clean);
-
-        // Safety: ensure the resolved path is within the project root, and
-        // READ VIA the canonical path (reading the unresolved path after a
-        // canonical check is a classic TOCTOU symlink escape).
-        let canonical = match full_path.canonicalize() {
-            Ok(canonical) => canonical,
-            Err(e) => {
-                return (
-                    None,
-                    Some(JsonRpcError {
-                        code: INVALID_PARAMS,
-                        message: format!("Cannot resolve path '{}': {}", relative_path, e),
-                        data: None,
-                    }),
-                );
-            }
-        };
-
-        if self.safety.is_path_denied(&canonical)
-            || self
-                .safety
-                .check_path(&canonical.to_string_lossy())
-                .is_err()
-        {
-            return (
-                None,
-                Some(JsonRpcError {
-                    code: INVALID_PARAMS,
-                    message: format!("Access denied: path '{}' is not permitted", relative_path),
-                    data: None,
-                }),
-            );
-        }
 
         let root_canonical = match self.project_root.canonicalize() {
             Ok(root) => root,
@@ -1097,6 +1094,21 @@ impl McpServer {
                 );
             }
         };
+
+        let canonical = match full_path.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(e) => {
+                return (
+                    None,
+                    Some(JsonRpcError {
+                        code: INVALID_PARAMS,
+                        message: format!("Cannot resolve path '{}': {}", relative_path, e),
+                        data: None,
+                    }),
+                );
+            }
+        };
+
         if !canonical.starts_with(&root_canonical) {
             return (
                 None,
@@ -1108,8 +1120,62 @@ impl McpServer {
             );
         }
 
-        match crate::tools::file::read_to_string_capped(
-            &canonical,
+        let canonical_rel = canonical
+            .strip_prefix(&root_canonical)
+            .unwrap_or(&canonical);
+        if crate::safety::source_context::path_contains_private_discovery_state(canonical_rel)
+            || crate::safety::source_context::path_contains_private_discovery_state(&canonical)
+            || self.safety.is_path_denied(canonical_rel)
+            || self.safety.is_path_denied(&canonical)
+            || self
+                .safety
+                .check_path(&canonical.to_string_lossy())
+                .is_err()
+            || self
+                .safety
+                .check_path(&canonical_rel.to_string_lossy())
+                .is_err()
+        {
+            return access_denied();
+        }
+
+        // Open the descriptor with the exact same broad-discovery safety gate
+        // (`O_NOFOLLOW`, regular file, `nlink == 1`, private-state check on the
+        // opened descriptor's real path) as `list_project_files`, and read
+        // directly from that verified handle without reopening by pathname.
+        let file = match crate::safety::source_context::open_broad_discovery_regular(&full_path) {
+            Ok(file) => file,
+            Err(_) => return access_denied(),
+        };
+
+        #[cfg(any(unix, windows))]
+        {
+            let real_path = match crate::safety::path_validator::fd_real_path(&file, &canonical) {
+                Ok(real) => real,
+                Err(_) => return access_denied(),
+            };
+            if !real_path.starts_with(&root_canonical) {
+                return access_denied();
+            }
+            let real_rel = real_path
+                .strip_prefix(&root_canonical)
+                .unwrap_or(&real_path);
+            if crate::safety::source_context::path_contains_private_discovery_state(real_rel)
+                || crate::safety::source_context::path_contains_private_discovery_state(&real_path)
+                || self.safety.is_path_denied(real_rel)
+                || self.safety.is_path_denied(&real_path)
+                || self
+                    .safety
+                    .check_path(&real_path.to_string_lossy())
+                    .is_err()
+                || self.safety.check_path(&real_rel.to_string_lossy()).is_err()
+            {
+                return access_denied();
+            }
+        }
+
+        match crate::tools::file::read_handle_to_string_capped(
+            file,
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         ) {
             Ok(content) => {

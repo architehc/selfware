@@ -18,11 +18,14 @@ use crate::boot::model::{
     INKLING_2_MINI_MODEL_ID, LFM3_CTX_128K, LFM3_CTX_256K, LFM3_CTX_64K,
 };
 use crate::cli::args::{EngineCommands, ModelsCommands};
+use crate::engine::native_server::{
+    spawn_native_openai_server_with_config, NativeServerConfig, DEFAULT_PREFIX_CACHE_IDLE_SECS,
+};
 use crate::engine::{
-    inspect_gguf_file, plan_cohort_execution, probe_hardware, probe_local_engine_status,
-    spawn_native_openai_server, EngineKind, HardwareProfile, KvCacheDtype, KvPrecision,
-    NativeBonsaiEngine, NativeCausalModel, NativeGemma3Engine, NativeGenOptions,
-    NativeInkling2Engine, NativeLfm3Engine, RUNTIME_PACKS,
+    inspect_gguf_file, plan_cohort_execution, probe_all_compute_backends, probe_hardware,
+    probe_local_engine_status, select_best_backend, ComputeDevicePreference, EngineKind,
+    HardwareProfile, KvCacheDtype, KvPrecision, NativeBonsaiEngine, NativeCausalModel,
+    NativeGemma3Engine, NativeGenOptions, NativeInkling2Engine, NativeLfm3Engine, RUNTIME_PACKS,
 };
 
 /// Inspect `path`'s GGUF architecture and construct the matching pure-Rust
@@ -120,6 +123,10 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
     match cmd {
         EngineCommands::Probe { json: as_json } => {
             let hw = probe_hardware();
+            let compute_backends = probe_all_compute_backends();
+            let selected_pure_rust =
+                select_best_backend(ComputeDevicePreference::Auto, &compute_backends)
+                    .unwrap_or(crate::engine::ComputeBackendKind::CpuSimd);
             if *as_json {
                 let payload = json!({
                     "hardware": hw,
@@ -127,6 +134,8 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                     "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
                     "recommended_cohort_model_id": hw.recommended_cohort_model_id(),
                     "recommendation_rationale": hw.recommendation_rationale(),
+                    "selected_pure_rust_backend": selected_pure_rust,
+                    "pure_rust_backends": compute_backends,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
@@ -150,6 +159,19 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                     "  Why                          : {}",
                     hw.recommendation_rationale()
                 );
+                println!(
+                    "  Pure-Rust Compute Backends   (auto-selected: {}):",
+                    selected_pure_rust.as_str()
+                );
+                for b in &compute_backends {
+                    let badge = if b.available { "READY" } else { "OFF  " };
+                    println!(
+                        "    [{badge}] {:<13} | {:<32} | {}",
+                        b.kind.as_str(),
+                        b.compiler_pipeline,
+                        b.detail
+                    );
+                }
             }
             Ok(())
         }
@@ -343,10 +365,18 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
             temperature,
             ctx_size,
             kv,
+            device,
             json: as_json,
         } => {
+            let pref = device.to_preference();
+            if pref != ComputeDevicePreference::Auto {
+                let probed = probe_all_compute_backends();
+                let _ = select_best_backend(pref, &probed)?;
+                std::env::set_var("SELFWARE_ENGINE_DEVICE", pref.to_string());
+            }
             let mut engine = open_native_model(model, *ctx_size, kv.to_kv_precision())?;
             let cpu_isa = engine.cpu_isa();
+            let compute_backend = engine.compute_backend();
             let opts = NativeGenOptions::default();
             let result = engine.generate_streaming(
                 prompt,
@@ -369,6 +399,7 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                     "decode_tps": result.decode_tps,
                     "finish_reason": result.finish_reason,
                     "engine_kind": EngineKind::InProcessRust,
+                    "compute_backend": compute_backend,
                     "cpu_isa": cpu_isa,
                     "kv_stats": kv_stats,
                     "kv_cache": kv_stats,
@@ -379,8 +410,9 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                 let alloc_mib = kv_stats.allocated_bytes as f64 / (1024.0 * 1024.0);
                 let swa_saved_mib = kv_stats.swa_saved_bytes as f64 / (1024.0 * 1024.0);
                 eprintln!(
-                    "[engine={} | isa={} | prompt={} tok ({:.1} tok/s, {:.1} ms) | gen={} tok ({:.1} tok/s, {:.1} ms)]",
+                    "[engine={} | backend={} | isa={} | prompt={} tok ({:.1} tok/s, {:.1} ms) | gen={} tok ({:.1} tok/s, {:.1} ms)]",
                     EngineKind::InProcessRust.as_str(),
+                    compute_backend.as_str(),
                     cpu_isa.label(),
                     result.prompt_tokens,
                     result.prompt_tps,
@@ -402,15 +434,41 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
             port,
             ctx_size,
             kv,
+            device,
+            prefix_cache,
+            prefix_cache_idle_secs,
         } => {
+            let pref = device.to_preference();
+            if pref != ComputeDevicePreference::Auto {
+                let probed = probe_all_compute_backends();
+                let _ = select_best_backend(pref, &probed)?;
+                std::env::set_var("SELFWARE_ENGINE_DEVICE", pref.to_string());
+            }
             let native_model = open_native_model(model, *ctx_size, kv.to_kv_precision())?;
             let kv_stats = native_model.kv_stats();
             let max_ctx = native_model.max_context();
+            let model_supports_prefix_cache = native_model.supports_prefix_cache();
+            let env_cfg = NativeServerConfig::from_env();
+            let idle_timeout = if *prefix_cache_idle_secs != DEFAULT_PREFIX_CACHE_IDLE_SECS {
+                Duration::from_secs(*prefix_cache_idle_secs)
+            } else {
+                env_cfg.prefix_cache_idle_timeout
+            };
+            let server_config = NativeServerConfig {
+                prefix_cache: *prefix_cache || env_cfg.prefix_cache,
+                prefix_cache_idle_timeout: idle_timeout,
+            };
+            let requested_prefix_cache = server_config.prefix_cache;
             let bind_host = host.clone();
             let bind_port = *port;
             run_async_for_cli(async move {
-                let handle =
-                    spawn_native_openai_server(native_model, &bind_host, bind_port).await?;
+                let handle = spawn_native_openai_server_with_config(
+                    native_model,
+                    &bind_host,
+                    bind_port,
+                    server_config,
+                )
+                .await?;
                 println!(
                     "Selfware Native Pure-Rust Inference Server ({})",
                     EngineKind::InProcessRust.as_str()
@@ -420,11 +478,29 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                     handle.model_id(),
                     handle.architecture()
                 );
+                println!("  Backend      : {}", handle.compute_backend().as_str());
                 println!("  CPU ISA      : {}", handle.cpu_isa().label());
                 println!(
                     "  Context / KV : {} tokens (precision: {})",
                     max_ctx, kv_stats.precision
                 );
+                if handle.prefix_cache_enabled() {
+                    if idle_timeout.is_zero() {
+                        println!("  Prefix Cache : enabled (idle eviction disabled)");
+                    } else {
+                        println!(
+                            "  Prefix Cache : enabled (idle eviction {}s)",
+                            idle_timeout.as_secs()
+                        );
+                    }
+                } else if requested_prefix_cache && !model_supports_prefix_cache {
+                    println!(
+                        "  Prefix Cache : disabled (not supported by {} architecture)",
+                        handle.architecture()
+                    );
+                } else {
+                    println!("  Prefix Cache : disabled");
+                }
                 println!("  OpenAI URL   : {}", handle.base_url());
                 println!("  Health URL   : {}", handle.health_url());
                 println!("  Press Ctrl+C to stop.");
@@ -972,5 +1048,71 @@ mod tests {
                 && msg.contains("qwen35"),
             "unexpected error message: {msg}"
         );
+    }
+
+    #[test]
+    fn cli_engine_run_and_serve_parse_gpu_device_ordinals() {
+        use crate::cli::args::{Cli, Commands, EngineCommands, EngineDeviceMode};
+        use clap::Parser;
+
+        let cli_cuda1 = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "run",
+            "model.gguf",
+            "--prompt",
+            "hello",
+            "--device",
+            "cuda:1",
+        ])
+        .expect("parse engine run --device cuda:1");
+        match cli_cuda1.command {
+            Some(Commands::Engine {
+                command: EngineCommands::Run { device, .. },
+            }) => {
+                assert_eq!(device, EngineDeviceMode::CudaOrdinal(1));
+                assert_eq!(
+                    device.to_preference(),
+                    ComputeDevicePreference::CudaOrdinal(1)
+                );
+                assert_eq!(device.to_string(), "cuda:1");
+            }
+            other => panic!("expected EngineCommands::Run, got {other:?}"),
+        }
+
+        let cli_rocm0 = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "serve",
+            "model.gguf",
+            "--device",
+            "rocm:0",
+        ])
+        .expect("parse engine serve --device rocm:0");
+        match cli_rocm0.command {
+            Some(Commands::Engine {
+                command: EngineCommands::Serve { device, .. },
+            }) => {
+                assert_eq!(device, EngineDeviceMode::AmdMlirOrdinal(0));
+                assert_eq!(
+                    device.to_preference(),
+                    ComputeDevicePreference::AmdMlirOrdinal(0)
+                );
+                assert_eq!(device.to_string(), "amd-mlir:0");
+            }
+            other => panic!("expected EngineCommands::Serve, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "run",
+            "model.gguf",
+            "--prompt",
+            "hello",
+            "--device",
+            "cuda:bad",
+        ])
+        .is_err());
     }
 }

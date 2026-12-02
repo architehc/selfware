@@ -91,6 +91,11 @@ pub fn validate_volume_spec(spec: &str) -> bool {
 }
 
 pub fn is_safe_host_mount(host: &str) -> bool {
+    let workspace = crate::tools::workspace_root::current_path();
+    is_safe_host_mount_in_workspace(host, &workspace)
+}
+
+pub(crate) fn is_safe_host_mount_in_workspace(host: &str, workspace: &std::path::Path) -> bool {
     let clean = host.trim();
     if clean.is_empty() {
         return false;
@@ -103,35 +108,87 @@ pub fn is_safe_host_mount(host: &str) -> bool {
         }
     }
 
-    if !host_path_is_safe(clean) {
+    if !host_path_is_safe(clean, workspace, false) {
         return false;
     }
-    // The runtime follows a symlink in the bind source, so the path is
-    // also judged by where it lands (`<workspace>/data -> /` is `/`).
-    match crate::safety::checker::validation::resolve_volume_host_path_outside_workspace(clean) {
-        Some(resolved) if resolved != clean => host_path_is_safe(&resolved),
-        _ => true,
+    // Judge the resolved destination unconditionally, even when canonicalization
+    // preserves the caller's spelling on case-preserving APFS/NTFS volumes.
+    // On macOS, `/tmp` canonicalizes to `/private/tmp`; allow that canonical
+    // root only when the caller explicitly spelled `/tmp` (never `/private/tmp`
+    // or a symlink pointing at `/private/tmp`).
+    let spelled_is_tmp = is_spelled_tmp_root(clean);
+    let root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let resolved = crate::safety::checker::validation::resolve_volume_host_path(clean, &root);
+    host_path_is_safe(&resolved, &root, spelled_is_tmp)
+}
+
+fn is_spelled_tmp_root(path: &str) -> bool {
+    let mut s = path.trim().replace('\\', "/").to_ascii_lowercase();
+    while s.contains("//") {
+        s = s.replace("//", "/");
     }
+    s.trim_end_matches('/') == "/tmp"
 }
 
 /// The host-side blocklist on one form of a mount path (spelled or resolved).
-fn host_path_is_safe(clean: &str) -> bool {
+fn host_path_is_safe(
+    clean: &str,
+    workspace: &std::path::Path,
+    allow_canonical_private_tmp_root: bool,
+) -> bool {
+    let norm = clean.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+
     // Disallow docker/podman daemon socket mounts
-    if clean.contains("docker.sock") || clean.contains("podman.sock") {
+    if lower.contains("docker.sock") || lower.contains("podman.sock") {
         return false;
     }
 
-    // Disallow mounting host root /
-    if clean == "/" {
+    // Disallow mounting host root `/` or tilde home paths (`~`, `~/...`, `~user`)
+    if norm.starts_with('/') && norm.trim_end_matches('/').is_empty() {
+        return false;
+    }
+    if norm.starts_with('~') {
         return false;
     }
 
-    let workspace = crate::tools::workspace_root::current_path();
-    let in_workspace = std::path::Path::new(clean).starts_with(&workspace);
+    let mut collapsed_lower = lower.clone();
+    while collapsed_lower.contains("//") {
+        collapsed_lower = collapsed_lower.replace("//", "/");
+    }
+    let trimmed_lower = collapsed_lower.trim_end_matches('/');
 
-    // Disallow system and user-root directories
+    let workspace_canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let clean_path = std::path::Path::new(clean);
+    let in_workspace =
+        clean_path.starts_with(workspace) || clean_path.starts_with(&workspace_canon);
+
+    let segs: Vec<&str> = collapsed_lower
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_bare_user_home = norm.starts_with('/')
+        && segs.len() <= 2
+        && segs
+            .first()
+            .is_some_and(|first| matches!(*first, "home" | "users"));
+    if is_bare_user_home {
+        return false;
+    }
+
+    // Disallow system and user-root directories (case-insensitively).
+    // Preserve the `in_workspace` carve-out only for strict subpaths under
+    // `/home`, `/users`, `/var`, `/private/var`, and `/private/tmp` (never bare
+    // `/private`, `/private/var`, `/private/tmp`, `/library`, `/volumes`, or `/system`).
+    let is_strict_private_workspace_subpath =
+        trimmed_lower.starts_with("/private/var/") || trimmed_lower.starts_with("/private/tmp/");
     for sys in [
         "/etc",
+        "/private",
         "/private/etc",
         "/proc",
         "/sys",
@@ -146,28 +203,59 @@ fn host_path_is_safe(clean: &str) -> bool {
         "/opt",
         "/run",
         "/home",
+        "/users",
+        "/library",
+        "/library/keychains",
+        "/volumes",
+        "/system",
     ] {
-        if clean == sys || clean.starts_with(&format!("{}/", sys)) {
-            if in_workspace && clean != sys && matches!(sys, "/home" | "/var" | "/private/var") {
+        if trimmed_lower == sys || trimmed_lower.starts_with(&format!("{sys}/")) {
+            if sys == "/private"
+                && ((allow_canonical_private_tmp_root && trimmed_lower == "/private/tmp")
+                    || trimmed_lower.starts_with("/private/tmp/"))
+            {
+                continue;
+            }
+            if in_workspace
+                && trimmed_lower != sys
+                && !is_bare_user_home
+                && (matches!(sys, "/home" | "/users" | "/var" | "/private/var")
+                    || (sys == "/private" && is_strict_private_workspace_subpath))
+            {
                 continue;
             }
             return false;
         }
     }
 
-    // Disallow credential directories, selfware config, and git metadata
-    for cred in [
-        ".ssh",
-        ".aws",
-        ".gnupg",
-        ".git",
-        ".selfware",
-        ".kube",
-        ".docker",
-        ".azure",
-        ".config/gcloud",
-    ] {
-        if clean.contains(cred) {
+    // Disallow credential directories, private coding-agent state, selfware config, and git metadata
+    for seg in &segs {
+        if matches!(
+            *seg,
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".git"
+                | ".selfware"
+                | ".kube"
+                | ".docker"
+                | ".azure"
+                | ".claude"
+                | ".codex"
+                | ".agents"
+                | ".qwen"
+                | ".superpowers"
+        ) {
+            return false;
+        }
+    }
+    let trimmed = lower.trim_end_matches('/');
+    for multi in [".config/gcloud", "library/keychains"] {
+        if trimmed == multi
+            || trimmed.starts_with(&format!("{multi}/"))
+            || trimmed.ends_with(&format!("/{multi}"))
+            || lower.contains(&format!("/{multi}/"))
+        {
             return false;
         }
     }

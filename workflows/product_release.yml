@@ -65,7 +65,9 @@ steps:
     name: Maybe Run Smoke Tests
     description: Run smoke tests if configured
     type: condition
-    if: "${smoke_test_command}"
+    depends_on:
+      - release_checklist
+    if: "non_empty(smoke_test_command)"
     then:
       - smoke_tests
   - id: smoke_tests
@@ -73,7 +75,7 @@ steps:
     description: Execute configured smoke tests
     type: shell
     command: "${smoke_test_command}"
-    required: false
+    required: true
     timeout_secs: 600
   - id: docs_update_plan
     name: Docs Update Plan
@@ -81,6 +83,7 @@ steps:
     type: llm
     depends_on:
       - release_checklist
+      - maybe_smoke_test
     prompt: |
       Based on this release checklist:
 

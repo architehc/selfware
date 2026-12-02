@@ -1159,4 +1159,68 @@ async fn test_code_diff_plan_reports_caller_line_transitive_deps_and_change_type
         .filter_map(|v| v.as_str())
         .collect();
     assert!(order.iter().any(|step| step.contains("Delete target")));
+    assert_eq!(out["match_precision"], "heuristic_lexical");
+}
+
+#[tokio::test]
+async fn test_code_query_include_bodies_handles_braces_in_strings_and_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        root,
+        "src/lib.rs",
+        "pub fn full_span() -> &'static str {\n    let brace = \"}\";\n    // } in comment\n    let _ = brace;\n    \"complete_tail_marker\"\n}\n",
+    );
+    let config = scoped_config(format!("{}/**", root.to_string_lossy()), vec![]);
+    let out = CodeQuery::with_safety_config(config)
+        .execute(json!({
+            "query": "full_span",
+            "scope": root.to_string_lossy(),
+            "include_bodies": true
+        }))
+        .await
+        .unwrap();
+    let results = out["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{out}");
+    assert_eq!(results[0]["line_end"], 6);
+    assert!(
+        results[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("complete_tail_marker"),
+        "body was truncated early at inner string/comment brace: {out}"
+    );
+}
+
+#[tokio::test]
+async fn test_introspect_reports_git_failure_instead_of_clean_coverage() {
+    if !std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let (dir, tool) = walk_fixture();
+    let root = dir.path();
+    write_file(root, ".git", "gitdir: /definitely/missing/gitdir/path\n");
+    write_file(root, "src/lib.rs", "pub fn broken_git_repo() {}\n");
+
+    let result = introspect(
+        &tool,
+        json!({"target": root.to_string_lossy(), "max_tokens": 20000}),
+    )
+    .await;
+    assert!(!result.coverage.gitignore_applied);
+    assert!(
+        result.coverage.gitignore_error.is_some(),
+        "expected gitignore_error on broken .git worktree: {:?}",
+        result.coverage
+    );
+    assert!(result.coverage.is_partial());
+    assert!(
+        result.content.contains("gitignore filter failed"),
+        "{}",
+        result.content
+    );
 }

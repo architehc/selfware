@@ -310,7 +310,9 @@ impl Agent {
             attribution: None,
         };
 
-        if success {
+        let skips_tests =
+            super::verification_scope::check_id_skips_requested_tests(&record.check_id);
+        if success && !skips_tests {
             // Loop 12: a passing verification breaks any repeated-probe
             // streak — probes interleaved with green checks are iteration,
             // not a stall.
@@ -320,7 +322,7 @@ impl Agent {
             }
         }
         self.note_verification_record(record);
-        success.then_some(GreenVerification {
+        (success && !skips_tests).then_some(GreenVerification {
             in_scope: is_in_scope,
             authoritative: true,
             mutation_sequence: self.mutation_sequence,
@@ -466,7 +468,9 @@ impl Agent {
             }),
             attribution: None,
         };
-        if passed {
+        let skips_tests =
+            super::verification_scope::check_id_skips_requested_tests(&record.check_id);
+        if passed && !skips_tests {
             self.probe_command_counts.clear();
             if is_in_scope && self.mutation_sequence > 0 {
                 self.last_successful_verification_mutation_sequence = self.mutation_sequence;
@@ -476,7 +480,7 @@ impl Agent {
         // Credited from output text, not the runner's exit status: good
         // enough for the completion gate, never authoritative enough to
         // replace the recovery snapshot.
-        passed.then_some(GreenVerification {
+        (passed && !skips_tests).then_some(GreenVerification {
             in_scope: is_in_scope,
             authoritative: false,
             mutation_sequence: self.mutation_sequence,
@@ -2266,11 +2270,144 @@ impl Agent {
         tool_calls: Vec<super::execution::CollectedToolCall>,
     ) -> Result<()> {
         let mutation_sequence = self.mutation_sequence;
+        let batch_snapshot = tool_calls.clone();
+        let has_native_ids = batch_snapshot.iter().any(|(_, _, id)| id.is_some());
         let result = self.execute_tool_batch_inner(tool_calls).await;
+        let exit_reason = match &result {
+            Err(e) => e.to_string(),
+            Ok(()) if self.is_cancelled() => "cancelled before completion".to_string(),
+            Ok(()) => "batch exited before completion".to_string(),
+        };
+        self.ensure_all_batch_tool_calls_answered(&batch_snapshot, &exit_reason, has_native_ids);
         if result.is_ok() && self.mutation_sequence != mutation_sequence {
             self.push_stale_citations_notice();
         }
         result
+    }
+
+    /// Dispatch a single synthetic `file_write` batch (auto-write / scaffold)
+    /// and report whether `file_write` genuinely executed and succeeded
+    /// (`Ok(Ok(()))`), vs was cancelled/skipped/failed (`Ok(Err(reason))`), vs
+    /// raised a hard batch error (`Err(e)`).
+    pub(super) async fn execute_auto_write_batch(
+        &mut self,
+        path: &str,
+        content: &str,
+    ) -> Result<std::result::Result<(), String>> {
+        let mutation_before = self.mutation_sequence;
+        let saved_journal = self.dispatch_journal.take();
+        self.dispatch_journal = Some(Vec::new());
+        let calls: Vec<super::execution::CollectedToolCall> = vec![(
+            "file_write".to_string(),
+            serde_json::json!({"path": path, "content": content}).to_string(),
+            None,
+        )];
+        let batch_res = self.execute_tool_batch(calls).await;
+        let write_journal = self.dispatch_journal.take().unwrap_or_default();
+        if let Some(mut parent) = saved_journal {
+            parent.extend(write_journal.iter().cloned());
+            self.dispatch_journal = Some(parent);
+        }
+        batch_res?;
+        let executed_ok = write_journal.iter().any(|ev| {
+            matches!(
+                ev,
+                crate::agent::turn_artifacts::DispatchEvent::Executed { name, ok: true }
+                    if name == "file_write"
+            )
+        });
+        if executed_ok && self.mutation_sequence > mutation_before {
+            return Ok(Ok(()));
+        }
+        let reason = write_journal
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                crate::agent::turn_artifacts::DispatchEvent::Answered {
+                    success: false,
+                    text,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                if self.is_cancelled() {
+                    "cancelled before write could run".to_string()
+                } else {
+                    "write was skipped or did not succeed".to_string()
+                }
+            });
+        Ok(Err(reason))
+    }
+
+    /// Ensure every native `tool_call` in the current batch has a matching
+    /// `role = "tool"` message in `self.messages` before `execute_tool_batch`
+    /// returns (`Ok` or `Err`).
+    ///
+    /// Leaves `dispatch_journal` untouched so turn-artifact classification
+    /// (`StoppedBeforeDispatch` / `not dispatched: cancelled`) still records
+    /// unstarted calls accurately.
+    pub(super) fn ensure_all_batch_tool_calls_answered(
+        &mut self,
+        batch_calls: &[super::execution::CollectedToolCall],
+        reason: &str,
+        check_latest_assistant: bool,
+    ) {
+        let last_assistant_idx = if check_latest_assistant {
+            self.messages.iter().rposition(|m| m.role == "assistant")
+        } else {
+            None
+        };
+        let assistant_has_native_calls = last_assistant_idx
+            .and_then(|idx| self.messages[idx].tool_calls.as_ref())
+            .is_some_and(|calls| !calls.is_empty());
+        let batch_has_native_calls = self.config.agent.native_function_calling
+            && batch_calls.iter().any(|(_, _, id)| id.is_some());
+        if !assistant_has_native_calls && !batch_has_native_calls {
+            return;
+        }
+
+        let scan_start = last_assistant_idx
+            .or_else(|| self.messages.iter().rposition(|m| m.role == "assistant"))
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let mut answered: std::collections::HashSet<String> = self.messages[scan_start..]
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+
+        let mut missing: Vec<(String, String)> = Vec::new();
+        if let Some(calls) =
+            last_assistant_idx.and_then(|idx| self.messages[idx].tool_calls.as_ref())
+        {
+            for call in calls {
+                if answered.insert(call.id.clone()) {
+                    missing.push((call.function.name.clone(), call.id.clone()));
+                }
+            }
+        }
+        if self.config.agent.native_function_calling {
+            for (name, _, tool_call_id) in batch_calls {
+                if let Some(id) = tool_call_id
+                    .as_ref()
+                    .filter(|id| answered.insert((*id).clone()))
+                {
+                    missing.push((name.clone(), id.clone()));
+                }
+            }
+        }
+
+        for (name, call_id) in missing {
+            let payload = serde_json::json!({
+                "error": format!(
+                    "Tool '{}' was interrupted before completion ({}); re-run if needed.",
+                    name, reason
+                )
+            })
+            .to_string();
+            self.messages.push(Message::tool(payload, &call_id));
+        }
     }
 
     async fn execute_tool_batch_inner(
@@ -2505,7 +2642,7 @@ impl Agent {
 
         for (name, args_str, tool_call_id) in tool_calls {
             if self.is_cancelled() {
-                break;
+                return Ok(());
             }
             let args_str = inject_runtime_tool_defaults(&self.config, &name, &args_str);
 
@@ -2741,7 +2878,7 @@ impl Agent {
             });
         }
 
-        if validated.is_empty() {
+        if validated.is_empty() || self.is_cancelled() {
             return Ok(());
         }
 
@@ -5099,7 +5236,8 @@ impl Agent {
     .to_string()
     }
 
-    /// Render a safety-check failure for the model. An unregistered-tool    /// call gets an actionable rewrite (gemini capstone: "Register it in
+    /// Render a safety-check failure for the model. An unregistered-tool
+    /// call gets an actionable rewrite (gemini capstone: "Register it in
     /// checker.rs" is harness-developer language with no valid names
     /// offered — the model retried identically into the suppression loop).
     fn model_facing_safety_error(&self, error: &crate::errors::SelfwareError) -> String {

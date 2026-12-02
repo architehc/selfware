@@ -181,9 +181,11 @@ impl Resource {
 /// are `keep`: listed by `selfware resources`, never removed automatically.
 pub fn record_worktree(path: &std::path::Path, label: impl Into<String>) {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    ResourceRegistry::global().register(
+    if let Err(err) = ResourceRegistry::global().register(
         NewResource::new(ResourceKind::Worktree, ResourceHandle::Path { path }, label).keep(true),
-    );
+    ) {
+        tracing::warn!(error = %err, "Failed to persist worktree resource entry");
+    }
 }
 
 /// Mark this session's worktree entry for `path` released after a
@@ -211,7 +213,7 @@ pub fn register_session_process(
     pid: u32,
     pgid: Option<u32>,
     label: impl Into<String>,
-) -> String {
+) -> anyhow::Result<String> {
     registry.register_owned(
         NewResource::new(
             kind,

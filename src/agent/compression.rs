@@ -466,6 +466,15 @@ pub fn micro_compact(messages: &mut Vec<Message>) -> CompressionMetrics {
 pub async fn auto_compact(
     client: &ApiClient,
     messages: &mut Vec<Message>,
+    config: &AutoCompactConfig,
+) -> Result<CompressionMetrics> {
+    auto_compact_cancelable(client, None, messages, config).await
+}
+
+pub(crate) async fn auto_compact_cancelable(
+    client: &ApiClient,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    messages: &mut Vec<Message>,
     _config: &AutoCompactConfig,
 ) -> Result<CompressionMetrics> {
     let start = std::time::Instant::now();
@@ -537,14 +546,15 @@ pub async fn auto_compact(
 
     // Call LLM for summary: a bounded side call (streamed, capped output,
     // lowered reasoning effort, 60 s wall cap — typed SideCallTimeout).
-    let response = client
-        .side_chat(
-            summary_request,
-            SideCall::new("auto_compact_summary")
-                .max_tokens(COMPACT_SUMMARY_MAX_TOKENS)
-                .time_cap_secs(60),
-        )
-        .await?;
+    let response = super::side_chat_cancelable(
+        client,
+        cancel,
+        summary_request,
+        SideCall::new("auto_compact_summary")
+            .max_tokens(COMPACT_SUMMARY_MAX_TOKENS)
+            .time_cap_secs(60),
+    )
+    .await?;
 
     let summary = response
         .choices
@@ -632,6 +642,18 @@ async fn full_compact_with_safety(
     client: &ApiClient,
     messages: &mut Vec<Message>,
     file_tracker: &FileAccessTracker,
+    target_budget: usize,
+    safety: &crate::config::SafetyConfig,
+) -> Result<CompressionMetrics> {
+    full_compact_with_safety_cancelable(client, None, messages, file_tracker, target_budget, safety)
+        .await
+}
+
+async fn full_compact_with_safety_cancelable(
+    client: &ApiClient,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    messages: &mut Vec<Message>,
+    file_tracker: &FileAccessTracker,
     _target_budget: usize,
     safety: &crate::config::SafetyConfig,
 ) -> Result<CompressionMetrics> {
@@ -680,14 +702,15 @@ async fn full_compact_with_safety(
 
     // Get summary from LLM: a bounded side call (streamed, capped output,
     // lowered reasoning effort, 90 s wall cap — typed SideCallTimeout).
-    let response = client
-        .side_chat(
-            summary_request,
-            SideCall::new("full_compact_summary")
-                .max_tokens(COMPACT_SUMMARY_MAX_TOKENS)
-                .time_cap_secs(90),
-        )
-        .await?;
+    let response = super::side_chat_cancelable(
+        client,
+        cancel,
+        summary_request,
+        SideCall::new("full_compact_summary")
+            .max_tokens(COMPACT_SUMMARY_MAX_TOKENS)
+            .time_cap_secs(90),
+    )
+    .await?;
 
     let summary = response
         .choices
@@ -855,14 +878,25 @@ impl CompressionOrchestrator {
         client: &ApiClient,
         messages: &mut Vec<Message>,
     ) -> Result<CompressionMetrics> {
-        match auto_compact(client, messages, &self.auto_manager.config).await {
+        self.run_auto_cancelable(client, None, messages).await
+    }
+
+    pub(crate) async fn run_auto_cancelable(
+        &mut self,
+        client: &ApiClient,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        messages: &mut Vec<Message>,
+    ) -> Result<CompressionMetrics> {
+        match auto_compact_cancelable(client, cancel, messages, &self.auto_manager.config).await {
             Ok(metrics) => {
                 self.auto_manager.record_success(metrics.clone());
                 self.metrics_history.push(metrics.clone());
                 Ok(metrics)
             }
             Err(e) => {
-                self.auto_manager.record_failure();
+                if !super::is_cancellation_or_hard_budget_error(&e) {
+                    self.auto_manager.record_failure();
+                }
                 Err(e)
             }
         }
@@ -884,8 +918,20 @@ impl CompressionOrchestrator {
         messages: &mut Vec<Message>,
         safety: &crate::config::SafetyConfig,
     ) -> Result<CompressionMetrics> {
-        let metrics = full_compact_with_safety(
+        self.run_full_with_safety_cancelable(client, None, messages, safety)
+            .await
+    }
+
+    pub(crate) async fn run_full_with_safety_cancelable(
+        &mut self,
+        client: &ApiClient,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        messages: &mut Vec<Message>,
+        safety: &crate::config::SafetyConfig,
+    ) -> Result<CompressionMetrics> {
+        let metrics = full_compact_with_safety_cancelable(
             client,
+            cancel,
             messages,
             &self.file_tracker,
             50_000, // Leave 50K budget

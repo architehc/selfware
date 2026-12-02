@@ -97,14 +97,21 @@ pub struct CoverageStats {
     /// work tree). `false` means only the built-in directory skips ran.
     #[serde(default)]
     pub gitignore_applied: bool,
+    /// If `git ls-files` failed (as opposed to the target not being a git
+    /// work tree), describes the failure so coverage is marked partial rather
+    /// than silently reporting ignored files as ordinary coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitignore_error: Option<String>,
 }
 
 impl CoverageStats {
-    /// Whether anything found was left out of the output.
+    /// Whether anything found was left out of the output (or `.gitignore`
+    /// filtering failed during the walk).
     pub fn is_partial(&self) -> bool {
         self.files_included < self.files_total
             || self.symbols_included < self.symbols_total
             || self.dirs_not_walked > 0
+            || self.gitignore_error.is_some()
     }
 }
 
@@ -175,6 +182,7 @@ fn coverage_of(
     files_total: usize,
     files_unreadable: usize,
     symbols_total: usize,
+    gitignore_error: Option<&str>,
 ) -> CoverageStats {
     let symbols_included: usize = files.iter().map(|f| f.symbols.len()).sum();
     CoverageStats {
@@ -192,6 +200,7 @@ fn coverage_of(
         },
         dirs_not_walked: 0,
         gitignore_applied: false,
+        gitignore_error: gitignore_error.map(str::to_string),
     }
 }
 
@@ -208,6 +217,9 @@ fn coverage_footer(stats: &CoverageStats, depth: &Depth, renders_symbols: bool) 
     }
     if stats.files_unreadable > 0 {
         line.push_str(&format!(", {} unreadable", stats.files_unreadable));
+    }
+    if let Some(err) = &stats.gitignore_error {
+        line.push_str(&format!(", gitignore filter failed ({err})"));
     }
     if !renders_symbols {
         line.push_str(" (graph view: files and edges only, no symbols rendered)");
@@ -233,6 +245,7 @@ fn pack(
     limit: usize,
     renderer: &OutputRenderer,
     files_total: usize,
+    gitignore_error: Option<&str>,
 ) -> Result<Packed> {
     let files_unreadable = files_total - candidates.len();
     // The graph view renders files and edges, never symbols: it claims
@@ -259,7 +272,13 @@ fn pack(
     // The fixed frame (headers, summary, coverage footer at its widest
     // numbers) is paid first.
     let mut budget = TokenBudget::new(limit);
-    let widest = coverage_of(&[], files_total, files_unreadable, symbols_total);
+    let widest = coverage_of(
+        &[],
+        files_total,
+        files_unreadable,
+        symbols_total,
+        gitignore_error,
+    );
     let widest = CoverageStats {
         files_included: files_total,
         files_truncated: files_total,
@@ -358,7 +377,13 @@ fn pack(
     // on what is actually returned.
     loop {
         finalize_blocks(renderer, &mut included);
-        let coverage = coverage_of(&included, files_total, files_unreadable, symbols_total);
+        let coverage = coverage_of(
+            &included,
+            files_total,
+            files_unreadable,
+            symbols_total,
+            gitignore_error,
+        );
         let content =
             renderer.render(&included)? + &coverage_footer(&coverage, depth, renders_symbols);
         let tokens_used = estimate_content_tokens(&content);
@@ -524,15 +549,30 @@ impl CodeIntrospect {
         // 4. Depth: explicit, or chosen from measured packings of the
         //    collected set (most detailed depth that covers everything, else
         //    the one that reaches the most files).
+        let gitignore_error = walked.gitignore_error.as_deref();
         let (depth, packed) = if let Some(d) = args.depth {
             let depth = Depth::parse(&d)?;
-            let packed = pack(&candidates, &depth, limit, &renderer, files_total)?;
+            let packed = pack(
+                &candidates,
+                &depth,
+                limit,
+                &renderer,
+                files_total,
+                gitignore_error,
+            )?;
             (depth, packed)
         } else {
             let mut options = Vec::new();
             let mut packings = Vec::new();
             for depth in [Depth::Signatures, Depth::Overview] {
-                let packed = pack(&candidates, &depth, limit, &renderer, files_total)?;
+                let packed = pack(
+                    &candidates,
+                    &depth,
+                    limit,
+                    &renderer,
+                    files_total,
+                    gitignore_error,
+                )?;
                 options.push(budget::MeasuredDepth {
                     depth: depth.clone(),
                     // Complete = every READABLE file with all its symbols
@@ -631,6 +671,11 @@ impl CodeIntrospect {
                     "{} directories deeper than {MAX_WALK_DEPTH} levels were not walked \
                      (files under them are not counted)",
                     coverage.dirs_not_walked
+                ));
+            }
+            if let Some(err) = &coverage.gitignore_error {
+                left_out.push(format!(
+                    "gitignore filter failed ({err}); ignored files may be included"
                 ));
             }
             let remedy = if matches!(depth, Depth::Overview) {
@@ -1053,9 +1098,10 @@ impl Tool for CodeDiffPlan {
     }
 
     fn description(&self) -> &str {
-        "Analyze the impact of a code change before mutation. \
-         Finds direct callers, transitive dependencies, and affected tests. \
-         Returns a suggested order of operations for safe changes."
+        "Estimate the impact of a code change before mutation using lexical identifier \
+         and import heuristics (excluding comments and string literals). \
+         Reports heuristic candidate callers, transitive module references, and affected tests, \
+         with a suggested order of operations."
     }
 
     fn schema(&self) -> Value {

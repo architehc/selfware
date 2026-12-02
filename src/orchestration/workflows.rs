@@ -935,13 +935,221 @@ impl WorkflowContext {
         Self::substitute_impl(template, &self.variables, false)
     }
 
-    /// Substitute variables with shell-safe quoting to prevent injection.
+    /// Substitute variables with quote-context-aware shell quoting, returning
+    /// `Err` when a placeholder stands inside backticks or a here-document
+    /// where no quoting can make untrusted data inert.
+    pub fn try_substitute_shell_safe(&self, template: &str) -> Result<String> {
+        Self::try_substitute_shell_safe_impl(template, &self.variables)
+    }
+
+    /// Substitute variables with quote-context-aware shell quoting to prevent injection.
     ///
-    /// Each value is wrapped in single quotes with internal single quotes
-    /// escaped as `'\''`, which is the standard POSIX shell quoting approach.
-    /// Use this for any string that will be passed to `sh -c`.
+    /// - Unquoted context: wrapped in POSIX single quotes `'...'` (`'` -> `'\''`).
+    /// - Single-quoted context (`'...'`): spliced with `'` escaped as `'\''`.
+    /// - Double-quoted context (`"..."`): `\`, `"`, `$`, and `` ` `` escaped with `\`.
+    /// - Backticks / here-docs / `$'...'` ANSI-C quotes / `$"..."` locale quotes:
+    ///   refused (`try_substitute_shell_safe` returns `Err`; this infallible wrapper
+    ///   returns `"false"` so untrusted values never run).
     pub fn substitute_shell_safe(&self, template: &str) -> String {
-        Self::substitute_impl(template, &self.variables, true)
+        Self::try_substitute_shell_safe_impl(template, &self.variables)
+            .unwrap_or_else(|_| "false".to_string())
+    }
+
+    fn try_substitute_shell_safe_impl(
+        template: &str,
+        variables: &HashMap<String, VarValue>,
+    ) -> Result<String> {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum ShellQuoting {
+            Unquoted,
+            Single,
+            Double,
+            Backtick,
+            AnsiC,
+            LocaleDouble,
+        }
+
+        fn unsafe_quoting_reason(heredoc: bool, quoting: ShellQuoting) -> Option<&'static str> {
+            if heredoc {
+                Some("after a here-document operator")
+            } else {
+                match quoting {
+                    ShellQuoting::Backtick => Some("inside backticks"),
+                    ShellQuoting::AnsiC => Some("inside ANSI-C $'...' quotes"),
+                    ShellQuoting::LocaleDouble => Some("inside locale $\"...\" quotes"),
+                    ShellQuoting::Unquoted | ShellQuoting::Single | ShellQuoting::Double => None,
+                }
+            }
+        }
+
+        fn quote_in_shell_context(value: &str, quoting: ShellQuoting) -> Option<String> {
+            match quoting {
+                ShellQuoting::Unquoted => Some(WorkflowContext::shell_quote(value)),
+                ShellQuoting::Single => Some(value.replace('\'', "'\\''")),
+                ShellQuoting::Double => {
+                    let mut escaped = String::with_capacity(value.len());
+                    for c in value.chars() {
+                        if matches!(c, '\\' | '"' | '$' | '`') {
+                            escaped.push('\\');
+                        }
+                        escaped.push(c);
+                    }
+                    Some(escaped)
+                }
+                ShellQuoting::Backtick | ShellQuoting::AnsiC | ShellQuoting::LocaleDouble => None,
+            }
+        }
+
+        let mut result = String::with_capacity(template.len());
+        let mut quoting = vec![ShellQuoting::Unquoted];
+        let mut heredoc = false;
+        let mut word_start = true;
+        let mut rest = template;
+
+        while !rest.is_empty() {
+            let current = *quoting.last().unwrap_or(&ShellQuoting::Unquoted);
+
+            if let Some(after_open) = rest.strip_prefix("${") {
+                if let Some(end) = after_open.find('}') {
+                    let name = &after_open[..end];
+                    let token = &rest[..end + 3];
+                    if let Some(reason) = unsafe_quoting_reason(heredoc, current) {
+                        anyhow::bail!(
+                            "workflow shell placeholder '{}' stands {}, where no quoting makes its value inert",
+                            token,
+                            reason
+                        );
+                    }
+                    if let Some(value) = variables.get(name).and_then(|v| v.as_string()) {
+                        let quoted = quote_in_shell_context(&value, current).ok_or_else(|| {
+                            anyhow!(
+                                "workflow shell placeholder '{}' cannot be safely quoted",
+                                token
+                            )
+                        })?;
+                        result.push_str(&quoted);
+                    } else {
+                        result.push_str(token);
+                    }
+                    rest = &after_open[end + 1..];
+                    word_start = false;
+                    continue;
+                } else {
+                    result.push_str("${");
+                    rest = after_open;
+                    word_start = false;
+                    continue;
+                }
+            }
+
+            if rest.starts_with('$')
+                && !rest.starts_with("$(")
+                && !rest.starts_with("$'")
+                && !rest.starts_with("$\"")
+            {
+                let best = variables
+                    .iter()
+                    .filter(|(name, value)| {
+                        !name.is_empty()
+                            && value.as_string().is_some()
+                            && rest[1..].starts_with(name.as_str())
+                    })
+                    .max_by_key(|(name, _)| name.len());
+
+                if let Some((name, value)) = best {
+                    let token = &rest[..1 + name.len()];
+                    if let Some(reason) = unsafe_quoting_reason(heredoc, current) {
+                        anyhow::bail!(
+                            "workflow shell placeholder '{}' stands {}, where no quoting makes its value inert",
+                            token,
+                            reason
+                        );
+                    }
+                    let val_str = value.as_string().unwrap_or_default();
+                    let quoted = quote_in_shell_context(&val_str, current).ok_or_else(|| {
+                        anyhow!(
+                            "workflow shell placeholder '{}' cannot be safely quoted",
+                            token
+                        )
+                    })?;
+                    result.push_str(&quoted);
+                    rest = &rest[1 + name.len()..];
+                    word_start = false;
+                    continue;
+                }
+            }
+
+            let c = rest.chars().next().unwrap_or_default();
+            let mut len = c.len_utf8();
+            match current {
+                ShellQuoting::Single => {
+                    if c == '\'' {
+                        quoting.pop();
+                    }
+                }
+                ShellQuoting::AnsiC => match c {
+                    '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+                    '\'' => {
+                        quoting.pop();
+                    }
+                    _ => {}
+                },
+                ShellQuoting::LocaleDouble => match c {
+                    '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+                    '"' => {
+                        quoting.pop();
+                    }
+                    _ => {}
+                },
+                ShellQuoting::Backtick => match c {
+                    '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+                    '`' => {
+                        quoting.pop();
+                    }
+                    _ => {}
+                },
+                ShellQuoting::Unquoted | ShellQuoting::Double => match c {
+                    '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+                    '$' if current == ShellQuoting::Unquoted && rest.starts_with("$'") => {
+                        len += 1;
+                        quoting.push(ShellQuoting::AnsiC);
+                    }
+                    '$' if current == ShellQuoting::Unquoted && rest.starts_with("$\"") => {
+                        len += 1;
+                        quoting.push(ShellQuoting::LocaleDouble);
+                    }
+                    '\'' if current == ShellQuoting::Unquoted => quoting.push(ShellQuoting::Single),
+                    '"' if current == ShellQuoting::Unquoted => quoting.push(ShellQuoting::Double),
+                    '"' => {
+                        quoting.pop();
+                    }
+                    '`' => quoting.push(ShellQuoting::Backtick),
+                    '$' if rest.starts_with("$(") => {
+                        len += 1;
+                        quoting.push(ShellQuoting::Unquoted);
+                    }
+                    '(' if current == ShellQuoting::Unquoted => {
+                        quoting.push(ShellQuoting::Unquoted);
+                    }
+                    ')' if current == ShellQuoting::Unquoted && quoting.len() > 1 => {
+                        quoting.pop();
+                    }
+                    '#' if current == ShellQuoting::Unquoted && word_start => {
+                        len = rest.find('\n').unwrap_or(rest.len());
+                    }
+                    '<' if current == ShellQuoting::Unquoted && rest.starts_with("<<") => {
+                        heredoc = true;
+                    }
+                    _ => {}
+                },
+            }
+            word_start = current == ShellQuoting::Unquoted
+                && matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(');
+            result.push_str(&rest[..len]);
+            rest = &rest[len..];
+        }
+
+        Ok(result)
     }
 
     fn substitute_impl(
@@ -1037,6 +1245,25 @@ impl WorkflowContext {
 
     /// Evaluate a simple condition
     pub fn evaluate_condition(&self, condition: &str) -> bool {
+        let trimmed_raw = condition.trim();
+
+        // Non-empty variable check (inspected directly on the variable without
+        // parsing variable contents as `==` comparisons). Malformed syntax fails closed.
+        if let Some(inner) = trimmed_raw.strip_prefix("non_empty(") {
+            return match inner.strip_suffix(')') {
+                Some(var_name) => match self.variables.get(var_name.trim()) {
+                    Some(VarValue::Boolean(b)) => *b,
+                    Some(VarValue::Number(n)) => *n != 0.0,
+                    Some(VarValue::String(s)) => !s.trim().is_empty(),
+                    Some(VarValue::List(items)) => !items.is_empty(),
+                    Some(VarValue::Map(m)) => !m.is_empty(),
+                    Some(VarValue::Null) | None => false,
+                },
+                None => false,
+            };
+        }
+
+        let raw_has_equality = trimmed_raw.contains("==");
         let condition = self.substitute(condition);
 
         // Simple evaluations
@@ -1081,10 +1308,10 @@ impl WorkflowContext {
             };
         }
 
-        // Simple equality check. Malformed equality (anything other than
-        // exactly two operands) fails closed rather than falling through to
-        // the truthiness check.
-        if condition.contains("==") {
+        // Simple equality check — only when the condition template itself wrote
+        // `==`, so free-text values like `python -c 'assert x==1'` in `${var}`
+        // are never misparsed as equality comparisons.
+        if raw_has_equality && condition.contains("==") {
             let parts: Vec<&str> = condition.split("==").collect();
             return parts.len() == 2 && parts[0].trim() == parts[1].trim();
         }
@@ -1947,8 +2174,12 @@ impl WorkflowExecutor {
             // The step_fut borrow of `context` must end before we can
             // use `context` again, so we scope the select block.
             let execution_result = {
-                let step_fut =
-                    self.execute_step_with_workflow(&step.step_type, context, Some(workflow_steps));
+                let step_fut = self.execute_step_with_workflow(
+                    &step.step_type,
+                    context,
+                    Some(workflow_steps),
+                    Some(step),
+                );
                 tokio::pin!(step_fut);
 
                 tokio::select! {
@@ -2025,8 +2256,53 @@ impl WorkflowExecutor {
         step_type: &StepType,
         context: &mut WorkflowContext,
     ) -> Result<VarValue> {
-        self.execute_step_with_workflow(step_type, context, None)
+        self.execute_step_with_workflow(step_type, context, None, None)
             .await
+    }
+
+    fn standalone_var_name(template: &str) -> Option<&str> {
+        let t = template.trim();
+        t.strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .or_else(|| {
+                t.strip_prefix('$').filter(|s| {
+                    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            })
+    }
+
+    fn has_unquoted_shell_control(cmd: &str) -> bool {
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let bytes = cmd.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && !in_single {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' if !in_double => in_single = !in_single,
+                b'"' if !in_single => in_double = !in_double,
+                b'`' if !in_single => return true,
+                b'$' if !in_single && i + 1 < bytes.len() && bytes[i + 1] == b'(' => return true,
+                b';' | b'|' | b'&' | b'>' | b'<' | b'\n' | b'\r' if !in_single && !in_double => {
+                    return true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Execute a single step with optional workflow context for nested step execution
@@ -2035,6 +2311,7 @@ impl WorkflowExecutor {
         step_type: &StepType,
         context: &mut WorkflowContext,
         workflow_steps: Option<&[WorkflowStep]>,
+        current_step_meta: Option<&WorkflowStep>,
     ) -> Result<VarValue> {
         match step_type {
             StepType::SetVar { name, value } => {
@@ -2204,13 +2481,13 @@ impl WorkflowExecutor {
                 command,
                 working_dir,
             } => {
-                let resolved_cmd = context.substitute_shell_safe(command);
                 let dir = working_dir
                     .as_ref()
                     .map(|d| context.substitute(d))
                     .unwrap_or_else(|| context.working_dir.to_string_lossy().to_string());
 
-                // Validate working_dir is within the project scope
+                // Validate working_dir is within the project scope (fail closed if canonicalize
+                // fails or if the directory crosses onto another filesystem device/mount).
                 let dir_path = std::path::Path::new(&dir);
                 if dir_path
                     .components()
@@ -2227,77 +2504,187 @@ impl WorkflowExecutor {
                 } else {
                     context.working_dir.join(dir_path)
                 };
-                let canonical_scope = context
-                    .working_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| context.working_dir.clone());
-                if let Ok(canonical_dir) = resolved_dir.canonicalize() {
-                    if !canonical_dir.starts_with(&canonical_scope) {
-                        anyhow::bail!(
-                            "Workflow working_dir '{}' is outside project scope '{}'",
-                            dir,
-                            context.working_dir.display()
-                        );
-                    }
-                } else if !resolved_dir.starts_with(&canonical_scope)
-                    && !resolved_dir.starts_with(&context.working_dir)
-                {
-                    // If we can't canonicalize (dir doesn't exist yet), at least check prefix
+                let canonical_scope = context.working_dir.canonicalize().map_err(|e| {
+                    anyhow!(
+                        "Workflow project scope '{}' cannot be canonicalized (working_dir '{}' rejected as outside project scope): {}",
+                        context.working_dir.display(),
+                        dir,
+                        e
+                    )
+                })?;
+                let canonical_dir = resolved_dir.canonicalize().map_err(|e| {
+                    anyhow!(
+                        "Workflow working_dir '{}' cannot be canonicalized (outside project scope '{}'): {}",
+                        dir,
+                        context.working_dir.display(),
+                        e
+                    )
+                })?;
+                if !canonical_dir.starts_with(&canonical_scope) {
                     anyhow::bail!(
                         "Workflow working_dir '{}' is outside project scope '{}'",
                         dir,
                         context.working_dir.display()
                     );
                 }
-
-                if self.dry_run {
-                    context.log(
-                        LogLevel::Info,
-                        format!("[DRY-RUN] Would execute: {} in {}", resolved_cmd, dir),
-                        None,
-                    );
-                    return Ok(VarValue::String(format!("(dry-run) {}", resolved_cmd)));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let scope_dev = std::fs::File::open(&canonical_scope)
+                        .and_then(|f| f.metadata())
+                        .map_err(|e| {
+                            anyhow!(
+                                "Cannot stat project scope '{}': {}",
+                                canonical_scope.display(),
+                                e
+                            )
+                        })?
+                        .dev();
+                    let dir_dev = std::fs::File::open(&canonical_dir)
+                        .and_then(|f| f.metadata())
+                        .map_err(|e| {
+                            anyhow!(
+                                "Cannot stat workflow working_dir '{}': {}",
+                                canonical_dir.display(),
+                                e
+                            )
+                        })?
+                        .dev();
+                    if dir_dev != scope_dev {
+                        anyhow::bail!(
+                            "Workflow working_dir '{}' crossed onto another device/mount (outside project scope '{}')",
+                            dir,
+                            context.working_dir.display()
+                        );
+                    }
                 }
-
-                // Safety check before execution
-                self.safety_checker.check_shell_command(&resolved_cmd)?;
-
-                // Execute shell command for real
-                context.log(
-                    LogLevel::Info,
-                    format!("Executing: {} in {}", resolved_cmd, dir),
-                    None,
-                );
-
-                let (shell, flag) = crate::tools::shell_exec::default_shell();
-                let mut shell_cmd = Command::new(shell);
-                // Workflow shell steps must not inherit the agent process's
-                // credentials (SELFWARE_API_KEY, GITHUB_TOKEN, …) — scripts
-                // can spawn arbitrary children (review round 6 #5).
-                crate::safety::process_env::sanitize_command_env(&mut shell_cmd);
-                // …nor run what an untrusted repository configured for git.
-                crate::safety::git_exec::apply_shell_git_env(&mut shell_cmd, &resolved_dir);
-                let shell_future = shell_cmd
-                    .arg(flag)
-                    .arg(&resolved_cmd)
-                    .current_dir(&resolved_dir)
-                    .kill_on_drop(true)
-                    .output_grouped();
 
                 const WORKFLOW_SHELL_TIMEOUT_SECS: u64 = 300;
                 let shell_timeout = context
                     .active_step_timeout
                     .unwrap_or(Duration::from_secs(WORKFLOW_SHELL_TIMEOUT_SECS));
-                let output = tokio::time::timeout(shell_timeout, shell_future)
-                    .await
-                    .map_err(|_| {
+
+                // When the step's `command` is a standalone variable placeholder (e.g.
+                // `command: "${verification_command}"`), execute it as parsed argv directly
+                // without `sh -c` so multi-word commands run instead of exiting 127.
+                let (display_cmd, output) = if let Some(var_name) =
+                    Self::standalone_var_name(command)
+                {
+                    let raw_operator_cmd = context
+                        .variables
+                        .get(var_name)
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+
+                    if self.dry_run {
+                        let preview = if raw_operator_cmd.is_empty() {
+                            command.clone()
+                        } else {
+                            raw_operator_cmd
+                        };
+                        context.log(
+                            LogLevel::Info,
+                            format!("[DRY-RUN] Would execute: {} in {}", preview, dir),
+                            None,
+                        );
+                        return Ok(VarValue::String(format!("(dry-run) {}", preview)));
+                    }
+
+                    if raw_operator_cmd.trim().is_empty() {
+                        anyhow::bail!("Operator command variable '{}' is empty or unset", var_name);
+                    }
+
+                    self.safety_checker.check_shell_command(&raw_operator_cmd)?;
+                    if Self::has_unquoted_shell_control(&raw_operator_cmd) {
+                        anyhow::bail!(
+                            "Operator command in '${{{}}}' contains shell control operators or command substitutions; pass a single command and arguments",
+                            var_name
+                        );
+                    }
+                    let argv = shlex::split(&raw_operator_cmd).ok_or_else(|| {
                         anyhow!(
-                            "Command '{}' timed out after {}s",
-                            resolved_cmd,
-                            shell_timeout.as_secs()
+                            "Operator command in '${{{}}}' has unmatched quotes: {}",
+                            var_name,
+                            raw_operator_cmd
                         )
-                    })?
-                    .map_err(|e| anyhow!("Failed to execute command: {}", e))?;
+                    })?;
+                    if argv.is_empty() {
+                        anyhow::bail!("Operator command in '${{{}}}' is empty", var_name);
+                    }
+
+                    context.log(
+                        LogLevel::Info,
+                        format!("Executing argv: {:?} in {}", argv, dir),
+                        None,
+                    );
+
+                    let mut direct_cmd = Command::new(&argv[0]);
+                    crate::safety::process_env::sanitize_command_env(&mut direct_cmd);
+                    crate::safety::git_exec::apply_shell_git_env(&mut direct_cmd, &canonical_dir);
+                    let cmd_future = direct_cmd
+                        .args(&argv[1..])
+                        .current_dir(&canonical_dir)
+                        .kill_on_drop(true)
+                        .output_grouped();
+
+                    let out = tokio::time::timeout(shell_timeout, cmd_future)
+                        .await
+                        .map_err(|_| {
+                            anyhow!(
+                                "Command '{}' timed out after {}s",
+                                raw_operator_cmd,
+                                shell_timeout.as_secs()
+                            )
+                        })?
+                        .map_err(|e| {
+                            anyhow!("Failed to execute command '{}': {}", raw_operator_cmd, e)
+                        })?;
+                    (raw_operator_cmd, out)
+                } else {
+                    let resolved_cmd = context.try_substitute_shell_safe(command)?;
+
+                    if self.dry_run {
+                        context.log(
+                            LogLevel::Info,
+                            format!("[DRY-RUN] Would execute: {} in {}", resolved_cmd, dir),
+                            None,
+                        );
+                        return Ok(VarValue::String(format!("(dry-run) {}", resolved_cmd)));
+                    }
+
+                    // Safety check before execution
+                    self.safety_checker.check_shell_command(&resolved_cmd)?;
+
+                    // Execute shell command for real
+                    context.log(
+                        LogLevel::Info,
+                        format!("Executing: {} in {}", resolved_cmd, dir),
+                        None,
+                    );
+
+                    let (shell, flag) = crate::tools::shell_exec::default_shell();
+                    let mut shell_cmd = Command::new(shell);
+                    crate::safety::process_env::sanitize_command_env(&mut shell_cmd);
+                    crate::safety::git_exec::apply_shell_git_env(&mut shell_cmd, &canonical_dir);
+                    let shell_future = shell_cmd
+                        .arg(flag)
+                        .arg(&resolved_cmd)
+                        .current_dir(&canonical_dir)
+                        .kill_on_drop(true)
+                        .output_grouped();
+
+                    let out = tokio::time::timeout(shell_timeout, shell_future)
+                        .await
+                        .map_err(|_| {
+                            anyhow!(
+                                "Command '{}' timed out after {}s",
+                                resolved_cmd,
+                                shell_timeout.as_secs()
+                            )
+                        })?
+                        .map_err(|e| anyhow!("Failed to execute command: {}", e))?;
+                    (resolved_cmd, out)
+                };
 
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -2311,7 +2698,7 @@ impl WorkflowExecutor {
                     );
                     return Err(anyhow!(
                         "Command '{}' failed with exit code {}: {}",
-                        resolved_cmd,
+                        display_cmd,
                         code,
                         stderr.trim()
                     ));
@@ -2727,7 +3114,7 @@ impl WorkflowExecutor {
                 condition,
                 on_violation,
                 severity,
-                description: _,
+                description,
             } => {
                 use crate::swl::guardrails::{EvaluationResult, GuardrailContext, GuardrailEngine};
 
@@ -2754,13 +3141,316 @@ impl WorkflowExecutor {
                     }
                 }
 
-                for (key, value) in &context.variables {
-                    if let Some(s) = value.as_string() {
-                        guard_ctx.agent_outputs.insert(key.clone(), s);
-                    }
+                if let Some(wf_name) = &context.workflow_name {
                     guard_ctx
                         .state
-                        .insert(key.clone(), var_value_to_json(value));
+                        .insert("workflow_name".to_string(), serde_json::json!(wf_name));
+                }
+
+                for (key, value) in &context.variables {
+                    let json_val = var_value_to_json(value);
+                    if let Some(s) = value.as_string() {
+                        guard_ctx.agent_outputs.insert(key.clone(), s.clone());
+                        match key.as_str() {
+                            "agent_output" => guard_ctx.agent_output = Some(s),
+                            "tool_input" => guard_ctx.tool_input = Some(s),
+                            "tool_output" => guard_ctx.tool_output = Some(s),
+                            "current_agent" | "agent_name" => guard_ctx.current_agent = Some(s),
+                            "current_tool" | "tool_name" => guard_ctx.current_tool = Some(s),
+                            _ => {}
+                        }
+                    }
+                    guard_ctx.state.insert(key.clone(), json_val.clone());
+                    guard_ctx.workflow_inputs.insert(key.clone(), json_val);
+                }
+
+                if let Some(started_at) = context.started_at {
+                    let elapsed = started_at.elapsed();
+                    let measured_secs = elapsed.as_secs_f64();
+                    let effective_secs = guard_ctx
+                        .state
+                        .get("duration")
+                        .and_then(|v| v.as_f64())
+                        .map_or(measured_secs, |existing| existing.max(measured_secs));
+                    guard_ctx
+                        .state
+                        .insert("duration".to_string(), serde_json::json!(effective_secs));
+                    guard_ctx.state.insert(
+                        "duration_ms".to_string(),
+                        serde_json::json!(elapsed.as_millis() as u64),
+                    );
+                }
+
+                // Populate `agent_output`, `tool_input`, `tool_output`, `current_agent`, and
+                // `current_tool` from the step(s) this guardrail covers:
+                // - Pre-guards (explicitly marked `pre` or preceding a downstream non-guard step
+                //   without an explicit `post` marker) inspect ONLY the DOWNSTREAM step's
+                //   command/tool args/agent name and keep `agent_output` / `tool_output` unset.
+                // - Post-guards inspect ALL UPSTREAM completed branch steps in deterministic
+                //   `depends_on` order so parallel post-guards never miss a sibling branch.
+                let mut eval_contexts: Vec<GuardrailContext> = Vec::new();
+                if let (Some(all_steps), Some(cur_meta)) = (workflow_steps, current_step_meta) {
+                    fn extract_swl_agent_name(prompt: &str, fallback: &str) -> String {
+                        prompt
+                            .lines()
+                            .next()
+                            .and_then(|l| l.strip_prefix("SWL agent: "))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| fallback.to_string())
+                    }
+
+                    fn resolve_all_upstream_guarded<'a>(
+                        step_id: &str,
+                        all_steps: &'a [WorkflowStep],
+                        depth: usize,
+                        out: &mut Vec<&'a WorkflowStep>,
+                    ) {
+                        if depth > 16 {
+                            return;
+                        }
+                        let Some(st) = all_steps.iter().find(|s| s.id == step_id) else {
+                            return;
+                        };
+                        match &st.step_type {
+                            StepType::SetVar { .. } | StepType::Guardrail { .. } => {
+                                for dep in &st.depends_on {
+                                    resolve_all_upstream_guarded(dep, all_steps, depth + 1, out);
+                                }
+                            }
+                            _ => {
+                                if !out.iter().any(|existing| existing.id == st.id) {
+                                    out.push(st);
+                                }
+                            }
+                        }
+                    }
+
+                    fn resolve_downstream_guarded<'a>(
+                        guard_id: &str,
+                        all_steps: &'a [WorkflowStep],
+                        depth: usize,
+                    ) -> Option<&'a WorkflowStep> {
+                        if depth > 16 {
+                            return None;
+                        }
+                        for st in all_steps {
+                            if st.depends_on.iter().any(|d| d == guard_id) {
+                                return match &st.step_type {
+                                    StepType::Guardrail { .. } | StepType::SetVar { .. } => {
+                                        resolve_downstream_guarded(&st.id, all_steps, depth + 1)
+                                    }
+                                    _ => Some(st),
+                                };
+                            }
+                        }
+                        None
+                    }
+
+                    fn is_explicit_pre_guard(
+                        step_id: &str,
+                        step_name: &str,
+                        guard_name: &str,
+                        desc: &str,
+                    ) -> bool {
+                        let trimmed_desc = desc.trim_end();
+                        if trimmed_desc.ends_with("[guard_timing=pre]") {
+                            return true;
+                        }
+                        if trimmed_desc.ends_with("[guard_timing=post]") {
+                            return false;
+                        }
+                        let check = |s: &str| {
+                            let lower = s.to_ascii_lowercase();
+                            lower.contains("pre_agent")
+                                || lower.contains("pre_tool")
+                                || lower.contains("pre_workflow")
+                                || lower.contains("pre_guard")
+                                || lower.contains("pre-guard")
+                                || lower.starts_with("pre_")
+                                || lower.ends_with("_pre")
+                        };
+                        check(step_id) || check(step_name) || check(guard_name) || check(desc)
+                    }
+
+                    fn is_explicit_post_guard(
+                        step_id: &str,
+                        step_name: &str,
+                        guard_name: &str,
+                        desc: &str,
+                    ) -> bool {
+                        let trimmed_desc = desc.trim_end();
+                        if trimmed_desc.ends_with("[guard_timing=post]") {
+                            return true;
+                        }
+                        if trimmed_desc.ends_with("[guard_timing=pre]") {
+                            return false;
+                        }
+                        let check = |s: &str| {
+                            let lower = s.to_ascii_lowercase();
+                            lower.contains("post_agent")
+                                || lower.contains("post_tool")
+                                || lower.contains("post_workflow")
+                                || lower.contains("post_guard")
+                                || lower.contains("post-guard")
+                                || lower.starts_with("post_")
+                                || lower.ends_with("_post")
+                        };
+                        check(step_id) || check(step_name) || check(guard_name) || check(desc)
+                    }
+
+                    fn populate_upstream_ctx(
+                        base: &GuardrailContext,
+                        up: &WorkflowStep,
+                        context: &WorkflowContext,
+                    ) -> GuardrailContext {
+                        let mut ctx = base.clone();
+                        let out_str = context
+                            .step_results
+                            .get(&up.id)
+                            .and_then(|r| r.output.as_ref())
+                            .and_then(|v| v.as_string());
+                        match &up.step_type {
+                            StepType::Llm { prompt, .. } => {
+                                let agent_name = extract_swl_agent_name(prompt, &up.id);
+                                if ctx.current_agent.is_none() {
+                                    ctx.current_agent = Some(agent_name.clone());
+                                }
+                                if let Some(out) = out_str {
+                                    if ctx.agent_output.is_none() {
+                                        ctx.agent_output = Some(out.clone());
+                                    }
+                                    ctx.agent_outputs.insert(agent_name, out);
+                                }
+                            }
+                            StepType::Log { .. } if ctx.agent_output.is_none() => {
+                                ctx.agent_output = out_str;
+                            }
+                            StepType::Tool {
+                                name: tool_name,
+                                args,
+                            } => {
+                                if ctx.current_tool.is_none() {
+                                    ctx.current_tool = Some(tool_name.clone());
+                                }
+                                if ctx.tool_input.is_none() {
+                                    let resolved: std::collections::BTreeMap<String, String> = args
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), context.substitute(v)))
+                                        .collect();
+                                    if let Ok(json_str) = serde_json::to_string(&resolved) {
+                                        ctx.tool_input = Some(json_str);
+                                    }
+                                }
+                                if ctx.tool_output.is_none() {
+                                    ctx.tool_output = out_str;
+                                }
+                            }
+                            StepType::Shell { command, .. } => {
+                                if ctx.current_tool.is_none() {
+                                    ctx.current_tool = Some("shell_exec".to_string());
+                                }
+                                if ctx.tool_input.is_none() {
+                                    ctx.tool_input = Some(context.substitute(command));
+                                }
+                                if ctx.tool_output.is_none() {
+                                    ctx.tool_output = out_str;
+                                }
+                            }
+                            _ => {}
+                        }
+                        ctx
+                    }
+
+                    // Expose outputs of already-completed LLM steps in the `agent_outputs` map
+                    // without setting singular `agent_output`.
+                    for st in all_steps {
+                        if let StepType::Llm { prompt, .. } = &st.step_type {
+                            if let Some(out) = context
+                                .step_results
+                                .get(&st.id)
+                                .and_then(|r| r.output.as_ref())
+                                .and_then(|v| v.as_string())
+                            {
+                                let agent_name = extract_swl_agent_name(prompt, &st.id);
+                                guard_ctx.agent_outputs.entry(agent_name).or_insert(out);
+                            }
+                        }
+                    }
+
+                    let downstream_step = resolve_downstream_guarded(&cur_meta.id, all_steps, 0);
+                    let mut upstream_steps = Vec::new();
+                    for dep in &cur_meta.depends_on {
+                        resolve_all_upstream_guarded(dep, all_steps, 0, &mut upstream_steps);
+                    }
+                    if upstream_steps.is_empty() && downstream_step.is_none() {
+                        if let Some(cur_idx) = all_steps.iter().position(|s| s.id == cur_meta.id) {
+                            if let Some(fallback_up) = all_steps[..cur_idx].iter().rev().find(|s| {
+                                !matches!(
+                                    s.step_type,
+                                    StepType::Guardrail { .. } | StepType::SetVar { .. }
+                                ) && context.step_results.contains_key(&s.id)
+                            }) {
+                                upstream_steps.push(fallback_up);
+                            }
+                        }
+                    }
+
+                    let is_explicit_pre =
+                        is_explicit_pre_guard(&cur_meta.id, &cur_meta.name, name, description);
+                    let is_explicit_post =
+                        is_explicit_post_guard(&cur_meta.id, &cur_meta.name, name, description)
+                            || upstream_steps
+                                .iter()
+                                .any(|up| name.as_str() == format!("{}_guard", up.id));
+
+                    let is_pre =
+                        is_explicit_pre || (!is_explicit_post && downstream_step.is_some());
+
+                    if is_pre {
+                        // Pre-guard: populate target fields ONLY from the downstream step and keep
+                        // `agent_output` / `tool_output` unset until that step completes.
+                        guard_ctx.agent_output = None;
+                        guard_ctx.tool_output = None;
+                        if !context.variables.contains_key("tool_input") {
+                            guard_ctx.tool_input = None;
+                        }
+                        if let Some(down) = downstream_step {
+                            match &down.step_type {
+                                StepType::Llm { prompt, .. } => {
+                                    let agent_name = extract_swl_agent_name(prompt, &down.id);
+                                    guard_ctx.current_agent = Some(agent_name);
+                                }
+                                StepType::Tool {
+                                    name: tool_name,
+                                    args,
+                                } => {
+                                    guard_ctx.current_tool = Some(tool_name.clone());
+                                    let resolved: std::collections::BTreeMap<String, String> = args
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), context.substitute(v)))
+                                        .collect();
+                                    if let Ok(json_str) = serde_json::to_string(&resolved) {
+                                        guard_ctx.tool_input = Some(json_str);
+                                    }
+                                }
+                                StepType::Shell { command, .. } => {
+                                    guard_ctx.current_tool = Some("shell_exec".to_string());
+                                    guard_ctx.tool_input = Some(context.substitute(command));
+                                }
+                                _ => {}
+                            }
+                        }
+                        eval_contexts.push(guard_ctx);
+                    } else if upstream_steps.is_empty() {
+                        eval_contexts.push(guard_ctx);
+                    } else {
+                        for up in upstream_steps {
+                            eval_contexts.push(populate_upstream_ctx(&guard_ctx, up, context));
+                        }
+                    }
+                } else {
+                    eval_contexts.push(guard_ctx);
                 }
 
                 // Resolve the condition string with variable substitution
@@ -2781,26 +3471,32 @@ impl WorkflowExecutor {
                     )));
                 }
 
-                // Create guardrail engine and evaluate condition
+                // Create guardrail engine and evaluate condition across every covered context
+                // (1 context for pre-guards and single-step post-guards; N contexts in declared
+                // branch order for parallel post-guards).
                 let engine = GuardrailEngine::new();
-
-                // Determine if this is a JSON Logic condition or inline expression
-                let result =
-                    if resolved_condition.starts_with("[") && resolved_condition.contains("]:") {
-                        // Code block condition - parse the language prefix
+                let mut result = EvaluationResult::Pass;
+                for ctx_item in &eval_contexts {
+                    let item_result = if resolved_condition.starts_with("[")
+                        && resolved_condition.contains("]:")
+                    {
                         if let Some(end_idx) = resolved_condition.find("]:") {
                             let lang = &resolved_condition[1..end_idx];
                             let code = &resolved_condition[end_idx + 2..];
-                            engine.evaluate_code_condition(lang, code, &guard_ctx)
+                            engine.evaluate_code_condition(lang, code, ctx_item)
                         } else {
                             EvaluationResult::Error {
                                 message: "Invalid code block format in condition".to_string(),
                             }
                         }
                     } else {
-                        // Treat as inline expression
-                        engine.evaluate_inline_expression(&resolved_condition, &guard_ctx)
+                        engine.evaluate_inline_expression(&resolved_condition, ctx_item)
                     };
+                    if !item_result.is_pass() {
+                        result = item_result;
+                        break;
+                    }
+                }
 
                 match &result {
                     EvaluationResult::Pass => {
@@ -3087,3 +3783,657 @@ impl WorkflowResult {
 
 /// Built-in workflow templates
 pub struct WorkflowTemplates;
+
+#[cfg(test)]
+mod slice9_10_regression_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn double_and_single_quoted_placeholders_do_not_execute_command_substitution() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("injected_sentinel");
+        let payload = format!(
+            "$(touch {}) `touch {}` \"q\" 's'",
+            sentinel.display(),
+            sentinel.display()
+        );
+
+        let mut ctx = WorkflowContext::new(dir.path());
+        ctx.set_var("payload", payload.clone());
+
+        let dq = ctx.substitute_shell_safe("printf '%s' \"${payload}\"");
+        assert!(
+            !dq.contains("'$(touch"),
+            "double-quoted placeholder must escape $, `, \", \\ instead of wrapping in literal single quotes: {dq}"
+        );
+
+        let executor = WorkflowExecutor::new();
+        let out_dq = executor
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "printf '%s' \"${payload}\"".to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !sentinel.exists(),
+            "command substitution ran inside double quotes!"
+        );
+        assert_eq!(out_dq.as_string().as_deref(), Some(payload.as_str()));
+
+        let out_sq = executor
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "printf '%s' '${payload}'".to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !sentinel.exists(),
+            "command substitution ran inside single quotes!"
+        );
+        assert_eq!(out_sq.as_string().as_deref(), Some(payload.as_str()));
+
+        // Backticks, here-docs, ANSI-C $'...' quotes, and locale $"..." quotes must fail closed.
+        assert!(ctx.try_substitute_shell_safe("echo `${payload}`").is_err());
+        assert!(ctx
+            .try_substitute_shell_safe("cat <<EOF\n${payload}\nEOF")
+            .is_err());
+        let ansi_payload = format!(r"\'; touch {}; #", sentinel.display());
+        ctx.set_var("msg", ansi_payload);
+        assert!(
+            ctx.try_substitute_shell_safe("echo $'${msg}'").is_err(),
+            "ANSI-C $'...' placeholder must fail closed"
+        );
+        assert!(
+            ctx.try_substitute_shell_safe("echo $'$msg'").is_err(),
+            "ANSI-C $'$var' placeholder must fail closed"
+        );
+        assert!(
+            ctx.try_substitute_shell_safe("echo $'prefix \\' ${msg}'")
+                .is_err(),
+            "ANSI-C $'...' with escaped quote before placeholder must fail closed"
+        );
+        assert!(
+            ctx.try_substitute_shell_safe(r#"echo $"${msg}""#).is_err(),
+            "locale $\"...\" placeholder must fail closed"
+        );
+        assert!(
+            ctx.try_substitute_shell_safe(r#"echo $"$msg""#).is_err(),
+            "locale $\"$var\" placeholder must fail closed"
+        );
+        assert!(
+            ctx.try_substitute_shell_safe("echo $'hi' ${msg}").is_ok(),
+            "placeholder AFTER a closed $'...' literal must still substitute safely"
+        );
+        let err_ansi = executor
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "echo $'${msg}'".to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await;
+        assert!(
+            err_ansi.is_err(),
+            "ANSI-C $'...' shell step must be rejected"
+        );
+        assert!(
+            !sentinel.exists(),
+            "ANSI-C $'...' shell injection must never execute!"
+        );
+        let err_bt = executor
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "echo `${payload}`".to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await;
+        assert!(err_bt.is_err(), "backtick placeholder must be rejected");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shell_working_dir_rejects_uncanonicalizable_and_symlink_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = root.path().join("escape_link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        let executor = WorkflowExecutor::new_dry_run();
+        let mut ctx = WorkflowContext::new(root.path());
+
+        // Nonexistent subdir inside root must NOT pass via lexical prefix fallback.
+        let missing = executor
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "echo hi".to_string(),
+                    working_dir: Some("does_not_exist_yet".to_string()),
+                },
+                &mut ctx,
+            )
+            .await;
+        assert!(missing.is_err(), "nonexistent working_dir must fail closed");
+
+        // Symlink inside root pointing outside root must be rejected.
+        let escaped = executor
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "echo hi".to_string(),
+                    working_dir: Some("escape_link".to_string()),
+                },
+                &mut ctx,
+            )
+            .await;
+        assert!(
+            escaped.is_err(),
+            "symlink escape working_dir must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn lowered_swl_guardrails_populate_agent_output_and_fail_closed() {
+        let swl = r#"
+version: "1.0"
+name: lowered_guard_exec
+agents:
+  writer:
+    model: mock-model
+    output_key: draft
+workflows:
+  run_writer:
+    type: sequential
+    steps:
+      - delegate: writer
+guardrails:
+  - name: no_secrets
+    type: post_agent
+    condition: "!agent_output.to_lowercase().contains('password:')"
+    on_violation: block
+"#;
+        let doc = crate::swl::parse_document(swl).unwrap();
+        let lowered = crate::swl::lower_document(&doc).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Leaked password in LLM output must be caught and fail the workflow.
+        let mut bad_exec = WorkflowExecutor::new()
+            .with_llm_handler(|_, _| Ok("Here is password: secret123".to_string()));
+        lowered.clone().register_into(&mut bad_exec);
+        let bad_res = bad_exec
+            .execute("run_writer", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_res.status,
+            WorkflowStatus::Failed,
+            "post_agent guardrail must block leaked password in lowered workflow"
+        );
+
+        // 2. Clean LLM output populates agent_output and passes.
+        let mut good_exec = WorkflowExecutor::new()
+            .with_llm_handler(|_, _| Ok("Clean architecture summary".to_string()));
+        lowered.register_into(&mut good_exec);
+        let good_res = good_exec
+            .execute("run_writer", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(good_res.status, WorkflowStatus::Completed);
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn product_delivery_and_build_run_operator_commands_and_fail_on_nonzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = WorkflowContext::new(dir.path());
+        ctx.set_var("verification_command", "python3 -c 'assert 1==1'");
+        assert!(
+            ctx.evaluate_condition("non_empty(verification_command)"),
+            "non_empty must return true for commands containing =="
+        );
+        assert!(
+            ctx.evaluate_condition("${verification_command}"),
+            "bare placeholder condition must not split variable contents on =="
+        );
+
+        let mut executor = WorkflowExecutor::new().with_llm_handler(|_, _| Ok("artifact ok"));
+        for yaml in [
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/workflows/product_discovery.yml"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/workflows/product_delivery.yml"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/workflows/product_release.yml"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/workflows/product_build.yml"
+            )),
+        ] {
+            executor.load_yaml(yaml).unwrap();
+        }
+
+        // Passing multi-word argv command with `==` inside quotes must run and succeed.
+        let ok_inputs = HashMap::from([
+            ("idea".to_string(), VarValue::String("ship feature".into())),
+            (
+                "discovery_brief".to_string(),
+                VarValue::String("brief".into()),
+            ),
+            (
+                "verification_command".to_string(),
+                VarValue::String("echo 'check==ok'".into()),
+            ),
+        ]);
+        let ok_res = executor
+            .execute("product_delivery", ok_inputs, dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_res.status,
+            WorkflowStatus::Completed,
+            "passing verification_command must succeed: {:?}",
+            ok_res.logs
+        );
+        assert_eq!(
+            ok_res.step_results["verify_repo"].status,
+            StepStatus::Completed
+        );
+
+        // Failing smoke_test_command in product_build must fail the workflow (no false green).
+        let fail_inputs = HashMap::from([
+            ("idea".to_string(), VarValue::String("ship feature".into())),
+            (
+                "smoke_test_command".to_string(),
+                VarValue::String("false".into()),
+            ),
+        ]);
+        let fail_res = executor
+            .execute("product_build", fail_inputs, dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            fail_res.status,
+            WorkflowStatus::Failed,
+            "failing smoke_test_command must fail product_build"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn pre_guard_inspects_downstream_command_not_upstream_shell() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let dangerous_wf = Workflow {
+            name: "pre_guard_shell_block".to_string(),
+            description: "pre-guard between echo and rm -rf".to_string(),
+            version: "1.0".to_string(),
+            author: "test".to_string(),
+            category: "test".to_string(),
+            inputs: vec![],
+            outputs: vec![],
+            tags: vec![],
+            steps: vec![
+                WorkflowStep {
+                    id: "step_echo".to_string(),
+                    name: "Echo hi".to_string(),
+                    description: String::new(),
+                    step_type: StepType::Shell {
+                        command: "echo hi".to_string(),
+                        working_dir: None,
+                    },
+                    required: true,
+                    retry: RetryConfig::default(),
+                    timeout_secs: Some(30),
+                    depends_on: vec![],
+                },
+                WorkflowStep {
+                    id: "guard_safe_cmd".to_string(),
+                    name: "Guard safe command".to_string(),
+                    description: String::new(),
+                    step_type: StepType::Guardrail {
+                        name: "no_rm_rf".to_string(),
+                        condition: "!tool_input.contains('rm -rf')".to_string(),
+                        on_violation: "block".to_string(),
+                        severity: "critical".to_string(),
+                        description: "Block dangerous rm -rf commands".to_string(),
+                    },
+                    required: true,
+                    retry: RetryConfig::default(),
+                    timeout_secs: Some(30),
+                    depends_on: vec!["step_echo".to_string()],
+                },
+                WorkflowStep {
+                    id: "step_rm".to_string(),
+                    name: "Dangerous rm".to_string(),
+                    description: String::new(),
+                    step_type: StepType::Shell {
+                        command: "rm -rf /tmp/x".to_string(),
+                        working_dir: None,
+                    },
+                    required: true,
+                    retry: RetryConfig::default(),
+                    timeout_secs: Some(30),
+                    depends_on: vec!["guard_safe_cmd".to_string()],
+                },
+            ],
+        };
+
+        let mut exec = WorkflowExecutor::new();
+        exec.register(dangerous_wf);
+        let res = exec
+            .execute(
+                "pre_guard_shell_block",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            res.status,
+            WorkflowStatus::Failed,
+            "pre-guard must inspect downstream `rm -rf /tmp/x`, not upstream `echo hi`"
+        );
+        assert_eq!(res.step_results["step_echo"].status, StepStatus::Completed);
+        assert_eq!(
+            res.step_results["guard_safe_cmd"].status,
+            StepStatus::Failed
+        );
+        assert!(
+            !matches!(
+                res.step_results.get("step_rm").map(|r| r.status),
+                Some(StepStatus::Completed)
+            ),
+            "downstream rm -rf step must not run after pre-guard blocks"
+        );
+
+        // Positive control: safe downstream command passes the pre-guard.
+        let safe_wf = Workflow {
+            name: "pre_guard_shell_allow".to_string(),
+            description: "pre-guard allows safe downstream shell".to_string(),
+            version: "1.0".to_string(),
+            author: "test".to_string(),
+            category: "test".to_string(),
+            inputs: vec![],
+            outputs: vec![],
+            tags: vec![],
+            steps: vec![
+                WorkflowStep {
+                    id: "step_echo_1".to_string(),
+                    name: "Echo hi".to_string(),
+                    description: String::new(),
+                    step_type: StepType::Shell {
+                        command: "echo hi".to_string(),
+                        working_dir: None,
+                    },
+                    required: true,
+                    retry: RetryConfig::default(),
+                    timeout_secs: Some(30),
+                    depends_on: vec![],
+                },
+                WorkflowStep {
+                    id: "guard_safe_cmd".to_string(),
+                    name: "Guard safe command".to_string(),
+                    description: String::new(),
+                    step_type: StepType::Guardrail {
+                        name: "no_rm_rf".to_string(),
+                        condition: "!tool_input.contains('rm -rf')".to_string(),
+                        on_violation: "block".to_string(),
+                        severity: "critical".to_string(),
+                        description: "Block dangerous rm -rf commands".to_string(),
+                    },
+                    required: true,
+                    retry: RetryConfig::default(),
+                    timeout_secs: Some(30),
+                    depends_on: vec!["step_echo_1".to_string()],
+                },
+                WorkflowStep {
+                    id: "step_echo_2".to_string(),
+                    name: "Safe echo".to_string(),
+                    description: String::new(),
+                    step_type: StepType::Shell {
+                        command: "echo safe".to_string(),
+                        working_dir: None,
+                    },
+                    required: true,
+                    retry: RetryConfig::default(),
+                    timeout_secs: Some(30),
+                    depends_on: vec!["guard_safe_cmd".to_string()],
+                },
+            ],
+        };
+        exec.register(safe_wf);
+        let safe_res = exec
+            .execute(
+                "pre_guard_shell_allow",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(safe_res.status, WorkflowStatus::Completed);
+        assert_eq!(
+            safe_res.step_results["step_echo_2"].status,
+            StepStatus::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn lowered_pre_agent_guard_between_agents_does_not_reuse_previous_agent_output() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Document-level pre_agent guard: passes before agent1 (current_agent == 'agent1'),
+        // then between clean agent1 and agent2 MUST NOT reuse agent1's clean output as agent_output.
+        let swl = r#"
+version: "1.0"
+name: lowered_pre_agent_isolation
+agents:
+  agent1:
+    model: mock-model
+  agent2:
+    model: mock-model
+workflows:
+  two_agents:
+    type: sequential
+    steps:
+      - delegate: agent1
+      - delegate: agent2
+guardrails:
+  - name: check_pre
+    type: pre_agent
+    condition: "current_agent == 'agent1' || !agent_output.contains('password:')"
+    on_violation: block
+"#;
+        let doc = crate::swl::parse_document(swl).unwrap();
+        let lowered = crate::swl::lower_document(&doc).unwrap();
+        let agent2_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent2_calls_clone = std::sync::Arc::clone(&agent2_calls);
+
+        let mut exec = WorkflowExecutor::new().with_llm_handler(move |prompt, _| {
+            if prompt.contains("SWL agent: agent2") {
+                agent2_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("password: leaked_by_agent2".to_string())
+            } else {
+                Ok("completely clean output from agent1".to_string())
+            }
+        });
+        lowered.register_into(&mut exec);
+        let res = exec
+            .execute("two_agents", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status,
+            WorkflowStatus::Failed,
+            "lowered pre_agent guard before agent2 must fail closed on unset agent_output rather than passing on agent1's clean output"
+        );
+        assert_eq!(
+            agent2_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "agent2 must not run when its pre_agent guard blocks"
+        );
+
+        // 2. Step-level pre_agent guard directly attached to agent2 after clean agent1.
+        let swl_step_pre = r#"
+version: "1.0"
+name: lowered_step_pre_agent_isolation
+agents:
+  agent1:
+    model: mock-model
+  agent2:
+    model: mock-model
+workflows:
+  two_agents_step:
+    type: sequential
+    steps:
+      - delegate: agent1
+      - delegate: agent2
+        guard:
+          name: agent2_pre_check
+          type: pre_agent
+          condition: "!agent_output.contains('password:')"
+          on_violation: block
+"#;
+        let doc2: crate::swl::SwlDocument = serde_yaml::from_str(swl_step_pre).unwrap();
+        let lowered2 = crate::swl::lower_document(&doc2).unwrap();
+        let agent2_calls2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent2_calls2_clone = std::sync::Arc::clone(&agent2_calls2);
+
+        let mut exec2 = WorkflowExecutor::new().with_llm_handler(move |prompt, _| {
+            if prompt.contains("SWL agent: agent2") {
+                agent2_calls2_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("password: leaked".to_string())
+            } else {
+                Ok("clean agent1".to_string())
+            }
+        });
+        lowered2.register_into(&mut exec2);
+        let res2 = exec2
+            .execute("two_agents_step", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            res2.status,
+            WorkflowStatus::Failed,
+            "step-level pre_agent guard before agent2 must not pass using agent1's clean output"
+        );
+        assert_eq!(agent2_calls2.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn lowered_test_execution_workflow_records_duration_for_timeout_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/workflows/test_execution.swl"
+        ));
+        let doc = crate::swl::parse_document(source).unwrap();
+        let lowered = crate::swl::lower_document(&doc).unwrap();
+        let mut exec = WorkflowExecutor::new();
+        lowered.register_into(&mut exec);
+        let res = exec
+            .execute("main_flow", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status,
+            WorkflowStatus::Completed,
+            "test_execution.swl post_workflow execution_timeout must pass with recorded duration: {:?}",
+            res.logs
+        );
+    }
+
+    #[tokio::test]
+    async fn lowered_multi_step_post_agent_guard_named_no_secrets_blocks_step1_before_step2() {
+        let dir = tempfile::tempdir().unwrap();
+        let swl = r#"
+version: "1.0"
+name: multi_step_post_agent
+agents:
+  step1:
+    model: mock-model
+  step2:
+    model: mock-model
+workflows:
+  two_step:
+    type: sequential
+    steps:
+      - delegate: step1
+      - delegate: step2
+guardrails:
+  - name: no_secrets
+    type: post_agent
+    condition: "!agent_output.to_lowercase().contains('password:')"
+    on_violation: block
+"#;
+        let doc = crate::swl::parse_document(swl).unwrap();
+        let lowered = crate::swl::lower_document(&doc).unwrap();
+
+        // 1. When step1 leaks a secret, `no_secrets` (post_agent without "post_" in its name)
+        // must inspect step1's output and block BEFORE step2 executes.
+        let step2_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step2_calls_clone = std::sync::Arc::clone(&step2_calls);
+        let mut leak_exec = WorkflowExecutor::new().with_llm_handler(move |prompt, _| {
+            if prompt.contains("SWL agent: step2") {
+                step2_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("clean step2 output".to_string())
+            } else {
+                Ok("leaked password: secret_from_step1".to_string())
+            }
+        });
+        lowered.clone().register_into(&mut leak_exec);
+        let leak_res = leak_exec
+            .execute("two_step", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            leak_res.status,
+            WorkflowStatus::Failed,
+            "post_agent guard named `no_secrets` must inspect step1 and fail the workflow"
+        );
+        assert_eq!(
+            step2_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "step2 must not run when step1 violates post_agent `no_secrets`"
+        );
+
+        // 2. When step1 and step2 are both clean, both run and the workflow completes.
+        let step2_ok_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step2_ok_clone = std::sync::Arc::clone(&step2_ok_calls);
+        let mut clean_exec = WorkflowExecutor::new().with_llm_handler(move |prompt, _| {
+            if prompt.contains("SWL agent: step2") {
+                step2_ok_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("clean step2 output".to_string())
+            } else {
+                Ok("clean step1 output".to_string())
+            }
+        });
+        lowered.register_into(&mut clean_exec);
+        let clean_res = clean_exec
+            .execute("two_step", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            clean_res.status,
+            WorkflowStatus::Completed,
+            "clean 2-step sequential workflow with `post_agent` guard must complete: {:?}",
+            clean_res.logs
+        );
+        assert_eq!(step2_ok_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}

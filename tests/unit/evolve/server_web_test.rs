@@ -228,3 +228,116 @@ fn test_commit_error_killswitch_maps_to_typed_conflict() {
     assert_eq!(body["code"], "killswitch_active");
     assert_eq!(body["reason"], "Killswitch active");
 }
+
+#[test]
+fn context_json_withholds_fits_context_window_when_used_fallback_is_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut missing = crate::evolve::Node::code("crate::missing", "src/does_not_exist.rs");
+    missing.tokens = 1_000;
+    let graph = crate::evolve::Graph {
+        nodes: vec![missing],
+        edges: vec![],
+    };
+    let mut composer = crate::evolve::ContextComposer::with_root(graph, dir.path());
+    composer.set_mode(crate::evolve::ContextMode::Lite);
+    let fallback_summary = composer.summary();
+    assert!(fallback_summary.used_fallback);
+    assert!(fallback_summary.estimated_tokens < 100_000);
+
+    // Even when estimated_tokens <= context_length, fits_context_window must be false on fallback.
+    let fallback_json = context_json(
+        &fallback_summary,
+        100_000,
+        &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        fallback_json["fits_context_window"],
+        serde_json::json!(false),
+        "fits_context_window must never be true when summary.used_fallback is true: {fallback_json}"
+    );
+    assert_eq!(fallback_json["used_fallback"], serde_json::json!(true));
+
+    // When measured (used_fallback == false) and within window, fits_context_window is true.
+    let mut measured_summary = fallback_summary.clone();
+    measured_summary.used_fallback = false;
+    let measured_json = context_json(
+        &measured_summary,
+        100_000,
+        &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        measured_json["fits_context_window"],
+        serde_json::json!(true)
+    );
+
+    // Measured but exceeding context_length is still false.
+    let over_json = context_json(
+        &measured_summary,
+        measured_summary.estimated_tokens.saturating_sub(1),
+        &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(over_json["fits_context_window"], serde_json::json!(false));
+}
+
+#[tokio::test]
+async fn context_sizes_handler_exposes_used_fallback_flag() {
+    // 1. Unreadable .rs source -> used_fallback=true on top-level and lite/compact entries.
+    let missing_root = tempfile::tempdir().unwrap();
+    let mut missing = crate::evolve::Node::code("crate::missing", "src/missing.rs");
+    missing.tokens = 1_000;
+    let missing_graph = crate::evolve::Graph {
+        nodes: vec![missing],
+        edges: vec![],
+    };
+    let missing_server = EvolveServer::for_project(missing_graph, missing_root.path()).unwrap();
+    let (status, _, body) = get(missing_server.router(), "/api/context/sizes").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        payload["used_fallback"],
+        serde_json::json!(true),
+        "top-level sizes JSON must expose used_fallback=true: {payload}"
+    );
+    let sizes = payload["sizes"].as_array().unwrap();
+    let mode_fb = |m: &str| {
+        sizes.iter().find(|s| s["mode"] == m).unwrap()["used_fallback"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!mode_fb("map"));
+    assert!(mode_fb("lite"));
+    assert!(mode_fb("compact"));
+    assert!(!mode_fb("full"));
+    assert!(!mode_fb("full_extended"));
+
+    // 2. Readable .rs source -> used_fallback=false everywhere.
+    let real_root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(real_root.path().join("src")).unwrap();
+    let src = "pub fn answer() -> usize { 42 }\n";
+    std::fs::write(real_root.path().join("src/real.rs"), src).unwrap();
+    let mut real = crate::evolve::Node::code("crate::real", "src/real.rs");
+    real.tokens = crate::token_count::estimate_content_tokens(src);
+    let real_graph = crate::evolve::Graph {
+        nodes: vec![real],
+        edges: vec![],
+    };
+    let real_server = EvolveServer::for_project(real_graph, real_root.path()).unwrap();
+    let (status, _, body) = get(real_server.router(), "/api/context/sizes").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["used_fallback"], serde_json::json!(false));
+    assert!(payload["sizes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["used_fallback"] == serde_json::json!(false)));
+}

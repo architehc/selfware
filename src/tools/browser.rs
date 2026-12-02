@@ -54,8 +54,8 @@ async fn run_browser_process(cmd: &mut Command) -> std::io::Result<std::process:
     let pid = child.id();
     let mut group_guard = crate::tools::process_guard::ProcessGroupGuard::new(pid);
     let registry = ResourceRegistry::global();
-    let entry = pid.map(|pid| {
-        registry.register(NewResource::new(
+    let entry = pid.and_then(|pid| {
+        match registry.register(NewResource::new(
             ResourceKind::Browser,
             ResourceHandle::Process {
                 pid,
@@ -64,7 +64,13 @@ async fn run_browser_process(cmd: &mut Command) -> std::io::Result<std::process:
                 managed_id: None,
             },
             format!("headless browser ({program})"),
-        ))
+        )) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to persist headless browser resource");
+                None
+            }
+        }
     });
     let output = crate::tools::process_guard::wait_with_output_without_reaping(&mut child).await;
     if output.is_ok() {

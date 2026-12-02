@@ -734,3 +734,71 @@ async fn git_in_an_untrusted_repository_runs_nothing_it_configured() {
     );
     assert!(!marker.exists());
 }
+
+#[test]
+fn sandbox_mount_validation_enforces_workspace_containment_and_blocks_escapes() {
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let sub = ws.join("subdir");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(ws.join(".Claude")).unwrap();
+    std::fs::create_dir_all(ws.join(".Selfware")).unwrap();
+
+    // Workspace root and clean subdirectories resolve to canonical paths.
+    assert_eq!(validate_sandbox_mount_dir(None, &ws).unwrap(), ws);
+    assert_eq!(validate_sandbox_mount_dir(Some("."), &ws).unwrap(), ws);
+    assert_eq!(
+        validate_sandbox_mount_dir(Some("subdir"), &ws).unwrap(),
+        sub
+    );
+    assert_eq!(
+        validate_sandbox_mount_dir(Some("subdir/"), &ws).unwrap(),
+        sub
+    );
+    assert_eq!(
+        validate_sandbox_mount_dir(Some(sub.to_str().unwrap()), &ws).unwrap(),
+        sub
+    );
+
+    // System, home, outside-workspace, colon/comma/quote injection, and private dirs are rejected.
+    for bad in [
+        "/",
+        "/etc",
+        "/Users/ivo",
+        "/Users/ivo/.ssh",
+        "../outside",
+        "subdir:ro:/host",
+        "subdir,readonly=false",
+        "subdir\"quote",
+        ".git",
+        ".Claude",
+        ".Selfware",
+    ] {
+        assert!(
+            validate_sandbox_mount_dir(Some(bad), &ws).is_err(),
+            "sandbox mount validation must reject `{bad}`"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.join("escape_link")).unwrap();
+        std::os::unix::fs::symlink(&sub, ws.join("inner_link")).unwrap();
+
+        for link_cwd in [
+            "escape_link",
+            "escape_link/",
+            "inner_link",
+            "inner_link/",
+            "inner_link///",
+            "./inner_link/",
+        ] {
+            assert!(
+                validate_sandbox_mount_dir(Some(link_cwd), &ws).is_err(),
+                "symlink cwd `{link_cwd}` must be rejected"
+            );
+        }
+    }
+}

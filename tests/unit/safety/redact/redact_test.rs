@@ -1856,3 +1856,204 @@ fn test_redact_secrets_idempotent_matches_lean_theorem() {
         );
     }
 }
+
+#[test]
+fn test_redact_secrets_any_scheme_url_userinfo_and_cli_basic_auth_idempotent() {
+    let cases = [
+        (
+            "curl https://admin:s3cr3tP4ssw0rd@example.com/api",
+            &["s3cr3tP4ssw0rd"][..],
+        ),
+        (
+            "curl http://deploy:p@ss/word1@example.com/api",
+            &["p@ss/word1"][..],
+        ),
+        (
+            "curl ftp://user:ftpPass99@files.example.com/pub",
+            &["ftpPass99"][..],
+        ),
+        (
+            "curl -u admin:s3cr3tP4ssw0rd https://example.com",
+            &["s3cr3tP4ssw0rd"][..],
+        ),
+        (
+            "curl -uadmin:gluedPass99 https://example.com",
+            &["gluedPass99"][..],
+        ),
+        (
+            "curl --user admin:spacedPass99 https://example.com",
+            &["spacedPass99"][..],
+        ),
+        (
+            "curl --user=admin:eqPass99 https://example.com",
+            &["eqPass99"][..],
+        ),
+        (
+            "curl --proxy-user proxyu:proxyPass99 -u admin:apiPass99 https://example.com",
+            &["proxyPass99", "apiPass99"][..],
+        ),
+        (
+            "curl --oauth2-bearer bearerTok998877 https://example.com",
+            &["bearerTok998877"][..],
+        ),
+        (
+            "wget --http-password httpPass99 https://example.com",
+            &["httpPass99"][..],
+        ),
+        (
+            "curl -H 'Authorization: Basic YWRtaW46czNjcjN0UDRzc3cwcmQ=' https://example.com",
+            &["YWRtaW46czNjcjN0UDRzc3cwcmQ="][..],
+        ),
+        (
+            "curl -u alice@example.com:SuperSecret123 https://api.example.com",
+            &["SuperSecret123"][..],
+        ),
+        (
+            "curl -ualice@example.com:GluedEmailPass99 https://api.example.com",
+            &["GluedEmailPass99"][..],
+        ),
+        (
+            "curl -u :sk_live_secret123 https://api.stripe.com/v1/charges",
+            &["sk_live_secret123"][..],
+        ),
+        (
+            "curl -u ':EmptyUserQuoted99' https://api.example.com",
+            &["EmptyUserQuoted99"][..],
+        ),
+        (
+            "sshpass -p 'my secret pass' ssh deploy@example.com",
+            &["my secret pass"][..],
+        ),
+        (
+            "docker login -u deploy -p 'my docker pass' registry.example.com",
+            &["my docker pass"][..],
+        ),
+        (
+            "mysql -u root -p'my mysql pass' appdb",
+            &["my mysql pass"][..],
+        ),
+        (
+            "git clone git+https://admin:gitPlusPass99@example.com/repo.git",
+            &["gitPlusPass99"][..],
+        ),
+        (
+            "git fetch ssh://admin:sshUrlPass99@example.com/repo.git",
+            &["sshUrlPass99"][..],
+        ),
+        (
+            "curl -u=admin:shortEqPass99 --proxy-user=p:proxyEqPass99 -u 'admin:singleQPass99' -u \"admin:doubleQPass99\" https://example.com",
+            &["shortEqPass99", "proxyEqPass99", "singleQPass99", "doubleQPass99"][..],
+        ),
+    ];
+
+    for (input, secrets) in cases {
+        let first = redact_secrets(input);
+        for secret in secrets {
+            assert!(
+                !first.contains(secret),
+                "secret `{secret}` leaked in redact_secrets({input:?}) -> {first:?}"
+            );
+        }
+        assert!(first.contains("[REDACTED]"), "{first:?}");
+        let second = redact_secrets(&first);
+        assert_eq!(
+            first, second,
+            "redact_secrets must be strictly idempotent on {input:?}"
+        );
+    }
+
+    // Model-facing redactor also catches email usernames, empty usernames, and
+    // quoted space-containing CLI passwords, strictly idempotently.
+    for (input, secret) in [
+        (
+            "curl -u alice@example.com:SuperSecret123 https://api.example.com",
+            "SuperSecret123",
+        ),
+        (
+            "curl -u :sk_live_secret123 https://api.stripe.com/v1/charges",
+            "sk_live_secret123",
+        ),
+        (
+            "sshpass -p 'my secret pass' ssh deploy@example.com",
+            "my secret pass",
+        ),
+    ] {
+        let first = redact_for_model(input, RedactionContext::Generic);
+        assert!(
+            !first.content.contains(secret),
+            "secret `{secret}` leaked in redact_for_model({input:?}) -> {:?}",
+            first.content
+        );
+        let second = redact_for_model(&first.content, RedactionContext::Generic);
+        assert_eq!(second.content, first.content);
+        assert_eq!(second.redacted, 0);
+    }
+
+    // Benign lookalikes stay untouched.
+    for benign in [
+        "curl https://example.com/api",
+        "curl -u admin https://example.com",
+        "curl -u :8080",
+        "curl -u https://example.com",
+        "docker run -u 1000:1000 alpine",
+        "See https://registry.npmjs.org/@scope/pkg",
+        "http://localhost:8080/@user",
+        "Basic authentication is disabled.",
+    ] {
+        assert_eq!(
+            redact_secrets(benign),
+            benign,
+            "benign input must stay untouched: {benign:?}"
+        );
+    }
+}
+
+#[test]
+fn test_redact_json_for_model_redacts_split_argv_arrays() {
+    let mut doc = serde_json::json!({
+        "calls": [
+            ["curl", "-u", "admin:secret"],
+            ["curl", "-u", "alice@example.com:SuperSecret123"],
+            ["curl", "-u", ":sk_live_secret123"],
+            ["curl", "--OAUTH2-BEARER", "tok_split_123"],
+            ["wget", "--password", "secret"],
+            ["wget", "--PASSWD", "passwd_secret"],
+            ["wget", "--HTTP_PASSWORD", "http_pw_secret"],
+            ["http", "-a", "user:pass", "https://example.com"],
+            ["sshpass", "-p", "my secret pass", "ssh", "user@host"],
+            ["docker", "login", "-u", "deploy", "-p", "docker_secret", "registry.example.com"],
+            // Benign controls stay untouched.
+            ["docker", "run", "-u", "1000:1000", "alpine"],
+            ["mkdir", "-p", "nested/dir"],
+            ["curl", "-u", "$USER:$PASS", "https://example.com"],
+        ]
+    });
+
+    redact_json_for_model(&mut doc);
+    let serialized = serde_json::to_string(&doc).unwrap();
+    for leak in [
+        "admin:secret",
+        "SuperSecret123",
+        "sk_live_secret123",
+        "tok_split_123",
+        "\"secret\"",
+        "passwd_secret",
+        "http_pw_secret",
+        "user:pass",
+        "my secret pass",
+        "docker_secret",
+    ] {
+        assert!(
+            !serialized.contains(leak),
+            "redact_json_for_model leaked `{leak}` in: {serialized}"
+        );
+    }
+    assert!(serialized.contains("1000:1000"));
+    assert!(serialized.contains("nested/dir"));
+    assert!(serialized.contains("$USER:$PASS"));
+
+    // Idempotent on second pass.
+    let mut second = doc.clone();
+    redact_json_for_model(&mut second);
+    assert_eq!(second, doc);
+}

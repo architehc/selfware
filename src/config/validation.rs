@@ -3,7 +3,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Result};
 
-use super::api_key::is_local_endpoint;
+use super::api_key::{endpoint_has_userinfo, is_local_endpoint, redact_endpoint};
 use super::Config;
 
 static SGLANG_CAPABILITY_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
@@ -51,7 +51,7 @@ impl Config {
         if !self.endpoint.starts_with("http://") && !self.endpoint.starts_with("https://") {
             bail!(
                 "Config error: endpoint must start with http:// or https://, got: {}",
-                self.endpoint
+                redact_endpoint(&self.endpoint)
             );
         }
         // Quick structural check: after the scheme there should be a host
@@ -61,7 +61,10 @@ impl Config {
             &self.endpoint[7..]
         };
         if after_scheme.is_empty() || after_scheme.starts_with('/') {
-            bail!("Config error: endpoint URL has no host: {}", self.endpoint);
+            bail!(
+                "Config error: endpoint URL has no host: {}",
+                redact_endpoint(&self.endpoint)
+            );
         }
         // Warn if the endpoint uses plain HTTP to a remote host (unencrypted).
         // Local HTTP is fine — most local LLMs (ollama, vllm, sglang, llama.cpp) serve HTTP.
@@ -69,7 +72,7 @@ impl Config {
             eprintln!(
                 "WARNING: endpoint '{}' uses plain HTTP to a remote host. API keys and data \
                  will be transmitted unencrypted. Consider using https:// instead.",
-                self.endpoint
+                redact_endpoint(&self.endpoint)
             );
         }
 
@@ -332,7 +335,7 @@ impl Config {
                                  Top-level 'xhigh' is rejected by SGLang deployments. \
                                  For xhigh reasoning, place it under [extra_body.chat_template_kwargs.reasoning_effort] \
                                  or omit the field (default is xhigh).",
-                                self.endpoint
+                                redact_endpoint(&self.endpoint)
                             );
                         }
                         Some(false) => {}
@@ -387,7 +390,9 @@ impl Config {
                                      Top-level 'xhigh' is rejected by SGLang deployments. \
                                      For xhigh reasoning, place it under [models.{}.extra_body.chat_template_kwargs.reasoning_effort] \
                                      or omit the field (default is xhigh).",
-                                    name, profile.endpoint, name
+                                    name,
+                                    redact_endpoint(&profile.endpoint),
+                                    name
                                 );
                             }
                             Some(false) => {}
@@ -469,12 +474,37 @@ pub fn is_sglang_server_info_body(body: &str) -> bool {
     false
 }
 
+fn build_sglang_probe_url(endpoint: &str) -> Option<url::Url> {
+    let trimmed = endpoint.trim();
+    if endpoint_has_userinfo(trimmed) {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let path = parsed.path().trim_end_matches('/');
+    let base_path = path.strip_suffix("/v1").unwrap_or(path).to_string();
+    parsed.set_path(&format!("{base_path}/get_server_info"));
+    Some(parsed)
+}
+
 /// Bounded async discovery for SGLang backend via `/get_server_info`.
 /// Probes both HTTP and HTTPS, validates the response body, and caches the result.
 /// Transient failures (timeouts, connection errors, server errors, auth failures)
 /// preserve an unknown state and are NOT cached as negative results.
 pub async fn probe_sglang_backend_async(endpoint: &str) -> bool {
-    let base = normalize_endpoint_base(endpoint);
+    let trimmed = endpoint.trim();
+    if endpoint_has_userinfo(trimmed) {
+        return false;
+    }
+    let base = normalize_endpoint_base(trimmed);
 
     // 1. Check cache
     if let Some(cached) = get_sglang_capability(&base) {
@@ -488,11 +518,17 @@ pub async fn probe_sglang_backend_async(endpoint: &str) -> bool {
     }
 
     // 3. Bounded HTTP probe
-    let url = format!("{}/get_server_info", base);
+    let Some(parsed_url) = build_sglang_probe_url(trimmed) else {
+        return false;
+    };
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(500))
         .connect_timeout(std::time::Duration::from_millis(300));
-    if super::api_key::is_local_endpoint(&base) {
+    if parsed_url.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    if is_local_endpoint(parsed_url.as_str()) {
         builder = builder.no_proxy();
     }
     let client = match builder.build() {
@@ -500,7 +536,7 @@ pub async fn probe_sglang_backend_async(endpoint: &str) -> bool {
         Err(_) => return false,
     };
 
-    match client.get(&url).send().await {
+    match client.get(parsed_url.as_str()).send().await {
         Ok(resp) => {
             let status = resp.status();
             if status.is_success() {
@@ -529,11 +565,17 @@ pub async fn probe_sglang_backend_async(endpoint: &str) -> bool {
 }
 
 fn probe_sglang_backend_blocking_direct(base: &str) -> (bool, bool) {
-    let url = format!("{}/get_server_info", base);
+    let Some(parsed_url) = build_sglang_probe_url(base) else {
+        return (false, false);
+    };
     let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(500))
         .connect_timeout(std::time::Duration::from_millis(300));
-    if super::api_key::is_local_endpoint(base) {
+    if parsed_url.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    if is_local_endpoint(parsed_url.as_str()) {
         builder = builder.no_proxy();
     }
     let client = match builder.build() {
@@ -541,7 +583,7 @@ fn probe_sglang_backend_blocking_direct(base: &str) -> (bool, bool) {
         Err(_) => return (false, false),
     };
 
-    match client.get(&url).send() {
+    match client.get(parsed_url.as_str()).send() {
         Ok(resp) => {
             let status = resp.status();
             if status.is_success() {
@@ -566,7 +608,11 @@ fn probe_sglang_backend_blocking_direct(base: &str) -> (bool, bool) {
 /// - `Some(false)`: confirmed non-SGLang (e.g. 404 on /get_server_info)
 /// - `None`: unknown / unprobed / transient failure / cold cache inside Tokio runtime
 pub fn check_sglang_backend(endpoint: &str) -> Option<bool> {
-    let base = normalize_endpoint_base(endpoint);
+    let trimmed = endpoint.trim();
+    if endpoint_has_userinfo(trimmed) {
+        return None;
+    }
+    let base = normalize_endpoint_base(trimmed);
 
     // 1. Cached capability
     if let Some(cached) = get_sglang_capability(&base) {
@@ -658,3 +704,46 @@ pub fn is_sglang_serving_deployment(endpoint: &str) -> bool {
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/validation_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod security_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn validate_redacts_endpoint_credentials_and_query_in_errors() {
+        let cfg = Config {
+            endpoint: "ftp://alice:supersecret@example.com/v1?api_key=leakme".to_string(),
+            ..Default::default()
+        };
+        let err = cfg
+            .validate()
+            .expect_err("non-http scheme must fail validation")
+            .to_string();
+        assert!(!err.contains("supersecret"), "password leaked: {err}");
+        assert!(!err.contains("leakme"), "query leaked: {err}");
+
+        let no_host = Config {
+            endpoint: "http:///v1?api_key=leakme2".to_string(),
+            ..Default::default()
+        };
+        let err = no_host
+            .validate()
+            .expect_err("missing host must fail validation")
+            .to_string();
+        assert!(!err.contains("leakme2"), "query leaked: {err}");
+    }
+
+    #[test]
+    fn build_sglang_probe_url_rejects_userinfo_and_strips_query_fragment() {
+        assert!(build_sglang_probe_url("http://user:pass@127.0.0.1:30000/v1").is_none());
+        assert!(build_sglang_probe_url("  https://user@example.com/v1 ").is_none());
+        let parsed = build_sglang_probe_url("  https://example.com/v1?api_key=secret#frag  ")
+            .expect("valid https url");
+        assert_eq!(parsed.as_str(), "https://example.com/get_server_info");
+    }
+
+    #[tokio::test]
+    async fn probe_sglang_backend_async_rejects_userinfo() {
+        assert!(!probe_sglang_backend_async("http://user:pass@127.0.0.1:30000/v1").await);
+    }
+}

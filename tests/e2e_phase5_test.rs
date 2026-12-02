@@ -328,7 +328,7 @@ async fn test_verification_gate_skip_non_code() {
         .await
         .unwrap();
 
-    assert!(report.overall_passed);
+    assert!(!report.overall_passed);
     assert!(report.checks.is_empty());
     assert!(report.suggested_next_steps[0].contains("No code files"));
 }

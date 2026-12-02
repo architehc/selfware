@@ -78,7 +78,8 @@ impl LspClientHandle {
     async fn get(&self) -> Result<&LspClient> {
         self.client
             .get_or_try_init(|| async {
-                let client = LspClient::new(&self.project_root);
+                let safety = resolve_safety_config(self.safety_config.as_ref());
+                let client = LspClient::new(&self.project_root).with_safety_config(safety);
                 client.initialize(&self.project_root).await?;
                 Ok(client)
             })

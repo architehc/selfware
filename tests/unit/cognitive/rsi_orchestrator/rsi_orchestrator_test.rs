@@ -153,6 +153,76 @@ fn test_mutation_is_trivial_empty_edit_list() {
     assert!(mutation_is_trivial(dir.path(), dir.path(), &[]));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_mutation_is_trivial_rejects_unreadable_diffs_instead_of_false_trivial() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let sandbox = dir.path().join("sandbox");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(sandbox.join("src")).unwrap();
+
+    // 1. Neither file exists -> unreadable on both sides -> Err / false (never trivial).
+    let missing = vec!["src/missing.rs".to_string()];
+    assert!(try_mutation_is_trivial(&root, &sandbox, &missing).is_err());
+    assert!(!mutation_is_trivial(&root, &sandbox, &missing));
+
+    // 2. Symlink in sandbox -> read_to_string_capped rejects non-regular file -> Err / false.
+    let target_outside = dir.path().join("outside.rs");
+    std::fs::write(&target_outside, "pub fn sneaky() {}\n").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+    std::os::unix::fs::symlink(&target_outside, sandbox.join("src/lib.rs")).unwrap();
+    let edited = vec!["src/lib.rs".to_string()];
+    assert!(try_mutation_is_trivial(&root, &sandbox, &edited).is_err());
+    assert!(!mutation_is_trivial(&root, &sandbox, &edited));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_merge_sandbox_rejects_symlink_ancestor_before_creating_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_root = dir.path().join("project");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(project_root.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        project_root.join("Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project_root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    init_git_repo(&project_root);
+
+    let sandbox = CompilationSandbox::new(&project_root).unwrap();
+    std::fs::create_dir_all(sandbox.work_dir().join("src/sub/nested")).unwrap();
+    std::fs::write(
+        sandbox.work_dir().join("src/sub/nested/payload.rs"),
+        "pub fn payload() {}\n",
+    )
+    .unwrap();
+
+    // Plant a symlink directory `project/src/sub -> outside` AFTER sandbox creation.
+    std::os::unix::fs::symlink(&outside, project_root.join("src/sub")).unwrap();
+
+    let state_path = project_root.join(".selfware/rsi_state.json");
+    let history_path = project_root.join(".selfware/history.json");
+    let orch = RSIOrchestrator::with_paths(project_root.clone(), state_path, history_path);
+    let applied = crate::cognitive::self_edit::AppliedMutation {
+        edited_files: vec!["src/sub/nested/payload.rs".to_string()],
+        summary: "add nested file".to_string(),
+    };
+
+    let err = orch.merge_sandbox(sandbox, &applied).await.unwrap_err();
+    assert!(
+        err.to_string().contains("symlink") || err.to_string().contains("denied"),
+        "merge_sandbox must reject symlink ancestor: {err}"
+    );
+    assert!(
+        !outside.join("nested").exists(),
+        "merge_sandbox must NOT create directories through a symlink ancestor"
+    );
+}
+
 // ── Trivial-mutation gate: inline comment-text-only changes (pass-3) ──
 
 #[test]
@@ -1300,5 +1370,91 @@ fn test_run_full_sab_scenario_git_isolation_leaves_parent_untouched() {
     assert!(
         !parent_status.contains("duration.rs"),
         "parent repository status must not contain scenario files: {parent_status}"
+    );
+}
+
+#[tokio::test]
+async fn test_execute_cycle_returns_err_when_multiple_eligible_targets_fail_apply() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    let _state = crate::test_support::CwdGuard::hold();
+    crate::safety::killswitch::reset_in_process();
+
+    // Commit a clean baseline with no TODO targets.
+    let dir = create_rsi_fixture_project_with_lib("pub fn baseline() -> usize { 1 }\n");
+    let project_root = dir.path().to_path_buf();
+
+    // Add TWO source files whose comments contain `TODO` as a substring (so
+    // `scan_code_quality` discovers both as eligible targets) without a `\bTODO\b`
+    // word boundary (so `apply_target_in_sandbox` returns `Err` on ALL 2 eligible
+    // targets instead of rewriting comments into `SkippedTrivial`).
+    fs::write(
+        project_root.join("src/uncommitted_a.rs"),
+        "pub fn alpha() -> usize {\n    1 // MYTODO: first failing target\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        project_root.join("src/uncommitted_b.rs"),
+        "pub fn beta() -> usize {\n    2 // MYTODO: second failing target\n}\n",
+    )
+    .unwrap();
+
+    let state_path = project_root.join(".selfware/rsi_state.json");
+    let history_path = project_root.join(".selfware/history.json");
+    let mut orch = RSIOrchestrator::with_paths(project_root, state_path, history_path);
+
+    let targets = orch.edit_orchestrator.analyze_self();
+    let eligible_count = targets
+        .iter()
+        .filter(|t| orch.edit_orchestrator.supports_target(t))
+        .count();
+    assert!(
+        eligible_count >= 2,
+        "precondition: need at least 2 eligible targets, got {eligible_count}"
+    );
+
+    let res = orch.execute_improvement_cycle().await;
+    assert!(
+        res.is_err(),
+        "when all >=2 eligible targets fail apply_target_in_sandbox, cycle must return Err (never Ok(NotImproved)), got: {res:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_merge_sandbox_rejects_in_sandbox_symlink_to_git_config() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    let _state = crate::test_support::CwdGuard::hold();
+    crate::safety::killswitch::reset_in_process();
+
+    let dir = create_rsi_fixture_project_with_lib("pub fn demo() -> usize { 1 }\n");
+    let project_root = dir.path().to_path_buf();
+    let state_path = project_root.join(".selfware/rsi_state.json");
+    let history_path = project_root.join(".selfware/history.json");
+    let orch = RSIOrchestrator::with_paths(project_root.clone(), state_path, history_path);
+
+    let sandbox = orch.edit_orchestrator.create_sandbox().unwrap();
+    // Plant an in-sandbox symlink `sandbox/src/foo.rs -> sandbox/.git/config`.
+    let symlink_target = sandbox.work_dir().join(".git/config");
+    assert!(
+        symlink_target.is_file(),
+        "precondition: sandbox .git/config must exist"
+    );
+    std::os::unix::fs::symlink(&symlink_target, sandbox.work_dir().join("src/foo.rs")).unwrap();
+
+    let applied = crate::cognitive::self_edit::AppliedMutation {
+        edited_files: vec!["src/foo.rs".to_string()],
+        summary: "symlink to .git/config".to_string(),
+    };
+    let err = orch
+        .merge_sandbox(sandbox, &applied)
+        .await
+        .expect_err("merge_sandbox must reject in-sandbox symlink to .git/config");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("symlink"),
+        "error must explain symlink rejection, got: {err}"
+    );
+    assert!(
+        !project_root.join("src/foo.rs").exists(),
+        "rejected symlinked sandbox source must not be written into project root"
     );
 }

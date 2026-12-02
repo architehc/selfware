@@ -719,6 +719,37 @@ fn test_checkpoint_envelope_detects_bad_hash() {
 }
 
 #[test]
+fn test_checkpoint_envelope_fails_when_hmac_key_cannot_be_persisted() {
+    let dir = tempdir().unwrap();
+    let key_path = dir.path().join("state").join("checkpoint_hmac_key");
+    let payload = serde_json::json!({"task_id": "durable_hmac", "step": 3});
+
+    let env1 = CheckpointEnvelope::wrap_with_key_path(payload.clone(), &key_path)
+        .expect("durable HMAC key creation should succeed");
+    assert!(key_path.is_file());
+    assert_eq!(fs::read(&key_path).unwrap().len(), 32);
+    env1.verify_with_key_path(&key_path)
+        .expect("verification across fresh key read must succeed");
+
+    // Corrupt key length on disk -> must fail closed rather than silently overwriting or using ephemeral key.
+    let corrupt_path = dir.path().join("corrupt_hmac_key");
+    fs::write(&corrupt_path, b"short").unwrap();
+    assert!(
+        CheckpointEnvelope::wrap_with_key_path(payload.clone(), &corrupt_path).is_err(),
+        "corrupt HMAC key on disk must return Err"
+    );
+
+    // Unwritable parent (regular file blocking directory creation) -> must return Err, never sign with ephemeral key.
+    let blocker = dir.path().join("blocker_file");
+    fs::write(&blocker, b"x").unwrap();
+    let unwritable = blocker.join("sub").join("checkpoint_hmac_key");
+    assert!(
+        CheckpointEnvelope::wrap_with_key_path(payload, &unwritable).is_err(),
+        "unpersisted HMAC key must fail wrap() rather than signing with an ephemeral session key"
+    );
+}
+
+#[test]
 fn test_save_load_with_integrity() {
     let dir = tempdir().unwrap();
     let manager = CheckpointManager::new(dir.path().to_path_buf()).unwrap();
@@ -3544,4 +3575,49 @@ fn prune_skips_locked_checkpoint_and_never_unlinks_advisory_lock_inode() {
             ".json.lock inode remains identical after subsequent prune"
         );
     }
+}
+
+#[test]
+fn verify_with_key_does_not_leak_expected_hmac_and_caps_key_read() {
+    let dir = tempdir().unwrap();
+    let key_path = dir.path().join("hmac.key");
+
+    // 1. Oversized key file is rejected after reading at most 33 bytes.
+    let huge_key_path = dir.path().join("huge_hmac.key");
+    std::fs::write(&huge_key_path, vec![0x42u8; 4096]).unwrap();
+    let err = CheckpointEnvelope::load_or_create_hmac_key_at(&huge_key_path)
+        .expect_err("oversized key file must be rejected")
+        .to_string();
+    assert!(
+        err.contains("found 33"),
+        "key read must be capped at 33 bytes, got: {err}"
+    );
+
+    // 2. Tampered envelope fails without leaking the expected HMAC digest.
+    let payload = serde_json::json!({"task_id": "t1", "status": "ok"});
+    let valid = CheckpointEnvelope::wrap_with_key_path(payload.clone(), &key_path).unwrap();
+    let expected_hmac = valid.sha256.clone();
+
+    let tampered = CheckpointEnvelope {
+        sha256: "0".repeat(64),
+        payload,
+    };
+    let mismatch_err = tampered
+        .verify_with_key_path(&key_path)
+        .expect_err("wrong HMAC must fail")
+        .to_string();
+    assert!(
+        !mismatch_err.contains(&expected_hmac),
+        "verify_with_key must not leak expected HMAC as an oracle: {mismatch_err}"
+    );
+    assert!(
+        mismatch_err.contains("Checkpoint integrity check failed"),
+        "error should remain descriptive: {mismatch_err}"
+    );
+
+    let malformed = CheckpointEnvelope {
+        sha256: "not-valid-hex!".to_string(),
+        payload: valid.payload,
+    };
+    assert!(malformed.verify_with_key_path(&key_path).is_err());
 }

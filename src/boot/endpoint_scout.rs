@@ -536,29 +536,54 @@ pub async fn probe_openai_endpoint(
     profile_name: Option<String>,
     timeout: Duration,
 ) -> Option<ScoutedEndpoint> {
-    if crate::config::endpoint_has_userinfo(endpoint) {
+    let trimmed = endpoint.trim();
+    if crate::config::endpoint_has_userinfo(trimmed) {
         return None;
     }
-    if let Some(port) = boot_endpoint_port(endpoint) {
+    let mut expected_url = url::Url::parse(trimmed).ok()?;
+    if !matches!(expected_url.scheme(), "http" | "https")
+        || expected_url.host_str().is_none()
+        || !expected_url.username().is_empty()
+        || expected_url.password().is_some()
+    {
+        return None;
+    }
+    expected_url.set_query(None);
+    expected_url.set_fragment(None);
+    let normalized_endpoint = expected_url.as_str().trim_end_matches('/').to_string();
+    if let Some(port) = boot_endpoint_port(&normalized_endpoint) {
         if is_stub_server_healthy(port).await {
             return None;
         }
     }
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    if crate::config::is_local_endpoint(endpoint) {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if expected_url.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    if crate::config::is_local_endpoint(&normalized_endpoint) {
         builder = builder.no_proxy();
     }
     let client = builder.build().ok()?;
-    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    let mut request_url = expected_url.clone();
+    let base_path = request_url.path().trim_end_matches('/').to_string();
+    request_url.set_path(&format!("{base_path}/models"));
     let start = Instant::now();
     let req = crate::config::authorize_request(
-        client.get(&url),
-        endpoint,
+        client.get(request_url.as_str()),
+        &normalized_endpoint,
         api_key.map(str::trim).filter(|k| !k.is_empty()),
     )
     .ok()?;
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
+        return None;
+    }
+    if resp.url().scheme() != expected_url.scheme()
+        || resp.url().host_str() != expected_url.host_str()
+        || resp.url().port_or_known_default() != expected_url.port_or_known_default()
+    {
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
@@ -843,20 +868,53 @@ pub async fn select_candidate_with_functiongemma(
     if reachable.is_empty() {
         return None;
     }
-    if let Some(port) = boot_endpoint_port(gemma_base_url) {
+    let trimmed = gemma_base_url.trim();
+    if crate::config::endpoint_has_userinfo(trimmed) {
+        return None;
+    }
+    let mut expected_url = url::Url::parse(trimmed).ok()?;
+    if !matches!(expected_url.scheme(), "http" | "https")
+        || expected_url.host_str().is_none()
+        || !expected_url.username().is_empty()
+        || expected_url.password().is_some()
+    {
+        return None;
+    }
+    expected_url.set_query(None);
+    expected_url.set_fragment(None);
+    let normalized_base = expected_url.as_str().trim_end_matches('/').to_string();
+    if let Some(port) = boot_endpoint_port(&normalized_base) {
         if is_stub_server_healthy(port).await {
             return None;
         }
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .ok()?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10));
+    if expected_url.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    if crate::config::is_local_endpoint(&normalized_base) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
     let body = build_functiongemma_scout_prompt(failed_endpoint, preferred_model, reachable);
-    let url = format!("{}/chat/completions", gemma_base_url.trim_end_matches('/'));
-    let resp = client.post(&url).json(&body).send().await.ok()?;
+    let mut request_url = expected_url.clone();
+    let base_path = request_url.path().trim_end_matches('/').to_string();
+    request_url.set_path(&format!("{base_path}/chat/completions"));
+    let resp = client
+        .post(request_url.as_str())
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
+        return None;
+    }
+    if resp.url().scheme() != expected_url.scheme()
+        || resp.url().host_str() != expected_url.host_str()
+        || resp.url().port_or_known_default() != expected_url.port_or_known_default()
+    {
         return None;
     }
     let json: serde_json::Value = resp.json().await.ok()?;
@@ -1416,5 +1474,98 @@ mod tests {
         assert!(!redacted_guide.contains("leak"));
         assert!(redacted_guide.contains("Security Note"));
         assert!(redacted_guide.contains("set \"SELFWARE_MODEL=model'sname&calc\""));
+    }
+
+    #[tokio::test]
+    async fn scout_probe_and_functiongemma_selector_refuse_redirects_and_ignore_echoed_listing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Echoed candidate listing `[0] ... [1] ...` followed by `SELECT [1]` selects 1, not 0.
+        let echoed = "Verified live candidates:\n[0] provider=Local | model=boot-assistant\n[1] provider=LAN | model=qwen3.5-27b\nReasoning: [0] is tiny; SELECT [1] for coding.";
+        assert_eq!(parse_functiongemma_selected_index(echoed, 2), Some(1));
+        let echoed_no_select =
+            "[0] provider=Local | model=boot-assistant\n[1] provider=LAN | model=qwen3.5-27b";
+        assert_eq!(
+            parse_functiongemma_selected_index(echoed_no_select, 2),
+            None
+        );
+
+        // 2. Target server that WOULD answer 200 OK if redirects were followed.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target_hits_bg = std::sync::Arc::clone(&target_hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"object":"list","data":[{"id":"ssrf-model"}],"choices":[{"message":{"content":"SELECT [0]"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 3. Redirecting server returning 302 Found -> target_addr.
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = redir_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let redir_endpoint = format!("http://{redir_addr}/v1");
+        assert!(
+            probe_openai_endpoint(
+                &redir_endpoint,
+                "Redirecting Candidate",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_none(),
+            "probe_openai_endpoint must reject 302 redirects without following them"
+        );
+
+        let dummy_candidates = vec![ScoutedEndpoint {
+            provider: "LAN".into(),
+            endpoint: "http://127.0.0.1:8000/v1".into(),
+            model: "qwen3.5-27b".into(),
+            context_length: 65536,
+            latency_ms: 5,
+            profile_name: None,
+        }];
+        assert!(
+            select_candidate_with_functiongemma(
+                &redir_endpoint,
+                "http://127.0.0.1:9999/v1",
+                "qwen3.5-27b",
+                &dummy_candidates,
+            )
+            .await
+            .is_none(),
+            "select_candidate_with_functiongemma must drop 302 redirects without forwarding POST body"
+        );
+        assert_eq!(
+            target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
     }
 }

@@ -1,17 +1,8 @@
 //! Guards for model-supplied strings that become child-process argv.
 //!
-//! Most CLIs we spawn (cargo, rg, docker, npm, pip, yarn, git) parse any
-//! argument that starts with `-` as an option, wherever it sits, unless a
-//! `--` terminator precedes it. A model-supplied "name" such as
-//! `--config=...runner=sh`, `--pre=sh`, `--privileged` or `--prefix /x`
-//! therefore turns into a flag that can run arbitrary programs, widen a
-//! container's privileges, or write outside the workspace. Yolo and Daemon
-//! run these tools without confirmation, so the tool itself must refuse
-//! option-shaped operands before anything is spawned (review, 0.9.2).
-//!
-//! Prefer structural fixes where the CLI supports them (`rg -e <pattern>`,
-//! `git ... -- <path>`); use these guards for positional operands whose CLI
-//! has no reliable terminator, and as defence in depth.
+//! Positional operands starting with `-` must be refused before spawning when
+//! the target CLI lacks a reliable `--` option terminator, preventing
+//! model-supplied names from being parsed as flags.
 
 use anyhow::Result;
 

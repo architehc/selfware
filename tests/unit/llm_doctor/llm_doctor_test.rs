@@ -1724,3 +1724,95 @@ async fn test_preflight_endpoint_skip_env_bypasses_the_probe() {
         None => std::env::remove_var("SELFWARE_SKIP_ENDPOINT_PREFLIGHT"),
     }
 }
+
+#[test]
+fn test_find_matching_model_rejects_arbitrary_substrings_and_matches_exact_or_org_basename() {
+    let models = vec![
+        ModelInfo {
+            id: "boot".into(),
+            max_model_len: Some(4096),
+            raw: serde_json::json!({}),
+        },
+        ModelInfo {
+            id: "Qwen/Qwen3.5-27B-FP8".into(),
+            max_model_len: Some(262_144),
+            raw: serde_json::json!({}),
+        },
+    ];
+
+    // Bidirectional `.contains` false positives must be rejected.
+    assert!(find_matching_model(&models, "boot-assistant").is_none());
+    assert!(find_matching_model(&models, "bo").is_none());
+    assert!(find_matching_model(&models, "27B").is_none());
+    assert!(find_matching_model(&models, "Qwen/Qwen3.5-27B").is_none());
+
+    // Exact, case-insensitive, and org/-stripped exact basename matches succeed.
+    assert_eq!(
+        find_matching_model(&models, "boot").map(|m| m.id.as_str()),
+        Some("boot")
+    );
+    assert_eq!(
+        find_matching_model(&models, "qwen/qwen3.5-27b-fp8").map(|m| m.id.as_str()),
+        Some("Qwen/Qwen3.5-27B-FP8")
+    );
+    assert_eq!(
+        find_matching_model(&models, "Qwen3.5-27B-FP8").map(|m| m.id.as_str()),
+        Some("Qwen/Qwen3.5-27B-FP8")
+    );
+}
+
+#[tokio::test]
+async fn test_preflight_and_doctor_reject_stub_models_and_redact_query_secrets() {
+    let _lock = crate::test_support::state_lock();
+    let saved = std::env::var_os("SELFWARE_SKIP_ENDPOINT_PREFLIGHT");
+    std::env::remove_var("SELFWARE_SKIP_ENDPOINT_PREFLIGHT");
+
+    // 1. Stub `/v1/models` body must be rejected by both `parse_models` and `preflight_endpoint`.
+    let stub_body = serde_json::json!({
+        "object": "list",
+        "is_stub": true,
+        "neural_inference": false,
+        "data": [{"id": "boot-assistant", "is_stub": true, "neural_inference": false}],
+    });
+    assert!(parse_models(&stub_body).is_empty());
+
+    let (stub_addr, stub_srv) = one_shot_models_server("200 OK", stub_body.to_string()).await;
+    let stub_cfg = preflight_config(format!("http://{stub_addr}/v1"), "boot-assistant");
+    let stub_err = preflight_endpoint(&stub_cfg)
+        .await
+        .expect_err("StubHarness /models listing must not pass preflight");
+    stub_srv.await.unwrap();
+    assert!(format!("{stub_err:#}").contains("StubHarness"));
+
+    // 2. Unreachable endpoint with `?api_key=...` query secret must redact the secret from errors!
+    let port = closed_port();
+    let secret_endpoint =
+        format!("http://127.0.0.1:{port}/v1?api_key=super_secret_query_key_999#frag_secret");
+    let secret_cfg = preflight_config(secret_endpoint, "any-model");
+    let preflight_err = preflight_endpoint(&secret_cfg)
+        .await
+        .expect_err("closed port must fail preflight");
+    let err_msg = format!("{preflight_err:#}");
+    assert!(
+        !err_msg.contains("super_secret_query_key_999") && !err_msg.contains("frag_secret"),
+        "preflight error leaked query/fragment secret: {err_msg}"
+    );
+
+    let report = run_llm_doctor_report(&secret_cfg).await.unwrap();
+    assert!(report.had_failures);
+    let reach_detail = report
+        .endpoint_reachable
+        .as_ref()
+        .map(|c| c.detail.as_str())
+        .unwrap_or("");
+    assert!(
+        !reach_detail.contains("super_secret_query_key_999")
+            && !reach_detail.contains("frag_secret"),
+        "llm_doctor report leaked query/fragment secret: {reach_detail}"
+    );
+
+    match saved {
+        Some(v) => std::env::set_var("SELFWARE_SKIP_ENDPOINT_PREFLIGHT", v),
+        None => std::env::remove_var("SELFWARE_SKIP_ENDPOINT_PREFLIGHT"),
+    }
+}

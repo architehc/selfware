@@ -1151,6 +1151,39 @@ fn test_apply_strict_patch_and_is_patch_already_applied_reject_protected_and_esc
     .to_string();
     assert!(!apply_strict_patch(root, &escaping_json));
     assert!(!is_patch_already_applied(root, &escaping_json));
+
+    // 4. Case-variant non-existent protected path must be rejected.
+    let case_prot_diff =
+        "--- /dev/null\n+++ b/src/Safety/new.rs\n@@ -0,0 +1 @@\n+pub fn bypass() {}\n";
+    assert!(!apply_strict_patch(root, case_prot_diff));
+
+    // 5. Git symlink mode 120000 and intermediate directory symlinks must be rejected.
+    let symlink_mode_diff = "\
+diff --git a/src/link b/src/link
+new file mode 120000
+--- /dev/null
++++ b/src/link
+@@ -0,0 +1 @@
++/etc/passwd
+\\ No newline at end of file
+";
+    assert!(
+        !apply_strict_patch(root, symlink_mode_diff),
+        "apply_strict_patch must reject git symlink mode 120000"
+    );
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("ext.rs"), "pub fn ext() {}\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("src/symdir")).unwrap();
+        let sym_traverse =
+            "--- a/src/symdir/ext.rs\n+++ b/src/symdir/ext.rs\n@@ -1 +1 @@\n-pub fn ext() {}\n+pub fn pwned() {}\n";
+        assert!(
+            !apply_strict_patch(root, sym_traverse),
+            "apply_strict_patch must reject intermediate symlink directory"
+        );
+    }
 }
 
 #[test]
@@ -1167,4 +1200,60 @@ fn test_create_shadow_worktree_rejects_traversal_and_flag_refs() {
         let err = create_shadow_worktree_named_at(root, "valid_wt", Some(bad_ref));
         assert!(err.is_err(), "commit/ref '{bad_ref}' must be rejected");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_is_patch_already_applied_rejects_symlinks_and_120777_mode_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::write(outside.path().join("ext.rs"), "pub fn pwned() {}\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("src/symdir")).unwrap();
+
+    // 1. JSON search-replace where replacement already matches outside target via symlink
+    // must still return false (never read through symlink).
+    let sym_json = serde_json::json!([{
+        "file": "src/symdir/ext.rs",
+        "search": "pub fn ext() {}",
+        "replace": "pub fn pwned() {}"
+    }])
+    .to_string();
+    assert!(
+        !is_patch_already_applied(root, &sym_json),
+        "is_patch_already_applied must reject JSON search-replace traversing symlink"
+    );
+
+    // 2. Unified diff traversing intermediate symlink directory (even if reverse-apply would match)
+    // must return false.
+    let sym_diff = "\
+--- a/src/symdir/ext.rs
++++ b/src/symdir/ext.rs
+@@ -1 +1 @@
+-pub fn ext() {}
++pub fn pwned() {}
+";
+    assert!(
+        !is_patch_already_applied(root, sym_diff),
+        "is_patch_already_applied must reject unified diff traversing symlink"
+    );
+
+    // 3. Symlink-mode diff with 120777 must return false even when matching symlink exists on disk.
+    std::os::unix::fs::symlink("/etc/passwd", root.join("src/evil_link")).unwrap();
+    let symlink_mode_120777 = "\
+diff --git a/src/evil_link b/src/evil_link
+new file mode 120777
+index 0000000..1111111
+--- /dev/null
++++ b/src/evil_link
+@@ -0,0 +1 @@
++/etc/passwd
+\\ No newline at end of file
+";
+    assert!(
+        !is_patch_already_applied(root, symlink_mode_120777),
+        "is_patch_already_applied must reject 120777 symlink-mode diff"
+    );
 }

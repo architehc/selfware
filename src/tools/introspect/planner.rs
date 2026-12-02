@@ -637,6 +637,10 @@ enum PlanningStrategy {
     Exploratory,
 }
 
+pub const HEURISTIC_MATCH_PRECISION: &str = "heuristic_lexical";
+pub const HEURISTIC_IMPACT_NOTE: &str =
+    "Matches are lexical identifier and module-import heuristics (comments and string literals excluded), not type-resolved call-graph edges.";
+
 /// Change impact analysis result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactAnalysis {
@@ -647,6 +651,240 @@ pub struct ImpactAnalysis {
     pub tests_affected: Vec<String>,
     pub estimated_files_to_update: usize,
     pub suggested_order: Vec<String>,
+    #[serde(default = "default_match_precision")]
+    pub match_precision: String,
+    #[serde(default = "default_impact_note")]
+    pub note: String,
+}
+
+fn default_match_precision() -> String {
+    HEURISTIC_MATCH_PRECISION.to_string()
+}
+
+fn default_impact_note() -> String {
+    HEURISTIC_IMPACT_NOTE.to_string()
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Match `needle` in `haystack` only at identifier token boundaries so `id` or
+/// `new` never matches `valid`, `builder_new`, or `new_value`.
+fn contains_identifier_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    for (start, _) in haystack.match_indices(needle) {
+        let end = start + needle.len();
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_trivial_module_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && !matches!(
+            stem,
+            "mod" | "lib" | "main" | "index" | "__init__" | "__main__"
+        )
+}
+
+fn contains_call_token(haystack: &str, callee: &str) -> bool {
+    let needle = format!("{callee}(");
+    let bytes = haystack.as_bytes();
+    for (start, _) in haystack.match_indices(&needle) {
+        if start == 0 || !is_ident_byte(bytes[start - 1]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract a single- or double-quoted JS/TS module specifier starting after
+/// optional whitespace at `pos`, verifying via `masked_line` (which preserves
+/// exact 1:1 byte offsets) that the quoted slice was masked as a real string
+/// literal and not a comment or unmasked code.
+fn extract_js_ts_quoted_specifier<'a>(
+    raw_line: &'a str,
+    masked_line: &str,
+    pos: usize,
+) -> Option<(&'a str, usize)> {
+    if raw_line.len() != masked_line.len() || pos >= raw_line.len() {
+        return None;
+    }
+    let raw_bytes = raw_line.as_bytes();
+    let masked_bytes = masked_line.as_bytes();
+    let mut q = pos;
+    while q < raw_bytes.len() && raw_bytes[q].is_ascii_whitespace() {
+        q += 1;
+    }
+    if q >= raw_bytes.len() {
+        return None;
+    }
+    let quote = raw_bytes[q];
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    if masked_bytes[q] != b' ' {
+        return None;
+    }
+    let mut i = q + 1;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'\\' {
+            i = (i + 2).min(raw_bytes.len());
+            continue;
+        }
+        if raw_bytes[i] == quote {
+            let end_inclusive = i;
+            if !masked_bytes[q..=end_inclusive].iter().all(|&b| b == b' ') {
+                return None;
+            }
+            return Some((&raw_line[q + 1..end_inclusive], end_inclusive + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Return true when a JS/TS module specifier string (e.g. `"./widget"`,
+/// `"../ui/widget.ts"`, `"widget"`) resolves to file stem `stem`.
+fn js_ts_specifier_matches_stem(specifier: &str, stem: &str) -> bool {
+    let trimmed = specifier.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(last) = trimmed.rsplit(['/', '\\']).find(|seg| !seg.is_empty()) else {
+        return false;
+    };
+    let last_stem = [".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"]
+        .iter()
+        .find_map(|ext| last.strip_suffix(ext))
+        .unwrap_or(last);
+    last_stem == stem
+}
+
+/// Check only real JS/TS module specifier positions (`import "..."`,
+/// `import/export ... from "..."`, `require("...")`, `import("...")`) anchored
+/// on `masked_line` so comments and non-module string literals are never read.
+fn js_ts_module_specifier_references_stem(raw_line: &str, masked_line: &str, stem: &str) -> bool {
+    if raw_line.len() != masked_line.len() {
+        return false;
+    }
+    let masked_bytes = masked_line.as_bytes();
+    let trimmed = masked_line.trim_start();
+    let trim_offset = masked_line.len() - trimmed.len();
+
+    if trimmed.starts_with("import ") {
+        if let Some((spec, _)) =
+            extract_js_ts_quoted_specifier(raw_line, masked_line, trim_offset + "import ".len())
+        {
+            if js_ts_specifier_matches_stem(spec, stem) {
+                return true;
+            }
+        }
+    }
+
+    if trimmed.starts_with("import ") || trimmed.starts_with("export ") {
+        for (start, _) in masked_line.match_indices("from") {
+            let end = start + "from".len();
+            let left_ok = start == 0 || !is_ident_byte(masked_bytes[start - 1]);
+            let right_ok = end < masked_bytes.len() && masked_bytes[end].is_ascii_whitespace();
+            if left_ok && right_ok {
+                if let Some((spec, _)) = extract_js_ts_quoted_specifier(raw_line, masked_line, end)
+                {
+                    if js_ts_specifier_matches_stem(spec, stem) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    for callee in ["require(", "import("] {
+        for (start, _) in masked_line.match_indices(callee) {
+            if start > 0 && is_ident_byte(masked_bytes[start - 1]) {
+                continue;
+            }
+            if let Some((spec, after)) =
+                extract_js_ts_quoted_specifier(raw_line, masked_line, start + callee.len())
+            {
+                let rest = masked_line[after..].trim_start();
+                if rest.starts_with(')') && js_ts_specifier_matches_stem(spec, stem) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Match module `stem` only in non-trivial import, module declaration, or
+/// qualified-path syntax (`use ...`, `mod ...`, `stem::`, `::stem`, Python
+/// `import`/`from`, JS/TS `import`/`export`/`require`), never in comments,
+/// non-module strings, or arbitrary prose/identifiers.
+fn line_references_module_stem(
+    raw_line: &str,
+    masked_line: &str,
+    stem: &str,
+    language: super::parser::Language,
+) -> bool {
+    if !is_non_trivial_module_stem(stem) {
+        return false;
+    }
+    let trimmed = masked_line.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let is_js_ts = matches!(
+        language,
+        super::parser::Language::TypeScript | super::parser::Language::JavaScript
+    );
+    if is_js_ts && js_ts_module_specifier_references_stem(raw_line, masked_line, stem) {
+        return true;
+    }
+
+    let is_import_or_mod_stmt = trimmed.starts_with("use ")
+        || trimmed.starts_with("pub use ")
+        || trimmed.starts_with("mod ")
+        || trimmed.starts_with("pub mod ")
+        || (trimmed.starts_with("pub(")
+            && (trimmed.contains(") use ") || trimmed.contains(") mod ")))
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("from ")
+        || (is_js_ts
+            && ((trimmed.starts_with("export ")
+                && (trimmed.starts_with("export {")
+                    || trimmed.starts_with("export *")
+                    || trimmed.starts_with("export type {")
+                    || contains_identifier_token(trimmed, "from")))
+                || contains_call_token(masked_line, "require")));
+
+    let bytes = masked_line.as_bytes();
+    for (start, _) in masked_line.match_indices(stem) {
+        let end = start + stem.len();
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let has_leading_colons = start >= 2 && &bytes[start - 2..start] == b"::";
+        let has_trailing_colons = end + 2 <= bytes.len() && &bytes[end..end + 2] == b"::";
+        let has_py_dot = matches!(language, super::parser::Language::Python)
+            && end < bytes.len()
+            && bytes[end] == b'.';
+        if is_import_or_mod_stmt || has_leading_colons || has_trailing_colons || has_py_dot {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -715,7 +953,7 @@ pub(super) async fn analyze_impact_with_safety(
     .await??
     .files;
 
-    let mut non_caller_files: Vec<(PathBuf, String)> = Vec::new();
+    let mut non_caller_files: Vec<(PathBuf, String, String, super::parser::Language)> = Vec::new();
     let mut caller_stems: Vec<String> = Vec::new();
 
     for path in files {
@@ -726,24 +964,31 @@ pub(super) async fn analyze_impact_with_safety(
         // hard-link swap cannot replace the bytes after the link-count check.
         if let Some(content) = super::read_introspect_source(&path, false).await {
             let file_name = path.to_string_lossy().to_lowercase();
+            let file_lang = super::parser::Language::detect(&path, None);
+            let masked_content = super::parser::mask_code_preserving_layout(&content, file_lang);
 
-            let matched_line = content.lines().enumerate().find_map(|(idx, line)| {
-                let matches_symbol = match symbol {
-                    Some(s) => !s.is_empty() && line.contains(s),
-                    None => target_symbols
-                        .iter()
-                        .any(|sym| !sym.is_empty() && line.contains(sym.as_str())),
-                };
-                let matches_target = !target_name.is_empty()
-                    && target_name != "mod"
-                    && target_name != "lib"
-                    && line.contains(&target_name);
-                if matches_symbol || matches_target {
-                    Some(((idx + 1) as u32, line.trim().to_string()))
-                } else {
-                    None
-                }
-            });
+            let matched_line = content
+                .lines()
+                .zip(masked_content.lines())
+                .enumerate()
+                .find_map(|(idx, (raw_line, masked_line))| {
+                    if masked_line.trim().is_empty() {
+                        return None;
+                    }
+                    let matches_symbol = match symbol {
+                        Some(s) => contains_identifier_token(masked_line, s),
+                        None => target_symbols
+                            .iter()
+                            .any(|sym| contains_identifier_token(masked_line, sym.as_str())),
+                    };
+                    let matches_target =
+                        line_references_module_stem(raw_line, masked_line, &target_name, file_lang);
+                    if matches_symbol || matches_target {
+                        Some(((idx + 1) as u32, raw_line.trim().to_string()))
+                    } else {
+                        None
+                    }
+                });
 
             if let Some((line_no, line_text)) = matched_line {
                 let context = if line_text.is_empty() {
@@ -763,24 +1008,28 @@ pub(super) async fn analyze_impact_with_safety(
                     if let Some(stem) = path
                         .file_stem()
                         .map(|s| s.to_string_lossy().to_string())
-                        .filter(|s| !s.is_empty() && s != "mod" && s != "lib" && s != "main")
+                        .filter(|s| is_non_trivial_module_stem(s))
                     {
                         caller_stems.push(stem);
                     }
                     direct_callers.push(info);
                 }
             } else if !file_name.contains("test") {
-                non_caller_files.push((path, content));
+                non_caller_files.push((path, content, masked_content, file_lang));
             }
         }
     }
 
     if !caller_stems.is_empty() {
-        for (path, content) in non_caller_files {
-            if caller_stems
-                .iter()
-                .any(|stem| content.lines().any(|line| line.contains(stem.as_str())))
-            {
+        for (path, content, masked_content, file_lang) in non_caller_files {
+            if caller_stems.iter().any(|stem| {
+                content
+                    .lines()
+                    .zip(masked_content.lines())
+                    .any(|(raw_line, masked_line)| {
+                        line_references_module_stem(raw_line, masked_line, stem.as_str(), file_lang)
+                    })
+            }) {
                 transitive_deps.push(path.to_string_lossy().to_string());
             }
         }
@@ -789,20 +1038,20 @@ pub(super) async fn analyze_impact_with_safety(
     let estimated_files = direct_callers.len();
     let suggested_order = match change_type {
         Some("delete") => vec![
-            "Remove or migrate references in direct callers".to_string(),
-            "Update transitive dependencies".to_string(),
+            "Review heuristic caller references and remove or migrate real call sites".to_string(),
+            "Update transitive module references".to_string(),
             "Update or remove affected tests".to_string(),
             "Delete target and verify compilation".to_string(),
         ],
         Some("rename") => vec![
             "Rename symbol/module in target".to_string(),
-            "Update direct callers to new name".to_string(),
-            "Update transitive dependencies".to_string(),
+            "Update heuristic caller references to new name".to_string(),
+            "Update transitive module references".to_string(),
             "Update tests".to_string(),
             "Verify compilation".to_string(),
         ],
         _ => vec![
-            "Update direct callers".to_string(),
+            "Review and update caller references".to_string(),
             "Update tests".to_string(),
             "Verify compilation".to_string(),
         ],
@@ -816,6 +1065,8 @@ pub(super) async fn analyze_impact_with_safety(
         tests_affected,
         estimated_files_to_update: estimated_files,
         suggested_order,
+        match_precision: HEURISTIC_MATCH_PRECISION.to_string(),
+        note: HEURISTIC_IMPACT_NOTE.to_string(),
     })
 }
 

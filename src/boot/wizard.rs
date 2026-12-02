@@ -429,10 +429,31 @@ fn detect_served_model(card: &RecipeCard) -> Option<DetectedModel> {
 }
 
 fn detect_model_at(endpoint: &str) -> Option<DetectedModel> {
-    let url = format!("{}/models", endpoint.trim_end_matches('/'));
-    let mut builder =
-        reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(2));
-    if crate::config::api_key::is_local_endpoint(endpoint) {
+    let trimmed = endpoint.trim();
+    if crate::config::endpoint_has_userinfo(trimmed) {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let base_path = parsed.path().trim_end_matches('/').to_string();
+    parsed.set_path(&format!("{base_path}/models"));
+    let url = parsed.to_string();
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2));
+    if parsed.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    if crate::config::api_key::is_local_endpoint(parsed.as_str()) {
         builder = builder.no_proxy();
     }
     let client = builder.build().ok()?;

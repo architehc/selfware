@@ -55,3 +55,109 @@ fn test_parse_rust_extracts_module_doc_without_leading_space() {
     assert!(doc.contains("Top-level module documentation"));
     assert!(doc.contains("Second line"));
 }
+
+#[test]
+fn test_rust_span_ignores_braces_and_semicolons_in_strings_comments_and_chars() {
+    let code = r##"pub fn tricky<'a>(input: &'a str) -> &'a str {
+    let close_in_str = "} ; {";
+    let raw = r#"
+pub fn fake_inside_raw_string() {
+}
+"#;
+    let ch_brace = '}';
+    let ch_quote = '\'';
+    // } ; trailing line comment
+    /* outer /* nested } ; */ still comment } */
+    input
+}
+"##;
+    let parsed = parse_rust(code);
+    assert_eq!(parsed.symbols.len(), 1, "{:?}", parsed.symbols);
+    let func = &parsed.symbols[0];
+    assert_eq!(func.name, "tricky");
+    assert_eq!(func.line_start, 1);
+    assert_eq!(func.line_end, Some(12));
+}
+
+#[test]
+fn test_typescript_span_ignores_braces_in_template_literals_and_comments() {
+    let code = r#"export function renderCard(title: string): string {
+    // } comment brace
+    const tpl = `header } ${title} footer`;
+    const quoted = "}";
+    return tpl + quoted;
+}
+"#;
+    let parsed = parse(code, Language::TypeScript);
+    assert_eq!(parsed.symbols.len(), 1, "{:?}", parsed.symbols);
+    let func = &parsed.symbols[0];
+    assert_eq!(func.name, "renderCard");
+    assert_eq!(func.line_start, 1);
+    assert_eq!(func.line_end, Some(6));
+}
+
+#[test]
+fn test_utf8_comments_in_rust_and_typescript_never_panic_on_char_boundaries() {
+    let rust_parsed = parse_rust("pub fn foo() -> // é");
+    assert_eq!(rust_parsed.symbols.len(), 1, "{:?}", rust_parsed.symbols);
+    assert_eq!(rust_parsed.symbols[0].name, "foo");
+    assert_eq!(rust_parsed.symbols[0].signature, "fn foo()");
+
+    let rust_block = parse_rust("pub fn bar() -> /* café */ i32 { 1 }");
+    assert_eq!(rust_block.symbols.len(), 1, "{:?}", rust_block.symbols);
+    assert_eq!(rust_block.symbols[0].name, "bar");
+    assert!(rust_block.symbols[0].signature.contains("i32"));
+
+    let ts_parsed = parse("export function f(): // é", Language::TypeScript);
+    assert_eq!(ts_parsed.symbols.len(), 1, "{:?}", ts_parsed.symbols);
+    assert_eq!(ts_parsed.symbols[0].name, "f");
+    assert_eq!(ts_parsed.symbols[0].signature, "function f()");
+
+    let ts_block = parse(
+        "export function g(): /* café */ string { return 'ok'; }",
+        Language::TypeScript,
+    );
+    assert_eq!(ts_block.symbols.len(), 1, "{:?}", ts_block.symbols);
+    assert_eq!(ts_block.symbols[0].name, "g");
+    assert!(ts_block.symbols[0].signature.contains("string"));
+}
+
+#[test]
+fn test_parse_python_ignores_docstrings_and_comments() {
+    let code = r#"
+"""
+Module docstring with fake definitions:
+import fake_docstring_import
+class FakeDocstringClass:
+    pass
+def fake_docstring_fn(x):
+    return x
+"""
+# import fake_comment_import
+# def fake_comment_fn():
+# class FakeCommentClass:
+
+import os
+
+class RealProcessor:
+    '''
+    def fake_single_quote_doc():
+        pass
+    '''
+    def process(self, data: str = "def fake_in_str():") -> dict:
+        return {}
+"#;
+    let parsed = parse_python(code);
+    let import_paths: Vec<&str> = parsed.imports.iter().map(|i| i.path.as_str()).collect();
+    assert_eq!(import_paths, vec!["os"], "{import_paths:?}");
+
+    let symbol_names: Vec<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(symbol_names.contains(&"RealProcessor"), "{symbol_names:?}");
+    assert!(symbol_names.contains(&"process"), "{symbol_names:?}");
+    assert!(
+        !symbol_names
+            .iter()
+            .any(|n| n.starts_with("fake") || n.starts_with("Fake")),
+        "docstring/comment fakes must not be parsed as symbols: {symbol_names:?}"
+    );
+}

@@ -1075,3 +1075,34 @@ async fn rejected_draft_is_taken_when_one_turn_no_longer_fits_the_budget() {
         .ends_with("citations not corrected: budget"));
     server.stop().await;
 }
+
+#[tokio::test]
+async fn cancelled_run_does_not_complete_via_rejected_draft_at_limit() {
+    let server = MockLlmServer::builder().with_response("x").build().await;
+    let mut config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    config.agent.max_budget_tokens = Some(3_000_000);
+    let mut agent = Agent::new(config).await.unwrap();
+    record_95k_prompt(&agent);
+    let draft = b2_350000().draft;
+    set_rejected_draft(&agent, &draft);
+    agent.client.ensure_budget_floor(2_920_000, 0.0); // 80k left < ~101.5k answer: draft-at-limit eligible
+
+    agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+        "t-cancel-draft".to_string(),
+        "Review code".to_string(),
+    ));
+    agent
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let err = agent
+        .continue_execution()
+        .await
+        .expect_err("cancelled run must return Err even when draft-at-limit is ready");
+    assert!(matches!(
+        err.downcast_ref::<crate::errors::AgentError>(),
+        Some(crate::errors::AgentError::Cancelled)
+    ));
+    agent.reset_cancellation();
+    server.stop().await;
+}

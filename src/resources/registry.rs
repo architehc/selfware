@@ -18,7 +18,7 @@
 use super::context::{current_owner, session_id};
 use super::{Resource, ResourceHandle, ResourceKind, ResourceState, TaskId};
 use crate::lifecycle::{
-    Effect, EventLog, InvalidTransition, ResourceEvent, ResourceMachine, Tracked,
+    Effect, EventLog, InvalidTransition, Machine, ResourceEvent, ResourceMachine, Tracked,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -78,6 +78,15 @@ pub enum TransitionError {
         /// The refusal.
         #[source]
         source: InvalidTransition,
+    },
+    /// Persisting the registry file failed; in-memory state and lifecycle log
+    /// were rolled back.
+    #[error("resource {id}: failed to persist registry: {message}")]
+    Persist {
+        /// The resource.
+        id: String,
+        /// Underlying persistence error details.
+        message: String,
     },
 }
 
@@ -202,14 +211,22 @@ impl ResourceRegistry {
     }
 
     /// Register a resource owned by the current task (see
-    /// [`super::context::current_owner`]). Returns its registry id.
-    pub fn register(&self, new: NewResource) -> String {
+    /// [`super::context::current_owner`]). Returns its registry id once
+    /// durably persisted (or recorded in memory for [`Self::in_memory`]).
+    pub fn register(&self, new: NewResource) -> Result<String> {
         let (task, agent) = current_owner();
         self.register_owned(new, task, agent)
     }
 
-    /// Register a resource with an explicit owner.
-    pub fn register_owned(&self, new: NewResource, task: TaskId, agent: Option<String>) -> String {
+    /// Register a resource with an explicit owner, propagating any persistence
+    /// failure and rolling back the in-memory entry if the registry file write
+    /// fails.
+    pub fn register_owned(
+        &self,
+        new: NewResource,
+        task: TaskId,
+        agent: Option<String>,
+    ) -> Result<String> {
         let now = Utc::now();
         let id = format!("res-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let resource = Resource {
@@ -226,61 +243,103 @@ impl ResourceRegistry {
             label: new.label,
             note: None,
         };
-        Tracked::<ResourceMachine>::new(&id, resource.state, self.events.clone())
-            .with_owner(&resource.owner_task)
-            .record_created(&format!(
-                "registered: {} {}",
-                resource.kind,
-                resource.describe()
-            ));
-        let mut inner = self.lock();
-        if !inner.session_recorded {
-            inner.session_recorded = true;
-            let session = self.session.clone();
-            inner.file.sessions.retain(|s| s.id != session.id);
-            inner.file.sessions.push(session);
+        let created_msg = format!("registered: {} {}", resource.kind, resource.describe());
+        let owner_for_event = resource.owner_task.clone();
+        let init_state = resource.state;
+
+        {
+            let mut inner = self.lock();
+            let prev_session_recorded = inner.session_recorded;
+            let prev_sessions = (!prev_session_recorded).then(|| inner.file.sessions.clone());
+            if !inner.session_recorded {
+                inner.session_recorded = true;
+                let session = self.session.clone();
+                inner.file.sessions.retain(|s| s.id != session.id);
+                inner.file.sessions.push(session);
+            }
+            inner.touched.insert(id.clone());
+            inner.file.resources.push(resource);
+            if let Err(err) = self.persist(&mut inner) {
+                inner.file.resources.retain(|r| r.id != id);
+                inner.touched.remove(&id);
+                if let Some(sessions) = prev_sessions {
+                    inner.session_recorded = prev_session_recorded;
+                    inner.file.sessions = sessions;
+                }
+                return Err(err);
+            }
         }
-        inner.touched.insert(id.clone());
-        inner.file.resources.push(resource);
-        self.persist(&mut inner);
-        id
+
+        Tracked::<ResourceMachine>::new(&id, init_state, self.events.clone())
+            .with_owner(&owner_for_event)
+            .record_created(&created_msg);
+        Ok(id)
     }
 
     /// Adopt an externally discovered resource (e.g. a labelled container
     /// found by the reaper) so its drain outcome is recorded.
-    pub fn adopt(&self, resource: Resource) {
-        Tracked::<ResourceMachine>::new(&resource.id, resource.state, self.events.clone())
-            .with_owner(&resource.owner_task)
-            .record_created(&format!(
-                "adopted by the reaper: {} {} found by label",
-                resource.kind,
-                resource.describe()
-            ));
-        let mut inner = self.lock();
-        inner.touched.insert(resource.id.clone());
-        inner.file.resources.retain(|r| r.id != resource.id);
-        inner.file.resources.push(resource);
-        self.persist(&mut inner);
+    ///
+    /// Propagates any persistence failure and rolls back the in-memory entry
+    /// (without emitting a lifecycle event) if the registry file write fails.
+    pub fn adopt(&self, resource: Resource) -> Result<()> {
+        let id = resource.id.clone();
+        let init_state = resource.state;
+        let owner_for_event = resource.owner_task.clone();
+        let adopted_msg = format!(
+            "adopted by the reaper: {} {} found by label",
+            resource.kind,
+            resource.describe()
+        );
+
+        {
+            let mut inner = self.lock();
+            let prev_resources = inner.file.resources.clone();
+            let prev_touched = inner.touched.contains(&id);
+            inner.touched.insert(id.clone());
+            inner.file.resources.retain(|r| r.id != id);
+            inner.file.resources.push(resource);
+            if let Err(err) = self.persist(&mut inner) {
+                inner.file.resources = prev_resources;
+                if !prev_touched {
+                    inner.touched.remove(&id);
+                }
+                return Err(err);
+            }
+        }
+
+        Tracked::<ResourceMachine>::new(&id, init_state, self.events.clone())
+            .with_owner(&owner_for_event)
+            .record_created(&adopted_msg);
+        Ok(())
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut Resource)) -> bool {
         let mut inner = self.lock();
-        let Some(resource) = inner.file.resources.iter_mut().find(|r| r.id == id) else {
+        let Some(idx) = inner.file.resources.iter().position(|r| r.id == id) else {
             return false;
         };
-        f(resource);
-        resource.updated_at = Utc::now();
+        let prev_resource = inner.file.resources[idx].clone();
+        let prev_touched = inner.touched.contains(id);
+        f(&mut inner.file.resources[idx]);
+        inner.file.resources[idx].updated_at = Utc::now();
         inner.touched.insert(id.to_string());
-        self.persist(&mut inner);
+        if self.persist(&mut inner).is_err() {
+            inner.file.resources[idx] = prev_resource;
+            if !prev_touched {
+                inner.touched.remove(id);
+            }
+            return false;
+        }
         true
     }
 
     /// Apply `event` to resource `id` through [`ResourceMachine`]. On success
-    /// the state changes, `note` replaces the resource's note, the transition
-    /// is appended to the event log with `cause`, and the effects of
-    /// entering the new state are returned (a `leaked` resource raises
-    /// [`Effect::LeakAlarm`], logged here as a warning). A refused event is a
-    /// typed error, logged, and changes nothing.
+    /// the state changes, `note` replaces the resource's note, the registry is
+    /// durably persisted, the transition is appended to the event log with
+    /// `cause`, and the effects of entering the new state are returned (a
+    /// `leaked` resource raises [`Effect::LeakAlarm`], logged here as a
+    /// warning). A refused event or persistence failure is a typed error,
+    /// logged, and leaves both memory and the lifecycle event log unchanged.
     pub fn transition(
         &self,
         id: &str,
@@ -289,14 +348,13 @@ impl ResourceRegistry {
         note: Option<String>,
     ) -> Result<Vec<Effect>, TransitionError> {
         let mut inner = self.lock();
-        let Some(resource) = inner.file.resources.iter_mut().find(|r| r.id == id) else {
+        let Some(idx) = inner.file.resources.iter().position(|r| r.id == id) else {
             tracing::warn!("resource registry: {event:?} for unknown resource {id} ignored");
             return Err(TransitionError::NotFound(id.to_string()));
         };
-        let mut tracked = Tracked::<ResourceMachine>::new(id, resource.state, self.events.clone())
-            .with_owner(&resource.owner_task);
-        let effects = match tracked.apply(event, cause) {
-            Ok(effects) => effects,
+        let prev_state = inner.file.resources[idx].state;
+        let next_state = match ResourceMachine::next(&prev_state, &event) {
+            Ok(next) => next,
             Err(source) => {
                 let err = TransitionError::Invalid {
                     id: id.to_string(),
@@ -306,20 +364,46 @@ impl ResourceRegistry {
                 return Err(err);
             }
         };
-        resource.state = *tracked.state();
-        resource.note = note;
-        resource.updated_at = Utc::now();
+
+        let prev_resource = inner.file.resources[idx].clone();
+        let prev_touched = inner.touched.contains(id);
+        let owner_for_event = prev_resource.owner_task.clone();
+        let kind_for_alarm = prev_resource.kind;
+        let desc_for_alarm = prev_resource.describe();
+
+        inner.file.resources[idx].state = next_state;
+        inner.file.resources[idx].note = note.clone();
+        inner.file.resources[idx].updated_at = Utc::now();
+        inner.touched.insert(id.to_string());
+
+        if let Err(err) = self.persist(&mut inner) {
+            inner.file.resources[idx] = prev_resource;
+            if !prev_touched {
+                inner.touched.remove(id);
+            }
+            return Err(TransitionError::Persist {
+                id: id.to_string(),
+                message: format!("{err:#}"),
+            });
+        }
+
+        let mut tracked = Tracked::<ResourceMachine>::new(id, prev_state, self.events.clone())
+            .with_owner(&owner_for_event);
+        let effects = tracked
+            .apply(event, cause)
+            .map_err(|source| TransitionError::Invalid {
+                id: id.to_string(),
+                source,
+            })?;
         if effects.contains(&Effect::LeakAlarm) {
             tracing::warn!(
                 "resource LEAKED: {} {} (owner {}): {} — see `selfware resources`, clean up with `selfware resources reap`",
-                resource.kind,
-                resource.describe(),
-                resource.owner_task,
-                resource.note.as_deref().unwrap_or(cause)
+                kind_for_alarm,
+                desc_for_alarm,
+                owner_for_event,
+                note.as_deref().unwrap_or(cause)
             );
         }
-        inner.touched.insert(id.to_string());
-        self.persist(&mut inner);
         Ok(effects)
     }
 
@@ -399,16 +483,18 @@ impl ResourceRegistry {
         inner.file.clone()
     }
 
-    fn persist(&self, inner: &mut Inner) {
+    fn persist(&self, inner: &mut Inner) -> Result<()> {
         let Some(path) = &self.path else {
-            return;
+            return Ok(());
         };
         if let Err(e) = self.persist_to(path, inner) {
             tracing::warn!(
                 "resource registry: could not write {}: {e:#}",
                 path.display()
             );
+            return Err(e);
         }
+        Ok(())
     }
 
     fn persist_to(&self, path: &Path, inner: &mut Inner) -> Result<()> {
@@ -423,12 +509,14 @@ impl ResourceRegistry {
             .with_context(|| format!("open {}", lock_path.display()))?;
         lock.lock().context("lock resource registry")?;
         let disk = read_file(path);
-        merge_into(inner, disk);
-        prune(&mut inner.file, &self.session.id);
-        inner.file.version = 1;
-        let json = serde_json::to_string_pretty(&inner.file)?;
+        let mut merged = inner.file.clone();
+        merge_into_file(&mut merged, &inner.touched, disk);
+        prune(&mut merged, &self.session.id);
+        merged.version = 1;
+        let json = serde_json::to_string_pretty(&merged)?;
         crate::session::checkpoint::write_bytes_atomically(path, json.as_bytes(), 0o600)
             .with_context(|| format!("atomically write {}", path.display()))?;
+        inner.file = merged;
         let _ = lock.unlock();
         Ok(())
     }
@@ -437,28 +525,31 @@ impl ResourceRegistry {
 /// Merge the on-disk state into memory: our touched entries win, everything
 /// else is taken from disk (another session may have changed or pruned it).
 fn merge_into(inner: &mut Inner, disk: RegistryFile) {
-    let mut resources: Vec<Resource> = inner
-        .file
+    merge_into_file(&mut inner.file, &inner.touched, disk);
+}
+
+fn merge_into_file(file: &mut RegistryFile, touched: &HashSet<String>, disk: RegistryFile) {
+    let mut resources: Vec<Resource> = file
         .resources
         .iter()
-        .filter(|r| inner.touched.contains(&r.id))
+        .filter(|r| touched.contains(&r.id))
         .cloned()
         .collect();
     for r in disk.resources {
-        if !inner.touched.contains(&r.id) {
+        if !touched.contains(&r.id) {
             resources.push(r);
         }
     }
     resources.sort_by_key(|r| r.created_at);
-    inner.file.resources = resources;
+    file.resources = resources;
 
     let mut sessions = disk.sessions;
-    for s in &inner.file.sessions {
+    for s in &file.sessions {
         if !sessions.iter().any(|d| d.id == s.id) {
             sessions.push(s.clone());
         }
     }
-    inner.file.sessions = sessions;
+    file.sessions = sessions;
 }
 
 fn prune(file: &mut RegistryFile, current: &str) {

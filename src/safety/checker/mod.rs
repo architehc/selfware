@@ -53,6 +53,16 @@ fn strip_unc_prefix_pathbuf(p: PathBuf) -> PathBuf {
     p
 }
 
+/// Case-insensitive `glob::MatchOptions` matching `glob::Pattern::matches`
+/// defaults (`require_literal_separator: false`, `require_literal_leading_dot: false`)
+/// except with `case_sensitive: false`, so denied-path globs cannot be bypassed
+/// on case-insensitive volumes (APFS, NTFS) or via alternate-case path spellings.
+pub(crate) const DENIED_GLOB_MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: false,
+    require_literal_separator: false,
+    require_literal_leading_dot: false,
+};
+
 /// Convert OS-native path separators to forward slashes for glob matching.
 ///
 /// The `glob` crate treats `\` as an escape character on every platform, so a

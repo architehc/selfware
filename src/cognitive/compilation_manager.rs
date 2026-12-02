@@ -301,6 +301,19 @@ impl CompilationSandbox {
         self.parse_output(output)
     }
 
+    /// Build targets (cargo build)
+    pub fn build(&self) -> Result<CompileResult> {
+        info!("Running 'cargo build' in sandbox");
+        let output = Command::new(crate::tools::cargo::cargo_program())
+            .sanitized_env()
+            .pin_rustup_toolchain()
+            .arg("build")
+            .current_dir(&self.work_dir)
+            .output()?;
+
+        self.parse_output(output)
+    }
+
     /// Full verification pipeline (check -> test -> build)
     pub fn verify(&self) -> Result<bool> {
         let check_res = self.check()?;
@@ -319,6 +332,16 @@ impl CompilationSandbox {
                 "Sandbox test failed:
 {}",
                 test_res.stderr
+            );
+            return Ok(false);
+        }
+
+        let build_res = self.build()?;
+        if !build_res.success {
+            error!(
+                "Sandbox build failed:
+{}",
+                build_res.stderr
             );
             return Ok(false);
         }

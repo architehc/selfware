@@ -401,6 +401,23 @@ fn audit_not_performed_downgrades_the_success_banner_but_not_the_kind() {
     assert!(!banner.contains('✅'), "{banner}");
     assert!(banner.contains("NOT PERFORMED"), "{banner}");
 
+    // Read-only / NoChange runs with NotPerformed audit must also withhold ✅.
+    let no_change_base = FailureMode {
+        kind: FailureKind::NoChange,
+        ..base.clone()
+    };
+    let no_change_mode = with_audit_status(no_change_base, Some(&not_performed));
+    assert_eq!(no_change_mode.kind, FailureKind::NoChange);
+    assert!(!no_change_mode.is_clean_success());
+    assert!(!no_change_mode.is_plain_no_change());
+    let no_change_banner = no_change_mode.cli_banner();
+    assert!(!no_change_banner.contains('✅'), "{no_change_banner}");
+    assert!(no_change_banner.contains("⚠️"), "{no_change_banner}");
+    assert!(
+        no_change_banner.contains("NOT PERFORMED"),
+        "{no_change_banner}"
+    );
+
     // A performed audit, or no audit at all, leaves the verdict untouched.
     let performed = crate::agent::RequirementsAuditStatus::Performed("ALL ADDRESSED".to_string());
     let clean = with_audit_status(base.clone(), Some(&performed));
@@ -1113,4 +1130,69 @@ async fn classify_gateway_timeout_gives_proxy_tunnel_advice_not_wall_clock() {
         "advice should point to proxy/tunnel streaming rather than --max-wall-secs: {}",
         mode.advice
     );
+}
+
+#[test]
+fn audit_open_findings_withholds_clean_success_banner_without_changing_kind() {
+    use crate::agent::failure_mode::AUDIT_OPEN_FINDINGS_NOTE;
+
+    let base_edit = FailureMode {
+        restored_files: Vec::new(),
+        kind: FailureKind::Success,
+        evidence:
+            "4 mutating tool calls, 8 total tool calls, 0 progress guards, completed naturally"
+                .to_string(),
+        advice: "-".to_string(),
+    };
+    let open_ledger = crate::agent::RequirementsAuditStatus::FindingsLedger {
+        verdict: "UNADDRESSED(2)".to_string(),
+        resolved: 1,
+        wontfix: 0,
+        open: 1,
+    };
+
+    let mode = with_audit_status(base_edit.clone(), Some(&open_ledger));
+    assert_eq!(
+        mode.kind,
+        FailureKind::Success,
+        "process exit kind unchanged"
+    );
+    assert!(
+        mode.evidence.contains(AUDIT_OPEN_FINDINGS_NOTE),
+        "evidence must record open findings: {}",
+        mode.evidence
+    );
+    assert!(
+        !mode.is_clean_success(),
+        "open audit findings must withhold clean success"
+    );
+    let banner = mode.cli_banner();
+    assert!(!banner.contains('✅'), "{banner}");
+    assert!(!banner.contains("completed successfully"), "{banner}");
+    assert!(banner.contains("still OPEN"), "{banner}");
+    assert!(
+        banner.contains("UNADDRESSED(2)"),
+        "closing parenthesis of UNADDRESSED(2) must not be stripped: {banner}"
+    );
+    assert!(mode.clean_success_caveat().is_some());
+
+    // Read-only / NoChange runs with open audit findings also withhold ✅.
+    let base_ro = FailureMode {
+        kind: FailureKind::NoChange,
+        ..base_edit.clone()
+    };
+    let ro_mode = with_audit_status(base_ro, Some(&open_ledger));
+    assert_eq!(ro_mode.kind, FailureKind::NoChange);
+    assert!(!ro_mode.is_clean_success());
+    assert!(!ro_mode.is_plain_no_change());
+
+    // A ledger where all findings were closed still earns a clean ✅.
+    let closed_ledger = crate::agent::RequirementsAuditStatus::FindingsLedger {
+        verdict: "UNADDRESSED(2)".to_string(),
+        resolved: 2,
+        wontfix: 0,
+        open: 0,
+    };
+    let clean = with_audit_status(base_edit, Some(&closed_ledger));
+    assert!(clean.is_clean_success(), "{}", clean.cli_banner());
 }

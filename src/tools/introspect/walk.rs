@@ -44,6 +44,10 @@ pub(crate) struct SourceWalk {
     pub dirs_not_walked: usize,
     /// Whether the `git ls-files` listing filtered the result.
     pub gitignore_applied: bool,
+    /// When `git ls-files` failed (rather than `target` not being in a git
+    /// work tree), records the failure reason so callers never report an
+    /// unfiltered git-repo walk as complete or "not a git repository".
+    pub gitignore_error: Option<String>,
 }
 
 /// Walk `target` for code files.
@@ -150,20 +154,26 @@ pub(crate) fn source_files(
     // NOTE(fixer S): single `git ls-files` spawn, via the inventory helper
     // (sanitized env); route through the shared git-spawn helper.
     if !walk.files.is_empty() {
-        if let Some(visible) = crate::analysis::repo_inventory::git_visible_files(target) {
-            let kept: Vec<PathBuf> = walk
-                .files
-                .iter()
-                .filter(|p| {
-                    p.strip_prefix(target)
-                        .map(|rel| visible.contains(&slash(rel)))
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect();
-            if !kept.is_empty() {
-                walk.files = kept;
-                walk.gitignore_applied = true;
+        match crate::analysis::repo_inventory::probe_git_visible_files(target) {
+            crate::analysis::repo_inventory::GitVisibleProbe::Visible(visible) => {
+                let kept: Vec<PathBuf> = walk
+                    .files
+                    .iter()
+                    .filter(|p| {
+                        p.strip_prefix(target)
+                            .map(|rel| visible.contains(&slash(rel)))
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect();
+                if !kept.is_empty() {
+                    walk.files = kept;
+                    walk.gitignore_applied = true;
+                }
+            }
+            crate::analysis::repo_inventory::GitVisibleProbe::NotAGitRepository => {}
+            crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(reason) => {
+                walk.gitignore_error = Some(reason);
             }
         }
     }

@@ -185,6 +185,8 @@ pub struct SecretPattern {
     pub pattern: String,
     /// Pre-compiled regex (avoids recompilation on every scan and enables size limits)
     pub compiled: Option<regex::Regex>,
+    /// Regex compilation error when `pattern` failed to compile
+    pub compile_error: Option<String>,
     /// Severity
     pub severity: SecuritySeverity,
     /// Description
@@ -192,15 +194,38 @@ pub struct SecretPattern {
 }
 
 impl SecretPattern {
-    pub fn new(name: &str, pattern: &str, severity: SecuritySeverity) -> Self {
+    /// Construct a validated [`SecretPattern`], returning an error if `pattern` fails to compile.
+    pub fn try_new(
+        name: &str,
+        pattern: &str,
+        severity: SecuritySeverity,
+    ) -> Result<Self, regex::Error> {
         let compiled = regex::RegexBuilder::new(pattern)
             .size_limit(1 << 20) // 1 MB limit to mitigate ReDoS
+            .build()?;
+        Ok(Self {
+            name: name.to_string(),
+            pattern: pattern.to_string(),
+            compiled: Some(compiled),
+            compile_error: None,
+            severity,
+            description: format!("Potential {} detected", name),
+        })
+    }
+
+    pub fn new(name: &str, pattern: &str, severity: SecuritySeverity) -> Self {
+        let (compiled, compile_error) = match regex::RegexBuilder::new(pattern)
+            .size_limit(1 << 20) // 1 MB limit to mitigate ReDoS
             .build()
-            .ok();
+        {
+            Ok(re) => (Some(re), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
         Self {
             name: name.to_string(),
             pattern: pattern.to_string(),
             compiled,
+            compile_error,
             severity,
             description: format!("Potential {} detected", name),
         }
@@ -211,6 +236,8 @@ impl SecretPattern {
 pub struct SecretScanner {
     /// Secret patterns
     patterns: Vec<SecretPattern>,
+    /// Custom pattern compilation failures recorded on rejection
+    compile_errors: Vec<(String, String)>,
     /// Files to skip
     _skip_files: Vec<String>,
     /// Findings
@@ -221,6 +248,7 @@ impl SecretScanner {
     pub fn new() -> Self {
         Self {
             patterns: Self::default_patterns(),
+            compile_errors: Vec::new(),
             _skip_files: vec![
                 ".git".to_string(),
                 "node_modules".to_string(),
@@ -378,9 +406,26 @@ impl SecretScanner {
         ]
     }
 
-    /// Add a custom pattern
-    pub fn add_pattern(&mut self, pattern: SecretPattern) {
+    /// Add a custom pattern, returning `Err` (and recording the compile failure)
+    /// rather than arming a silent no-op if the pattern regex failed to compile.
+    pub fn add_pattern(&mut self, pattern: SecretPattern) -> Result<(), String> {
+        if pattern.compiled.is_none() {
+            let reason = pattern.compile_error.clone().unwrap_or_else(|| {
+                format!(
+                    "Invalid regex pattern '{}' for '{}'",
+                    pattern.pattern, pattern.name
+                )
+            });
+            self.compile_errors.push((pattern.name, reason.clone()));
+            return Err(reason);
+        }
         self.patterns.push(pattern);
+        Ok(())
+    }
+
+    /// Custom pattern compilation errors rejected by [`Self::add_pattern`].
+    pub fn compile_errors(&self) -> &[(String, String)] {
+        &self.compile_errors
     }
 
     /// Scan content for secrets
@@ -487,6 +532,8 @@ pub struct VulnerabilityPattern {
 pub struct VulnerabilityDetector {
     /// Vulnerability patterns
     patterns: Vec<VulnerabilityPattern>,
+    /// Custom pattern compilation failures recorded on rejection
+    compile_errors: Vec<(String, String)>,
     /// Findings
     findings: Vec<SecurityFinding>,
 }
@@ -517,6 +564,7 @@ impl VulnerabilityDetector {
     pub fn new() -> Self {
         Self {
             patterns: Self::default_patterns(),
+            compile_errors: Vec::new(),
             findings: Vec::new(),
         }
     }
@@ -616,9 +664,23 @@ impl VulnerabilityDetector {
         ]
     }
 
-    /// Add a custom pattern
-    pub fn add_pattern(&mut self, pattern: VulnerabilityPattern) {
+    /// Add a custom pattern, returning `Err` if its regex fails to compile.
+    pub fn add_pattern(&mut self, pattern: VulnerabilityPattern) -> Result<(), String> {
+        if let Err(err) = regex::RegexBuilder::new(&pattern.pattern)
+            .size_limit(1 << 20)
+            .build()
+        {
+            let reason = err.to_string();
+            self.compile_errors.push((pattern.name, reason.clone()));
+            return Err(reason);
+        }
         self.patterns.push(pattern);
+        Ok(())
+    }
+
+    /// Custom pattern compilation errors rejected by [`Self::add_pattern`].
+    pub fn compile_errors(&self) -> &[(String, String)] {
+        &self.compile_errors
     }
 
     /// Scan content for vulnerabilities

@@ -257,10 +257,8 @@ struct PlaywrightBridge {
     reader_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Watches direct-child exit even when a descendant keeps stdout open.
     exit_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Task that drains the bridge's stderr concurrently, so a >64KB burst of
-    /// Chromium logging cannot fill the pipe and stall Node (2026-09-21
-    /// review: the pipe was never read — the parent stalled, the child
-    /// stalled, the agent deadlocked until the command timed out).
+    /// Drains the bridge's stderr concurrently so bursts of Chromium output
+    /// cannot fill the OS pipe buffer and stall the child process.
     stderr_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Process-group id of the bridge, captured at spawn. On unix the bridge
     /// is spawned with `process_group(0)`, making it the leader of its own
@@ -334,6 +332,21 @@ impl PlaywrightBridge {
         args: &[&str],
         proxy: Option<GuardedProxy>,
     ) -> Result<Self> {
+        Self::spawn_program_with_proxy_and_registry(
+            program,
+            args,
+            proxy,
+            crate::resources::ResourceRegistry::global(),
+        )
+        .await
+    }
+
+    async fn spawn_program_with_proxy_and_registry(
+        program: &str,
+        args: &[&str],
+        proxy: Option<GuardedProxy>,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Self> {
         info!("Spawning playwright-bridge: {} {:?}", program, args);
 
         let mut cmd = Command::new(program);
@@ -395,24 +408,38 @@ impl PlaywrightBridge {
         // this pgid to reach Chromium too, but only while the live Child handle
         // still proves that the unreaped leader owns the same numeric id.
         let pgid = cfg!(unix).then(|| child.id()).flatten();
-        let registry_entry = child.id().map(|pid| {
-            use crate::resources::{NewResource, ResourceHandle, ResourceKind, ResourceRegistry};
-            ResourceRegistry::global().register_owned(
-                NewResource::new(
-                    ResourceKind::Browser,
-                    ResourceHandle::Process {
-                        pid,
-                        pgid: cfg!(unix).then_some(pid),
-                        start_time: crate::resources::driver::process_start_time(pid),
-                        managed_id: None,
-                    },
-                    "playwright bridge (page_control)",
-                )
-                .keep(true),
-                crate::resources::context::session_owner(),
-                None,
-            )
-        });
+        let registry_entry = match child.id() {
+            Some(pid) => {
+                use crate::resources::{NewResource, ResourceHandle, ResourceKind};
+                match registry.register_owned(
+                    NewResource::new(
+                        ResourceKind::Browser,
+                        ResourceHandle::Process {
+                            pid,
+                            pgid: cfg!(unix).then_some(pid),
+                            start_time: crate::resources::driver::process_start_time(pid),
+                            managed_id: None,
+                        },
+                        "playwright bridge (page_control)",
+                    )
+                    .keep(true),
+                    crate::resources::context::session_owner_of(&registry.session().id),
+                    None,
+                ) {
+                    Ok(id) => Some(id),
+                    Err(err) => {
+                        // Never leave an untracked Playwright bridge / Chromium
+                        // process group running: tear down its process group and
+                        // reap the child before propagating the error.
+                        kill_bridge_group_while_unreaped(&child, pgid);
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        return Err(err).context("Failed to persist playwright bridge resource");
+                    }
+                }
+            }
+            None => None,
+        };
 
         let stdin = child
             .stdin
@@ -1382,3 +1409,47 @@ async fn ensure_page_output_parent(output_path: &std::path::Path) -> Result<()> 
 #[cfg(test)]
 #[path = "../../tests/unit/tools/page_controller/page_controller_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod persist_failure_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawn_kills_bridge_and_returns_error_when_registry_persist_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"blocker").expect("write blocker file");
+        let failing_registry =
+            crate::resources::ResourceRegistry::at_path(blocker.join("resources.json"));
+
+        // `sleep 300` would block `child.wait().await` for 5 minutes unless
+        // the persist-failure path kills its process group and reaps it first.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            PlaywrightBridge::spawn_program_with_proxy_and_registry(
+                "sleep",
+                &["300"],
+                None,
+                &failing_registry,
+            ),
+        )
+        .await
+        .expect("persist failure must kill and reap bridge child promptly");
+
+        let err = match result {
+            Ok(_) => {
+                panic!("persist failure must fail bridge spawn instead of leaving it untracked")
+            }
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed to persist playwright bridge resource"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            failing_registry.unreleased().is_empty(),
+            "failed persist must leave no registry entry behind"
+        );
+    }
+}

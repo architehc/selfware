@@ -199,6 +199,7 @@ async fn check_round_trip(plan: RoundTripPlan) -> BootCheck {
             let guard = model::spawn_server(&server, &model, model::SERVER_PORT).await?;
             let client = reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(120))
                 .build()?;
             let body = chat::build_messages("Reply with exactly: boot-ok", None);
@@ -206,6 +207,7 @@ async fn check_round_trip(plan: RoundTripPlan) -> BootCheck {
         };
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(120))
             .build()?;
         let body = chat::build_messages("Reply with exactly: boot-ok", None);

@@ -217,6 +217,10 @@ fn test_deny_list_all_patterns() {
     // All denied patterns
     assert!(orchestrator.is_denied(&make_target("src/safety/checker.rs")));
     assert!(orchestrator.is_denied(&make_target("src/safety/path_validator.rs")));
+    assert!(orchestrator.is_denied(&make_target("src/Safety/new_not_yet_existing.rs")));
+    assert!(orchestrator.is_denied(&make_target("Safety/new_not_yet_existing.rs")));
+    assert!(orchestrator.is_denied(&make_target("agents.md")));
+    assert!(orchestrator.is_denied(&make_target(".Selfware/KILLSWITCH")));
     assert!(orchestrator.is_denied(&make_target("Cargo.toml")));
     assert!(orchestrator.is_denied(&make_target(".github/workflows/ci.yml")));
     assert!(orchestrator.is_denied(&make_target("src/main.rs")));
@@ -1145,5 +1149,47 @@ fn test_rewrite_todo_fixme_marker_preserves_string_literals_and_skips_commentles
     assert!(
         updated.contains("let label = \"TODO: keep literal\"; // Resolved: rewrite comment"),
         "must preserve string literal and rewrite only the comment, got: {updated}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_is_denied_catches_nonexistent_file_under_symlinked_subdir() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    crate::safety::killswitch::reset_in_process();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src_dir = root.join("src");
+    let safety_dir = src_dir.join("safety");
+    std::fs::create_dir_all(&safety_dir).unwrap();
+
+    // Symlink `src/symlink_to_safety -> src/safety` and `src/symlink_outside -> outside`.
+    std::os::unix::fs::symlink(&safety_dir, src_dir.join("symlink_to_safety")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), src_dir.join("symlink_outside")).unwrap();
+
+    let orchestrator = SelfEditOrchestrator::new(root.to_path_buf());
+    let make_target = |file: &str| {
+        ImprovementTarget::new(
+            ImprovementCategory::CodeQuality,
+            "add new file",
+            "reason",
+            ImprovementSource::TechDebt,
+        )
+        .with_file(file)
+    };
+
+    assert!(
+        orchestrator.is_denied(&make_target("src/symlink_to_safety/new.rs")),
+        "non-existent file under symlinked protected dir must be denied"
+    );
+    assert!(
+        orchestrator.is_denied(&make_target("src/symlink_outside/new.rs")),
+        "non-existent file under symlink escaping project_root must be denied"
+    );
+    assert!(
+        !orchestrator.is_denied(&make_target("src/brand_new_regular.rs")),
+        "non-existent regular file inside real src/ dir must remain allowed"
     );
 }

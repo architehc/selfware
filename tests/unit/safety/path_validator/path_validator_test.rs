@@ -753,6 +753,91 @@ mod fd_checked_io {
         assert!(v
             .open_parent_dir(&ws.join("sub/.gitignore").to_string_lossy(), true)
             .is_ok());
+
+        // Case-varied `.GIT` / `.Git` entries are refused in both `validate` and `open_parent_dir`.
+        for target in [ws.join(".GIT"), ws.join("sub/.GIT"), ws.join("other/.Git")] {
+            assert!(
+                v.validate(&target.to_string_lossy()).is_err(),
+                "validate must refuse alternate-case git entry {}",
+                target.display()
+            );
+            assert!(
+                v.open_parent_dir(&target.to_string_lossy(), true).is_err(),
+                "open_parent_dir must refuse alternate-case git entry {}",
+                target.display()
+            );
+        }
+        // Existing `.git` regular file (gitdir pointer) is also refused by `validate`.
+        assert!(
+            v.validate(&ws.join("sub/.git").to_string_lossy()).is_err(),
+            "validate must refuse an existing .git gitdir pointer file"
+        );
+        // Not-yet-existing `.git` / `sub/.git` paths are also refused by `validate`
+        // so write/create callers cannot plant a new gitdir pointer file or symlink.
+        for missing in [ws.join(".git"), ws.join("other/.git")] {
+            assert!(
+                matches!(
+                    v.validate(&missing.to_string_lossy()),
+                    Err(SelfwareError::Safety(SafetyError::BlockedPath { .. }))
+                ),
+                "validate must refuse prospective .git creation at {}",
+                missing.display()
+            );
+        }
+        // Directory-creation validation permits a not-yet-existing lowercase `.git`
+        // (for `mkdir .git`), while still refusing alternate-case `.GIT` and
+        // existing `.git` non-directories.
+        assert!(
+            v.validate_for_dir_create(&ws.join(".git").to_string_lossy())
+                .is_ok(),
+            "validate_for_dir_create must allow new lowercase .git directory"
+        );
+        assert!(
+            v.validate_for_dir_create(&ws.join(".GIT").to_string_lossy())
+                .is_err(),
+            "validate_for_dir_create must refuse alternate-case .GIT"
+        );
+        assert!(
+            v.validate_for_dir_create(&ws.join("sub/.git").to_string_lossy())
+                .is_err(),
+            "validate_for_dir_create must refuse existing .git regular file"
+        );
+        // An existing real `.git` directory remains valid for read-only inspection.
+        std::fs::create_dir(ws.join(".git")).unwrap();
+        assert!(
+            v.validate(&ws.join(".git").to_string_lossy()).is_ok(),
+            "validate must still allow an existing .git directory"
+        );
+    }
+
+    #[test]
+    fn default_denied_paths_match_case_insensitively() {
+        let ws = tempfile::tempdir().unwrap();
+        let config = SafetyConfig {
+            denied_paths: crate::config::default_denied_paths(),
+            ..make_config(vec![], vec![])
+        };
+        let validator = PathValidator::new(&config, ws.path().to_path_buf());
+        for denied in [
+            ".ENV",
+            ".ENV.LOCAL",
+            "PROD.ENV",
+            ".SSH/id_rsa",
+            ".GIT/config",
+            ".GIT/hooks/pre-commit",
+            ".Selfware/skills/evil.md",
+            ".Selfware/active_policy.json",
+            ".ADMITTED_LEDGER.JSON",
+        ] {
+            let err = validator
+                .validate(denied)
+                .expect_err(&format!("case variant `{denied}` must be denied"));
+            let msg = err.to_string().to_ascii_lowercase();
+            assert!(
+                msg.contains("denied pattern") || msg.contains("blocked"),
+                "unexpected error for `{denied}`: {err}"
+            );
+        }
     }
 
     #[test]

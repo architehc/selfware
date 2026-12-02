@@ -1018,3 +1018,71 @@ fn test_engine_load_state_missing_files() {
     // Should succeed even with no files present
     engine.load_state(dir.path()).unwrap();
 }
+
+#[tokio::test]
+async fn test_auth_error_fallback_without_handler_is_not_learned_as_success() {
+    let config = SelfHealingConfig {
+        pattern_threshold: 2,
+        ..Default::default()
+    };
+    let engine = SelfHealingEngine::new(config);
+
+    for _ in 0..3 {
+        let err = ErrorOccurrence::new("auth", "401 Unauthorized", "api");
+        let exec = engine.handle_error(err).await.unwrap();
+        assert!(
+            !exec.success,
+            "auth_fallback without a registered fallback handler must not report success"
+        );
+    }
+
+    assert!(
+        engine.learner().recommend_recovery("auth", "api").is_none(),
+        "failed unapplied auth_fallback must never be recommended as a learned recovery"
+    );
+}
+
+#[tokio::test]
+async fn test_restore_checkpoint_surfaces_payload_and_skips_discarded_restore_count() {
+    let config = SelfHealingConfig::default();
+    let executor = RecoveryExecutor::new(config.clone());
+    let state = StateManager::new(config);
+    state.checkpoint("saved_loop", serde_json::json!({"step": 9}));
+
+    // Multi-action strategy where action 1 peeks checkpoint and action 2 fails:
+    // restores_performed must remain 0 because the execution failed!
+    let aborted = RecoveryStrategy {
+        name: "restore_then_fail".to_string(),
+        description: "test".to_string(),
+        actions: vec![
+            RecoveryAction::RestoreCheckpoint {
+                checkpoint_id: None,
+            },
+            RecoveryAction::Custom {
+                name: "nonexistent_custom".to_string(),
+                params: HashMap::new(),
+            },
+        ],
+        success_probability: 0.5,
+        estimated_duration_ms: 10,
+    };
+    let failed_exec = executor.execute_with_state(&aborted, &state).await;
+    assert!(!failed_exec.success);
+    assert!(failed_exec.restored_checkpoint.is_none());
+    assert_eq!(state.summary().restores_performed, 0);
+
+    // Real RestoreCheckpoint succeeds and attaches restored_checkpoint with 1 restore count.
+    let ok_exec = executor
+        .execute_with_state(&RecoveryStrategy::restore(), &state)
+        .await;
+    assert!(ok_exec.success);
+    assert_eq!(
+        ok_exec
+            .restored_checkpoint
+            .as_ref()
+            .and_then(|c| c.state.get("step"))
+            .and_then(|v| v.as_u64()),
+        Some(9)
+    );
+    assert_eq!(state.summary().restores_performed, 1);
+}

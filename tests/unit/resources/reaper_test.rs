@@ -60,7 +60,9 @@ fn shared(dir: &tempfile::TempDir) -> (ResourceRegistry, ResourceRegistry, FakeD
 async fn resources_of_a_crashed_session_are_zombies_and_get_reaped() {
     let dir = tempfile::tempdir().unwrap();
     let (dead, me, driver) = shared(&dir);
-    let id = dead.register_owned(process(50), "old-task".into(), None);
+    let id = dead
+        .register_owned(process(50), "old-task".into(), None)
+        .unwrap();
 
     let listing = list(&me, &driver, true, false).await;
     assert_eq!(listing.zombies().count(), 1);
@@ -82,7 +84,9 @@ async fn a_live_sessions_resources_are_never_reaped() {
     let other = ResourceRegistry::at_path_as(&path, session("other-live"));
     let me = ResourceRegistry::at_path_as(&path, session("me"));
     let driver = FakeDriver::new(); // every session alive
-    let id = other.register_owned(process(60), "running-task".into(), None);
+    let id = other
+        .register_owned(process(60), "running-task".into(), None)
+        .unwrap();
 
     let listing = list(&me, &driver, true, false).await;
     assert_eq!(listing.entries[0].status, EntryStatus::Active);
@@ -96,7 +100,7 @@ async fn a_live_sessions_resources_are_never_reaped() {
 async fn leaked_resources_of_a_live_session_are_zombies() {
     let reg = ResourceRegistry::in_memory_as(session("me"));
     let driver = FakeDriver::new();
-    let id = reg.register_owned(process(61), "t".into(), None);
+    let id = reg.register_owned(process(61), "t".into(), None).unwrap();
     reg.transition(&id, ResourceEvent::Drain, "teardown: draining", None)
         .unwrap();
     let effects = reg
@@ -158,7 +162,8 @@ async fn a_registered_container_is_not_double_listed_from_labels() {
         ),
         "t".into(),
         None,
-    );
+    )
+    .unwrap();
     driver.containers = vec![labelled("abcdef0123456789", "t", "me")];
     let listing = list(&reg, &driver, true, false).await;
     assert_eq!(listing.entries.len(), 1);
@@ -171,7 +176,9 @@ async fn foreign_resources_are_not_touched_by_reap() {
     let (dead, me, driver) = shared(&dir);
     // The recorded pid now belongs to someone else.
     driver.script("pid 70", Behavior::Foreign);
-    let id = dead.register_owned(process(70), "old".into(), None);
+    let id = dead
+        .register_owned(process(70), "old".into(), None)
+        .unwrap();
 
     let report = reap(&me, &driver, false, false, fast()).await;
     assert!(driver.calls_with("polite:").is_empty());
@@ -184,7 +191,9 @@ async fn foreign_resources_are_not_touched_by_reap() {
 async fn dry_run_touches_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (dead, me, driver) = shared(&dir);
-    let id = dead.register_owned(process(80), "old".into(), None);
+    let id = dead
+        .register_owned(process(80), "old".into(), None)
+        .unwrap();
     let report = reap(&me, &driver, true, false, fast()).await;
     assert_eq!(report.candidates.len(), 1);
     assert!(report.drained.is_none());
@@ -197,7 +206,8 @@ async fn dry_run_touches_nothing() {
 async fn kept_resources_of_an_ended_session_need_include_kept() {
     let dir = tempfile::tempdir().unwrap();
     let (dead, me, driver) = shared(&dir);
-    dead.register_owned(process(90).keep(true), "session:dead".into(), None);
+    dead.register_owned(process(90).keep(true), "session:dead".into(), None)
+        .unwrap();
 
     let listing = list(&me, &driver, false, false).await;
     assert_eq!(listing.entries[0].status, EntryStatus::KeptOrphan);
@@ -223,7 +233,8 @@ async fn worktree_zombies_are_skipped_with_a_manual_hint() {
         ),
         "old".into(),
         None,
-    );
+    )
+    .unwrap();
     let report = reap(&me, &driver, false, false, fast()).await;
     assert!(report.candidates.is_empty());
     assert_eq!(report.skipped.len(), 1);
@@ -249,8 +260,11 @@ async fn container_runtime_errors_are_reported_not_hidden() {
 fn startup_report_marks_orphans_and_reports_one_line_without_stopping() {
     let dir = tempfile::tempdir().unwrap();
     let (dead, me, driver) = shared(&dir);
-    let a = dead.register_owned(process(100), "old".into(), None);
-    dead.register_owned(process(101).keep(true), "session:dead".into(), None);
+    let a = dead
+        .register_owned(process(100), "old".into(), None)
+        .unwrap();
+    dead.register_owned(process(101).keep(true), "session:dead".into(), None)
+        .unwrap();
 
     let line = startup_report(&me, &driver).unwrap();
     assert!(
@@ -265,6 +279,7 @@ fn startup_report_marks_orphans_and_reports_one_line_without_stopping() {
 fn startup_report_is_silent_when_clean() {
     let reg = ResourceRegistry::in_memory_as(session("me"));
     let driver = FakeDriver::new();
-    reg.register_owned(process(110), "running".into(), None);
+    reg.register_owned(process(110), "running".into(), None)
+        .unwrap();
     assert!(startup_report(&reg, &driver).is_none());
 }

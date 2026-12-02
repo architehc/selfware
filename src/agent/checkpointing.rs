@@ -334,53 +334,106 @@ impl Agent {
                 .count()
         }
 
+        // Pass 1: Repair any assistant turn with native `tool_calls` across
+        // the entire conversation whose immediately following contiguous
+        // `role == "tool"` run is missing one or more call IDs. Splicing at
+        // `run_end` places synthetic tool results strictly BEFORE any
+        // subsequent `user` message (e.g. `"[Task interrupted by user]"`).
+        let mut idx = 0usize;
+        while idx < messages.len() {
+            let calls = if messages[idx].role == "assistant" {
+                messages[idx]
+                    .tool_calls
+                    .as_ref()
+                    .filter(|c| !c.is_empty())
+                    .cloned()
+            } else {
+                None
+            };
+            let Some(calls) = calls else {
+                idx += 1;
+                continue;
+            };
+
+            let mut run_end = idx + 1;
+            while run_end < messages.len() && messages[run_end].role == "tool" {
+                run_end += 1;
+            }
+
+            let present_ids: std::collections::HashSet<String> = messages[idx + 1..run_end]
+                .iter()
+                .filter_map(|m| m.tool_call_id.clone())
+                .collect();
+            let missing: Vec<(usize, _)> = calls
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !present_ids.contains(&c.id))
+                .map(|(call_idx, c)| (call_idx, c.clone()))
+                .collect();
+
+            if missing.is_empty() {
+                idx = run_end;
+                continue;
+            }
+
+            let is_last_native_tool_turn = !messages[run_end..].iter().any(|m| {
+                m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+            });
+            let tail_matches = is_last_native_tool_turn
+                && logs.len() >= calls.len()
+                && logs[logs.len() - calls.len()..]
+                    .iter()
+                    .zip(calls.iter())
+                    .all(|(log, call)| {
+                        log.tool_name == call.function.name
+                            && json_args_match(&log.arguments, &call.function.arguments)
+                            && count_matching_logs(
+                                logs,
+                                &call.function.name,
+                                &call.function.arguments,
+                            ) >= count_matching_calls_in_messages(
+                                messages,
+                                &call.function.name,
+                                &call.function.arguments,
+                            )
+                    });
+
+            let mut to_insert = Vec::with_capacity(missing.len());
+            if tail_matches {
+                let log_slice = &logs[logs.len() - calls.len()..];
+                for (call_idx, call) in missing {
+                    let log = &log_slice[call_idx];
+                    let raw = log.result.as_deref().unwrap_or(if log.success {
+                        r#"{"status":"ok"}"#
+                    } else {
+                        r#"{"error":"Tool call failed"}"#
+                    });
+                    to_insert.push(Message::tool(raw, &call.id));
+                }
+            } else {
+                for (_, call) in missing {
+                    let payload = serde_json::json!({
+                        "error": format!(
+                            "Tool '{}' was interrupted before completion; re-run if needed.",
+                            call.function.name
+                        )
+                    })
+                    .to_string();
+                    to_insert.push(Message::tool(payload, &call.id));
+                }
+            }
+            let inserted = to_insert.len();
+            messages.splice(run_end..run_end, to_insert);
+            idx = run_end + inserted;
+        }
+
+        // Pass 2: Legacy XML tool-call tail repair when the conversation ends
+        // on an assistant message carrying XML tool calls without native IDs.
         let Some(last) = messages.last() else {
             return;
         };
-        if last.role != "assistant" {
+        if last.role != "assistant" || last.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) {
             return;
-        }
-        if let Some(calls) = last.tool_calls.clone() {
-            if !calls.is_empty() {
-                let tail_matches = logs.len() >= calls.len()
-                    && logs[logs.len() - calls.len()..]
-                        .iter()
-                        .zip(calls.iter())
-                        .all(|(log, call)| {
-                            log.tool_name == call.function.name
-                                && json_args_match(&log.arguments, &call.function.arguments)
-                                && count_matching_logs(
-                                    logs,
-                                    &call.function.name,
-                                    &call.function.arguments,
-                                ) >= count_matching_calls_in_messages(
-                                    messages,
-                                    &call.function.name,
-                                    &call.function.arguments,
-                                )
-                        });
-                if tail_matches {
-                    for (call, log) in calls.iter().zip(&logs[logs.len() - calls.len()..]) {
-                        let raw = log.result.as_deref().unwrap_or(if log.success {
-                            r#"{"status":"ok"}"#
-                        } else {
-                            r#"{"error":"Tool call failed"}"#
-                        });
-                        messages.push(Message::tool(raw, &call.id));
-                    }
-                } else {
-                    for call in &calls {
-                        messages.push(Message::tool(
-                            format!(
-                                r#"{{"error":"Tool '{}' was interrupted before completion; re-run if needed."}}"#,
-                                call.function.name
-                            ),
-                            &call.id,
-                        ));
-                    }
-                }
-                return;
-            }
         }
         let parsed = crate::tool_parser::parse_tool_calls(&last.content.text_all()).tool_calls;
         if parsed.is_empty() {
@@ -2029,11 +2082,7 @@ impl Agent {
     }
 
     #[cfg(feature = "resilience")]
-    pub(super) fn restore_from_self_healing_checkpoint(&mut self) -> bool {
-        let Some(state) = self.self_healing.restore(None) else {
-            return false;
-        };
-
+    fn apply_self_healing_checkpoint_state(&mut self, state: &serde_json::Value) -> bool {
         let Some(messages_value) = state.get("messages").cloned() else {
             return false;
         };
@@ -2066,10 +2115,23 @@ impl Agent {
     }
 
     #[cfg(feature = "resilience")]
+    pub(super) fn restore_from_self_healing_checkpoint(&mut self) -> bool {
+        let Some(state) = self.self_healing.restore(None) else {
+            return false;
+        };
+
+        self.apply_self_healing_checkpoint_state(&state)
+    }
+
+    #[cfg(feature = "resilience")]
     pub(super) async fn try_self_healing_recovery(&mut self, error: &str, context: &str) -> bool {
         if !self.config.continuous_work.auto_recovery {
             return false;
         }
+
+        // Refresh the fallback handler against the latest live `self.config`
+        // so dynamically configured or already-switched profiles are evaluated accurately.
+        Self::install_self_healing_fallback_handler(&self.self_healing, &self.config);
 
         let occurrence = ErrorOccurrence::new("agent_execution_error", error, context);
         let Some(execution) = self.self_healing.handle_error(occurrence).await else {
@@ -2084,17 +2146,83 @@ impl Agent {
             return false;
         }
 
-        let requested_restore = execution
-            .actions_executed
-            .iter()
-            .any(|a| a.contains("RestoreCheckpoint") || a.contains("Restart"))
+        for action in &execution.actions_executed {
+            if !matches!(
+                action.as_str(),
+                "retry"
+                    | "restore"
+                    | "restart"
+                    | "RestoreCheckpoint"
+                    | "Restart"
+                    | "fallback"
+                    | "Fallback"
+                    | "clear_cache"
+                    | "reset_state"
+                    | "compress_context"
+                    | "switch_parsing_mode"
+            ) {
+                warn!(
+                    "Self-healing strategy '{}' emitted unapplied action '{}'",
+                    execution.strategy, action
+                );
+                return false;
+            }
+        }
+
+        let requested_restore = execution.restored_checkpoint.is_some()
+            || execution.actions_executed.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "restore" | "restart" | "RestoreCheckpoint" | "Restart"
+                )
+            })
             || self.messages.is_empty();
-        let restored = requested_restore && self.restore_from_self_healing_checkpoint();
+        let restored = if requested_restore {
+            if let Some(ref ckpt) = execution.restored_checkpoint {
+                self.apply_self_healing_checkpoint_state(&ckpt.state)
+            } else {
+                self.restore_from_self_healing_checkpoint()
+            }
+        } else {
+            false
+        };
+        if requested_restore && !restored {
+            warn!(
+                "Self-healing strategy '{}' required checkpoint restore, but no valid checkpoint state was applied",
+                execution.strategy
+            );
+            return false;
+        }
+
+        let requested_fallback = execution.fallback_target.is_some()
+            || execution
+                .actions_executed
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("fallback"));
+        if requested_fallback {
+            let target = execution
+                .fallback_target
+                .clone()
+                .unwrap_or_else(|| "backup".to_string());
+            let directive = crate::self_healing::RecoveryDirective::Action(
+                crate::self_healing::RecoveryAction::Fallback { target },
+            );
+            match self.apply_recovery_action(&directive).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    warn!(
+                        "Self-healing strategy '{}' signaled fallback without switching endpoint/profile",
+                        execution.strategy
+                    );
+                    return false;
+                }
+            }
+        }
 
         let requested_compress = execution
             .actions_executed
             .iter()
-            .any(|a| a.contains("compress_context"));
+            .any(|a| a == "compress_context");
         if requested_compress {
             let target_tokens = (self.max_context_tokens / 2).max(1024);
             self.compress_to_structured_summary(target_tokens);
@@ -2107,13 +2235,21 @@ impl Agent {
         let requested_switch_parsing = execution
             .actions_executed
             .iter()
-            .any(|a| a.contains("switch_parsing_mode"));
-        if requested_switch_parsing && self.config.agent.native_function_calling {
-            self.config.agent.native_function_calling = false;
-            info!(
-                "Self-healing recovery '{}' switched native_function_calling to false (XML tool fallback)",
-                execution.strategy
-            );
+            .any(|a| a == "switch_parsing_mode");
+        if requested_switch_parsing {
+            if self.config.agent.native_function_calling {
+                self.config.agent.native_function_calling = false;
+                info!(
+                    "Self-healing recovery '{}' switched native_function_calling to false (XML tool fallback)",
+                    execution.strategy
+                );
+            } else if execution.actions_executed.len() == 1 && !restored {
+                warn!(
+                    "Self-healing recovery '{}' requested switch_parsing_mode, but native_function_calling was already false",
+                    execution.strategy
+                );
+                return false;
+            }
         }
 
         if restored {
@@ -2274,3 +2410,192 @@ mod consolidate_utf8_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/agent/checkpointing/checkpointing_trust_test.rs"]
 mod trust_tests;
+
+#[cfg(test)]
+mod shard_e_checkpoint_tests {
+    use super::*;
+    use crate::api::types::{ToolCall, ToolFunction};
+
+    fn native_call(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: ToolFunction {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn repair_dangling_assistant_tool_calls_completes_partial_native_batch() {
+        let mut assistant_msg = Message::assistant("");
+        assistant_msg.tool_calls = Some(vec![
+            native_call("call_1", "file_read", r#"{"path":"a.rs"}"#),
+            native_call("call_2", "grep_search", r#"{"pattern":"foo"}"#),
+            native_call("call_3", "shell_exec", r#"{"command":"ls"}"#),
+        ]);
+
+        // Only 1 of the 3 native tool_calls persisted its role="tool" message before crash.
+        let mut messages = vec![
+            Message::user("inspect project"),
+            assistant_msg,
+            Message::tool(r#"{"content":"fn a() {}"}"#, "call_1"),
+        ];
+
+        Agent::repair_dangling_assistant_tool_calls(&mut messages, &[]);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_2"));
+        assert!(messages[3].content.text().contains("grep_search"));
+        assert!(messages[3].content.text().contains("interrupted"));
+        assert_eq!(messages[4].role, "tool");
+        assert_eq!(messages[4].tool_call_id.as_deref(), Some("call_3"));
+        assert!(messages[4].content.text().contains("shell_exec"));
+
+        // Calling repair again on a complete batch is a no-op.
+        Agent::repair_dangling_assistant_tool_calls(&mut messages, &[]);
+        assert_eq!(messages.len(), 5);
+    }
+
+    #[cfg(feature = "resilience")]
+    #[tokio::test]
+    async fn try_self_healing_recovery_restores_checkpoint_on_parse_error_and_rejects_auth_noop() {
+        let mut config = crate::config::Config::default();
+        config.continuous_work.auto_recovery = true;
+        let mut agent = Agent::new(config).await.expect("agent builds");
+
+        agent.messages.push(Message::user("clean checkpoint turn"));
+        let clean_len = agent.messages.len();
+        agent.record_self_healing_checkpoint("parse_test");
+
+        // Mutate messages after checkpoint, then trigger ParseError ("invalid json"):
+        // primary strategy is RestoreCheckpoint, which must restore `agent.messages`!
+        agent
+            .messages
+            .push(Message::assistant("corrupted unparseable tail"));
+        assert_eq!(agent.messages.len(), clean_len + 1);
+
+        let healed = agent
+            .try_self_healing_recovery("invalid json: unexpected token", "run_execution_loop")
+            .await;
+        assert!(
+            healed,
+            "ParseError with valid checkpoint must restore and return true"
+        );
+        assert_eq!(
+            agent.messages.len(),
+            clean_len,
+            "RestoreCheckpoint must actually apply the saved messages back onto the agent"
+        );
+
+        // AuthError ("401 Unauthorized") has only Fallback("backup") with no fallback profile:
+        // must return false instead of claiming a no-op heal!
+        let auth_healed = agent
+            .try_self_healing_recovery("401 Unauthorized", "run_execution_loop")
+            .await;
+        assert!(
+            !auth_healed,
+            "AuthError fallback without an applied failover target must return false"
+        );
+    }
+
+    #[cfg(feature = "resilience")]
+    #[tokio::test]
+    async fn try_self_healing_recovery_switches_to_configured_backup_profile_on_auth_error() {
+        let mut config = crate::config::Config {
+            endpoint: "http://127.0.0.1:18080/v1".to_string(),
+            model: "primary-model".to_string(),
+            api_key: Some(crate::config::RedactedString::new("primary-bad-key")),
+            ..Default::default()
+        };
+        config.continuous_work.auto_recovery = true;
+        config.models.insert(
+            "backup".to_string(),
+            crate::config::ModelProfile {
+                endpoint: "http://127.0.0.1:19090/v1".to_string(),
+                model: "backup-model".to_string(),
+                api_key: Some(crate::config::RedactedString::new("backup-good-key")),
+                max_tokens: 4096,
+                temperature: 0.2,
+                modalities: vec!["text".to_string()],
+                context_length: 65536,
+                extra_body: None,
+                native_function_calling: Some(true),
+                max_retries: None,
+                response_timeout_floor_secs: None,
+            },
+        );
+        let mut agent = Agent::new(config).await.expect("agent builds");
+
+        let healed = agent
+            .try_self_healing_recovery("401 Unauthorized", "run_execution_loop")
+            .await;
+        assert!(
+            healed,
+            "AuthError with a configured backup profile must switch and return true"
+        );
+        assert_eq!(agent.config.endpoint, "http://127.0.0.1:19090/v1");
+        assert_eq!(agent.config.model, "backup-model");
+        assert_eq!(
+            agent.config.api_key.as_ref().map(|k| k.expose()),
+            Some("backup-good-key")
+        );
+
+        // Once already running on the backup profile with no other fallback
+        // configured, another AuthError must fail closed instead of looping.
+        let healed_again = agent
+            .try_self_healing_recovery("401 Unauthorized", "run_execution_loop")
+            .await;
+        assert!(
+            !healed_again,
+            "second AuthError with no remaining fallback profile must return false"
+        );
+    }
+
+    #[test]
+    fn repair_dangling_assistant_tool_calls_splices_before_trailing_user_and_escapes_json() {
+        let mut assistant_msg = Message::assistant("");
+        assistant_msg.tool_calls = Some(vec![
+            ToolCall {
+                id: "c1".to_string(),
+                call_type: "function".to_string(),
+                function: ToolFunction {
+                    name: "file_read".to_string(),
+                    arguments: r#"{"path":"a.rs"}"#.to_string(),
+                },
+            },
+            ToolCall {
+                id: "c2".to_string(),
+                call_type: "function".to_string(),
+                function: ToolFunction {
+                    name: r#"weird"tool\name"#.to_string(),
+                    arguments: "{}".to_string(),
+                },
+            },
+        ]);
+
+        let mut messages = vec![
+            Message::user("do work"),
+            assistant_msg,
+            Message::tool(r#"{"ok":true}"#, "c1"),
+            Message::user("[Task interrupted by user]"),
+        ];
+
+        Agent::repair_dangling_assistant_tool_calls(&mut messages, &[]);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("c2"));
+        let parsed: serde_json::Value = serde_json::from_str(messages[3].content.text())
+            .expect("synthetic tool error must be valid escaped JSON");
+        assert!(parsed["error"]
+            .as_str()
+            .is_some_and(|s| s.contains(r#"weird"tool\name"#) && s.contains("interrupted")));
+        assert_eq!(messages[4].role, "user");
+        assert_eq!(messages[4].content.text(), "[Task interrupted by user]");
+    }
+}

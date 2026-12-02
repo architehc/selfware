@@ -2,6 +2,15 @@
 //! Apple Silicon Metal, NVIDIA CUDA, AMD ROCm/HIP, and Vulkan).
 //!
 //! Architecture:
+//! - [`compute_backend`]: Strata-inspired unified pure-Rust compute backend
+//!   trait, hardware-agnostic `KernelIrOp`, and honest accelerator probing.
+//! - [`gpu_metal`]: Zero-dependency pure-Rust Apple Metal GPU compute backend
+//!   with zero-copy UMA weight mapping and runtime-compiled MSL shaders across
+//!   all 22 GGML formats.
+//! - [`gpu_cuda`]: Zero-build-SDK pure-Rust NVIDIA CUDA driver loader, PTX 7.8
+//!   code generator (`dp4a` + warp shuffles), and NVRTC runtime JIT.
+//! - [`gpu_amd_mlir`]: Zero-build-SDK pure-Rust AMD MLIR (`gpu`/`amdgpu`/`rocdl`)
+//!   and AMDGCN LLVM IR emitter plus dynamic ROCm HIP / HIPRTC runtime.
 //! - [`gguf_preflight`]: Zero-dependency constant-memory GGUF v3 header parser
 //!   and formula-measured RAM/VRAM budget calculator (`AGENTS.md` Rule 4).
 //! - [`gguf_loader`]: Zero-copy memory-mapped GGUF v2/v3 tensor loader and
@@ -50,8 +59,12 @@
 //!   ([`StrataServeClient`] and [`StrataIpcTransport`]) with sanitized GPU env
 //!   and Unix process-group lifecycle guards.
 
+pub mod compute_backend;
 pub mod gguf_loader;
 pub mod gguf_preflight;
+pub mod gpu_amd_mlir;
+pub mod gpu_cuda;
+pub mod gpu_metal;
 pub mod hardware_probe;
 pub mod iq_lowbit;
 pub mod k_quants;
@@ -68,6 +81,11 @@ pub mod strata_client;
 
 use serde::{Deserialize, Serialize};
 
+pub use compute_backend::{
+    probe_all_compute_backends, probe_cpu_simd_backend, select_best_backend, AmdWeightBacking,
+    ComputeBackendKind, ComputeBackendReport, ComputeDevicePreference, GpuComputeExecutor,
+    GpuMatvecJob, KernelIrOp,
+};
 pub use gguf_loader::{
     align_up, parse_byte_token, GgufArray, GgufModelFile, GgufTensorInfo, GgufTokenizer, GgufValue,
     DEFAULT_GGUF_ALIGNMENT, TOKEN_TYPE_BYTE, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL,
@@ -76,6 +94,15 @@ pub use gguf_loader::{
 pub use gguf_preflight::{
     encode_synthetic_gguf_v3, inspect_gguf_file, inspect_gguf_reader, GgmlType, GgufPreflight,
     KvCacheDtype, MeasuredMemoryBudget, PrismHadamardSpec, QuantHistogramEntry, SyntheticGgufSpec,
+};
+pub use gpu_amd_mlir::{
+    AmdCompilePath, AmdDeviceInfo, AmdGpuArch, AmdKernelCompiler, AmdMlirComputeBackend,
+    AmdMlirProbeStatus, StrixHaloUmaPlan,
+};
+pub use gpu_cuda::{CudaComputeBackend, CudaDeviceInfo, CudaKernelCompileMode, CudaProbeStatus};
+pub use gpu_metal::{
+    MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalDeviceInfo, MetalMatvecJob, MetalPod,
+    MetalWeightRegion,
 };
 pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,
@@ -91,16 +118,17 @@ pub use iq_lowbit::{
 pub use k_quants::{
     dequantize_iq3_s_block, dequantize_iq4_nl_block, dequantize_iq4_xs_block,
     dequantize_q2_k_block, dequantize_q3_k_block, dequantize_q4_k_block, dequantize_q5_k_block,
-    dequantize_row, matvec_parallel, row_byte_size, uses_q8_0_activation, vec_dot_iq3_s_f32,
-    vec_dot_iq4_nl_f32, vec_dot_iq4_nl_q8_0, vec_dot_iq4_xs_f32, vec_dot_iq4_xs_q8_0,
-    vec_dot_ptq1_0_f32_fast, vec_dot_q2_k_f32, vec_dot_q3_k_f32, vec_dot_q4_0_q8_0,
-    vec_dot_q4_k_f32, vec_dot_q4_k_q8_0, vec_dot_q5_k_f32, vec_dot_q5_k_q8_0, vec_dot_q6_k_q8_0,
-    vec_dot_q8_0_q8_0, vec_dot_row_q8_0, Q8_0Activation,
+    dequantize_row, matvec_batch_q8_0, matvec_parallel, row_byte_size, uses_q8_0_activation,
+    vec_dot_iq3_s_f32, vec_dot_iq4_nl_f32, vec_dot_iq4_nl_q8_0, vec_dot_iq4_xs_f32,
+    vec_dot_iq4_xs_q8_0, vec_dot_ptq1_0_f32_fast, vec_dot_q2_k_f32, vec_dot_q3_k_f32,
+    vec_dot_q4_0_q8_0, vec_dot_q4_k_f32, vec_dot_q4_k_q8_0, vec_dot_q5_k_f32, vec_dot_q5_k_q8_0,
+    vec_dot_q6_k_q8_0, vec_dot_q8_0_q8_0, vec_dot_row_q8_0, Q8_0Activation,
 };
 pub use kv_cache::{
-    measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision, resolve_auto_kv_plan,
-    AutoKvSelection, GatedDeltaNetState, KvCache, KvCacheBudgetPlan, KvCacheStats, KvLayerSpec,
-    KvPage, KvPrecision, LayerCacheKind, PagedKvLayer, ShortConvState, DEFAULT_KV_PAGE_TOKENS,
+    checkpoint_bytes, measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision,
+    resolve_auto_kv_plan, AutoKvSelection, GatedDeltaNetState, KvCache, KvCacheBudgetPlan,
+    KvCacheStats, KvLayerSpec, KvPage, KvPrecision, KvPrefixCheckpoint, LayerCacheKind,
+    PagedKvLayer, ShortConvState, DEFAULT_KV_PAGE_TOKENS,
 };
 pub use moe_residency::{
     ExpertKey, MoeResidencyPlanner, ResidencyMove, ResidencyTelemetry, ResidencyTier,
@@ -113,8 +141,10 @@ pub use native_inkling2::{
 };
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_server::{
-    format_chat_prompt_for_arch, spawn_native_openai_server, NativeCausalModel, NativeChatMessage,
-    NativeServerHandle, NativeStreamResult, NATIVE_ENGINE_LABEL, NATIVE_QUEUE_CAPACITY,
+    format_chat_prompt_for_arch, spawn_native_openai_server,
+    spawn_native_openai_server_with_config, NativeCausalModel, NativeChatMessage,
+    NativeServerConfig, NativeServerHandle, NativeStreamResult, PrefixCacheTelemetry,
+    DEFAULT_PREFIX_CACHE_IDLE_SECS, NATIVE_ENGINE_LABEL, NATIVE_QUEUE_CAPACITY,
 };
 pub use quant_kernels::{
     apply_prism_hadamard_activation, bf16_to_f32, dequantize_kv_rotated_q4_0,

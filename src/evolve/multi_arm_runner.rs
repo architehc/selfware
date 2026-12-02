@@ -696,14 +696,68 @@ async fn measure_in(
     let timeout = config.step_timeout;
 
     if let Some(arm) = arm {
-        let target = q.worktree.join(&arm.target_file);
+        let rel_target = Path::new(&arm.target_file);
+        if crate::evolution::is_protected(rel_target) {
+            m.error = Some(format!(
+                "refusing protected target path `{}`",
+                arm.target_file
+            ));
+            return m;
+        }
+        let Some(target) =
+            crate::evolution::daemon::contained_nonsymlink_path(&q.worktree, rel_target)
+        else {
+            m.error = Some(format!(
+                "refusing symlink or escaping target path `{}`",
+                arm.target_file
+            ));
+            return m;
+        };
         let before = crate::tools::file::read_to_string_capped(
             &target,
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .unwrap_or_default();
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(rel_parent) = rel_target.parent() {
+            let mut cur = q.worktree.clone();
+            for comp in rel_parent.components() {
+                let Component::Normal(seg) = comp else {
+                    m.error = Some(format!("invalid path component in `{}`", arm.target_file));
+                    return m;
+                };
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                        m.error = Some(format!(
+                            "refusing non-directory or symlink ancestor in `{}`",
+                            arm.target_file
+                        ));
+                        return m;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Err(ce) = std::fs::create_dir(&cur) {
+                            m.error =
+                                Some(format!("creating parent dir for {}: {ce}", arm.target_file));
+                            return m;
+                        }
+                    }
+                    Err(e) => {
+                        m.error = Some(format!(
+                            "inspecting parent dir for {}: {e}",
+                            arm.target_file
+                        ));
+                        return m;
+                    }
+                }
+            }
+        }
+        if crate::evolution::daemon::contained_nonsymlink_path(&q.worktree, rel_target).is_none() {
+            m.error = Some(format!(
+                "refusing symlink or escaping target path `{}`",
+                arm.target_file
+            ));
+            return m;
         }
         if let Err(e) = crate::session::checkpoint::write_bytes_atomically(
             &target,

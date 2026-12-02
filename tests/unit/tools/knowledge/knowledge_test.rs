@@ -768,3 +768,94 @@ async fn test_knowledge_export_refuses_symlink_target() {
         "atomic rename replaces the symlink itself rather than writing through it"
     );
 }
+
+#[tokio::test]
+async fn test_knowledge_auto_extract_disambiguates_duplicate_names_and_builds_parent_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("alpha_kg_unique.rs");
+    let b = dir.path().join("beta_kg_unique.rs");
+    std::fs::write(
+        &a,
+        "pub struct AlphaKgUnique;\nimpl AlphaKgUnique {\n    pub fn kg_dup_new() {}\n    pub fn kg_second_method() {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        "pub struct BetaKgUnique;\nimpl BetaKgUnique {\n    pub fn kg_dup_new() {}\n}\n",
+    )
+    .unwrap();
+
+    let safety = SafetyConfig {
+        allowed_paths: vec!["/**".to_string()],
+        ..SafetyConfig::default()
+    };
+    let extract = KnowledgeAutoExtract::with_safety_config(safety);
+
+    let first = extract
+        .execute(json!({"file_path": a.to_string_lossy()}))
+        .await
+        .unwrap();
+    assert_eq!(first["entities_extracted"], 4);
+    assert_eq!(first["inserted"], 4);
+    assert_eq!(first["replaced"], 0);
+    // Both methods inside `impl AlphaKgUnique` attach `Contains` to the impl block (2 edges).
+    assert_eq!(first["relations_added"], 2, "{first}");
+
+    let second = extract
+        .execute(json!({"file_path": b.to_string_lossy()}))
+        .await
+        .unwrap();
+    assert_eq!(second["entities_extracted"], 3);
+    assert_eq!(second["inserted"], 3);
+    assert_eq!(second["replaced"], 0);
+
+    // Re-extracting `a` reports 0 inserted and 4 replaced instead of claiming 4 new nodes.
+    let repeat = extract
+        .execute(json!({"file_path": a.to_string_lossy()}))
+        .await
+        .unwrap();
+    assert_eq!(repeat["inserted"], 0);
+    assert_eq!(repeat["replaced"], 4);
+    assert!(
+        repeat["message"]
+            .as_str()
+            .unwrap()
+            .contains("0 inserted, 4 replaced"),
+        "{repeat}"
+    );
+
+    // Querying `kg_dup_new` with `limit: 1` returns 1 of 2 distinct nodes and sets `truncated: true`.
+    let q_trunc = KnowledgeQuery
+        .execute(json!({"name": "kg_dup_new", "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(q_trunc["count"], 1);
+    assert_eq!(q_trunc["total_matches"], 2);
+    assert_eq!(q_trunc["truncated"], true);
+
+    let q_all = KnowledgeQuery
+        .execute(json!({"name": "kg_dup_new", "limit": 10}))
+        .await
+        .unwrap();
+    assert_eq!(q_all["count"], 2);
+    assert_eq!(q_all["total_matches"], 2);
+    assert_eq!(q_all["truncated"], false);
+
+    // Verify `impl AlphaKgUnique` is the parent of BOTH `kg_dup_new` and `kg_second_method`.
+    let entities = first["entities"].as_array().unwrap();
+    let impl_id = entities
+        .iter()
+        .find(|e| e["name"] == "AlphaKgUnique" && e["type"].as_str().unwrap().contains("impl"))
+        .and_then(|e| e["id"].as_str())
+        .unwrap();
+    let impl_query = KnowledgeQuery
+        .execute(json!({"node_id": impl_id, "include_edges": true}))
+        .await
+        .unwrap();
+    let outgoing = impl_query["outgoing_edges"].as_array().unwrap();
+    assert_eq!(
+        outgoing.len(),
+        2,
+        "both methods must attach Contains to impl block: {impl_query}"
+    );
+}

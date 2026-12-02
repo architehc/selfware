@@ -326,7 +326,10 @@ impl TaskControl {
         let mut inner = self.lock();
         inner.pause = false;
         inner.resume = false;
-        inner.cancel = false;
+        if inner.cancel {
+            inner.cancel = false;
+            self.cancel_token.store(false, Ordering::Relaxed);
+        }
         inner.edit = None;
         inner.clarification_gen = inner.clarification_gen.wrapping_add(1);
         inner.pending_clarification = None;

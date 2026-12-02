@@ -28,6 +28,22 @@ pub(crate) fn task_anchor_text(task: &str) -> String {
     }
 }
 
+/// Outcome of attempting to shrink a message as a structured tool result.
+/// Distinguishing `AlreadyMinimal` from `NotToolResult` ensures callers NEVER
+/// fall back to raw character slicing on a tool-result body or XML envelope.
+enum ToolResultShrink {
+    /// Not a tool-result message (`role != "tool"` and no `<tool_result>`
+    /// envelope); callers may use ordinary plain-text truncation.
+    NotToolResult,
+    /// Valid structured JSON replacement (inside an intact `<tool_result>`
+    /// envelope for XML mode) that strictly shrinks the message.
+    Shrunk(String),
+    /// A tool-result message that is already at or below the minimal valid
+    /// structured stub and cannot be shrunk further without breaking JSON or
+    /// XML structure; callers must keep it intact or drop the message cleanly.
+    AlreadyMinimal,
+}
+
 impl Agent {
     // =========================================================================
     // Context Management
@@ -331,7 +347,22 @@ impl Agent {
     /// user turn would break the `tool_use`/`tool_result` pairing those
     /// endpoints validate, so alternation fixes must never touch them.
     pub(super) fn is_tool_result_user_message(message: &Message) -> bool {
-        message.role == "user" && message.content.text().contains("<tool_result>")
+        if message.role != "user" {
+            return false;
+        }
+        match &message.content {
+            crate::api::types::MessageContent::Text(s) => s.contains("<tool_result>"),
+            crate::api::types::MessageContent::Blocks(blocks) => blocks.iter().any(|b| {
+                matches!(
+                    b,
+                    crate::api::types::ContentBlock::Text { text } if text.contains("<tool_result>")
+                )
+            }),
+        }
+    }
+
+    fn is_tool_result_message(message: &Message) -> bool {
+        message.role == "tool" || Self::is_tool_result_user_message(message)
     }
 
     /// Whether a user message is a plain real user turn that is safe to
@@ -483,7 +514,7 @@ impl Agent {
 
         Self::enforce_tool_call_pair_invariants(messages, &mut keep);
 
-        let dropped_messages = keep.iter().filter(|k| !**k).count();
+        let mut dropped_messages = keep.iter().filter(|k| !**k).count();
         let dropped_tokens: usize = token_counts
             .iter()
             .zip(keep.iter())
@@ -537,18 +568,36 @@ impl Agent {
                 }
                 let msg_tokens = estimate_message_tokens(&messages[idx]);
                 if msg_tokens > max_message_tokens {
-                    let current_text = messages[idx].content.text().to_string();
-                    let current_chars: Vec<char> = current_text.chars().collect();
-                    let target_chars = (current_chars.len() as f64
-                        * (max_message_tokens as f64 / msg_tokens as f64))
-                        as usize;
-                    let truncated: String = current_chars
-                        .into_iter()
-                        .take(target_chars)
-                        .collect::<String>()
-                        + "\n...[truncated to fit context budget]";
-                    messages[idx].content = crate::api::types::MessageContent::Text(truncated);
-                    remaining = estimate_messages_tokens(messages);
+                    match Self::shrink_tool_result_message_to_tokens(
+                        messages,
+                        idx,
+                        max_message_tokens,
+                    ) {
+                        ToolResultShrink::Shrunk(shrunk) => {
+                            messages[idx].content = crate::api::types::MessageContent::Text(shrunk);
+                            remaining = estimate_messages_tokens(messages);
+                        }
+                        ToolResultShrink::AlreadyMinimal => {
+                            // Never char-slice a tool-result body or envelope;
+                            // if still over budget after clamping, the clean
+                            // drop pass below removes it instead.
+                        }
+                        ToolResultShrink::NotToolResult => {
+                            let current_text = messages[idx].content.text().to_string();
+                            let current_chars: Vec<char> = current_text.chars().collect();
+                            let target_chars = (current_chars.len() as f64
+                                * (max_message_tokens as f64 / msg_tokens as f64))
+                                as usize;
+                            let truncated = current_chars
+                                .into_iter()
+                                .take(target_chars)
+                                .collect::<String>()
+                                + "\n...[truncated to fit context budget]";
+                            messages[idx].content =
+                                crate::api::types::MessageContent::Text(truncated);
+                            remaining = estimate_messages_tokens(messages);
+                        }
+                    }
                 }
             }
         }
@@ -564,12 +613,190 @@ impl Agent {
         // or multiple messages sum past the limit), hard-clamp the largest message(s).
         if remaining > max_context_tokens {
             Self::hard_clamp_to_budget_protecting(messages, max_context_tokens, anchor_after);
+            remaining = estimate_messages_tokens(messages);
+        }
+
+        // If minimal structured tool-result stubs still push the trimmed list
+        // over an ultra-tight budget, drop those tool-result messages cleanly
+        // (oldest first, preserving native tool-call pairing invariants) rather
+        // than slicing JSON or `<tool_result>` tags.
+        if remaining > max_context_tokens {
+            let mut drop_keep = vec![true; messages.len()];
+            let mut changed = false;
+            for i in 0..messages.len() {
+                if remaining <= max_context_tokens {
+                    break;
+                }
+                if Some(i) == anchor_after || !Self::is_tool_result_message(&messages[i]) {
+                    continue;
+                }
+                drop_keep[i] = false;
+                changed = true;
+                Self::enforce_tool_call_pair_invariants(messages, &mut drop_keep);
+                remaining = messages
+                    .iter()
+                    .zip(drop_keep.iter())
+                    .filter(|(_, k)| **k)
+                    .map(|(m, _)| estimate_message_tokens(m))
+                    .sum();
+            }
+            if changed {
+                dropped_messages += drop_keep.iter().filter(|k| !**k).count();
+                let mut idx = 0;
+                messages.retain(|_| {
+                    let k = drop_keep[idx];
+                    idx += 1;
+                    k
+                });
+                let _ =
+                    super::result_compaction::repoint_orphaned_unchanged_notes(messages, path_keys);
+            }
         }
 
         let final_tokens = estimate_messages_tokens(messages);
         let actual_dropped_tokens = dropped_tokens.max(total.saturating_sub(final_tokens));
 
         (dropped_messages, actual_dropped_tokens)
+    }
+
+    /// Shrink a tool-result message (`role == "tool"` or an XML `<tool_result>`
+    /// user message) via `result_compaction::truncate_result` (falling back to
+    /// `result_compaction::slim_stub` or a minimal valid JSON object for tiny
+    /// budgets) so JSON structure, `file_read` line numbers, and `<tool_result>`
+    /// envelopes stay intact instead of slicing raw JSON or XML mid-tag.
+    fn shrink_tool_result_message_to_tokens(
+        messages: &[Message],
+        idx: usize,
+        target_tokens: usize,
+    ) -> ToolResultShrink {
+        use crate::token_count::{estimate_content_tokens, DEFAULT_IMAGE_TOKEN_ESTIMATE};
+
+        let Some(msg) = messages.get(idx) else {
+            return ToolResultShrink::NotToolResult;
+        };
+        let is_native_tool = msg.role == "tool";
+        let is_xml_tool = Self::is_tool_result_user_message(msg);
+        if !is_native_tool && !is_xml_tool {
+            return ToolResultShrink::NotToolResult;
+        }
+
+        let paired = super::result_compaction::paired_tool_results(messages)
+            .into_iter()
+            .find(|r| r.idx == idx);
+        let (name, args, xml) = match paired {
+            Some(r) => (r.name, r.args, r.xml),
+            None => ("tool".to_string(), "{}".to_string(), is_xml_tool),
+        };
+
+        let text = msg.content.text_all();
+        let current_text_tokens = estimate_content_tokens(&text);
+        let image_count = msg.content.image_count();
+        let old_content_tokens = current_text_tokens
+            .saturating_add(4)
+            .saturating_add(image_count.saturating_mul(DEFAULT_IMAGE_TOKEN_ESTIMATE));
+        let strictly_shrinks = |candidate: &str| -> bool {
+            let cand_tokens = estimate_content_tokens(candidate).saturating_add(4);
+            cand_tokens < old_content_tokens
+        };
+
+        let (prefix, payload, suffix, xml_success) = if xml {
+            let Some(open) = text.find("<tool_result>") else {
+                return ToolResultShrink::AlreadyMinimal;
+            };
+            let body_start = open + "<tool_result>".len();
+            let rest = &text[body_start..];
+            let close = rest.rfind("</tool_result>").unwrap_or(rest.len());
+            let inner = &rest[..close];
+            let trimmed = inner.trim_start();
+            let (raw_inner, ok) = if let Some(after_err) = trimmed.strip_prefix("<error>") {
+                let inner_err = after_err
+                    .trim_end()
+                    .strip_suffix("</error>")
+                    .unwrap_or(after_err);
+                (inner_err, false)
+            } else {
+                (inner, true)
+            };
+            let suffix_str = rest[close..]
+                .strip_prefix("</tool_result>")
+                .unwrap_or(&rest[close..]);
+            (
+                text[..open].to_string(),
+                super::result_envelope::decode(raw_inner),
+                suffix_str.to_string(),
+                ok,
+            )
+        } else {
+            (String::new(), text.clone(), String::new(), true)
+        };
+
+        let wrap_candidate = |body: &str| -> String {
+            if xml {
+                format!(
+                    "{prefix}{}{suffix}",
+                    super::result_envelope::wrap(body, xml_success)
+                )
+            } else {
+                body.to_string()
+            }
+        };
+
+        if !(image_count > 0 && payload.trim().is_empty()) {
+            let mut budget = target_tokens.saturating_sub(16).max(32);
+            for _ in 0..4 {
+                let cut = super::result_compaction::truncate_result(&name, &args, &payload, budget);
+                let candidate = wrap_candidate(&cut);
+                let measured = estimate_content_tokens(&candidate);
+                if measured <= target_tokens {
+                    return if strictly_shrinks(&candidate) {
+                        ToolResultShrink::Shrunk(candidate)
+                    } else {
+                        ToolResultShrink::AlreadyMinimal
+                    };
+                }
+                if budget <= 32 {
+                    break;
+                }
+                budget = budget
+                    .saturating_sub(measured.saturating_sub(target_tokens) + 16)
+                    .max(32);
+            }
+
+            let slim = wrap_candidate(&super::result_compaction::slim_stub(&name, &args, false));
+            if estimate_content_tokens(&slim) <= target_tokens {
+                return if strictly_shrinks(&slim) {
+                    ToolResultShrink::Shrunk(slim)
+                } else {
+                    ToolResultShrink::AlreadyMinimal
+                };
+            }
+        }
+
+        // Minimal valid structured JSON stub: emit it intact even when
+        // `target_tokens` sits below the stub's own token count (e.g. a
+        // 25-token XML `<tool_result>{...}</tool_result>` envelope forced to a
+        // 20-token floor) so JSON and XML tags are never char-sliced.
+        let minimal_json = serde_json::json!({
+            super::result_compaction::COMPACTED_RESULT_KEY: "truncated",
+            "note": "truncated to fit context budget",
+        })
+        .to_string();
+        let minimal_with_surrounding = wrap_candidate(&minimal_json);
+        let minimal = if estimate_content_tokens(&minimal_with_surrounding) <= target_tokens
+            || (prefix.is_empty() && suffix.is_empty())
+        {
+            minimal_with_surrounding
+        } else if xml {
+            super::result_envelope::wrap(&minimal_json, xml_success)
+        } else {
+            minimal_json
+        };
+
+        if strictly_shrinks(&minimal) {
+            ToolResultShrink::Shrunk(minimal)
+        } else {
+            ToolResultShrink::AlreadyMinimal
+        }
     }
 
     /// Index of the LATEST assistant turn that carries tool calls — the
@@ -701,7 +928,9 @@ impl Agent {
         max_context_tokens: usize,
         protected: Option<usize>,
     ) {
-        use crate::token_count::{estimate_content_tokens, estimate_messages_tokens};
+        use crate::token_count::{
+            estimate_content_tokens, estimate_messages_tokens, DEFAULT_IMAGE_TOKEN_ESTIMATE,
+        };
         let anchor_floor = Self::task_anchor_floor_tokens(max_context_tokens);
 
         let mut remaining = estimate_messages_tokens(messages);
@@ -712,9 +941,12 @@ impl Agent {
         remaining =
             Self::compact_tool_call_arguments_to_budget(messages, max_context_tokens, false);
 
-        // Run up to 10 iterations to prevent any possibility of infinite looping.
-        for _ in 0..10 {
-            if remaining <= max_context_tokens {
+        // Run up to 10 shrinking edits (plus at most one skip per already-minimal
+        // tool-result stub so unshrinkable stubs never starve other messages).
+        let mut skipped_minimal_tool = vec![false; messages.len()];
+        let mut edits = 0usize;
+        for _ in 0..(10 + messages.len()) {
+            if edits >= 10 || remaining <= max_context_tokens {
                 break;
             }
             let excess = remaining.saturating_sub(max_context_tokens);
@@ -732,17 +964,29 @@ impl Agent {
                 .iter()
                 .enumerate()
                 .filter(|(i, m)| {
+                    if skipped_minimal_tool[*i] {
+                        return false;
+                    }
                     let text = m.content.text();
-                    text.len() > 50
+                    let is_tool_with_images =
+                        Self::is_tool_result_message(m) && m.content.image_count() > 0;
+                    (is_tool_with_images || text.len() > 50)
                         && (Some(*i) != protected
                             || (estimate_content_tokens(text) > anchor_floor
                                 && !text.ends_with("...[truncated to fit context budget]")))
                 })
                 .max_by_key(|(i, m)| {
-                    // Rank by TEXT tokens: this pass only shrinks text, so a
-                    // message whose weight is tool-call arguments must not
-                    // win the slot and stall the loop.
-                    let tokens = estimate_content_tokens(m.content.text());
+                    // Rank by TEXT tokens (plus image tokens for tool results
+                    // whose images can be shed): this pass only shrinks text /
+                    // tool-result content, so a message whose weight is
+                    // tool-call arguments must not win the slot and stall the
+                    // loop.
+                    let tokens = estimate_content_tokens(&m.content.text_all())
+                        + if Self::is_tool_result_message(m) {
+                            m.content.image_count() * DEFAULT_IMAGE_TOKEN_ESTIMATE
+                        } else {
+                            0
+                        };
                     let shrinkable = if Some(*i) == protected {
                         // Only the part above the floor is shrinkable.
                         tokens.saturating_sub(anchor_floor)
@@ -760,7 +1004,13 @@ impl Agent {
                 break;
             };
 
-            let current_tokens = estimate_content_tokens(messages[idx].content.text());
+            let current_text_tokens = estimate_content_tokens(&messages[idx].content.text_all());
+            let image_tokens = if Self::is_tool_result_message(&messages[idx]) {
+                messages[idx].content.image_count() * DEFAULT_IMAGE_TOKEN_ESTIMATE
+            } else {
+                0
+            };
+            let current_tokens = current_text_tokens.saturating_add(image_tokens);
             if current_tokens <= 20 {
                 break;
             }
@@ -776,35 +1026,48 @@ impl Agent {
                 break;
             }
 
-            let current_text = messages[idx].content.text().to_string();
-            let current_chars: Vec<char> = current_text.chars().collect();
-            let mut target_chars = ((current_chars.len() as f64
-                * (target_tokens as f64 / current_tokens as f64))
-                as usize)
-                .min(current_chars.len());
-            if Some(idx) == protected {
-                // The char→token ratio is not uniform: grow the kept prefix
-                // until it measures at least the floor, so the anchor is
-                // never cut below it.
-                while target_chars < current_chars.len()
-                    && estimate_content_tokens(
-                        &current_chars[..target_chars].iter().collect::<String>(),
-                    ) < anchor_floor
-                {
-                    target_chars += (current_chars.len() - target_chars) / 8 + 1;
-                }
-            }
+            let truncated =
+                match Self::shrink_tool_result_message_to_tokens(messages, idx, target_tokens) {
+                    ToolResultShrink::Shrunk(shrunk) => shrunk,
+                    ToolResultShrink::AlreadyMinimal => {
+                        // Tool-result message is already at its minimal valid
+                        // structured stub; never char-slice its JSON or XML tags.
+                        skipped_minimal_tool[idx] = true;
+                        continue;
+                    }
+                    ToolResultShrink::NotToolResult => {
+                        let current_text = messages[idx].content.text().to_string();
+                        let current_chars: Vec<char> = current_text.chars().collect();
+                        let mut target_chars = ((current_chars.len() as f64
+                            * (target_tokens as f64 / current_tokens as f64))
+                            as usize)
+                            .min(current_chars.len());
+                        if Some(idx) == protected {
+                            // The char→token ratio is not uniform: grow the kept prefix
+                            // until it measures at least the floor, so the anchor is
+                            // never cut below it.
+                            while target_chars < current_chars.len()
+                                && estimate_content_tokens(
+                                    &current_chars[..target_chars].iter().collect::<String>(),
+                                ) < anchor_floor
+                            {
+                                target_chars += (current_chars.len() - target_chars) / 8 + 1;
+                            }
+                        }
 
-            if target_chars >= current_chars.len() {
-                break;
-            }
+                        if target_chars >= current_chars.len() {
+                            break;
+                        }
 
-            let truncated: String = current_chars
-                .into_iter()
-                .take(target_chars)
-                .collect::<String>()
-                + "\n...[truncated to fit context budget]";
+                        current_chars
+                            .into_iter()
+                            .take(target_chars)
+                            .collect::<String>()
+                            + "\n...[truncated to fit context budget]"
+                    }
+                };
             messages[idx].content = crate::api::types::MessageContent::Text(truncated);
+            edits += 1;
             let new_remaining = estimate_messages_tokens(messages);
             if new_remaining >= remaining {
                 // Not making progress; stop

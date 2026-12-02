@@ -140,13 +140,10 @@ impl SelfwareEditor {
         let editor_raw = std::env::var("VISUAL")
             .or_else(|_| std::env::var("EDITOR"))
             .unwrap_or_else(|_| "vi".to_string());
-        let mut editor_parts = editor_raw.split_whitespace();
-        let editor_bin = editor_parts.next().unwrap_or("vi");
-        let mut buffer_editor = std::process::Command::new(editor_bin);
+        let (editor_bin, editor_args) = parse_editor_argv(&editor_raw);
+        let mut buffer_editor = std::process::Command::new(&editor_bin);
         crate::safety::process_env::sanitize_std_command_env(&mut buffer_editor);
-        for arg in editor_parts {
-            buffer_editor.arg(arg);
-        }
+        buffer_editor.args(&editor_args);
         let edit_dir = dirs::data_local_dir()
             .or_else(dirs::home_dir)
             .map(|d| d.join("selfware"))
@@ -331,6 +328,17 @@ impl SelfwareEditor {
         self.editor = new_editor.editor;
         self.exact_accept = new_editor.exact_accept;
         Ok(new_mode)
+    }
+}
+
+/// Parse `VISUAL`/`EDITOR` with POSIX shell quoting (`shlex::split`), falling
+/// back to `"vi"` when empty or malformed.
+pub(crate) fn parse_editor_argv(raw: &str) -> (String, Vec<String>) {
+    let parts = shlex::split(raw).unwrap_or_default();
+    let mut iter = parts.into_iter();
+    match iter.next() {
+        Some(bin) if !bin.is_empty() => (bin, iter.collect()),
+        _ => ("vi".to_string(), Vec::new()),
     }
 }
 

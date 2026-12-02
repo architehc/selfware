@@ -599,20 +599,29 @@ impl StateManager {
         id
     }
 
-    /// Restore from checkpoint
-    pub fn restore(&self, checkpoint_id: Option<&str>) -> Option<StateCheckpoint> {
+    /// Look up a checkpoint without incrementing `restores_performed`.
+    pub fn peek(&self, checkpoint_id: Option<&str>) -> Option<StateCheckpoint> {
         let checkpoints = self.checkpoints.read();
 
-        let restored = if let Some(id) = checkpoint_id {
+        if let Some(id) = checkpoint_id {
             checkpoints.iter().find(|c| c.id == id).cloned()
         } else {
-            // Get latest checkpoint
             checkpoints.back().cloned()
-        };
+        }
+    }
+
+    /// Record that a looked-up checkpoint was actually restored.
+    pub fn record_restore(&self) {
+        self.stats
+            .restores_performed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Restore from checkpoint
+    pub fn restore(&self, checkpoint_id: Option<&str>) -> Option<StateCheckpoint> {
+        let restored = self.peek(checkpoint_id);
         if restored.is_some() {
-            self.stats
-                .restores_performed
-                .fetch_add(1, Ordering::Relaxed);
+            self.record_restore();
         }
         restored
     }
@@ -1418,6 +1427,14 @@ impl SelfHealingEngine {
 
     pub fn executor(&self) -> &RecoveryExecutor {
         &self.executor
+    }
+
+    /// Register a real fallback callback for [`RecoveryAction::Fallback`].
+    pub fn set_fallback_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.executor.set_fallback_handler(handler);
     }
 
     /// Get comprehensive summary

@@ -110,3 +110,78 @@ async fn test_enforcer_should_block() {
         .unwrap();
     assert!(blocking.is_none());
 }
+
+#[tokio::test]
+async fn test_enforcer_rejects_or_fails_closed_on_unknown_type_and_action() {
+    use crate::swl::parser::ast::{GuardCondition, Guardrail};
+
+    let mut enforcer = GuardrailEnforcer::new();
+    let bad_type = vec![Guardrail {
+        name: Some("bad_type".to_string()),
+        guardrail_type: Some("not_a_checkpoint".to_string()),
+        condition: GuardCondition::Inline("true".to_string()),
+        on_violation: "block".to_string(),
+    }];
+    assert!(enforcer.try_register_guardrails(&bad_type).is_err());
+
+    let bad_action = vec![Guardrail {
+        name: Some("bad_action".to_string()),
+        guardrail_type: Some("PreTool".to_string()),
+        condition: GuardCondition::Inline("false".to_string()),
+        on_violation: "blok".to_string(),
+    }];
+    assert!(enforcer.try_register_guardrails(&bad_action).is_err());
+
+    // Direct registration bypassing validator must fail closed (never drop or downgrade to Log).
+    enforcer.register_guardrails(&bad_action);
+    let summary = enforcer
+        .check(GuardrailType::PreTool, &GuardrailContext::new())
+        .await
+        .unwrap();
+    assert!(
+        summary.should_block(),
+        "unknown on_violation action must fail closed as Block"
+    );
+
+    let mut enforcer2 = GuardrailEnforcer::new();
+    enforcer2.register_guardrails(&bad_type);
+    let summary2 = enforcer2
+        .check(GuardrailType::PreAgent, &GuardrailContext::new())
+        .await
+        .unwrap();
+    assert!(
+        summary2.should_block(),
+        "unknown guardrail_type must fail closed across checkpoints"
+    );
+}
+
+#[tokio::test]
+async fn test_enforcer_verbose_handles_evaluation_error_distinct_from_pass() {
+    let mut enforcer = GuardrailEnforcer::new_verbose();
+    enforcer.register_guardrail(GuardrailDef {
+        name: "err_guard".to_string(),
+        guardrail_type: GuardrailType::PreTool,
+        condition: Condition::Code {
+            language: "unsupported_lang".to_string(),
+            content: "return false".to_string(),
+        },
+        on_violation: ViolationAction::Block,
+        description: None,
+        severity: None,
+        tags: Vec::new(),
+    });
+
+    let summary = enforcer
+        .check(GuardrailType::PreTool, &GuardrailContext::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.total_checked, 1);
+    assert_eq!(summary.passed, 0);
+    assert_eq!(summary.errors, 1);
+    assert!(summary.should_block());
+
+    let events = enforcer.get_telemetry_events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].result, "error");
+    assert!(events[0].error_message.is_some());
+}

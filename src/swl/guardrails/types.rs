@@ -42,15 +42,16 @@ impl std::fmt::Display for GuardrailType {
 }
 
 impl GuardrailType {
-    /// Parse from string representation
+    /// Parse from string representation (case-insensitive)
     pub fn parse_str(s: &str) -> Option<Self> {
-        match s {
-            "pre_agent" => Some(GuardrailType::PreAgent),
-            "post_agent" => Some(GuardrailType::PostAgent),
-            "pre_tool" => Some(GuardrailType::PreTool),
-            "post_tool" => Some(GuardrailType::PostTool),
-            "pre_workflow" => Some(GuardrailType::PreWorkflow),
-            "post_workflow" => Some(GuardrailType::PostWorkflow),
+        let normalized = s.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "pre_agent" | "preagent" => Some(GuardrailType::PreAgent),
+            "post_agent" | "postagent" => Some(GuardrailType::PostAgent),
+            "pre_tool" | "pretool" => Some(GuardrailType::PreTool),
+            "post_tool" | "posttool" => Some(GuardrailType::PostTool),
+            "pre_workflow" | "preworkflow" => Some(GuardrailType::PreWorkflow),
+            "post_workflow" | "postworkflow" => Some(GuardrailType::PostWorkflow),
             _ => None,
         }
     }
@@ -97,9 +98,9 @@ impl std::fmt::Display for ViolationAction {
 }
 
 impl ViolationAction {
-    /// Parse from string representation
+    /// Parse from string representation (case-insensitive)
     pub fn parse_str(s: &str) -> Option<Self> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "block" => Some(ViolationAction::Block),
             "warn" => Some(ViolationAction::Warn),
             "log" => Some(ViolationAction::Log),

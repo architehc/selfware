@@ -352,7 +352,7 @@ impl EvolveServer {
         // by `selfware resources`, released once the listener is dropped.
         let registry = crate::resources::ResourceRegistry::global();
         let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        let entry = registry.register_owned(
+        let entry = match registry.register_owned(
             crate::resources::NewResource::new(
                 crate::resources::ResourceKind::Port,
                 crate::resources::ResourceHandle::Port { port: bound },
@@ -361,12 +361,20 @@ impl EvolveServer {
             .keep(true),
             crate::resources::context::session_owner(),
             None,
-        );
+        ) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to persist evolve workspace port resource");
+                None
+            }
+        };
         let served = axum::serve(listener, self.router())
             .with_graceful_shutdown(shutdown)
             .await;
         // `serve` consumed and dropped the listener: the port is closed.
-        registry.release(&entry, "listener closed");
+        if let Some(entry) = &entry {
+            registry.release(entry, "listener closed");
+        }
         served?;
         Ok(())
     }
@@ -506,17 +514,27 @@ fn fit_mode(
         RequestedMode::Auto => {
             let outcome: FitOutcome = fit_tier(&TierMeasurer::new(graph, root), budget);
             if outcome.fits {
-                tracing::info!(
-                    "auto context tier: {} ({} <= {} tokens)",
-                    outcome.mode.name(),
-                    outcome.measured_tokens,
-                    outcome.budget_tokens
-                );
+                if outcome.used_fallback {
+                    tracing::info!(
+                        "auto context tier: {} (projected_with_fallback={} <= {} tokens; used_fallback=true)",
+                        outcome.mode.name(),
+                        outcome.measured_tokens,
+                        outcome.budget_tokens
+                    );
+                } else {
+                    tracing::info!(
+                        "auto context tier: {} (measured={} <= {} tokens)",
+                        outcome.mode.name(),
+                        outcome.measured_tokens,
+                        outcome.budget_tokens
+                    );
+                }
             } else {
                 tracing::warn!(
-                    "auto context tier: even map tier ({} tokens) exceeds the {}-token \
+                    "auto context tier: even map tier ({} tokens, used_fallback={}) exceeds the {}-token \
                      budget; selecting map and relying on the overflow backstop",
                     outcome.measured_tokens,
+                    outcome.used_fallback,
                     outcome.budget_tokens
                 );
             }
@@ -676,7 +694,7 @@ async fn context_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<J
             obj.insert("estimated_tokens".into(), json!(map_tokens));
             obj.insert(
                 "fits_context_window".into(),
-                json!(map_tokens <= server.context_length),
+                json!(!summary.used_fallback && map_tokens <= server.context_length),
             );
             obj.insert(
                 "overflow_tokens".into(),
@@ -1202,10 +1220,13 @@ async fn context_sizes_handler(State(server): State<Arc<EvolveServer>>) -> ApiRe
             mode: "map".to_string(),
             nodes: map.components,
             tokens: map.map_tokens,
+            used_fallback: false,
         },
     );
+    let used_fallback = sizes.iter().any(|size| size.used_fallback);
     Ok(Json(json!({
         "sizes": sizes,
+        "used_fallback": used_fallback,
         "context_length": server.context_length,
     })))
 }
@@ -1544,6 +1565,7 @@ fn context_json(
         let fit_value = match (requested, auto_fit) {
             (RequestedMode::Auto, Some(fit)) => json!({
                 "measured_tokens": fit.measured_tokens,
+                "used_fallback": fit.used_fallback,
                 "budget_tokens": fit.budget_tokens,
                 "fits": fit.fits,
             }),
@@ -1558,7 +1580,7 @@ fn context_json(
         object.insert("envelope_hash".to_string(), env_hash);
         object.insert(
             "fits_context_window".to_string(),
-            json!(summary.estimated_tokens <= context_length),
+            json!(!summary.used_fallback && summary.estimated_tokens <= context_length),
         );
         object.insert(
             "overflow_tokens".to_string(),

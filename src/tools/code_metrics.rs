@@ -127,7 +127,11 @@ impl CodeMetricsTool {
     /// - +1 for each: if, else, match, loop, for, while, &&, ||, ?
     fn calculate_complexity(function_body: &str) -> u32 {
         let mut complexity: u32 = 1;
-        let body_lower = function_body.to_lowercase();
+        let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+            function_body,
+            crate::tools::introspect::parser::Language::Rust,
+        );
+        let body_lower = masked.to_lowercase();
 
         // Count decision points
         complexity += body_lower.matches("if ").count() as u32;
@@ -138,7 +142,7 @@ impl CodeMetricsTool {
         complexity += body_lower.matches("while ").count() as u32;
         complexity += body_lower.matches(" && ").count() as u32;
         complexity += body_lower.matches(" || ").count() as u32;
-        complexity += body_lower.matches("?").count() as u32;
+        complexity += body_lower.matches('?').count() as u32;
         complexity += body_lower.matches("return ").count() as u32;
 
         complexity
@@ -207,17 +211,20 @@ impl Tool for CodeMetricsTool {
         // Use the introspection parser to get function information
         let parsed = crate::tools::introspect::parser::parse_rust(&content);
 
-        // Extract and analyze functions
+        // Extract and analyze functions over their full brace-accurate spans
+        let lines: Vec<&str> = content.lines().collect();
         let mut functions: Vec<FunctionMetrics> = Vec::new();
 
         for symbol in &parsed.symbols {
             if let crate::tools::introspect::parser::SymbolKind::Function = symbol.kind {
-                // Get function body from signature
-                let body_start = symbol.line_start;
-                let lines: Vec<&str> = content.lines().collect();
-                let body_end = (body_start + 30).min(lines.len());
-                let body = if body_start < lines.len() {
-                    lines[body_start.saturating_sub(1)..body_end].join("\n")
+                let start_idx = symbol.line_start.saturating_sub(1);
+                let end_line = symbol
+                    .line_end
+                    .unwrap_or(symbol.line_start)
+                    .max(symbol.line_start);
+                let end_idx = end_line.min(lines.len());
+                let body = if start_idx < end_idx {
+                    lines[start_idx..end_idx].join("\n")
                 } else {
                     symbol.signature.clone()
                 };

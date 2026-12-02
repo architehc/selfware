@@ -113,6 +113,9 @@ pub struct HardwareProfile {
     pub ram_available_measured: bool,
     #[serde(default)]
     pub gpus: Vec<GpuDevice>,
+    /// Optional detected NVIDIA CUDA driver version `(major, minor)` (e.g. `(12, 4)`, `(11, 8)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_driver_version: Option<(u32, u32)>,
     #[serde(default)]
     pub vulkan_available: bool,
     #[serde(default)]
@@ -151,8 +154,53 @@ impl HardwareProfile {
     }
 
     /// Highest-capacity detected GPU device, if any.
+    ///
+    /// Among discrete GPUs with measured free VRAM (`vram_free_measured == true`),
+    /// prefers `(usable_discrete_vram_mb(), vram_total_mb)` while preserving
+    /// `vram_total_mb` fallback for unified-memory or unmeasured GPUs and keeping
+    /// viable (`>= 2,048 MiB` or unified) accelerators ahead of tiny display carveouts.
     pub fn primary_gpu(&self) -> Option<&GpuDevice> {
-        self.gpus.iter().max_by_key(|g| g.vram_total_mb)
+        self.gpus
+            .iter()
+            .enumerate()
+            .max_by_key(|&(idx, g)| {
+                let viable = g.unified_memory || g.vram_total_mb >= 2_048;
+                let primary_mb = if !g.unified_memory && g.vram_free_measured {
+                    g.usable_discrete_vram_mb()
+                } else {
+                    g.vram_total_mb
+                };
+                (viable, primary_mb, g.vram_total_mb, std::cmp::Reverse(idx))
+            })
+            .map(|(_, g)| g)
+    }
+
+    /// Enumerate detected NVIDIA GPUs paired with their zero-based CUDA ordinal
+    /// (`0..nvidia_count`) in enumeration order.
+    pub fn nvidia_gpus_indexed(&self) -> Vec<(usize, &GpuDevice)> {
+        self.gpus
+            .iter()
+            .filter(|g| g.vendor == GpuVendor::Nvidia)
+            .enumerate()
+            .collect()
+    }
+
+    /// Return the zero-based CUDA ordinal (`0..nvidia_count`) of the NVIDIA GPU
+    /// with the highest measured usable discrete VRAM that alone satisfies
+    /// `gpu.usable_discrete_vram_mb() >= required_ram_mb.max(3_072)`.
+    pub fn best_single_nvidia_gpu_for(&self, required_ram_mb: u64) -> Option<usize> {
+        let threshold = required_ram_mb.max(3_072);
+        self.nvidia_gpus_indexed()
+            .into_iter()
+            .filter(|(_, g)| g.usable_discrete_vram_mb() >= threshold)
+            .max_by_key(|&(ord, g)| {
+                (
+                    g.usable_discrete_vram_mb(),
+                    g.vram_total_mb,
+                    std::cmp::Reverse(ord),
+                )
+            })
+            .map(|(ord, _)| ord)
     }
 
     /// Pooled usable discrete VRAM (in MiB) across discrete GPUs matching the
@@ -614,8 +662,9 @@ pub fn probe_hardware() -> HardwareProfile {
     let cpu_isa = detect_cpu_isa();
 
     let mut gpus = Vec::new();
+    let mut cuda_driver_version = None;
     let mut metal_working_set_mb = None;
-    probe_nvidia_nvml(&mut gpus);
+    probe_nvidia_nvml(&mut gpus, &mut cuda_driver_version);
     probe_amd_kfd(&mut gpus);
     probe_linux_drm_sysfs_fallback(&mut gpus);
     probe_apple_silicon(
@@ -641,6 +690,7 @@ pub fn probe_hardware() -> HardwareProfile {
         ram_available_mb,
         ram_available_measured,
         gpus,
+        cuda_driver_version,
         vulkan_available,
         metal_tensor_disable_quirk,
         metal_working_set_mb,
@@ -677,35 +727,93 @@ pub fn classify_gpu_vendor(name: &str) -> GpuVendor {
     }
 }
 
-fn probe_nvidia_nvml(gpus: &mut Vec<GpuDevice>) {
-    let Ok(nvml) = nvml_wrapper::Nvml::init() else {
-        return;
-    };
-    let Ok(count) = nvml.device_count() else {
-        return;
-    };
-    for idx in 0..count {
-        let Ok(dev) = nvml.device_by_index(idx) else {
-            continue;
-        };
-        let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU #{idx}"));
-        let (vram_total_mb, vram_free_mb, vram_free_measured) = match dev.memory_info() {
-            Ok(m) => (m.total / (1024 * 1024), m.free / (1024 * 1024), true),
-            Err(_) => (0, 0, false),
-        };
-        let arch_tag = dev
-            .cuda_compute_capability()
+/// Decode NVML's integer `nvmlCudaDriverVersion_v2` encoding (`12040` -> `(12, 4)`,
+/// `11080` -> `(11, 8)`, `13050` -> `(13, 5)`). Returns `None` for non-positive values.
+pub fn decode_nvml_cuda_driver_version(raw: i32) -> Option<(u32, u32)> {
+    (raw > 0).then_some(((raw / 1000) as u32, ((raw % 1000) / 10) as u32))
+}
+
+fn init_nvml_with_fallbacks() -> Option<nvml_wrapper::Nvml> {
+    if let Ok(nvml) = nvml_wrapper::Nvml::init() {
+        return Some(nvml);
+    }
+    if cfg!(target_os = "linux") {
+        for p in [
+            "/usr/lib/wsl/lib/libnvidia-ml.so.1",
+            "/run/opengl-driver/lib/libnvidia-ml.so.1",
+        ] {
+            if let Ok(nvml) = nvml_wrapper::Nvml::builder()
+                .lib_path(std::ffi::OsStr::new(p))
+                .init()
+            {
+                return Some(nvml);
+            }
+        }
+    }
+    None
+}
+
+fn probe_nvidia_nvml(gpus: &mut Vec<GpuDevice>, cuda_driver_version: &mut Option<(u32, u32)>) {
+    let nvidia_before = gpus
+        .iter()
+        .filter(|g| g.vendor == GpuVendor::Nvidia)
+        .count();
+    if let Some(nvml) = init_nvml_with_fallbacks() {
+        if let Some(ver) = nvml
+            .sys_cuda_driver_version()
             .ok()
-            .map(|cc| format!("sm_{}{}", cc.major, cc.minor));
-        gpus.push(GpuDevice {
-            vendor: GpuVendor::Nvidia,
-            name,
-            vram_total_mb,
-            vram_free_mb,
-            vram_free_measured,
-            unified_memory: false,
-            arch_tag,
-        });
+            .and_then(decode_nvml_cuda_driver_version)
+        {
+            *cuda_driver_version = Some(ver);
+        }
+        if let Ok(count) = nvml.device_count() {
+            for idx in 0..count {
+                let Ok(dev) = nvml.device_by_index(idx) else {
+                    continue;
+                };
+                let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU #{idx}"));
+                let (vram_total_mb, vram_free_mb, vram_free_measured) = match dev.memory_info() {
+                    Ok(m) => (m.total / (1024 * 1024), m.free / (1024 * 1024), true),
+                    Err(_) => (0, 0, false),
+                };
+                let arch_tag = dev
+                    .cuda_compute_capability()
+                    .ok()
+                    .map(|cc| format!("sm_{}{}", cc.major, cc.minor));
+                gpus.push(GpuDevice {
+                    vendor: GpuVendor::Nvidia,
+                    name,
+                    vram_total_mb,
+                    vram_free_mb,
+                    vram_free_measured,
+                    unified_memory: false,
+                    arch_tag,
+                });
+            }
+        }
+    }
+
+    let nvidia_after = gpus
+        .iter()
+        .filter(|g| g.vendor == GpuVendor::Nvidia)
+        .count();
+    if nvidia_after == nvidia_before {
+        if let super::gpu_cuda::CudaProbeStatus::Available(devs) =
+            super::gpu_cuda::CudaComputeBackend::probe()
+        {
+            for d in devs {
+                let arch_tag = Some(d.sm_arch());
+                gpus.push(GpuDevice {
+                    vendor: GpuVendor::Nvidia,
+                    name: d.name,
+                    vram_total_mb: d.total_mem_bytes / (1024 * 1024),
+                    vram_free_mb: 0,
+                    vram_free_measured: false,
+                    unified_memory: false,
+                    arch_tag,
+                });
+            }
+        }
     }
 }
 
@@ -1232,4 +1340,35 @@ fn detect_m5_metal_tensor_quirk(cpu_brand: &str) -> bool {
         cpu_brand,
         ver.as_deref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvml_driver_version_and_heterogeneous_multi_nvidia_helpers() {
+        assert_eq!(decode_nvml_cuda_driver_version(0), None);
+        assert_eq!(decode_nvml_cuda_driver_version(11080), Some((11, 8)));
+        assert_eq!(decode_nvml_cuda_driver_version(12040), Some((12, 4)));
+        assert_eq!(decode_nvml_cuda_driver_version(12080), Some((12, 8)));
+        assert_eq!(decode_nvml_cuda_driver_version(13050), Some((13, 5)));
+
+        let hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"cuda_driver_version":[12,8],"gpus":[{"vendor":"Intel","name":"UHD 770","vram_total_mb":512,"vram_free_mb":480,"vram_free_measured":true,"unified_memory":false},{"vendor":"Nvidia","name":"GTX 1060 6GB","vram_total_mb":6144,"vram_free_mb":5500,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_61"},{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_89"}]}"#,
+        )
+        .expect("parse multi-gpu profile");
+
+        assert_eq!(hw.cuda_driver_version, Some((12, 8)));
+        assert_eq!(hw.primary_gpu().map(|g| g.name.as_str()), Some("RTX 4090"));
+        let indexed = hw.nvidia_gpus_indexed();
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(indexed[0].0, 0);
+        assert_eq!(indexed[0].1.name, "GTX 1060 6GB");
+        assert_eq!(indexed[1].0, 1);
+        assert_eq!(indexed[1].1.name, "RTX 4090");
+
+        assert_eq!(hw.best_single_nvidia_gpu_for(7_600), Some(1));
+        assert_eq!(hw.best_single_nvidia_gpu_for(24_000), None);
+    }
 }

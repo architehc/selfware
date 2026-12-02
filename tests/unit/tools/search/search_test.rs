@@ -589,3 +589,144 @@ async fn test_glob_find_skips_hardlinked_files() {
         "hard-linked files (nlink > 1) must be excluded by broad_discovery_file_is_safe: {names:?}"
     );
 }
+
+#[tokio::test]
+async fn test_symbol_search_matches_trait_impl_skips_comments_and_strings_and_reports_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        r##"
+// pub fn Widget() {}
+/* pub struct Widget {} */
+pub struct Widget;
+impl std::fmt::Display for Widget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fake = "pub fn Widget() {}";
+        let raw_fake = r#"
+pub fn Widget() {}
+impl Clone for Widget {}
+"#;
+        let _ = (fake, raw_fake);
+        write!(f, "Widget")
+    }
+}
+"##,
+    )
+    .unwrap();
+    // Add an oversized unreadable file to verify `unreadable_files` reporting.
+    std::fs::File::create(dir.path().join("oversized.rs"))
+        .unwrap()
+        .set_len(MAX_SOURCE_READ_SIZE + 1)
+        .unwrap();
+
+    let tool = SymbolSearch::with_safety_config(permissive_safety_config());
+
+    // `symbol_type: "impl"` must find `impl std::fmt::Display for Widget`.
+    let impl_res = tool
+        .execute(json!({"name": "Widget", "symbol_type": "impl", "path": dir.path()}))
+        .await
+        .unwrap();
+    let impl_syms = impl_res["symbols"].as_array().unwrap();
+    assert_eq!(impl_syms.len(), 1, "{impl_res}");
+    assert_eq!(impl_syms[0]["name"], "Widget");
+    assert_eq!(impl_syms[0]["symbol_type"], "impl");
+    assert_eq!(impl_res["truncated"], false);
+    assert_eq!(impl_res["total_matches"], 1);
+    assert_eq!(impl_res["unreadable_files"], 1);
+
+    // `symbol_type: "all"` finds only the real struct + real impl (2 matches),
+    // never the commented-out or string-literal `Widget` lines.
+    let all_res = tool
+        .execute(json!({"name": "Widget", "symbol_type": "all", "path": dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(all_res["count"], 2, "{all_res}");
+    assert_eq!(all_res["total_matches"], 2);
+    assert_eq!(all_res["truncated"], false);
+
+    // Capping `max_results: 1` sets `truncated: true` while keeping `total_matches: 2`.
+    let capped = tool
+        .execute(
+            json!({"name": "Widget", "symbol_type": "all", "max_results": 1, "path": dir.path()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped["count"], 1);
+    assert_eq!(capped["total_matches"], 2);
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(capped["unreadable_files"], 1);
+    assert_eq!(capped["walk_errors"], 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_unreadable_subdirectory_surfaces_walk_errors_for_glob_find_and_symbol_search() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        // Root bypasses mode 000 directory permissions, so skip cleanly.
+        return;
+    }
+
+    struct RestoreDirMode {
+        path: std::path::PathBuf,
+    }
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(
+        dir.path().join("visible.rs"),
+        "pub fn visible_marker() {}\n",
+    )
+    .unwrap();
+    std::fs::write(blocked.join("hidden.rs"), "pub fn hidden_marker() {}\n").unwrap();
+
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestoreDirMode {
+        path: blocked.clone(),
+    };
+
+    let glob = GlobFind::with_safety_config(permissive_safety_config());
+    let glob_res = glob
+        .execute(json!({"pattern": "**/*.rs", "path": dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(glob_res["count"], 1, "{glob_res}");
+    assert_eq!(glob_res["truncated"], true, "{glob_res}");
+    assert!(
+        glob_res["walk_errors"].as_u64().unwrap_or(0) >= 1,
+        "glob_find must report walk errors on unreadable subdir: {glob_res}"
+    );
+    let glob_err = glob_res["first_walk_error"]
+        .as_str()
+        .expect("glob_find must record first_walk_error");
+    assert!(
+        !glob_err.is_empty(),
+        "first_walk_error must be non-empty: {glob_res}"
+    );
+
+    let symbols = SymbolSearch::with_safety_config(permissive_safety_config());
+    let sym_res = symbols
+        .execute(json!({"name": "marker", "path": dir.path()}))
+        .await
+        .unwrap();
+    assert_eq!(sym_res["count"], 1, "{sym_res}");
+    assert_eq!(sym_res["truncated"], true, "{sym_res}");
+    assert!(
+        sym_res["walk_errors"].as_u64().unwrap_or(0) >= 1,
+        "symbol_search must report walk errors on unreadable subdir: {sym_res}"
+    );
+    let sym_err = sym_res["first_walk_error"]
+        .as_str()
+        .expect("symbol_search must record first_walk_error");
+    assert!(
+        !sym_err.is_empty(),
+        "first_walk_error must be non-empty: {sym_res}"
+    );
+}

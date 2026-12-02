@@ -9572,3 +9572,115 @@ fn test_output_indicates_verification_failure_key_value_counters() {
     .to_string();
     assert!(runner_output_proves_failure(&failing_prefix));
 }
+
+#[tokio::test]
+async fn native_batch_cancel_and_budget_exits_answer_every_tool_call() {
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let mut cfg = test_config(format!("{}/v1", server.url()));
+    cfg.agent.native_function_calling = true;
+    let mut agent = Agent::new(cfg).await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let f1 = tmp.path().join("one.rs");
+    let f2 = tmp.path().join("two.rs");
+    std::fs::write(&f1, "fn one() {}\n").unwrap();
+    std::fs::write(&f2, "fn two() {}\n").unwrap();
+
+    let mut assistant = crate::api::types::Message::assistant("");
+    assistant.tool_calls = Some(vec![
+        crate::api::types::ToolCall {
+            id: "call_1".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({"path": f1.to_str().unwrap()}).to_string(),
+            },
+        },
+        crate::api::types::ToolCall {
+            id: "call_2".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({"path": f2.to_str().unwrap()}).to_string(),
+            },
+        },
+    ]);
+    agent.messages.push(assistant);
+    agent
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    agent
+        .execute_tool_batch(vec![
+            (
+                "file_read".to_string(),
+                serde_json::json!({"path": f1.to_str().unwrap()}).to_string(),
+                Some("call_1".to_string()),
+            ),
+            (
+                "file_read".to_string(),
+                serde_json::json!({"path": f2.to_str().unwrap()}).to_string(),
+                Some("call_2".to_string()),
+            ),
+        ])
+        .await
+        .expect("cancelled batch returns Ok after pushing synthetic results");
+
+    assert_eq!(
+        agent.last_read_file, None,
+        "cancelled parallel batch must not execute validated tools"
+    );
+    let answered_ids: Vec<String> = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect();
+    assert_eq!(
+        answered_ids,
+        vec!["call_1".to_string(), "call_2".to_string()]
+    );
+    let sanitized = Agent::apply_tool_call_pair_invariants(agent.messages.clone());
+    assert_eq!(
+        sanitized.len(),
+        agent.messages.len(),
+        "every native tool_call has a matching tool result, so pair filter drops nothing"
+    );
+
+    agent.reset_cancellation();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn execute_auto_write_batch_refuses_false_credit_on_cancel_or_safety_block() {
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let mut agent = Agent::new(test_config(format!("{}/v1", server.url())))
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("lib.rs");
+
+    // 1. Cancelled before write runs -> Ok(Err(_)), no file written, no credit.
+    agent
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let outcome = agent
+        .execute_auto_write_batch(target.to_str().unwrap(), "pub fn x() {}\n")
+        .await
+        .unwrap();
+    assert!(outcome.is_err(), "cancelled write must not report Ok(())");
+    assert!(!agent.has_written_any_file);
+    assert!(!target.exists());
+    agent.reset_cancellation();
+
+    // 2. Safety-blocked path -> Ok(Err(_)), no credit.
+    let blocked = agent
+        .execute_auto_write_batch("/etc/passwd", "nope\n")
+        .await
+        .unwrap();
+    assert!(blocked.is_err(), "blocked write must not report Ok(())");
+    assert!(!agent.has_written_any_file);
+
+    server.stop().await;
+}

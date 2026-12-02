@@ -121,9 +121,33 @@ impl KnowledgeGraph {
         Self::default()
     }
 
-    /// Add a node to the graph
-    pub fn add_node(&mut self, node: KnowledgeNode) -> String {
+    /// Add a node to the graph, returning `(id, inserted)` where `inserted`
+    /// is `true` for a newly added ID and `false` when an existing node with
+    /// the same ID was replaced.
+    pub fn add_node_with_status(&mut self, node: KnowledgeNode) -> (String, bool) {
         let id = node.id.clone();
+
+        if let Some(previous) = self.nodes.remove(&id) {
+            if let Some(ids) = self.node_index_by_type.get_mut(&previous.node_type) {
+                ids.remove(&id);
+            }
+            if let Some(ids) = self
+                .node_index_by_name
+                .get_mut(&previous.name.to_lowercase())
+            {
+                ids.remove(&id);
+            }
+            self.node_index_by_type
+                .entry(node.node_type.clone())
+                .or_default()
+                .insert(id.clone());
+            self.node_index_by_name
+                .entry(node.name.to_lowercase())
+                .or_default()
+                .insert(id.clone());
+            self.nodes.insert(id.clone(), node);
+            return (id, false);
+        }
 
         // Update indexes
         self.node_index_by_type
@@ -137,7 +161,12 @@ impl KnowledgeGraph {
             .insert(id.clone());
 
         self.nodes.insert(id.clone(), node);
-        id
+        (id, true)
+    }
+
+    /// Add a node to the graph
+    pub fn add_node(&mut self, node: KnowledgeNode) -> String {
+        self.add_node_with_status(node).0
     }
 
     /// Add an edge to the graph
@@ -312,7 +341,16 @@ impl Tool for KnowledgeAdd {
             })
             .unwrap_or_default();
 
-        let id = generate_id(name, &node_type);
+        let file_path = args
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let line_number = args
+            .get("line_number")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+
+        let id = generate_node_id(name, &node_type, file_path.as_deref(), line_number);
 
         let node = KnowledgeNode {
             id: id.clone(),
@@ -323,26 +361,26 @@ impl Tool for KnowledgeAdd {
                 .and_then(|v| v.as_str())
                 .map(String::from),
             properties,
-            file_path: args
-                .get("file_path")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-            line_number: args
-                .get("line_number")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as u32),
+            file_path,
+            line_number,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
         let mut graph = KNOWLEDGE_GRAPH.write().await;
-        graph.add_node(node.clone());
+        let (_, inserted) = graph.add_node_with_status(node.clone());
 
         Ok(json!({
             "success": true,
             "id": id,
             "name": name,
             "node_type": format!("{:?}", node_type),
-            "message": format!("Added {} '{}' to knowledge graph", node_type_str, name)
+            "inserted": inserted,
+            "replaced": !inserted,
+            "message": if inserted {
+                format!("Added {} '{}' to knowledge graph", node_type_str, name)
+            } else {
+                format!("Updated existing {} '{}' in knowledge graph", node_type_str, name)
+            }
         }))
     }
 }
@@ -559,8 +597,10 @@ impl Tool for KnowledgeQuery {
             results.retain(|n| n.node_type == node_type);
         }
 
-        // Limit results
+        // Limit results while reporting honest pre-limit match counts
+        let total_matches = results.len();
         results.truncate(limit);
+        let truncated = total_matches > results.len();
 
         let nodes_json: Vec<Value> = results.iter().map(|n| json!(n)).collect();
 
@@ -568,6 +608,8 @@ impl Tool for KnowledgeQuery {
             "success": true,
             "nodes": nodes_json,
             "count": nodes_json.len(),
+            "total_matches": total_matches,
+            "truncated": truncated,
             "total_in_graph": graph.all_nodes().len()
         }))
     }
@@ -809,10 +851,33 @@ impl Tool for KnowledgeExport {
 // Helper Functions
 // ============================================================================
 
+#[cfg(test)]
 fn generate_id(name: &str, node_type: &NodeType) -> String {
+    generate_node_id(name, node_type, None, None)
+}
+
+fn generate_node_id(
+    name: &str,
+    node_type: &NodeType,
+    file_path: Option<&str>,
+    line_number: Option<u32>,
+) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(format!("{:?}:{}", node_type, name));
+    match (file_path, line_number) {
+        (Some(path), Some(line)) => {
+            hasher.update(format!("{:?}:{}:{}:{}", node_type, name, path, line));
+        }
+        (Some(path), None) => {
+            hasher.update(format!("{:?}:{}:{}", node_type, name, path));
+        }
+        (None, Some(line)) => {
+            hasher.update(format!("{:?}:{}::{}", node_type, name, line));
+        }
+        (None, None) => {
+            hasher.update(format!("{:?}:{}", node_type, name));
+        }
+    }
     let hash = hasher.finalize();
     format!("{:x}", hash)[..12].to_string()
 }
@@ -981,86 +1046,142 @@ impl Tool for KnowledgeAutoExtract {
         };
 
         let mut added_nodes = Vec::new();
-        let mut added_edges = Vec::new();
-        let mut symbol_ids: HashMap<String, String> = HashMap::new();
+        let mut extracted_ids: Vec<String> = Vec::with_capacity(lsp_symbols.len());
+        let mut inserted_count = 0usize;
+        let mut replaced_count = 0usize;
+        let mut relations_added = 0usize;
 
-        // Add all symbols as nodes
-        for symbol in &lsp_symbols {
-            let node_type = parse_symbol_kind(&symbol.kind);
-            let node_id = generate_id(&symbol.name, &node_type);
-
-            let node = KnowledgeNode {
-                id: node_id.clone(),
-                node_type: node_type.clone(),
-                name: symbol.name.clone(),
-                description: symbol
-                    .documentation
-                    .clone()
-                    .or_else(|| Some(format!("{} at line {}", node_type, symbol.line_number))),
-                properties: HashMap::new(),
-                file_path: Some(file_path.to_string()),
-                line_number: Some(symbol.line_number),
-                created_at: chrono::Utc::now().to_rfc3339(),
-            };
-
-            if dry_run {
-                added_nodes.push(node.clone());
-            } else {
-                let mut graph = KNOWLEDGE_GRAPH.write().await;
-                graph.add_node(node);
-                added_nodes.push(KnowledgeNode {
+        if dry_run {
+            let graph = KNOWLEDGE_GRAPH.read().await;
+            for symbol in &lsp_symbols {
+                let node_type = parse_symbol_kind(&symbol.kind);
+                let node_id = generate_node_id(
+                    &symbol.name,
+                    &node_type,
+                    Some(file_path),
+                    Some(symbol.line_number),
+                );
+                if graph.get_node(&node_id).is_some() {
+                    replaced_count += 1;
+                } else {
+                    inserted_count += 1;
+                }
+                let node = KnowledgeNode {
                     id: node_id.clone(),
                     node_type: node_type.clone(),
                     name: symbol.name.clone(),
-                    description: None,
+                    description: symbol
+                        .documentation
+                        .clone()
+                        .or_else(|| Some(format!("{} at line {}", node_type, symbol.line_number))),
                     properties: HashMap::new(),
                     file_path: Some(file_path.to_string()),
                     line_number: Some(symbol.line_number),
                     created_at: chrono::Utc::now().to_rfc3339(),
-                });
+                };
+                added_nodes.push(node);
+                extracted_ids.push(node_id);
+            }
+        } else {
+            let mut graph = KNOWLEDGE_GRAPH.write().await;
+            for symbol in &lsp_symbols {
+                let node_type = parse_symbol_kind(&symbol.kind);
+                let node_id = generate_node_id(
+                    &symbol.name,
+                    &node_type,
+                    Some(file_path),
+                    Some(symbol.line_number),
+                );
+
+                let node = KnowledgeNode {
+                    id: node_id.clone(),
+                    node_type: node_type.clone(),
+                    name: symbol.name.clone(),
+                    description: symbol
+                        .documentation
+                        .clone()
+                        .or_else(|| Some(format!("{} at line {}", node_type, symbol.line_number))),
+                    properties: HashMap::new(),
+                    file_path: Some(file_path.to_string()),
+                    line_number: Some(symbol.line_number),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                };
+
+                let (_, was_inserted) = graph.add_node_with_status(node.clone());
+                if was_inserted {
+                    inserted_count += 1;
+                } else {
+                    replaced_count += 1;
+                }
+                added_nodes.push(node);
+                extracted_ids.push(node_id);
             }
 
-            symbol_ids.insert(symbol.name.clone(), node_id);
-        }
-
-        // Optionally add inferred relationships
-        if add_relations && !dry_run {
-            // Add "contains" relationships for nested symbols
-            for (i, symbol) in lsp_symbols.iter().enumerate() {
-                if let Some(parent_symbol) = lsp_symbols.get(i.saturating_sub(1)) {
-                    if symbol.indentation > parent_symbol.indentation {
-                        let edge = KnowledgeEdge {
-                            from_id: symbol_ids[&parent_symbol.name].clone(),
-                            to_id: symbol_ids[&symbol.name].clone(),
-                            relation: RelationType::Contains,
-                            properties: HashMap::new(),
-                            created_at: chrono::Utc::now().to_rfc3339(),
-                        };
-
-                        let mut graph = KNOWLEDGE_GRAPH.write().await;
-                        graph.add_edge(edge);
-                        added_edges.push(1);
+            if add_relations {
+                // Track enclosing scopes by indentation stack `(indent, node_id)` so
+                // every nested method/item attaches `Contains` to its enclosing block
+                // rather than its immediately preceding sibling.
+                let mut scope_stack: Vec<(usize, String)> = Vec::new();
+                for (symbol, node_id) in lsp_symbols.iter().zip(extracted_ids.iter()) {
+                    while let Some(&(top_indent, _)) = scope_stack.last() {
+                        if top_indent >= symbol.indentation {
+                            scope_stack.pop();
+                        } else {
+                            break;
+                        }
                     }
+                    if let Some((_, parent_id)) = scope_stack.last() {
+                        let already_exists = graph.edges.iter().any(|e| {
+                            e.from_id == *parent_id
+                                && e.to_id == *node_id
+                                && e.relation == RelationType::Contains
+                        });
+                        if !already_exists {
+                            graph.add_edge(KnowledgeEdge {
+                                from_id: parent_id.clone(),
+                                to_id: node_id.clone(),
+                                relation: RelationType::Contains,
+                                properties: HashMap::new(),
+                                created_at: chrono::Utc::now().to_rfc3339(),
+                            });
+                            relations_added += 1;
+                        }
+                    }
+                    scope_stack.push((symbol.indentation, node_id.clone()));
                 }
             }
         }
 
         let count = added_nodes.len();
         let success = count > 0;
+        let message = if !success {
+            format!("No symbols found or extracted from {}", file_path)
+        } else if dry_run {
+            format!(
+                "Dry run: extracted {} entities from {} ({} would insert, {} would replace)",
+                count, file_path, inserted_count, replaced_count
+            )
+        } else if replaced_count == 0 {
+            format!("Indexed {} new entities from {}", inserted_count, file_path)
+        } else {
+            format!(
+                "Processed {} entities from {} ({} inserted, {} replaced)",
+                count, file_path, inserted_count, replaced_count
+            )
+        };
+
         Ok(json!({
             "success": success,
             "file_path": file_path,
             "entities_extracted": count,
-            "relations_added": added_edges.len(),
+            "inserted": inserted_count,
+            "replaced": replaced_count,
+            "relations_added": relations_added,
             "dry_run": dry_run,
-            "message": if success {
-                format!("Successfully indexed {} entities from {}", count, file_path)
-            } else {
-                format!("No symbols found or extracted by LSP from {}", file_path)
-            },
+            "message": message,
             "entities": added_nodes
                 .iter()
-                .map(|n| json!({"name": n.name, "type": format!("{:?}", n.node_type), "line": n.line_number}))
+                .map(|n| json!({"id": n.id, "name": n.name, "type": format!("{:?}", n.node_type), "line": n.line_number}))
                 .collect::<Vec<_>>()
         }))
     }
@@ -1095,9 +1216,12 @@ async fn lsp_document_symbols(file_path: &str, safety: &SafetyConfig) -> Result<
     .context(format!("Cannot read file: {}", file_path))?;
 
     let mut symbols = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
+    let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+        &content,
+        crate::tools::introspect::parser::Language::Rust,
+    );
 
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, line) in masked.lines().enumerate() {
         let line_num = (idx + 1) as u32;
         let trimmed = line.trim();
 

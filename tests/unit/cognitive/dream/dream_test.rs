@@ -252,3 +252,213 @@ fn test_dream_phase_display() {
     assert_eq!(DreamPhase::Orient.to_string(), "Orient");
     assert_eq!(DreamPhase::Consolidate.to_string(), "Consolidate");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_dream_lock_reclaims_dead_pid_and_orphaned_own_pid_while_protecting_live_lock() {
+    let dir = tempdir().unwrap();
+    let lock_path = dir.path().join("dream.lock");
+
+    // 1. Dead PID in dream.lock: load reports unlocked and acquire reclaims atomically.
+    std::fs::write(&lock_path, "99999999\n1000\n").unwrap();
+    let mut state = DreamState::load(dir.path()).unwrap();
+    assert!(
+        !state.consolidation_lock,
+        "dead PID dream.lock must not report active consolidation"
+    );
+    assert!(
+        state.acquire_consolidation_lock(),
+        "stale dead-PID dream.lock must be reclaimed"
+    );
+
+    // 2. While held in-process, a second state in the same process is blocked.
+    let mut concurrent = DreamState::load(dir.path()).unwrap();
+    assert!(
+        concurrent.consolidation_lock,
+        "live in-process lock must be observed as active"
+    );
+    assert!(
+        !concurrent.acquire_consolidation_lock(),
+        "concurrent in-process acquire must be refused"
+    );
+
+    // Release active lock cleanly.
+    state.release_consolidation_lock();
+    assert!(!lock_path.exists());
+
+    // 3. Orphaned own-PID lock file (e.g. left behind after an aborted detached task):
+    std::fs::write(&lock_path, format!("{}\n1000\n", std::process::id())).unwrap();
+    let mut after_abort = DreamState::load(dir.path()).unwrap();
+    assert!(!after_abort.consolidation_lock);
+    assert!(
+        after_abort.acquire_consolidation_lock(),
+        "orphaned own-PID dream.lock must be reclaimed when no in-process consolidation is active"
+    );
+    after_abort.release_consolidation_lock();
+}
+
+#[test]
+fn test_dream_lock_generation_checked_release_does_not_delete_newer_lock() {
+    let dir = tempdir().unwrap();
+    let lock_path = dir.path().join("dream.lock");
+
+    // Acquire generation 1 via a guard.
+    let guard1 = acquire_dream_lock_guard(&lock_path).expect("first acquire must succeed");
+    let gen1 = guard1.generation().to_string();
+
+    // Simulate generation 1 being superseded by a newer dream (e.g. reclaimed after expiry):
+    // manually drop its registry entry and overwrite dream.lock via a fresh acquire.
+    {
+        let mut active = active_dream_locks().lock().unwrap();
+        active.retain(|_, g| g != &gen1);
+    }
+    std::fs::remove_file(&lock_path).unwrap();
+
+    let guard2 = acquire_dream_lock_guard(&lock_path).expect("second acquire must succeed");
+    let gen2 = guard2.generation().to_string();
+    assert_ne!(
+        gen1, gen2,
+        "each lock acquisition must stamp a unique generation"
+    );
+
+    // Dropping the stale guard1 must NOT remove guard2's file or registry entry.
+    drop(guard1);
+    assert!(
+        lock_path.exists(),
+        "stale guard drop must not unlink a newer dream's lock file"
+    );
+    assert!(
+        is_dream_lock_active(&lock_path),
+        "stale guard drop must not clear a newer dream's active lock registration"
+    );
+
+    // Explicitly attempting to release with gen1 must also return false and keep gen2 intact.
+    assert!(!release_dream_lock_with_generation(&lock_path, &gen1));
+    assert!(lock_path.exists());
+    assert!(is_dream_lock_active(&lock_path));
+
+    // Dropping guard2 (matching generation) cleanly removes the lock.
+    drop(guard2);
+    assert!(!lock_path.exists());
+    assert!(!is_dream_lock_active(&lock_path));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_dream_lock_reclaims_stale_timestamp_even_when_pid_is_live_reused() {
+    let dir = tempdir().unwrap();
+    let lock_path = dir.path().join("dream.lock");
+
+    // Spawn a real live child process so we have a guaranteed live non-self PID.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep child for live-PID test");
+    let live_other_pid = child.id();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // 1. Fresh timestamp + live other PID -> MUST stay active and block acquisition.
+    std::fs::write(
+        &lock_path,
+        format!("{live_other_pid}\n{now}\nexternal-fresh-gen\n"),
+    )
+    .unwrap();
+    assert!(
+        is_dream_lock_active(&lock_path),
+        "fresh lock held by a live other PID must remain active"
+    );
+    let mut blocked = DreamState::load(dir.path()).unwrap();
+    assert!(blocked.consolidation_lock);
+    assert!(!blocked.acquire_consolidation_lock());
+
+    // 2. Stale timestamp (> MAX_DREAM_LOCK_AGE_SECS) + SAME live other PID (PID reuse)
+    //    -> MUST be treated as stale and reclaimed!
+    let stale_ts = now.saturating_sub(MAX_DREAM_LOCK_AGE_SECS + 60);
+    std::fs::write(
+        &lock_path,
+        format!("{live_other_pid}\n{stale_ts}\nexternal-stale-gen\n"),
+    )
+    .unwrap();
+    assert!(
+        !is_dream_lock_active(&lock_path),
+        "expired timestamp lock must be reclaimable even when its PID is alive (PID reuse)"
+    );
+    let mut reclaimed = DreamState::load(dir.path()).unwrap();
+    assert!(!reclaimed.consolidation_lock);
+    assert!(
+        reclaimed.acquire_consolidation_lock(),
+        "stale-timestamp live-PID lock must be reclaimed"
+    );
+    reclaimed.release_consolidation_lock();
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn test_dream_lock_concurrent_in_process_acquires_grant_exclusively_one() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempdir().unwrap();
+    let lock_path = dir.path().join("dream.lock");
+
+    // Repeat rounds across empty, dead-PID stale, and orphaned own-PID stale states
+    // to exercise concurrent acquire_consolidation_lock / stale-reclaim races.
+    for round in 0..9 {
+        match round % 3 {
+            0 => {
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            1 => {
+                std::fs::write(&lock_path, "99999999\n1000\nstale-dead-pid-gen\n").unwrap();
+            }
+            _ => {
+                std::fs::write(
+                    &lock_path,
+                    format!("{}\n1000\norphaned-own-pid-gen\n", std::process::id()),
+                )
+                .unwrap();
+            }
+        }
+
+        let threads = 12usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for idx in 0..threads {
+            let barrier = Arc::clone(&barrier);
+            let base = dir.path().to_path_buf();
+            let path = lock_path.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if idx % 2 == 0 {
+                    acquire_dream_lock_guard(&path)
+                } else {
+                    let mut st = DreamState::load(&base).unwrap();
+                    if st.acquire_consolidation_lock() {
+                        st.take_consolidation_lock_guard()
+                    } else {
+                        None
+                    }
+                }
+            }));
+        }
+
+        let guards: Vec<_> = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(
+            guards.len(),
+            1,
+            "round {round}: exactly one concurrent acquirer/reclaimer must win dream.lock"
+        );
+        assert!(is_dream_lock_active(&lock_path));
+        drop(guards);
+        assert!(!lock_path.exists());
+    }
+}

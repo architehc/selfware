@@ -753,12 +753,41 @@ pub fn derive_fox_posture_from_counts(
     policy: &PhiPolicy,
     channel: PresenceChannel,
 ) -> FoxPosture {
+    derive_fox_posture_from_counts_with_removals(
+        outstanding,
+        unreviewed_lines,
+        untested_lines,
+        0,
+        unknown_size_obligations,
+        passed_runs,
+        phase,
+        policy,
+        channel,
+    )
+}
+
+/// Derive the animated Fox Digital Twin's posture from summarized receipt counts,
+/// including `BrokenByRemoval` obligations weighted at 40 lines each to match
+/// [`PhiPolicy::measured_debt_ratio`].
+#[allow(clippy::too_many_arguments)]
+pub fn derive_fox_posture_from_counts_with_removals(
+    outstanding: usize,
+    unreviewed_lines: usize,
+    untested_lines: usize,
+    removal_obligations: usize,
+    unknown_size_obligations: usize,
+    passed_runs: usize,
+    phase: ActivityPhase,
+    policy: &PhiPolicy,
+    channel: PresenceChannel,
+) -> FoxPosture {
     let debt_ratio = if outstanding == 0 {
         0.0
     } else {
         let effective_lines = unreviewed_lines
             .max(untested_lines)
-            .saturating_add(unknown_size_obligations * 40);
+            .saturating_add(removal_obligations.saturating_mul(40))
+            .saturating_add(unknown_size_obligations.saturating_mul(40));
         let scale = policy.debt_gate_lines.max(1) as f64;
         (effective_lines as f64 / scale).clamp(0.0, 1.0)
     };

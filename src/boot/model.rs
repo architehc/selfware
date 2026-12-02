@@ -721,9 +721,18 @@ async fn download_verified_archive(
         spec.archive_name,
         spec.size_bytes / 1_000_000
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .build()?;
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(600));
+    if spec
+        .url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        builder = builder.https_only(true);
+    } else if crate::config::is_local_endpoint(spec.url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
     let resp = client
         .get(spec.url)
         .send()
@@ -1059,9 +1068,18 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
             readiness.available_disk_mb
         );
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3600))
-        .build()?;
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(3600));
+    if spec
+        .url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        builder = builder.https_only(true);
+    } else if crate::config::is_local_endpoint(spec.url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
     let resp = client
         .get(spec.url)
         .send()
@@ -1897,9 +1915,167 @@ pub fn find_available_boot_port() -> Option<u16> {
         .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
 }
 
-/// Fast health probe against a running local neural `llama-server`.
-/// Always returns `false` if the port is answered by `StubHarness`.
-pub async fn is_boot_server_healthy(port: u16) -> bool {
+/// Return `true` when a `/health` JSON object carries llama-server slot
+/// telemetry (`slots_idle` / `slots_processing`) or pure-Rust native-engine
+/// telemetry (`engine == "selfware-rust-native"`, `neural_inference == true`,
+/// and non-empty `model`) beyond a generic `{"status":"ok"}`.
+pub(crate) fn has_llama_health_proof(v: &serde_json::Value) -> bool {
+    if is_stub_json_value(v) {
+        return false;
+    }
+    let has_slots = v.get("slots_idle").and_then(|n| n.as_u64()).is_some()
+        || v.get("slots_processing").and_then(|n| n.as_u64()).is_some();
+    has_slots || is_native_engine_health(v)
+}
+
+fn is_native_engine_health(v: &serde_json::Value) -> bool {
+    !is_stub_json_value(v)
+        && v.get("engine").and_then(|s| s.as_str()).is_some_and(|s| {
+            s.eq_ignore_ascii_case(crate::engine::native_server::NATIVE_ENGINE_LABEL)
+        })
+        && v.get("neural_inference").and_then(|b| b.as_bool()) == Some(true)
+        && v.get("model")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Return `true` when a single `/v1/models` `data` entry carries genuine
+/// `llama-server` or `selfware-rust-native` engine metadata rather than a
+/// bare flag-less placeholder catalog item (`{"id":"..."}`).
+fn has_llama_model_entry_proof(item: &serde_json::Value) -> bool {
+    if is_stub_json_value(item) {
+        return false;
+    }
+    let has_engine_owner = item
+        .get("owned_by")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .is_some_and(|owner| {
+            owner.eq_ignore_ascii_case("llamacpp")
+                || owner.eq_ignore_ascii_case("llama.cpp")
+                || owner.eq_ignore_ascii_case(crate::engine::native_server::NATIVE_ENGINE_LABEL)
+        });
+    let has_llama_meta = item
+        .get("meta")
+        .and_then(|m| m.as_object())
+        .is_some_and(|meta| {
+            meta.contains_key("n_ctx_train")
+                || meta.contains_key("n_ctx")
+                || meta.contains_key("vocab_type")
+                || meta.contains_key("n_vocab")
+                || meta.contains_key("n_params")
+        });
+    has_engine_owner || has_llama_meta
+}
+
+fn model_id_matches_boot_expectation(
+    candidate: &str,
+    expected_model: Option<&str>,
+    is_native_engine: bool,
+) -> bool {
+    let candidate = candidate.trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    if let Some(expected) = expected_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if candidate.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+        return match (
+            find_boot_model_spec(candidate),
+            find_boot_model_spec(expected),
+        ) {
+            (Some(a), Some(b)) => a.id == b.id,
+            _ => false,
+        };
+    }
+    if is_native_engine {
+        return true;
+    }
+    find_boot_model_spec(candidate).is_some()
+}
+
+async fn verify_boot_server_ready(
+    client: &reqwest::Client,
+    port: u16,
+    expected_model: Option<&str>,
+) -> bool {
+    let health = format!("http://127.0.0.1:{}/health", port);
+    let Ok(resp) = client.get(&health).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(body) = resp.text().await else {
+        return false;
+    };
+    if !is_llama_health_json(&body) {
+        return false;
+    }
+    let Ok(health_val) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return false;
+    };
+
+    let health_engine_proof = has_llama_health_proof(&health_val);
+    let is_native_engine = is_native_engine_health(&health_val);
+    let health_model = health_val
+        .get("model")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let models_url = format!("http://127.0.0.1:{}/v1/models", port);
+    let Ok(models_resp) = client.get(&models_url).send().await else {
+        return false;
+    };
+    if !models_resp.status().is_success() {
+        return false;
+    }
+    let Ok(models_val) = models_resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    if is_stub_json_value(&models_val) {
+        return false;
+    }
+    let Some(arr) = models_val.get("data").and_then(|d| d.as_array()) else {
+        return false;
+    };
+    let entries: Vec<(&str, bool)> = arr
+        .iter()
+        .filter(|item| !is_stub_json_value(item))
+        .filter_map(|item| {
+            let id = item
+                .get("id")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some((id, has_llama_model_entry_proof(item)))
+        })
+        .collect();
+
+    if entries.is_empty() {
+        return false;
+    }
+
+    // Both `/health` and `/v1/models` must succeed: require genuine llama/native
+    // engine telemetry (from `/health` or the matching `/v1/models` entry) AND a
+    // non-stub model ID matching the expected boot model (and agreeing with
+    // `health.model` when present).
+    entries.iter().any(|&(id, entry_proof)| {
+        (health_engine_proof || entry_proof)
+            && model_id_matches_boot_expectation(id, expected_model, is_native_engine)
+            && health_model.is_none_or(|hm| {
+                hm.eq_ignore_ascii_case(id)
+                    || model_id_matches_boot_expectation(hm, Some(id), is_native_engine)
+            })
+    })
+}
+
+pub(crate) async fn is_boot_server_healthy_for_model(
+    port: u16,
+    expected_model: Option<&str>,
+) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1908,17 +2084,15 @@ pub async fn is_boot_server_healthy(port: u16) -> bool {
     else {
         return false;
     };
-    let health = format!("http://127.0.0.1:{}/health", port);
-    let Ok(resp) = client.get(&health).send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
-    }
-    resp.text()
-        .await
-        .map(|body| is_llama_health_json(&body))
-        .unwrap_or(false)
+    verify_boot_server_ready(&client, port, expected_model).await
+}
+
+/// Fast health probe against a running local neural `llama-server` or
+/// in-process pure-Rust engine. Rejects both `StubHarness` and unrelated HTTP
+/// services that return a bare `{"status":"ok"}` without llama/native engine
+/// telemetry and a verified loaded boot model.
+pub async fn is_boot_server_healthy(port: u16) -> bool {
+    is_boot_server_healthy_for_model(port, None).await
 }
 
 /// Fast health probe specifically for the in-process non-neural `StubHarness`
@@ -2835,7 +3009,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
                 .map(|g| (g.handle.port(), g.alias.clone(), g.ctx_size))
         });
     if let Some((native_port, native_alias, native_ctx)) = existing_native_info {
-        if is_boot_server_healthy(native_port).await {
+        if is_boot_server_healthy_for_model(native_port, Some(&native_alias)).await {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !native_alias.eq_ignore_ascii_case(req));
             let ctx_mismatch = native_ctx != target_ctx;
@@ -2854,7 +3028,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         .and_then(|slot| slot.as_ref().map(|g| (g.port, g.alias.clone(), g.ctx_size)));
 
     if let Some((guard_port, guard_alias, guard_ctx)) = existing_guard_info {
-        if !force_native && is_boot_server_healthy(guard_port).await {
+        if !force_native && is_boot_server_healthy_for_model(guard_port, Some(&guard_alias)).await {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !guard_alias.eq_ignore_ascii_case(req));
             let ctx_mismatch = guard_ctx != target_ctx;
@@ -3203,7 +3377,6 @@ async fn spawn_server_with_args(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()?;
-    let health = format!("http://127.0.0.1:{}/health", actual_port);
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -3218,19 +3391,13 @@ async fn spawn_server_with_args(
                 )
             );
         }
-        if let Ok(resp) = client.get(&health).send().await {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.text().await {
-                    if is_llama_health_json(&body) {
-                        return Ok(LlamaServerGuard {
-                            child,
-                            port: actual_port,
-                            alias: alias.to_string(),
-                            ctx_size,
-                        });
-                    }
-                }
-            }
+        if verify_boot_server_ready(&client, actual_port, Some(alias)).await {
+            return Ok(LlamaServerGuard {
+                child,
+                port: actual_port,
+                alias: alias.to_string(),
+                ctx_size,
+            });
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();

@@ -59,3 +59,335 @@ fn lower_legacy_test_execution_emits_log_steps() {
         .iter()
         .any(|step| matches!(step.step_type, StepType::Log { .. })));
 }
+
+#[test]
+fn lower_workflow_preserves_pre_and_post_guardrail_ordering() {
+    let source = r#"
+version: "1.0"
+name: ordering_test
+agents:
+  worker:
+    model: mock-model
+    tools: [shell_exec]
+    output_key: worker_out
+workflows:
+  pipeline:
+    type: sequential
+    steps:
+      - name: run_worker
+        delegate: worker
+guardrails:
+  - name: wf_pre
+    type: pre_workflow
+    condition: "true"
+    on_violation: block
+  - name: step_pre_tool
+    type: pre_tool
+    condition: "!tool_input.contains('rm -rf')"
+    on_violation: block
+  - name: step_post_agent
+    type: post_agent
+    condition: "!agent_output.contains('password:')"
+    on_violation: block
+  - name: wf_post
+    type: post_workflow
+    condition: "true"
+    on_violation: block
+"#;
+    let doc = parse_document(source).unwrap();
+    let lowered = lower_document(&doc).unwrap();
+    let wf = &lowered.workflows[0];
+
+    let idx_of = |substr: &str| {
+        wf.steps
+            .iter()
+            .position(|s| s.id.contains(substr))
+            .unwrap_or_else(|| panic!("missing step matching '{substr}' in {:?}", wf.steps))
+    };
+
+    let pre_wf_idx = idx_of("guard_wf_pre");
+    let pre_tool_idx = idx_of("guard_step_pre_tool");
+    let worker_idx = idx_of("run_worker");
+    let post_agent_idx = idx_of("guard_step_post_agent");
+    let post_wf_idx = idx_of("guard_wf_post");
+
+    assert!(pre_wf_idx < pre_tool_idx);
+    assert!(pre_tool_idx < worker_idx, "pre_tool must run BEFORE worker");
+    assert!(
+        wf.steps[worker_idx]
+            .depends_on
+            .contains(&wf.steps[pre_tool_idx].id),
+        "worker step must depend on pre_tool guard"
+    );
+    assert!(
+        worker_idx < post_agent_idx,
+        "post_agent must run AFTER worker"
+    );
+    assert!(post_agent_idx < post_wf_idx);
+}
+
+#[test]
+fn lower_step_guard_invalid_type_fails_closed_before_step_and_echo_honors_pre_guard() {
+    let source = r#"
+version: "1.0"
+name: step_guard_lowering_test
+agents:
+  worker:
+    model: mock-model
+workflows:
+  invalid_attached_delegate:
+    type: sequential
+    steps:
+      - name: run_worker
+        delegate: worker
+        guard:
+          name: bad_delegate_guard
+          type: not_a_real_checkpoint
+          condition: "true"
+          on_violation: warn
+  invalid_attached_echo:
+    type: sequential
+    steps:
+      - name: say_hi
+        agent: worker
+        action: echo
+        input: "hello"
+        guard:
+          name: bad_echo_guard
+          type: post
+          condition: "true"
+          on_violation: log
+  invalid_attached_parallel:
+    type: sequential
+    steps:
+      - name: par_block
+        parallel:
+          branches:
+            - delegate: worker
+        guard:
+          name: bad_par_guard
+          type: pre
+          condition: "true"
+          on_violation: warn
+  echo_with_pre_guard:
+    type: sequential
+    steps:
+      - name: say_safe
+        agent: worker
+        action: echo
+        input: "hello"
+        guard:
+          name: echo_pre_check
+          type: pre_agent
+          condition: "true"
+          on_violation: block
+"#;
+    let doc: SwlDocument = serde_yaml::from_str(source).unwrap();
+    let lowered = lower_document(&doc).unwrap();
+
+    // 1. Invalid guardrail_type on delegate / echo / parallel must lower BEFORE the step
+    //    with fail-closed condition="false", on_violation="block", [guard_timing=pre].
+    for (wf_name, target_substr) in [
+        ("invalid_attached_delegate", "run_worker"),
+        ("invalid_attached_echo", "say_hi"),
+        ("invalid_attached_parallel", "worker"),
+    ] {
+        let wf = lowered
+            .workflows
+            .iter()
+            .find(|w| w.name == wf_name)
+            .unwrap_or_else(|| panic!("missing workflow {wf_name}"));
+        let guard_idx = wf
+            .steps
+            .iter()
+            .position(|s| matches!(s.step_type, StepType::Guardrail { .. }))
+            .unwrap_or_else(|| panic!("{wf_name}: missing guardrail step"));
+        let target_idx = wf
+            .steps
+            .iter()
+            .position(|s| {
+                s.id.contains(target_substr) && !matches!(s.step_type, StepType::Guardrail { .. })
+            })
+            .unwrap_or_else(|| panic!("{wf_name}: missing target step '{target_substr}'"));
+        assert!(
+            guard_idx < target_idx,
+            "{wf_name}: invalid step guard must lower BEFORE target step"
+        );
+        match &wf.steps[guard_idx].step_type {
+            StepType::Guardrail {
+                condition,
+                on_violation,
+                description,
+                ..
+            } => {
+                assert_eq!(condition, "false", "{wf_name} must fail closed");
+                assert_eq!(on_violation, "block", "{wf_name} must force block");
+                assert!(
+                    description.ends_with("[guard_timing=pre]"),
+                    "{wf_name} must tag [guard_timing=pre], got: {description}"
+                );
+            }
+            other => panic!("expected Guardrail, got {other:?}"),
+        }
+    }
+
+    // 2. Echo step with valid `pre_agent` guard must lower BEFORE the Log step with [guard_timing=pre].
+    let echo_wf = lowered
+        .workflows
+        .iter()
+        .find(|w| w.name == "echo_with_pre_guard")
+        .unwrap();
+    let pre_idx = echo_wf
+        .steps
+        .iter()
+        .position(|s| matches!(s.step_type, StepType::Guardrail { .. }))
+        .unwrap();
+    let log_idx = echo_wf
+        .steps
+        .iter()
+        .position(|s| matches!(s.step_type, StepType::Log { .. }))
+        .unwrap();
+    assert!(
+        pre_idx < log_idx,
+        "pre_agent guard on echo step must lower BEFORE the Log step"
+    );
+    assert!(
+        echo_wf.steps[log_idx]
+            .depends_on
+            .contains(&echo_wf.steps[pre_idx].id),
+        "Log step must depend on its pre_agent guard"
+    );
+    match &echo_wf.steps[pre_idx].step_type {
+        StepType::Guardrail { description, .. } => {
+            assert!(description.ends_with("[guard_timing=pre]"));
+        }
+        other => panic!("expected Guardrail, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn lower_post_agent_and_parallel_guards_preserve_timing_and_all_branch_outputs() {
+    use crate::workflows::{WorkflowExecutor, WorkflowStatus};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Document-level post_agent guard named without "post_" between agent1 and agent2
+    // must inspect agent1's output (not misclassify as pre_agent for agent2).
+    let seq_swl = r#"
+version: "1.0"
+name: post_agent_timing_test
+agents:
+  agent1:
+    model: mock-model
+  agent2:
+    model: mock-model
+workflows:
+  two_step_seq:
+    type: sequential
+    steps:
+      - delegate: agent1
+      - delegate: agent2
+guardrails:
+  - name: check_secrets
+    type: post_agent
+    condition: "!agent_output.contains('password:')"
+    on_violation: block
+"#;
+    let seq_doc = parse_document(seq_swl).unwrap();
+    let seq_lowered = lower_document(&seq_doc).unwrap();
+
+    let mut clean_exec =
+        WorkflowExecutor::new().with_llm_handler(|_, _| Ok("clean result".to_string()));
+    seq_lowered.clone().register_into(&mut clean_exec);
+    let clean_res = clean_exec
+        .execute("two_step_seq", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(
+        clean_res.status,
+        WorkflowStatus::Completed,
+        "post_agent guard between clean agent1 and agent2 must pass: {:?}",
+        clean_res.logs
+    );
+
+    let agent2_ran = Arc::new(AtomicUsize::new(0));
+    let agent2_ran_clone = Arc::clone(&agent2_ran);
+    let mut leak_exec = WorkflowExecutor::new().with_llm_handler(move |prompt, _| {
+        if prompt.contains("SWL agent: agent1") {
+            Ok("leaked password: 123".to_string())
+        } else {
+            agent2_ran_clone.fetch_add(1, Ordering::SeqCst);
+            Ok("clean agent2".to_string())
+        }
+    });
+    seq_lowered.register_into(&mut leak_exec);
+    let leak_res = leak_exec
+        .execute("two_step_seq", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(leak_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        agent2_ran.load(Ordering::SeqCst),
+        0,
+        "agent2 must not run when agent1's post_agent guard blocks"
+    );
+
+    // 2. Parallel workflow with standalone mid-guard must inspect ALL prior branch outputs
+    // and prevent subsequent branches from starting when any sibling violates.
+    let par_swl = r#"
+version: "1.0"
+name: parallel_staging_lowering
+agents:
+  branch_a:
+    model: mock-model
+  branch_b:
+    model: mock-model
+  after_gate:
+    model: mock-model
+workflows:
+  staged_par:
+    type: parallel
+    steps:
+      - delegate: branch_a
+      - delegate: branch_b
+      - guard:
+          name: par_secret_gate
+          condition: "!agent_output.contains('password:')"
+          on_violation: block
+      - delegate: after_gate
+"#;
+    let par_doc = parse_document(par_swl).unwrap();
+    let par_lowered = lower_document(&par_doc).unwrap();
+    let after_calls = Arc::new(AtomicUsize::new(0));
+    let after_calls_clone = Arc::clone(&after_calls);
+    let mut par_exec = WorkflowExecutor::new().with_llm_handler(move |prompt, _| {
+        if prompt.contains("SWL agent: branch_a") {
+            // First branch leaks while last branch (`branch_b`) is clean!
+            Ok("password: from_branch_a".to_string())
+        } else if prompt.contains("SWL agent: after_gate") {
+            after_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok("after_gate ran".to_string())
+        } else {
+            Ok("clean branch_b".to_string())
+        }
+    });
+    par_lowered.register_into(&mut par_exec);
+    let par_res = par_exec
+        .execute("staged_par", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(
+        par_res.status,
+        WorkflowStatus::Failed,
+        "lowered parallel post-guard must inspect branch_a even when branch_b is last"
+    );
+    assert_eq!(
+        after_calls.load(Ordering::SeqCst),
+        0,
+        "branch declared after blocking standalone parallel guard must never run"
+    );
+}

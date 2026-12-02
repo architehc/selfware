@@ -982,10 +982,20 @@ fn display_path(root: &str, root_path: &Path, entry: &Path) -> String {
 /// `.env`, `id_rsa`, `*.pem`, `.git-credentials`, … are).
 pub fn sensitive_component(path: &str, is_dir: bool) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase().replace('\\', "/");
-    let comps: Vec<&str> = lower
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
+    let mut comps: Vec<&str> = Vec::new();
+    for seg in lower.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if comps.last().is_some_and(|&top| top != "..") {
+                    comps.pop();
+                } else {
+                    comps.push("..");
+                }
+            }
+            other => comps.push(other),
+        }
+    }
     let last = comps.last().copied().unwrap_or("");
     let dirs: &[&str] = if is_dir {
         &comps
@@ -998,14 +1008,40 @@ pub fn sensitive_component(path: &str, is_dir: bool) -> Option<&'static str> {
     if dirs.contains(&"secrets") {
         return Some("/secrets/");
     }
-    if lower.contains(".aws/credentials") {
+    if comps.windows(2).any(|w| w == [".aws", "credentials"]) {
         return Some(".aws/credentials");
     }
-    if lower.contains(".selfware/skills")
-        || lower.contains(".selfware/commands")
-        || lower.contains(".selfware/killswitch")
-    {
+    if comps.windows(2).any(|w| {
+        w[0] == ".selfware"
+            && matches!(
+                w[1],
+                "skills"
+                    | "commands"
+                    | "killswitch"
+                    | "trusted_repos"
+                    | "skill-candidates"
+                    | "skill-admissions"
+                    | "active_policy.json"
+                    | "active_evolution.lock"
+            )
+    }) {
         return Some(".selfware");
+    }
+    if comps.windows(2).any(|w| w == [".git", "hooks"]) {
+        return Some(".git/hooks");
+    }
+    if comps.windows(2).any(|w| w == [".git", "modules"]) {
+        return Some(".git/modules");
+    }
+    if comps.windows(2).any(|w| w == [".git", "worktrees"]) {
+        return Some(".git/worktrees");
+    }
+    if !is_dir
+        && comps.len() >= 2
+        && comps[comps.len() - 2] == ".git"
+        && matches!(last, "config" | "config.worktree" | "commondir")
+    {
+        return Some(".git/config");
     }
     if is_dir {
         return None;
@@ -1024,6 +1060,7 @@ pub fn sensitive_component(path: &str, is_dir: bool) -> Option<&'static str> {
         (".pem", name.ends_with(".pem")),
         ("/environ", name == "environ"),
         (".admitted_ledger.json", name == ".admitted_ledger.json"),
+        ("active_policy.json", name == "active_policy.json"),
     ] {
         if hit {
             return Some(token);
@@ -1037,6 +1074,10 @@ pub fn sensitive_component(path: &str, is_dir: bool) -> Option<&'static str> {
 pub struct Command {
     pub assignments: Vec<String>,
     pub words: Vec<String>,
+    /// Populated when `lenient_commands` encounters undecodable shell quoting
+    /// (`$'...'`, `$"..."`, etc.) so `recursive_read_violation` fails closed
+    /// instead of silently skipping recursive-read vetting.
+    decode_error: Option<String>,
 }
 
 impl Command {
@@ -1048,6 +1089,7 @@ impl Command {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect(),
             words: seg.words.iter().map(|w| w.text.clone()).collect(),
+            decode_error: None,
         }
     }
 }
@@ -1067,6 +1109,11 @@ pub fn recursive_read_violation(
     });
     let mut base = base.to_path_buf();
     for cmd in commands {
+        if let Some(reason) = &cmd.decode_error {
+            return Some(format!(
+                "cannot safely vet command with undecodable shell quoting ({reason})"
+            ));
+        }
         let words = strip_wrappers(&cmd.words);
         if let Some((prog, args)) = words.split_first() {
             if prog == "cd" {
@@ -1105,10 +1152,20 @@ pub fn recursive_read_violation(
 /// unquoted `;`, `&`, `|`, newlines, parentheses and backticks separate
 /// commands; `$(` opens a new one. Words are shell-split when possible.
 pub fn lenient_commands(cmd: &str) -> Vec<Command> {
+    let decoded = match crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) {
+        Ok(cow) => cow,
+        Err(reason) => {
+            return vec![Command {
+                assignments: Vec::new(),
+                words: Vec::new(),
+                decode_error: Some(reason),
+            }];
+        }
+    };
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
+    let mut chars = decoded.chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
             Some(q) => {
@@ -1164,6 +1221,7 @@ pub fn lenient_commands(cmd: &str) -> Vec<Command> {
             Command {
                 assignments: words[..split].to_vec(),
                 words: words[split..].to_vec(),
+                decode_error: None,
             }
         })
         .collect()

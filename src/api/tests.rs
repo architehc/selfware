@@ -4816,23 +4816,33 @@ fn test_http_status_error_non_401_has_no_hint() {
 #[test]
 fn test_retryable_status_excludes_4xx() {
     // The don't-retry-4xx invariant across every client retry path: only
-    // 5xx and 429 may be retried; auth/4xx failures must fail fast.
-    for status in [400u16, 401, 403, 404, 405, 422] {
+    // statuses configured in `retry_config.retryable_status_codes` may be
+    // retried; auth/4xx failures and operator-excluded 5xx codes fail fast.
+    let client = ApiClient::new(&crate::config::Config::default()).unwrap();
+    for status in [400u16, 401, 403, 404, 405, 422, 501, 505] {
         let code = reqwest::StatusCode::from_u16(status).unwrap();
         assert!(
-            !client::ApiClient::is_retryable_status(code),
-            "{} must not be retried",
+            !client.is_retryable_status(code),
+            "{} must not be retried under default retryable_status_codes",
             status
         );
     }
     for status in [429u16, 500, 502, 503, 504] {
         let code = reqwest::StatusCode::from_u16(status).unwrap();
         assert!(
-            client::ApiClient::is_retryable_status(code),
-            "{} should be retried",
+            client.is_retryable_status(code),
+            "{} should be retried under default retryable_status_codes",
             status
         );
     }
+
+    let narrowed = client.with_retry_config(RetryConfig {
+        retryable_status_codes: vec![429],
+        ..RetryConfig::default()
+    });
+    assert!(narrowed.is_retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+    assert!(!narrowed.is_retryable_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+    assert!(!narrowed.is_retryable_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
 }
 
 // ============================================
@@ -5696,8 +5706,9 @@ async fn side_chat_single_attempt_sends_once_on_retryable_failure() {
 }
 
 /// `reqwest::Client` does not expose its retry policy. `single_physical_request`
-/// is the value `new_with_transport_policy` passes to both builders to select
-/// `.retry(reqwest::retry::never())`.
+/// verifies that every `ApiClient` (both ordinary and artifact-harness) disables
+/// reqwest's internal HTTP/2 protocol-nack / `GOAWAY NO_ERROR` retries via
+/// `.retry(reqwest::retry::never())` so non-idempotent POSTs are never replayed.
 #[test]
 fn artifact_harness_selects_single_physical_request() {
     let remote = crate::config::Config {
@@ -5712,24 +5723,24 @@ fn artifact_harness_selects_single_physical_request() {
     let ordinary_remote = ApiClient::new(&remote).unwrap();
     let ordinary_local = ApiClient::new(&local).unwrap();
     assert!(
-        !ordinary_remote.single_physical_request,
-        "ordinary clients keep reqwest's protocol-nack retries"
+        ordinary_remote.single_physical_request,
+        "ordinary remote clients must disable reqwest protocol-nack POST replay"
     );
     assert!(
-        !ordinary_local.single_physical_request,
-        "a local endpoint forces no_proxy and must still keep protocol-nack retries"
+        ordinary_local.single_physical_request,
+        "ordinary local clients must disable reqwest protocol-nack POST replay"
     );
 
     let harness_local = ApiClient::new_for_artifact_harness(&local).unwrap();
     let harness_remote = ApiClient::new_for_artifact_harness(&remote).unwrap();
     assert!(
         harness_local.single_physical_request,
-        "the harness flag must select reqwest::retry::never() for both clients"
+        "the harness client must also select reqwest::retry::never()"
     );
     assert!(harness_remote.single_physical_request);
 
     assert!(
-        !ordinary_remote
+        ordinary_remote
             .rebuild(&remote)
             .unwrap()
             .single_physical_request
@@ -6599,4 +6610,318 @@ fn test_detect_backend_returns_unknown_on_http_error_body() {
         detected, "unknown",
         "non-2xx error body must not be misidentified as a backend"
     );
+}
+
+#[tokio::test]
+async fn test_completion_network_error_redacts_query_api_key_and_userinfo() {
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let cfg = crate::config::Config {
+        endpoint: format!("http://127.0.0.1:{closed_port}/v1?api_key=query_secret_token_7788"),
+        ..Default::default()
+    };
+    let client = ApiClient::new(&cfg)
+        .unwrap()
+        .with_retry_config(fast_retry_config(0));
+
+    let err = client
+        .completion("fn main() {", Some(8), None)
+        .await
+        .expect_err("completion against closed port must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        !msg.contains("query_secret_token_7788"),
+        "completion error leaked query-string secret: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn test_completion_and_streaming_honor_narrowed_retryable_status_codes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let hits_bg = std::sync::Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"error":{"message":"service overloaded"}}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cfg = crate::config::Config {
+        endpoint: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    let client = ApiClient::new(&cfg)
+        .unwrap()
+        .with_retry_config(RetryConfig {
+            max_retries: 3,
+            initial_delay_ms: 5,
+            max_delay_ms: 10,
+            retryable_status_codes: vec![429], // 503 excluded by operator!
+        });
+
+    assert!(client.completion("let x =", Some(8), None).await.is_err());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "completion must not retry 503 when excluded from retryable_status_codes"
+    );
+
+    let stream_res = client
+        .chat_stream(vec![Message::user("hi")], None, ThinkingMode::Disabled)
+        .await;
+    assert!(stream_res.is_err());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "chat_stream must not retry 503 when excluded from retryable_status_codes"
+    );
+}
+
+#[tokio::test]
+async fn test_side_chat_aborts_promptly_on_process_shutdown() {
+    use tokio::net::TcpListener;
+
+    // Isolate the process-global `request_shutdown()` latch in a dedicated
+    // single-test child process so parallel `api::tests::test_streaming_*`
+    // threads never observe `is_shutdown_requested() == true`.
+    if std::env::var_os("SELFWARE_SIDE_CHAT_SHUTDOWN_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut child_cmd = tokio::process::Command::new(exe);
+        crate::safety::process_env::sanitize_command_env(&mut child_cmd);
+        let output = child_cmd
+            .args([
+                "--exact",
+                "api::tests::test_side_chat_aborts_promptly_on_process_shutdown",
+                "--nocapture",
+            ])
+            .env("SELFWARE_SIDE_CHAT_SHUTDOWN_CHILD", "1")
+            .output()
+            .await
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child shutdown test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    crate::reset_shutdown_for_test();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _hold_conn = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let cfg = crate::config::Config {
+        endpoint: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    let client = ApiClient::new(&cfg).unwrap();
+
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        crate::request_shutdown();
+    });
+
+    let started = std::time::Instant::now();
+    let err = client
+        .side_chat(
+            vec![Message::user("stalled side call")],
+            client::SideCall::new("shutdown_probe")
+                .time_cap_secs(30)
+                .single_attempt(),
+        )
+        .await
+        .expect_err("side_chat must abort when shutdown is requested");
+    crate::reset_shutdown_for_test();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "side_chat took too long to abort on shutdown: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            crate::errors::as_api_error(err.as_ref()),
+            Some(crate::errors::ApiError::ShutdownRequested(_))
+        ),
+        "expected ApiError::ShutdownRequested, got: {err:#}"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "raw TCP test unreliable on Windows CI"
+)]
+async fn test_body_read_error_redacts_query_api_key() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 16384];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"partial\":",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let secret = "super-secret-body-token-9911";
+    let mut cfg = crate::config::Config {
+        endpoint: format!("http://{addr}/v1?api_key={secret}"),
+        ..Default::default()
+    };
+    cfg.retry.max_retries = 0;
+    let client = ApiClient::new(&cfg).unwrap();
+
+    let err = client
+        .chat(vec![Message::user("hi")], None, ThinkingMode::Disabled)
+        .await
+        .expect_err("truncated body must error");
+    let rendered = format!("{err:#}");
+    assert!(
+        !rendered.contains(secret),
+        "body read error leaked query api_key: {rendered}"
+    );
+    assert!(
+        matches!(
+            crate::errors::as_api_error(err.as_ref()),
+            Some(crate::errors::ApiError::Network(_))
+        ),
+        "expected sanitized ApiError::Network, got: {rendered}"
+    );
+    let _ = server.await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "raw TCP test unreliable on Windows CI"
+)]
+async fn test_stream_chunk_error_redacts_query_api_key() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 16384];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nZZZ_INVALID_CHUNK\r\n",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let secret = "super-secret-stream-token-8822";
+    let mut cfg = crate::config::Config {
+        endpoint: format!("http://{addr}/v1?api_key={secret}"),
+        ..Default::default()
+    };
+    cfg.retry.max_retries = 0;
+    let client = ApiClient::new(&cfg).unwrap();
+
+    let stream = client
+        .chat_stream(vec![Message::user("hi")], None, ThinkingMode::Disabled)
+        .await
+        .expect("stream headers should succeed before malformed chunk");
+    let err = stream
+        .collect()
+        .await
+        .expect_err("malformed chunked stream must yield an error");
+    let rendered = format!("{err:#}");
+    assert!(
+        !rendered.contains(secret),
+        "stream error leaked query api_key: {rendered}"
+    );
+    let _ = server.await;
+}
+
+#[test]
+fn test_detect_backend_rejects_userinfo_and_strips_query() {
+    let err = client::detect_backend("http://user:pass@127.0.0.1:1/v1")
+        .expect_err("detect_backend must reject embedded userinfo");
+    assert!(
+        err.to_string().to_lowercase().contains("userinfo"),
+        "expected userinfo error, got: {err}"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable on Windows CI"
+)]
+async fn test_chat_with_profile_allows_local_http_when_base_endpoint_is_https() {
+    use crate::testing::mock_api::MockLlmServer;
+
+    let server = MockLlmServer::builder()
+        .with_response("local profile ok")
+        .build()
+        .await;
+    let config = crate::config::Config {
+        endpoint: "https://api.example.com/v1".to_string(),
+        ..Default::default()
+    };
+    let client = ApiClient::new(&config).expect("https client builds");
+    let profile = crate::config::ModelProfile {
+        endpoint: format!("{}/v1", server.url()),
+        model: "local-profile".to_string(),
+        api_key: None,
+        max_tokens: 1024,
+        temperature: 0.2,
+        modalities: vec!["text".to_string()],
+        context_length: 32768,
+        extra_body: None,
+        native_function_calling: None,
+        max_retries: None,
+        response_timeout_floor_secs: None,
+    };
+
+    let resp = client
+        .chat_with_profile(
+            vec![Message::user("ping")],
+            None,
+            ThinkingMode::Disabled,
+            &profile,
+        )
+        .await
+        .expect("https base client must still reach local http profile");
+    assert!(resp.choices[0]
+        .message
+        .content
+        .text()
+        .contains("local profile ok"));
+    server.stop().await;
 }

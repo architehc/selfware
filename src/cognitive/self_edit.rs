@@ -583,12 +583,15 @@ impl SelfEditOrchestrator {
                 return true;
             }
 
-            let file_str = file_path.to_string_lossy();
-            if file_str.contains(".admitted_ledger.json")
-                || file_str.contains(".selfware/skills")
-                || file_str.contains(".selfware/commands")
-                || file_str.contains(".selfware/skill-candidates")
-                || file_str.contains(".selfware/KILLSWITCH")
+            let file_lower = file_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            if file_lower.contains(".admitted_ledger.json")
+                || file_lower.contains(".selfware/skills")
+                || file_lower.contains(".selfware/commands")
+                || file_lower.contains(".selfware/skill-candidates")
+                || file_lower.contains(".selfware/killswitch")
             {
                 return true;
             }
@@ -602,31 +605,84 @@ impl SelfEditOrchestrator {
 
             let raw_path = self.project_root.join(file);
 
-            // If the path exists on disk, we MUST be able to canonicalize it.
-            // Failure here (broken symlink, permission denied, etc.) is
-            // treated as denied to prevent symlink-based bypass attacks.
-            let resolved = match raw_path.canonicalize() {
-                Ok(p) => p,
-                Err(_) if raw_path.exists() || raw_path.symlink_metadata().is_ok() => {
-                    // Path exists (or is a symlink) but can't be resolved —
-                    // fail closed.
-                    return true;
-                }
-                Err(_) => {
-                    // Path doesn't exist — check if file path itself is protected
-                    return crate::evolution::is_protected(file_path)
-                        || crate::evolution::is_protected(&Path::new("src").join(file_path));
-                }
-            };
-
-            // Check if the resolved canonical path is protected
-            if crate::evolution::is_protected(&resolved) {
+            // Check the path anchored at `self.project_root` (not relative CWD)
+            // against PROTECTED_PATHS, catching existing and dangling symlinks.
+            if crate::evolution::is_protected(&raw_path) {
                 return true;
             }
 
-            // Ensure resolved path does not escape project_root
-            if let Ok(canonical_root) = self.project_root.canonicalize() {
-                if !resolved.starts_with(&canonical_root) {
+            // If project_root exists on disk, walk components under it via
+            // `symlink_metadata` + canonicalized deepest existing ancestor + tail
+            // so a non-existent file under a symlinked subdir (e.g.
+            // `src/symlink_to_safety/new.rs` or `src/symlink_outside/new.rs`)
+            // is denied fail-closed.
+            match std::fs::symlink_metadata(&self.project_root) {
+                Ok(_) => {
+                    let Ok(canonical_root) = self.project_root.canonicalize() else {
+                        return true;
+                    };
+                    let mut probe = self.project_root.clone();
+                    let mut deepest_canon = canonical_root.clone();
+                    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+                    let mut found_missing = false;
+
+                    for comp in file_path.components() {
+                        match comp {
+                            std::path::Component::CurDir => continue,
+                            std::path::Component::Normal(seg) => {
+                                if found_missing {
+                                    tail.push(seg.to_os_string());
+                                    continue;
+                                }
+                                probe.push(seg);
+                                match std::fs::symlink_metadata(&probe) {
+                                    Ok(meta) => {
+                                        if meta.file_type().is_symlink() {
+                                            return true;
+                                        }
+                                        let Ok(canon_probe) = probe.canonicalize() else {
+                                            return true;
+                                        };
+                                        if !canon_probe.starts_with(&canonical_root) {
+                                            return true;
+                                        }
+                                        let rel_probe = canon_probe
+                                            .strip_prefix(&canonical_root)
+                                            .unwrap_or(&canon_probe);
+                                        if crate::evolution::is_protected(rel_probe) {
+                                            return true;
+                                        }
+                                        deepest_canon = canon_probe;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                        found_missing = true;
+                                        tail.push(seg.to_os_string());
+                                    }
+                                    Err(_) => return true,
+                                }
+                            }
+                            _ => return true,
+                        }
+                    }
+
+                    let mut resolved = deepest_canon;
+                    for seg in tail {
+                        resolved.push(seg);
+                    }
+                    if !resolved.starts_with(&canonical_root) {
+                        return true;
+                    }
+                    let rel_resolved = resolved.strip_prefix(&canonical_root).unwrap_or(&resolved);
+                    if crate::evolution::is_protected(rel_resolved) {
+                        return true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Synthetic/non-existent project_root (e.g. pure lexical unit tests):
+                    // lexical and anchored protected checks already ran above.
+                }
+                Err(_) => {
+                    // Permission or other error inspecting project_root: fail closed.
                     return true;
                 }
             }

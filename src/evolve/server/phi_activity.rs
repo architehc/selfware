@@ -69,6 +69,14 @@ impl Phase {
 }
 
 #[derive(Deserialize)]
+struct CaptureEvidence {
+    #[serde(default)]
+    removal_obligations: Option<usize>,
+    #[serde(flatten)]
+    snapshot: crate::agent::turn_artifacts::EvidenceSnapshot,
+}
+
+#[derive(Deserialize)]
 struct Capture {
     schema_version: u32,
     agent_id: String,
@@ -77,7 +85,7 @@ struct Capture {
     workspace_root: String,
     recorded_at_ms: u64,
     phase: Phase,
-    evidence: Option<crate::agent::turn_artifacts::EvidenceSnapshot>,
+    evidence: Option<CaptureEvidence>,
     #[serde(default)]
     observation_truncated: bool,
 }
@@ -328,8 +336,20 @@ fn summarize(capture: Capture, now: u64) -> Value {
     let age = now.saturating_sub(capture.recorded_at_ms);
     let mut status = "available";
     let mut reason = None;
-    let mut posture_counts = (0usize, 0usize, 0usize, 0usize, 0usize);
-    let evidence = capture.evidence.map(|e| {
+    let mut posture_counts = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let evidence = capture.evidence.map(|ce| {
+        let explicit_removals = ce.removal_obligations;
+        let e = ce.snapshot;
+        let removal_obligations = explicit_removals.unwrap_or_else(|| {
+            if e.removal_obligations > 0 {
+                e.removal_obligations
+            } else {
+                e.citations
+                    .iter()
+                    .filter(|c| c.starts_with("removal unverified "))
+                    .count()
+            }
+        });
         let runs: Vec<_> = e
             .observations
             .iter()
@@ -365,11 +385,13 @@ fn summarize(capture: Capture, now: u64) -> Value {
             e.outstanding,
             e.unreviewed_lines,
             e.untested_lines,
+            removal_obligations,
             e.unknown_size_obligations,
             passed,
         );
         json!({"outstanding":e.outstanding,"unreviewed_lines":e.unreviewed_lines,
-            "untested_lines":e.untested_lines,"unknown_size_obligations":e.unknown_size_obligations,
+            "untested_lines":e.untested_lines,"removal_obligations":removal_obligations,
+            "unknown_size_obligations":e.unknown_size_obligations,
             "unattributed_mutations":e.unattributed.len(),
             "possible_unrecorded_mutations":e.possible_unrecorded_mutations,
             "observed_runs":runs.len(),"passed_runs":passed,"failed_runs":failed,
@@ -388,12 +410,13 @@ fn summarize(capture: Capture, now: u64) -> Value {
         reason = Some("capture_in_future");
     }
     let policy = crate::phi::policy::PhiPolicy::from_env();
-    let fox_posture = crate::phi::policy::derive_fox_posture_from_counts(
+    let fox_posture = crate::phi::policy::derive_fox_posture_from_counts_with_removals(
         posture_counts.0,
         posture_counts.1,
         posture_counts.2,
         posture_counts.3,
         posture_counts.4,
+        posture_counts.5,
         capture.phase.to_activity_phase(),
         &policy,
         crate::phi::policy::PresenceChannel::Ambient,
@@ -2372,5 +2395,42 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("formal_sentinel")));
+    }
+
+    #[test]
+    fn broken_by_removal_obligations_elevate_activity_fox_posture() {
+        let root = tempfile::tempdir().unwrap();
+        // Default debt_gate_lines is 200; 4 removal obligations * 40 = 160 effective lines
+        // -> debt_ratio = 0.80 (> 0.70) -> Unimpressed ("unimpressed"), NOT Greeting!
+        let mut cap = capture(root.path(), 0, 1000);
+        cap["phase"] = json!("completed");
+        cap["evidence"] = json!({
+            "outstanding": 4,
+            "unreviewed_lines": 0,
+            "untested_lines": 0,
+            "unknown_size_obligations": 0,
+            "unattributed": [],
+            "possible_unrecorded_mutations": 0,
+            "citations": [
+                "removal unverified src/a.rs (0 lines, turn 1)",
+                "removal unverified src/b.rs (0 lines, turn 1)",
+                "removal unverified src/c.rs (0 lines, turn 1)",
+                "removal unverified src/d.rs (0 lines, turn 1)"
+            ],
+            "observations": [{
+                "turn": 1,
+                "tool": "cargo_test",
+                "command": "cargo test",
+                "kind": "run_finished",
+                "outcome": "Passed",
+                "may_have_mutated": false,
+                "reason": null,
+                "call_id": "c1"
+            }]
+        });
+        write(root.path(), 0, &cap);
+        let body = read_activity(root.path(), 1100);
+        assert_eq!(body["agents"][0]["evidence"]["removal_obligations"], 4);
+        assert_eq!(body["agents"][0]["fox_posture"]["emotion"], "unimpressed");
     }
 }

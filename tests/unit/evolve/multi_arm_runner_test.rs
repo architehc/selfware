@@ -233,21 +233,26 @@ fn threshold_zero_never_promotes_and_ties_pick_a_winner_without_panicking() {
 fn unsafe_or_protected_targets_are_rejected_before_measuring() {
     let mut protected = arm("p", "edits the safety module", VALID);
     protected.target_file = "src/safety/checker/mod.rs".into();
+    let mut protected_case = arm("pc", "case-variant protected dir", VALID);
+    protected_case.target_file = "src/Safety/new.rs".into();
     let mut escape = arm("e", "leaves the tree", VALID);
     escape.target_file = "../outside.rs".into();
     let mut bad_id = arm("../x", "bad id", VALID);
     bad_id.target_file = "src/algo.rs".into();
-    let report = runner(1).evaluate_arms(&baseline(), &[protected, escape, bad_id], |_| {
-        unreachable!("rejected arms are never measured")
-    });
+    let report = runner(1).evaluate_arms(
+        &baseline(),
+        &[protected, protected_case, escape, bad_id],
+        |_| unreachable!("rejected arms are never measured"),
+    );
     let reasons: Vec<&str> = report
         .evaluations
         .iter()
         .map(|e| e.rejected.as_deref().unwrap())
         .collect();
     assert!(reasons[0].contains("protected"));
-    assert!(reasons[1].contains("project-relative"));
-    assert!(reasons[2].contains("arm id"));
+    assert!(reasons[1].contains("protected"));
+    assert!(reasons[2].contains("project-relative"));
+    assert!(reasons[3].contains("arm id"));
 }
 
 #[test]

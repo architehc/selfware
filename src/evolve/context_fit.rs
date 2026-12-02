@@ -87,9 +87,23 @@ pub struct FitOutcome {
     pub mode: ContextMode,
     pub measured_tokens: usize,
     pub budget_tokens: usize,
-    /// False only when even the smallest tier (Map) exceeds the budget — the
-    /// caller must surface that as a warning, never silently truncate.
+    /// True when one or more unreadable nodes fell back to a fractional
+    /// heuristic (`SIGNATURE_FRACTION` / `COMMENT_STRIPPED_FRACTION`) instead
+    /// of a measured source projection.
+    pub used_fallback: bool,
+    /// True only when the selected tier's measured size fits the budget without
+    /// relying on a fractional fallback (`!used_fallback && measured_tokens <= budget_tokens`).
+    /// False when even the smallest tier (Map) exceeds the budget or when an
+    /// unreadable source forced a heuristic fallback — the caller must surface
+    /// that as a warning, never silently truncate or render an unverified green.
     pub fits: bool,
+}
+
+impl FitOutcome {
+    /// Returns `Some(measured_tokens)` only when no fractional fallback was used.
+    pub fn exact_measured_tokens(&self) -> Option<usize> {
+        (!self.used_fallback).then_some(self.measured_tokens)
+    }
 }
 
 /// Per-node fallback fractions (measured tree-wide) used only when a node's
@@ -105,7 +119,7 @@ const COMMENT_STRIPPED_FRACTION: f64 = 0.82;
 pub struct TierMeasurer<'a> {
     graph: &'a Graph,
     root: &'a Path,
-    cache: RefCell<HashMap<&'static str, usize>>,
+    cache: RefCell<HashMap<&'static str, (usize, bool)>>,
     io_reads: Cell<usize>,
 }
 
@@ -125,18 +139,25 @@ impl<'a> TierMeasurer<'a> {
     }
 
     pub fn measure(&self, mode: &ContextMode) -> usize {
+        self.measure_with_fallback(mode).0
+    }
+
+    /// Measure `mode` and report `(tokens, used_fallback)`, where `used_fallback`
+    /// is true iff an unreadable node fell back to `SIGNATURE_FRACTION` or
+    /// `COMMENT_STRIPPED_FRACTION`.
+    pub fn measure_with_fallback(&self, mode: &ContextMode) -> (usize, bool) {
         match mode {
-            ContextMode::FullExtended => self.measured_full_extended(),
-            ContextMode::Full => self.measured_full(),
+            ContextMode::FullExtended => (self.measured_full_extended(), false),
+            ContextMode::Full => (self.measured_full(), false),
             ContextMode::Compact => self.cached("compact", Self::measure_compact),
             ContextMode::Lite => self.cached("lite", Self::measure_lite),
             ContextMode::Custom => self.cached("custom", Self::measure_custom),
             ContextMode::Map => self.cached("map", Self::measure_map),
-            ContextMode::Preset(_) => self.measured_full(),
+            ContextMode::Preset(_) => (self.measured_full(), false),
         }
     }
 
-    fn cached(&self, key: &'static str, f: fn(&Self) -> usize) -> usize {
+    fn cached(&self, key: &'static str, f: fn(&Self) -> (usize, bool)) -> (usize, bool) {
         if let Some(hit) = self.cache.borrow().get(key) {
             return *hit;
         }
@@ -178,8 +199,9 @@ impl<'a> TierMeasurer<'a> {
         Some((rel.to_string(), src))
     }
 
-    fn measure_compact(&self) -> usize {
+    fn measure_compact(&self) -> (usize, bool) {
         let mut total = 0usize;
+        let mut used_fallback = false;
         for node in self
             .graph
             .nodes
@@ -189,14 +211,18 @@ impl<'a> TierMeasurer<'a> {
             let code_tokens = node.tokens.saturating_sub(node.inline_test_tokens);
             total += match self.read_node_source(node) {
                 Some((_, src)) => crate::token_count::estimate_content_tokens(&reduce_source(&src)),
-                None => (code_tokens as f64 * COMMENT_STRIPPED_FRACTION).round() as usize,
+                None => {
+                    used_fallback = true;
+                    (code_tokens as f64 * COMMENT_STRIPPED_FRACTION).round() as usize
+                }
             };
         }
-        total
+        (total, used_fallback)
     }
 
-    fn measure_lite(&self) -> usize {
+    fn measure_lite(&self) -> (usize, bool) {
         let mut total = 0usize;
+        let mut used_fallback = false;
         for node in self
             .graph
             .nodes
@@ -219,13 +245,16 @@ impl<'a> TierMeasurer<'a> {
             }
             total += match self.read_node_source(node) {
                 Some((rel, src)) => extract_rust_skeleton(Path::new(&rel), &src).token_count,
-                None => (code_tokens as f64 * SIGNATURE_FRACTION).round() as usize,
+                None => {
+                    used_fallback = true;
+                    (code_tokens as f64 * SIGNATURE_FRACTION).round() as usize
+                }
             };
         }
-        total
+        (total, used_fallback)
     }
 
-    fn measure_custom(&self) -> usize {
+    fn measure_custom(&self) -> (usize, bool) {
         let aux_tokens: usize = self
             .graph
             .nodes
@@ -236,32 +265,39 @@ impl<'a> TierMeasurer<'a> {
                 None => n.tokens,
             })
             .sum();
-        self.cached("lite", Self::measure_lite) + aux_tokens
+        let (lite_tokens, used_fallback) = self.cached("lite", Self::measure_lite);
+        (lite_tokens + aux_tokens, used_fallback)
     }
 
-    fn measure_map(&self) -> usize {
-        build_map(self.graph, self.root).map_tokens
+    fn measure_map(&self) -> (usize, bool) {
+        (build_map(self.graph, self.root).map_tokens, false)
     }
 }
 
 /// Resolve `auto`: the richest tier whose measured size fits `budget.usable()`.
+///
+/// A tier whose size depends on a fractional heuristic fallback (`used_fallback`)
+/// is never reported as `fits: true` (honest status, AGENTS.md §3/§4).
 pub fn fit_tier(measurer: &TierMeasurer, budget: &FitBudget) -> FitOutcome {
     let usable = budget.usable();
     for mode in TIER_LADDER {
-        let measured = measurer.measure(&mode);
+        let (measured, used_fallback) = measurer.measure_with_fallback(&mode);
         if measured <= usable {
             return FitOutcome {
                 mode,
                 measured_tokens: measured,
                 budget_tokens: usable,
-                fits: true,
+                used_fallback,
+                fits: !used_fallback && measured <= usable,
             };
         }
     }
+    let (map_tokens, map_fallback) = measurer.measure_with_fallback(&ContextMode::Map);
     FitOutcome {
         mode: ContextMode::Map,
-        measured_tokens: measurer.measure(&ContextMode::Map),
+        measured_tokens: map_tokens,
         budget_tokens: usable,
+        used_fallback: map_fallback,
         fits: false,
     }
 }

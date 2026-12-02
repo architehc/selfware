@@ -54,6 +54,49 @@ fn test_validate_volume_spec() {
     assert!(!validate_volume_spec(".git:/app/.git"));
 }
 
+#[test]
+fn test_validate_volume_spec_blocks_macos_roots_and_tilde_user_paths() {
+    for blocked in [
+        "/private:/host",
+        "/private/:/host",
+        "/private/etc:/host",
+        "/private/var:/host",
+        "/private/tmp:/host",
+        "/Library:/host",
+        "/Library/Preferences:/host",
+        "/Volumes:/host",
+        "/Volumes/External:/host",
+        "/System:/host",
+        "/System/Library:/host",
+        "~ivo:/host",
+        "~ivo/.ssh:/host",
+        "~/project:/host",
+        "~:/host",
+        "~/:/host",
+    ] {
+        assert!(
+            !validate_volume_spec(blocked),
+            "expected volume spec `{blocked}` to be rejected"
+        );
+    }
+
+    // Strict subpaths inside a workspace living under `/private/var` or `/private/tmp`
+    // remain permitted while bare `/private`, `/private/var`, and `/private/tmp` stay blocked.
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("data")).unwrap();
+    let ws_canon = ws.path().canonicalize().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone());
+    crate::tools::workspace_root::sync_scope(root, || {
+        assert!(validate_volume_spec(&format!(
+            "{}/data:/data:ro",
+            ws_canon.display()
+        )));
+        assert!(!validate_volume_spec("/private:/host"));
+        assert!(!validate_volume_spec("/private/var:/host"));
+        assert!(!validate_volume_spec("/private/tmp:/host"));
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn test_validate_volume_spec_follows_symlinks() {

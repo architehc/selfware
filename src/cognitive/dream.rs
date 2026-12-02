@@ -35,6 +35,9 @@ const STALE_MEMORY_DAYS: u64 = 90;
 const MIN_HOURS_BETWEEN_DREAMS: u64 = 24;
 /// Default minimum sessions between dreams
 const MIN_SESSIONS_BETWEEN_DREAMS: usize = 5;
+/// Maximum lifetime (in seconds) a dream consolidation lock from another process
+/// is treated as active before reclamation (prevents permanent wedging on PID reuse).
+pub(crate) const MAX_DREAM_LOCK_AGE_SECS: u64 = 3600;
 
 /// Dream trigger configuration (three-gate system)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +91,9 @@ pub struct DreamState {
     /// Whether this `DreamState` instance acquired the lock file and should delete it on drop
     #[serde(skip)]
     owns_lock: bool,
+    /// Unique generation token of the lock file acquired by this `DreamState`
+    #[serde(skip)]
+    lock_generation: Option<String>,
     /// Total number of dreams run
     #[serde(default)]
     pub dream_count: usize,
@@ -111,12 +117,13 @@ impl DreamState {
     pub fn load(base_dir: &Path) -> Result<Self> {
         let path = Self::state_file_path(base_dir);
         let lock_path = base_dir.join("dream.lock");
-        let lock_exists = std::fs::symlink_metadata(&lock_path).is_ok();
+        let lock_active = is_dream_lock_active(&lock_path);
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self {
-                    consolidation_lock: lock_exists,
+                    consolidation_lock: lock_active,
                     owns_lock: false,
+                    lock_generation: None,
                     lock_file_path: Some(lock_path),
                     ..Self::default()
                 });
@@ -128,8 +135,9 @@ impl DreamState {
         let content =
             crate::session::checkpoint::read_regular_checkpoint_file(&path, "dream state")?;
         let mut state: DreamState = serde_json::from_str(&content)?;
-        state.consolidation_lock = lock_exists;
+        state.consolidation_lock = lock_active;
         state.owns_lock = false;
+        state.lock_generation = None;
         state.lock_file_path = Some(lock_path);
 
         Ok(state)
@@ -151,40 +159,25 @@ impl DreamState {
     /// Returns true if the lock was acquired, false if another dream is running
     pub fn acquire_consolidation_lock(&mut self) -> bool {
         if self.consolidation_lock {
-            return false;
+            if let Some(ref lock_path) = self.lock_file_path {
+                if is_dream_lock_active(lock_path) {
+                    return false;
+                }
+                self.consolidation_lock = false;
+                self.owns_lock = false;
+                self.lock_generation = None;
+            } else {
+                return false;
+            }
         }
 
-        // Try to create lock file atomically for cross-process coordination
+        // Create or reclaim the lock file atomically under the reclaim flock.
         if let Some(ref lock_path) = self.lock_file_path {
-            if let Some(parent) = lock_path.parent() {
-                if let Err(e) = crate::session::checkpoint::ensure_private_checkpoint_dir(parent) {
-                    warn!("Failed to prepare dream lock directory: {}", e);
-                    return false;
+            match acquire_dream_lock_at(lock_path) {
+                Some(generation) => {
+                    self.lock_generation = Some(generation);
                 }
-            }
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(lock_path) {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    if let Err(e) = file.write_all(std::process::id().to_string().as_bytes()) {
-                        warn!("Failed to write dream lock file: {}", e);
-                        let _ = std::fs::remove_file(lock_path);
-                        return false;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return false;
-                }
-                Err(e) => {
-                    warn!("Failed to create dream lock file: {}", e);
-                    return false;
-                }
+                None => return false,
             }
         }
 
@@ -199,14 +192,26 @@ impl DreamState {
         self.owns_lock = false;
     }
 
-    /// Release the consolidation lock
+    /// Transfer ownership of the acquired consolidation lock into a RAII guard
+    /// that releases the lock once (generation-checked) when dropped.
+    pub(crate) fn take_consolidation_lock_guard(&mut self) -> Option<DreamLockGuard> {
+        self.owns_lock = false;
+        let lock_path = self.lock_file_path.clone()?;
+        let generation = self.lock_generation.take()?;
+        Some(DreamLockGuard::new(lock_path, generation))
+    }
+
+    /// Release the consolidation lock if this `DreamState` owns it.
     pub fn release_consolidation_lock(&mut self) {
         self.consolidation_lock = false;
         self.owns_lock = false;
 
-        // Remove lock file
-        if let Some(ref lock_path) = self.lock_file_path {
-            let _ = std::fs::remove_file(lock_path);
+        // Only remove the lock file if this instance holds its generation token
+        // and the on-disk file still matches that generation.
+        if let (Some(lock_path), Some(generation)) =
+            (self.lock_file_path.as_ref(), self.lock_generation.take())
+        {
+            release_dream_lock_with_generation(lock_path, &generation);
         }
     }
 
@@ -285,6 +290,348 @@ impl Drop for DreamState {
         if self.consolidation_lock && self.owns_lock {
             self.release_consolidation_lock();
         }
+    }
+}
+
+/// RAII guard for an acquired `dream.lock` generation.
+///
+/// Releases the lock ONCE on drop, and ONLY when the on-disk lock file still
+/// matches this guard's generation token.
+#[derive(Debug)]
+pub(crate) struct DreamLockGuard {
+    lock_path: PathBuf,
+    generation: String,
+}
+
+impl DreamLockGuard {
+    pub(crate) fn new(lock_path: PathBuf, generation: String) -> Self {
+        Self {
+            lock_path,
+            generation,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> &str {
+        &self.generation
+    }
+}
+
+impl Drop for DreamLockGuard {
+    fn drop(&mut self) {
+        release_dream_lock_with_generation(&self.lock_path, &self.generation);
+    }
+}
+
+fn dream_lock_op_mutex() -> &'static std::sync::Mutex<()> {
+    static DREAM_LOCK_OP_MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    DREAM_LOCK_OP_MUTEX.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn active_dream_locks() -> &'static std::sync::Mutex<HashMap<PathBuf, String>> {
+    static ACTIVE_DREAM_LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+        std::sync::OnceLock::new();
+    ACTIVE_DREAM_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn normalize_dream_lock_key(lock_path: &Path) -> PathBuf {
+    match (lock_path.parent(), lock_path.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name),
+        _ => lock_path.to_path_buf(),
+    }
+}
+
+fn next_dream_lock_generation() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DREAM_LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = DREAM_LOCK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("gen-{}-{:x}-{}", std::process::id(), now_nanos, seq)
+}
+
+#[cfg(unix)]
+struct ReclaimFlockGuard(#[allow(dead_code)] std::fs::File);
+
+#[cfg(not(unix))]
+struct ReclaimFlockGuard;
+
+fn lock_reclaim_flock(lock_path: &Path) -> Option<ReclaimFlockGuard> {
+    let guard_path = lock_path.with_file_name("dream.reclaim.flock");
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&guard_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("Failed to open dream reclaim guard: {}", e);
+                return None;
+            }
+        };
+        // SAFETY: `file` is a valid open file descriptor owned for `ReclaimFlockGuard`'s lifetime.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            warn!(
+                "Failed to lock dream reclaim guard: {}",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        Some(ReclaimFlockGuard(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &guard_path;
+        Some(ReclaimFlockGuard)
+    }
+}
+
+pub(crate) fn acquire_dream_lock_guard(lock_path: &Path) -> Option<DreamLockGuard> {
+    let generation = acquire_dream_lock_at(lock_path)?;
+    Some(DreamLockGuard::new(lock_path.to_path_buf(), generation))
+}
+
+pub(crate) fn acquire_dream_lock_at(lock_path: &Path) -> Option<String> {
+    if let Some(parent) = lock_path.parent() {
+        if let Err(e) = crate::session::checkpoint::ensure_private_checkpoint_dir(parent) {
+            warn!("Failed to prepare dream lock directory: {}", e);
+            return None;
+        }
+    }
+
+    let _op_guard = dream_lock_op_mutex()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _flock_guard = lock_reclaim_flock(lock_path)?;
+
+    let key = normalize_dream_lock_key(lock_path);
+    {
+        let active = active_dream_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.contains_key(&key) {
+            return None;
+        }
+    }
+
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(_) => {
+            if is_dream_lock_active(lock_path) {
+                return None;
+            }
+            info!("Reclaiming stale dream consolidation lock {:?}", lock_path);
+            if let Err(e) = std::fs::remove_file(lock_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!("Failed to remove stale dream lock {:?}: {}", lock_path, e);
+                    return None;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warn!("Failed to inspect dream lock {:?}: {}", lock_path, e);
+            return None;
+        }
+    }
+
+    let generation = next_dream_lock_generation();
+    // Register in ACTIVE_DREAM_LOCKS under the reclaim flock BEFORE publishing
+    // the new lock file on disk so a concurrent reclaim check can never observe
+    // our freshly-written own-PID file as stale.
+    {
+        let mut active = active_dream_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.insert(key.clone(), generation.clone());
+    }
+
+    if let Err(e) = write_new_dream_lock(lock_path, &generation) {
+        let mut active = active_dream_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.get(&key).map(String::as_str) == Some(generation.as_str()) {
+            active.remove(&key);
+        }
+        debug!("Failed to create dream lock file {:?}: {}", lock_path, e);
+        return None;
+    }
+
+    Some(generation)
+}
+
+pub(crate) fn release_dream_lock_with_generation(
+    lock_path: &Path,
+    expected_generation: &str,
+) -> bool {
+    let _op_guard = dream_lock_op_mutex()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _flock_guard = lock_path
+        .parent()
+        .filter(|p| p.exists())
+        .and_then(|_| lock_reclaim_flock(lock_path));
+
+    let key = normalize_dream_lock_key(lock_path);
+    {
+        let mut active = active_dream_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.get(&key).map(String::as_str) == Some(expected_generation) {
+            active.remove(&key);
+        }
+    }
+
+    let Some(payload) = read_dream_lock_payload(lock_path) else {
+        return false;
+    };
+    if payload.generation.as_deref() != Some(expected_generation) {
+        debug!(
+            "Skipping release of {:?}: generation mismatch (expected {}, on disk {:?})",
+            lock_path, expected_generation, payload.generation
+        );
+        return false;
+    }
+    std::fs::remove_file(lock_path).is_ok()
+}
+
+fn write_new_dream_lock(lock_path: &Path, generation: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let payload = format!("{}\n{}\n{}\n", std::process::id(), now, generation);
+
+    // Stage into a private temp file and publish via `hard_link` so `dream.lock`
+    // is never observable on disk as a 0-byte file while still failing with
+    // `AlreadyExists` if another process created `dream.lock` concurrently.
+    let tmp_path = lock_path.with_file_name(format!(".dream.lock.tmp.{generation}"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut tmp_file = opts.open(&tmp_path)?;
+    if let Err(e) = tmp_file
+        .write_all(payload.as_bytes())
+        .and_then(|()| tmp_file.flush())
+    {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(tmp_file);
+
+    let link_res = std::fs::hard_link(&tmp_path, lock_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    link_res
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DreamLockPayload {
+    pid: u32,
+    timestamp_secs: Option<u64>,
+    generation: Option<String>,
+}
+
+fn read_dream_lock_payload(lock_path: &Path) -> Option<DreamLockPayload> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(lock_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 1024 {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(lock_path).ok()?;
+    let mut buf = String::new();
+    file.take(1024).read_to_string(&mut buf).ok()?;
+    let mut parts = buf.split_whitespace();
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let timestamp_secs = parts.next().and_then(|s| s.parse::<u64>().ok());
+    let generation = parts.next().map(str::to_string);
+    Some(DreamLockPayload {
+        pid,
+        timestamp_secs,
+        generation,
+    })
+}
+
+pub(crate) fn is_dream_lock_active(lock_path: &Path) -> bool {
+    let Some(payload) = read_dream_lock_payload(lock_path) else {
+        return false;
+    };
+    if payload.pid == std::process::id() {
+        let guard = active_dream_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        return match (
+            guard.get(&normalize_dream_lock_key(lock_path)),
+            payload.generation.as_deref(),
+        ) {
+            (Some(active_gen), Some(file_gen)) => active_gen == file_gen,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    }
+
+    // Reclaim any external lock whose timestamp is missing or exceeds the
+    // maximum dream duration — even if the PID is live (prevents permanent
+    // wedging when an unrelated process reuses a crashed dream's PID).
+    let Some(created_at) = payload.timestamp_secs else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if now.saturating_sub(created_at) >= MAX_DREAM_LOCK_AGE_SECS {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        if payload.pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: kill(pid, 0) sends no signal; it probes process existence.
+        let rc = unsafe { libc::kill(payload.pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 

@@ -64,13 +64,16 @@ pub enum FileRole {
 }
 
 /// Whether `.gitignore` rules were applied to the walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitignoreStatus {
     /// `git ls-files --cached --others --exclude-standard` filtered the walk.
     Applied,
     /// The root is not inside a git work tree: only the built-in pruning ran.
     NotAGitRepository,
+    /// Running `git ls-files` failed (missing `git`, `safe.directory` refusal,
+    /// corrupt index, etc.): `.gitignore` could not be applied.
+    GitCommandFailed(String),
 }
 
 /// One text or binary file of the inventory.
@@ -258,8 +261,8 @@ impl RepoInventory {
     pub fn scan(root: &Path) -> Result<Self> {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut paths = repository_file_census_walk(&root)?;
-        let gitignore = match git_visible_files(&root) {
-            Some(visible) => {
+        let gitignore = match probe_git_visible_files(&root) {
+            GitVisibleProbe::Visible(visible) => {
                 paths.retain(|p| {
                     p.strip_prefix(&root)
                         .map(|rel| visible.contains(&slash_path(rel)))
@@ -267,7 +270,8 @@ impl RepoInventory {
                 });
                 GitignoreStatus::Applied
             }
-            None => GitignoreStatus::NotAGitRepository,
+            GitVisibleProbe::NotAGitRepository => GitignoreStatus::NotAGitRepository,
+            GitVisibleProbe::GitCommandFailed(reason) => GitignoreStatus::GitCommandFailed(reason),
         };
 
         // Contents of text files, kept only for the import pass.
@@ -540,9 +544,14 @@ impl RepoInventory {
     pub fn render_text(&self, plan: Option<&ReviewPlan>) -> String {
         let mut out = Vec::new();
         out.push(format!("Repository inventory — {}", self.root));
-        let ignore = match self.gitignore {
-            GitignoreStatus::Applied => "gitignore applied",
-            GitignoreStatus::NotAGitRepository => "not a git repository: gitignore NOT applied",
+        let ignore = match &self.gitignore {
+            GitignoreStatus::Applied => "gitignore applied".to_string(),
+            GitignoreStatus::NotAGitRepository => {
+                "not a git repository: gitignore NOT applied".to_string()
+            }
+            GitignoreStatus::GitCommandFailed(reason) => {
+                format!("git failed ({reason}): gitignore NOT applied, walk unfiltered")
+            }
         };
         out.push(format!(
             "  files: {} ({} code, {} binary) · lines: {} · size: {}   [{ignore}; build/dependency/cache dirs skipped]",
@@ -835,12 +844,27 @@ fn slash_path(path: &Path) -> String {
         .join("/")
 }
 
-/// Files git would show for `root` (tracked + untracked-not-ignored), as
-/// root-relative `/` paths; `None` outside a git work tree or when git
-/// fails. Spawned with the sanitized environment (AGENTS.md rule 5).
-pub(crate) fn git_visible_files(root: &Path) -> Option<HashSet<String>> {
-    let output = std::process::Command::new("git")
+/// Outcome of probing `git ls-files` for `.gitignore` filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitVisibleProbe {
+    /// `git ls-files` succeeded in a work tree.
+    Visible(HashSet<String>),
+    /// `root` is outside any git work tree (or inside a bare repo).
+    NotAGitRepository,
+    /// `git` could not be executed or exited non-zero for a reason other than
+    /// not being in a work tree (e.g. `safe.directory`, corrupt index).
+    GitCommandFailed(String),
+}
+
+pub(crate) fn probe_git_visible_files(root: &Path) -> GitVisibleProbe {
+    probe_git_visible_files_with_program(root, "git")
+}
+
+fn probe_git_visible_files_with_program(root: &Path, git_program: &str) -> GitVisibleProbe {
+    let output = match std::process::Command::new(git_program)
         .sanitized_git(root, GitScope::Internal)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .args([
             "-c",
             "core.quotepath=off",
@@ -852,11 +876,39 @@ pub(crate) fn git_visible_files(root: &Path) -> Option<HashSet<String>> {
         ])
         .current_dir(root)
         .output()
-        .ok()?;
+    {
+        Ok(output) => output,
+        Err(err) => {
+            return GitVisibleProbe::GitCommandFailed(format!(
+                "failed to spawn {git_program}: {err}"
+            ));
+        }
+    };
+
     if !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        let has_local_git_marker = std::fs::symlink_metadata(root.join(".git")).is_ok();
+        let is_plain_non_repo = !has_local_git_marker
+            && ((lower.contains("not a git repository")
+                && (lower.contains("parent directories")
+                    || lower.contains("filesystem boundary")
+                    || lower.ends_with(": .git")
+                    || lower.contains(": .git\n")))
+                || lower.contains("must be run in a work tree"));
+        if is_plain_non_repo {
+            return GitVisibleProbe::NotAGitRepository;
+        }
+        let summary = stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("git ls-files exited with {}", output.status));
+        return GitVisibleProbe::GitCommandFailed(summary);
     }
-    Some(
+
+    GitVisibleProbe::Visible(
         output
             .stdout
             .split(|&b| b == 0)
@@ -2463,5 +2515,66 @@ mod tests {
         assert_eq!(group(1234567), "1,234,567");
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(2048), "2.0 KB");
+    }
+
+    #[test]
+    fn git_failures_are_distinguished_from_not_a_git_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/lib.rs", "pub fn ok() {}\n");
+
+        // Missing git executable -> GitCommandFailed, never NotAGitRepository.
+        let missing =
+            probe_git_visible_files_with_program(dir.path(), "selfware-definitely-missing-git-bin");
+        assert!(
+            matches!(missing, GitVisibleProbe::GitCommandFailed(ref msg) if msg.contains("failed to spawn")),
+            "expected GitCommandFailed on spawn error, got {missing:?}"
+        );
+
+        // Corrupt `.git` worktree file (`gitdir: /nonexistent/...`) makes `git ls-files`
+        // fail with a real git error rather than "not a git repository" (when git is present).
+        let broken = tempfile::tempdir().unwrap();
+        write(
+            broken.path(),
+            ".git",
+            "gitdir: /definitely/missing/gitdir/path\n",
+        );
+        write(broken.path(), "src/lib.rs", "pub fn f() {}\n");
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let inv = RepoInventory::scan(broken.path()).unwrap();
+            assert!(
+                matches!(inv.gitignore, GitignoreStatus::GitCommandFailed(_)),
+                "corrupt gitdir must report GitCommandFailed, got {:?}",
+                inv.gitignore
+            );
+            let rendered = inv.render_text(None);
+            assert!(
+                rendered.contains("[git failed") && !rendered.contains("[not a git repository:"),
+                "render_text must report git failure honestly: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_git_visible_files_forces_c_locale_for_non_repo_detection() {
+        let _env = crate::test_support::EnvGuard::capture(&["LC_ALL", "LANG"]);
+        _env.set("LC_ALL", "fr_FR.UTF-8");
+        _env.set("LANG", "fr_FR.UTF-8");
+
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/lib.rs", "pub fn ok() {}\n");
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            assert_eq!(
+                probe_git_visible_files(dir.path()),
+                GitVisibleProbe::NotAGitRepository
+            );
+        }
     }
 }

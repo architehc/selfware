@@ -323,9 +323,10 @@ impl SearchFilter {
         if !self.file_patterns.is_empty() {
             let path_str = chunk.metadata.file_path.to_string_lossy();
             let matches = self.file_patterns.iter().any(|pattern| {
-                glob::Pattern::new(pattern)
-                    .map(|p| p.matches(&path_str))
-                    .unwrap_or(false)
+                pattern == path_str.as_ref()
+                    || glob::Pattern::new(pattern)
+                        .map(|p| p.matches(&path_str))
+                        .unwrap_or(false)
             });
             if !matches {
                 return false;
@@ -1243,15 +1244,24 @@ impl CodeChunker {
         static PATTERNS: once_cell::sync::Lazy<Vec<(regex::Regex, ChunkType)>> =
             once_cell::sync::Lazy::new(|| {
                 [
-                    (r"^\s*(pub\s+)?(async\s+)?fn\s+", ChunkType::Function),
-                    (r"^\s*(pub\s+)?struct\s+", ChunkType::Struct),
-                    (r"^\s*(pub\s+)?enum\s+", ChunkType::Enum),
-                    (r"^\s*(pub\s+)?trait\s+", ChunkType::Trait),
-                    (r"^\s*impl\s+", ChunkType::Impl),
-                    (r"^\s*(pub\s+)?mod\s+", ChunkType::Module),
-                    (r"^\s*#\[test\]", ChunkType::Test),
-                    (r"^\s*(pub\s+)?const\s+", ChunkType::Constant),
-                    (r"^\s*use\s+", ChunkType::Import),
+                    (
+                        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+",
+                        ChunkType::Function,
+                    ),
+                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+", ChunkType::Struct),
+                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+", ChunkType::Enum),
+                    (
+                        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+",
+                        ChunkType::Trait,
+                    ),
+                    (r"^\s*(?:unsafe\s+)?impl(?:\s+|<)", ChunkType::Impl),
+                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+", ChunkType::Module),
+                    (r"^\s*#\[(?:tokio::)?test", ChunkType::Test),
+                    (
+                        r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+\w+\s*:",
+                        ChunkType::Constant,
+                    ),
+                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+", ChunkType::Import),
                 ]
                 .into_iter()
                 .filter_map(|(pat, ct)| regex::Regex::new(pat).ok().map(|re| (re, ct)))
@@ -1260,6 +1270,11 @@ impl CodeChunker {
 
         let mut chunks = Vec::new();
         let lines: Vec<&str> = content.lines().collect();
+        let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+            content,
+            crate::tools::introspect::parser::Language::Rust,
+        );
+        let masked_lines: Vec<&str> = masked.lines().collect();
 
         // Pre-allocate shared Arc for the file path and language so all
         // chunks from this file share the same allocation (cheap clone).
@@ -1268,14 +1283,17 @@ impl CodeChunker {
 
         let mut current_start = 0;
         let mut current_type = ChunkType::CodeBlock;
-        let mut brace_depth = 0;
+        let mut brace_depth: i32 = 0;
+        let mut paren_depth: i32 = 0;
         let mut in_block = false;
         let mut seen_open_brace = false;
 
-        for (line_num, line) in lines.iter().enumerate() {
-            // Check for pattern starts
+        for (line_num, _line) in lines.iter().enumerate() {
+            let masked_line = masked_lines.get(line_num).copied().unwrap_or("");
+
+            // Check for pattern starts on the comment/string-masked line
             for (pattern, chunk_type) in PATTERNS.iter() {
-                if pattern.is_match(line) && !in_block {
+                if pattern.is_match(masked_line) && !in_block {
                     // Save previous chunk if exists
                     if line_num > current_start {
                         let chunk_content: String = lines[current_start..line_num].join("\n");
@@ -1295,17 +1313,28 @@ impl CodeChunker {
                     current_type = *chunk_type;
                     in_block = true;
                     seen_open_brace = false;
+                    brace_depth = 0;
+                    paren_depth = 0;
                     break;
                 }
             }
 
-            // Track brace depth for block detection
-            let opens = line.chars().filter(|c| *c == '{').count() as i32;
-            let closes = line.chars().filter(|c| *c == '}').count() as i32;
+            // Track syntactic brace and paren/bracket depth on the masked line
+            let opens = masked_line.bytes().filter(|&b| b == b'{').count() as i32;
+            let closes = masked_line.bytes().filter(|&b| b == b'}').count() as i32;
+            let paren_opens = masked_line
+                .bytes()
+                .filter(|&b| b == b'(' || b == b'[')
+                .count() as i32;
+            let paren_closes = masked_line
+                .bytes()
+                .filter(|&b| b == b')' || b == b']')
+                .count() as i32;
             if in_block && opens > 0 {
                 seen_open_brace = true;
             }
-            brace_depth += opens - closes;
+            brace_depth = (brace_depth + opens - closes).max(0);
+            paren_depth = (paren_depth + paren_opens - paren_closes).max(0);
 
             let requires_brace = matches!(
                 current_type,
@@ -1317,14 +1346,18 @@ impl CodeChunker {
                     | ChunkType::Module
                     | ChunkType::Test
             );
+            let ends_with_semicolon = masked_line.trim_end().ends_with(';');
             let block_complete = if requires_brace {
-                seen_open_brace
-                    || (!matches!(current_type, ChunkType::Test) && line.trim_end().ends_with(';'))
+                brace_depth == 0
+                    && (seen_open_brace
+                        || (paren_depth == 0
+                            && !matches!(current_type, ChunkType::Test)
+                            && ends_with_semicolon))
             } else {
-                true
+                brace_depth == 0 && paren_depth == 0 && ends_with_semicolon
             };
 
-            if in_block && brace_depth <= 0 && block_complete {
+            if in_block && brace_depth == 0 && block_complete {
                 // End of block
                 let chunk_content: String = lines[current_start..=line_num].join("\n");
 
@@ -1350,6 +1383,7 @@ impl CodeChunker {
                 in_block = false;
                 seen_open_brace = false;
                 brace_depth = 0;
+                paren_depth = 0;
             }
         }
 
@@ -1385,8 +1419,10 @@ impl CodeChunker {
         static SYM_TRAIT_RE: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r"trait\s+(\w+)").expect("invalid trait regex"));
         static SYM_IMPL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r"impl(?:<[^>]+>)?\s+(?:(\w+)|(?:\w+)\s+for\s+(\w+))")
-                .expect("invalid impl regex")
+            regex::Regex::new(
+                r"(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:(\w+)\s*(?:<[^>]*>)?\s*(?:\{|where\b|;|$)|[\w:]+(?:<[^>]*>)?\s+for\s+(\w+))",
+            )
+            .expect("invalid impl regex")
         });
         static SYM_MOD_RE: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r"mod\s+(\w+)").expect("invalid mod regex"));

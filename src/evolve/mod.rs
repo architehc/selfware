@@ -338,28 +338,223 @@ pub const PROTECTED_PATHS: &[&str] = &[
     ".admitted_ledger.json",
 ];
 
-/// Shared protected-path check used by both `evolve` and `evolution` gates.
-pub fn is_protected_path(path: &std::path::Path) -> bool {
-    if path.to_string_lossy().contains('"') {
-        return true;
+fn lexical_segments(path: &std::path::Path) -> Vec<String> {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let mut stack: Vec<String> = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if stack.last().is_some_and(|last| last != "..") {
+                stack.pop();
+            } else {
+                stack.push("..".to_string());
+            }
+        } else {
+            stack.push(part.to_string());
+        }
     }
-    let canonical_path = crate::safety::checker::normalize_path(path);
-    let path_str = canonical_path.to_string_lossy().replace('\\', "/");
+    stack
+}
 
+enum SymlinkResolution {
+    Resolved(std::path::PathBuf),
+    UnresolvableSymlink,
+    None,
+}
+
+fn resolve_existing_symlink_ancestors(path: &std::path::Path) -> SymlinkResolution {
+    resolve_existing_symlink_ancestors_bounded(path, 0)
+}
+
+fn resolve_existing_symlink_ancestors_bounded(
+    path: &std::path::Path,
+    depth: usize,
+) -> SymlinkResolution {
+    const MAX_SYMLINK_DEPTH: usize = 16;
+    if depth >= MAX_SYMLINK_DEPTH {
+        return SymlinkResolution::UnresolvableSymlink;
+    }
+
+    let mut cur = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                if let Ok(mut canon) = cur.canonicalize() {
+                    for seg in tail.into_iter().rev() {
+                        canon.push(seg);
+                    }
+                    return SymlinkResolution::Resolved(canon);
+                }
+                // Dangling or chained symlink whose target does not exist yet:
+                // resolve via `read_link` (joined onto parent if relative) and
+                // re-append the remaining tail, failing closed if unreadable or
+                // cyclic.
+                let Ok(link_target) = std::fs::read_link(cur) else {
+                    return SymlinkResolution::UnresolvableSymlink;
+                };
+                let mut joined = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    match cur.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => p.join(&link_target),
+                        _ => link_target,
+                    }
+                };
+                for seg in tail.into_iter().rev() {
+                    joined.push(seg);
+                }
+                return match resolve_existing_symlink_ancestors_bounded(&joined, depth + 1) {
+                    SymlinkResolution::Resolved(p) => SymlinkResolution::Resolved(p),
+                    SymlinkResolution::UnresolvableSymlink => {
+                        SymlinkResolution::UnresolvableSymlink
+                    }
+                    SymlinkResolution::None => SymlinkResolution::Resolved(joined),
+                };
+            } else if tail.is_empty() {
+                if let Ok(canon) = cur.canonicalize() {
+                    return SymlinkResolution::Resolved(canon);
+                }
+            } else {
+                // Check whether any ancestor above `cur` is a symlink.
+                let mut probe = cur.parent();
+                let mut has_symlink_anc = false;
+                while let Some(anc) = probe {
+                    if anc.as_os_str().is_empty() {
+                        break;
+                    }
+                    if std::fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink()) {
+                        has_symlink_anc = true;
+                        break;
+                    }
+                    probe = anc.parent();
+                }
+                if has_symlink_anc {
+                    if let Ok(mut canon) = cur.canonicalize() {
+                        for seg in tail.into_iter().rev() {
+                            canon.push(seg);
+                        }
+                        return SymlinkResolution::Resolved(canon);
+                    }
+                    return SymlinkResolution::UnresolvableSymlink;
+                }
+            }
+            return SymlinkResolution::None;
+        }
+        let Some(name) = cur.file_name() else {
+            return SymlinkResolution::None;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return SymlinkResolution::None;
+        };
+        cur = parent;
+        if cur.as_os_str().is_empty() {
+            return SymlinkResolution::None;
+        }
+    }
+}
+
+fn segments_match_protected(segments: &[String]) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
     PROTECTED_PATHS.iter().any(|protected| {
         let protected_norm = protected.trim_end_matches('/');
-        let is_dir = protected.ends_with('/');
-
-        if is_dir {
-            path_str == protected_norm
-                || path_str.starts_with(protected)
-                || path_str.contains(&format!("/{protected}"))
-                || path_str.ends_with(&format!("/{protected_norm}"))
-        } else {
-            path_str == *protected
-                || path_str.starts_with(&format!("{protected}/"))
-                || path_str.ends_with(&format!("/{protected}"))
-                || path_str.contains(&format!("/{protected}/"))
+        let prot_segs: Vec<&str> = protected_norm
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if prot_segs.is_empty() || segments.len() < prot_segs.len() {
+            return false;
         }
+        segments.windows(prot_segs.len()).any(|window| {
+            window
+                .iter()
+                .zip(prot_segs.iter())
+                .all(|(seg, prot)| seg.eq_ignore_ascii_case(prot))
+        })
     })
+}
+
+/// Shared protected-path check used by both `evolve` and `evolution` gates.
+///
+/// Matches component-by-component with ASCII case-insensitivity on both the
+/// lexical path (catching not-yet-existing case variants such as
+/// `src/Safety/new.rs` on case-insensitive volumes) and any canonicalized
+/// on-disk / symlink-ancestor (including dangling symlink) resolution.
+pub fn is_protected_path(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.contains('"') {
+        return true;
+    }
+    if raw.is_empty() {
+        return false;
+    }
+
+    let lex = lexical_segments(path);
+    if segments_match_protected(&lex) {
+        return true;
+    }
+
+    let normalized = crate::safety::checker::normalize_path(path);
+    if normalized != path && segments_match_protected(&lexical_segments(&normalized)) {
+        return true;
+    }
+
+    match resolve_existing_symlink_ancestors(path) {
+        SymlinkResolution::Resolved(resolved_anc) => {
+            if segments_match_protected(&lexical_segments(&resolved_anc)) {
+                return true;
+            }
+        }
+        SymlinkResolution::UnresolvableSymlink => return true,
+        SymlinkResolution::None => {}
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod protected_path_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_to_protected_path_is_caught() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // 1. Direct dangling symlink to non-existent `src/safety/new.rs` (relative target).
+        let dangling_file = src_dir.join("innocent.rs");
+        std::os::unix::fs::symlink("safety/new.rs", &dangling_file).unwrap();
+        assert!(
+            is_protected_path(&dangling_file),
+            "dangling symlink pointing to src/safety/new.rs must be treated as protected"
+        );
+
+        // 2. Dangling symlink directory pointing to non-existent `src/safety`, queried with child `new.rs`.
+        let dangling_dir = src_dir.join("alias_dir");
+        std::os::unix::fs::symlink("safety", &dangling_dir).unwrap();
+        assert!(
+            is_protected_path(&dangling_dir.join("new.rs")),
+            "child under dangling symlink dir pointing to src/safety must be treated as protected"
+        );
+
+        // 3. Cyclic symlink loop fails closed as protected.
+        let loop_a = src_dir.join("loop_a");
+        let loop_b = src_dir.join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert!(
+            is_protected_path(&loop_a),
+            "cyclic symlink must fail closed as protected"
+        );
+
+        // 4. Positive control: non-protected regular path remains unprotected.
+        assert!(!is_protected_path(&src_dir.join("normal_module.rs")));
+    }
 }

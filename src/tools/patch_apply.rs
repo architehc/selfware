@@ -21,11 +21,48 @@ use tempfile::NamedTempFile;
 /// if a legitimate symlink workflow ever appears, an explicit allowlist for
 /// *known* in-repo targets should be designed, not added as a blanket flag.
 fn diff_touches_symlink_mode(diff: &str) -> bool {
+    let is_disallowed_mode = |raw: &str| -> bool {
+        let Some(tok) = raw.split_whitespace().next() else {
+            return true;
+        };
+        let tok = tok.strip_prefix('+').unwrap_or(tok);
+        if tok.is_empty() || !tok.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return true;
+        }
+        let Ok(mode) = u64::from_str_radix(tok, 8) else {
+            return true;
+        };
+        let file_type = mode & 0o170000;
+        if file_type == 0o120000 || file_type == 0o160000 {
+            return true;
+        }
+        !matches!(mode, 0o100644 | 0o100755)
+    };
+    fn strip_mode_prefix(trimmed: &str) -> Option<&str> {
+        for prefix in ["new file mode", "deleted file mode", "old mode", "new mode"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    return Some(rest);
+                }
+            }
+        }
+        None
+    }
     diff.lines().any(|line| {
-        (line.starts_with("new file mode ")
-            || line.starts_with("old mode ")
-            || line.starts_with("new mode "))
-            && line.ends_with("120000")
+        let trimmed = line.trim();
+        if let Some(rest) = strip_mode_prefix(trimmed) {
+            return is_disallowed_mode(rest);
+        }
+        if trimmed.starts_with("index ") {
+            let mut parts = trimmed.split_whitespace();
+            let _kw = parts.next();
+            let rev_range = parts.next();
+            let mode_tok = parts.next();
+            if rev_range.is_some_and(|r| r.contains("..")) {
+                return mode_tok.is_some_and(is_disallowed_mode);
+            }
+        }
+        false
     })
 }
 
@@ -38,6 +75,33 @@ fn push_unique_target(targets: &mut Vec<String>, path: &str) {
     let p = path.trim();
     if !p.is_empty() && p != "/dev/null" && !targets.iter().any(|t| t == p) {
         targets.push(p.to_string());
+    }
+}
+
+/// Strip a single `-p1` path component (matching `git apply` default `-p1`)
+/// when `p` does not start with `prefix`, returning both the primary cleaned
+/// path and any `-p1`-stripped alias so non-`a/`/`b/` prefixes like `x/foo`
+/// cannot bypass `validate_tool_path`.
+fn push_diff_header_targets(targets: &mut Vec<String>, raw: &str, prefix: &str) {
+    let p = raw.split('\t').next().unwrap_or("").trim();
+    if p.is_empty() || p == "/dev/null" {
+        return;
+    }
+    if p.starts_with('"') {
+        push_unique_target(targets, p);
+        return;
+    }
+    if let Some(stripped) = p.strip_prefix(prefix) {
+        let cleaned = stripped.trim().trim_start_matches('/');
+        push_unique_target(targets, cleaned);
+        return;
+    }
+    push_unique_target(targets, p);
+    if !prefix.is_empty() {
+        if let Some((_, rest)) = p.split_once('/') {
+            let stripped = rest.trim().trim_start_matches('/');
+            push_unique_target(targets, stripped);
+        }
     }
 }
 
@@ -147,11 +211,11 @@ pub(crate) fn parse_diff_stats(diff: &str) -> (usize, usize, usize, Vec<String>)
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
             in_hunk = false;
-            push_unique_target(&mut targets, clean_diff_header_path(rest, "a/"));
+            push_diff_header_targets(&mut targets, rest, "a/");
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             in_hunk = false;
             plus_files += 1;
-            push_unique_target(&mut targets, clean_diff_header_path(rest, "b/"));
+            push_diff_header_targets(&mut targets, rest, "b/");
         } else if line.starts_with("@@") {
             in_hunk = true;
         } else if !in_hunk {

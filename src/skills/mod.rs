@@ -921,40 +921,172 @@ impl SkillRegistry {
         candidates
     }
 
+    /// Resolve `path` to a canonical path even when leaf/child components do not
+    /// exist yet by canonicalizing the deepest existing ancestor (or following a
+    /// dangling symlink via `read_link`) and re-appending the remaining lexical tail.
+    fn resolve_deepest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+        Self::resolve_deepest_existing_ancestor_bounded(path, 0)
+    }
+
+    fn resolve_deepest_existing_ancestor_bounded(path: &Path, depth: usize) -> Option<PathBuf> {
+        const MAX_SYMLINK_DEPTH: usize = 16;
+        if depth >= MAX_SYMLINK_DEPTH {
+            return None;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return Some(canon);
+        }
+        let mut cur = path.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(mut canon) = std::fs::canonicalize(&cur) {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Some(canon);
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(link_target) = std::fs::read_link(&cur) {
+                        let mut joined = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            match cur.parent() {
+                                Some(p) if !p.as_os_str().is_empty() => p.join(&link_target),
+                                _ => link_target,
+                            }
+                        };
+                        for seg in tail.into_iter().rev() {
+                            joined.push(seg);
+                        }
+                        return Self::resolve_deepest_existing_ancestor_bounded(&joined, depth + 1)
+                            .or(Some(joined));
+                    }
+                }
+            }
+            let name = cur.file_name()?.to_os_string();
+            tail.push(name);
+            let parent = cur.parent()?;
+            if parent.as_os_str().is_empty() {
+                if let Ok(mut cwd) = std::env::current_dir().and_then(std::fs::canonicalize) {
+                    for seg in tail.into_iter().rev() {
+                        cwd.push(seg);
+                    }
+                    return Some(cwd);
+                }
+                return None;
+            }
+            cur = parent.to_path_buf();
+        }
+    }
+
+    /// Reject any symlink component along `dir` before directory creation.
+    /// On macOS, permits only the SIP-protected root mount aliases `/var -> private/var`
+    /// and `/tmp -> private/tmp` so system temporary directories remain usable.
+    fn reject_symlink_dir_components(dir: &Path) -> Result<(), String> {
+        let mut cur = PathBuf::new();
+        for comp in dir.components() {
+            cur.push(comp);
+            if matches!(
+                comp,
+                std::path::Component::RootDir | std::path::Component::Prefix(_)
+            ) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let is_macos_root_alias = (cur == Path::new("/var")
+                                && std::fs::read_link(&cur).ok().as_deref()
+                                    == Some(Path::new("private/var")))
+                                || (cur == Path::new("/tmp")
+                                    && std::fs::read_link(&cur).ok().as_deref()
+                                        == Some(Path::new("private/tmp")));
+                            if is_macos_root_alias {
+                                continue;
+                            }
+                        }
+                        return Err(format!(
+                            "Target skills directory traverses symlink component: {}",
+                            cur.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "Target skills directory component is not a directory: {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to inspect target skills directory component {}: {e}",
+                        cur.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate whether a path matches any denied pattern (credentials, git internals, killswitch, system dirs, or operator-configured denylist).
     /// Prevents plant-then-admit attacks from using sensitive directories or files as candidates or targets.
     fn is_admission_denied(path: &Path, extra_denied: Option<&[String]>) -> Option<String> {
         let path_str = path.to_string_lossy().replace('\\', "/");
-        let canonical = std::fs::canonicalize(path).ok();
+        let canonical = Self::resolve_deepest_existing_ancestor(path);
         let canonical_str = canonical
             .as_ref()
             .map(|p| p.to_string_lossy().replace('\\', "/"));
 
-        let mut denied = crate::config::default_denied_paths();
+        // Exclude allowed skill directories ONLY from the built-in default denylist;
+        // operator-supplied `extra_denied` patterns are ALWAYS enforced verbatim.
+        let mut denied: Vec<String> = crate::config::default_denied_paths()
+            .into_iter()
+            .filter(|pattern| {
+                let pat_lower = pattern.to_ascii_lowercase();
+                !pat_lower.contains(".selfware/skills")
+                    && !pat_lower.contains(".selfware/skill-candidates")
+            })
+            .collect();
         if let Some(extras) = extra_denied {
             denied.extend(extras.iter().cloned());
         }
+        let deny_opts = crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS;
         for pattern in &denied {
-            // Exclude allowed skill directories from the denylist for admission
-            if pattern.contains(".selfware/skills")
-                || pattern.contains(".selfware/skill-candidates")
-            {
-                continue;
-            }
             let pattern_glob = crate::safety::checker::to_glob_form(pattern);
             if let Ok(glob) = glob::Pattern::new(&pattern_glob) {
-                if glob.matches(&path_str) {
+                if glob.matches_with(&path_str, deny_opts) {
                     return Some(pattern.clone());
                 }
                 if let Some(ref c_str) = canonical_str {
-                    if glob.matches(c_str) {
+                    if glob.matches_with(c_str, deny_opts) {
                         return Some(pattern.clone());
                     }
                 }
                 if !pattern.contains('/') && !pattern.contains('\\') {
-                    for comp in path.components() {
+                    for comp in path
+                        .components()
+                        .chain(canonical.iter().flat_map(|p| p.components()))
+                    {
                         if let std::path::Component::Normal(name) = comp {
-                            if glob.matches(&name.to_string_lossy()) {
+                            if glob.matches_with(&name.to_string_lossy(), deny_opts) {
+                                return Some(pattern.clone());
+                            }
+                        }
+                    }
+                } else if !pattern_glob.starts_with('/') && !pattern_glob.starts_with("**/") {
+                    let rel_glob_str = format!("**/{}", pattern_glob.trim_start_matches("./"));
+                    if let Ok(rel_glob) = glob::Pattern::new(&rel_glob_str) {
+                        if rel_glob.matches_with(&path_str, deny_opts) {
+                            return Some(pattern.clone());
+                        }
+                        if let Some(ref c_str) = canonical_str {
+                            if rel_glob.matches_with(c_str, deny_opts) {
                                 return Some(pattern.clone());
                             }
                         }
@@ -962,20 +1094,28 @@ impl SkillRegistry {
                 }
             }
         }
-        for comp in path.components() {
+        for comp in path
+            .components()
+            .chain(canonical.iter().flat_map(|p| p.components()))
+        {
             if let std::path::Component::Normal(name) = comp {
-                if name == ".git" {
+                if name
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+                {
                     return Some(".git/**".to_string());
                 }
             }
         }
-        let sys_prefixes = ["/etc", "/root", "/proc", "/sys", "/dev"];
+        let path_lower = path_str.to_ascii_lowercase();
+        let canonical_lower = canonical_str.as_ref().map(|s| s.to_ascii_lowercase());
+        let sys_prefixes = ["/etc", "/private/etc", "/root", "/proc", "/sys", "/dev"];
         for prefix in sys_prefixes {
-            if path_str.starts_with(prefix) {
+            if path_lower == prefix || path_lower.starts_with(&format!("{prefix}/")) {
                 return Some(format!("{prefix}/**"));
             }
-            if let Some(ref c_str) = canonical_str {
-                if c_str.starts_with(prefix) {
+            if let Some(ref c_str) = canonical_lower {
+                if c_str == prefix || c_str.starts_with(&format!("{prefix}/")) {
                     return Some(format!("{prefix}/**"));
                 }
             }
@@ -1012,6 +1152,7 @@ impl SkillRegistry {
                 "Target skills directory matches denied pattern: {pat}"
             ));
         }
+        Self::reject_symlink_dir_components(target_skills_dir)?;
 
         let mut skill = Skill::from_file(candidate_path)?;
         let safe_name = validate_skill_name(&skill.name)?;

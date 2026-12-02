@@ -5466,6 +5466,40 @@ theorem cascading_tier_fits_within_usable
           · rename_i hNotFe hNotF hNotC hNotL hM; simp [hNotFe, hNotF, hNotC, hNotL, hM]
           · contradiction
 
+def selectCascadingTierWithFallback
+    (feTokens fullTokens compactTokens liteTokens mapTokens usable : Nat)
+    (feFb fullFb compactFb liteFb mapFb : Bool) :
+    EvolveContextMode × Nat × Bool :=
+  if feTokens ≤ usable then
+    (.fullExtended, feTokens, !feFb)
+  else if fullTokens ≤ usable then
+    (.full, fullTokens, !fullFb)
+  else if compactTokens ≤ usable then
+    (.compact, compactTokens, !compactFb)
+  else if liteTokens ≤ usable then
+    (.lite, liteTokens, !liteFb)
+  else if mapTokens ≤ usable then
+    (.mapMode, mapTokens, !mapFb)
+  else
+    (.mapMode, mapTokens, false)
+
+theorem cascading_tier_with_fallback_fits_within_usable
+    (fe f c l m u : Nat) (feFb fFb cFb lFb mFb : Bool)
+    (h : (selectCascadingTierWithFallback fe f c l m u feFb fFb cFb lFb mFb).2.2 = true) :
+    (selectCascadingTierWithFallback fe f c l m u feFb fFb cFb lFb mFb).2.1 ≤ u := by
+  unfold selectCascadingTierWithFallback at *
+  split at h
+  · rename_i hFe; simp [hFe]
+  · split at h
+    · rename_i hNotFe hF; simp [hNotFe, hF]
+    · split at h
+      · rename_i hNotFe hNotF hC; simp [hNotFe, hNotF, hC]
+      · split at h
+        · rename_i hNotFe hNotF hNotC hL; simp [hNotFe, hNotF, hNotC, hL]
+        · split at h
+          · rename_i hNotFe hNotF hNotC hNotL hM; simp [hNotFe, hNotF, hNotC, hNotL, hM]
+          · contradiction
+
 inductive EvolveNodeLayer where
   | code
   | test
@@ -6370,21 +6404,21 @@ def classifyRustfmtFailureModel
 inductive VerificationBannerModel where
   | notVerified
   | passedAll
-  | passedPartialNotRun
+  | incompletePartialNotRun
   | failed
   deriving DecidableEq, Repr
 
 def VerificationBannerModel.tag : VerificationBannerModel → String
   | .notVerified => "NOT_VERIFIED"
   | .passedAll => "PASSED"
-  | .passedPartialNotRun => "PASSED_1_NOT_RUN"
+  | .incompletePartialNotRun => "INCOMPLETE_1_NOT_RUN"
   | .failed => "FAILED"
 
 def classifyVerificationBanner
     (overallPassed : Bool) (totalChecks notRunChecks : Nat) : VerificationBannerModel :=
   if !overallPassed then .failed
   else if totalChecks > 0 && notRunChecks == totalChecks then .notVerified
-  else if notRunChecks > 0 then .passedPartialNotRun
+  else if notRunChecks > 0 then .incompletePartialNotRun
   else .passedAll
 
 theorem diff_with_error_is_syntax_and_all_not_run_is_not_verified :
@@ -8933,8 +8967,8 @@ def exportTablePart1 : List String :=
       let gsBlockErr := stepGuardSummaryFull gsBlockFail .evalError .block
       s!"[\"guardrail_lattice:summary_blocks_on_fail_or_error_with_block_action\",\"add_fail_block_and_error_block\",\"total={gsBlockErr.total}:should_block={gsBlockErr.shouldBlock}:blocking={gsBlockErr.blockingCount}:blocked_stat={gsBlockErr.blocked}:errors={gsBlockErr.errors}\"]"
     , let gsAlert := stepGuardSummaryFull GuardSummaryFull.empty .fail .alert
-      let gsFallbackLog := stepGuardSummaryFull gsAlert .fail .log
-      s!"[\"guardrail_lattice:enforcer_action_parse_fallback_and_alert_outcome\",\"alert_and_unknown_action_fallback_to_log\",\"total={gsFallbackLog.total}:should_block={gsFallbackLog.shouldBlock}:blocking={gsFallbackLog.blockingCount}:warnings={gsFallbackLog.warningCount}\"]"
+      let gsFallbackBlock := stepGuardSummaryFull gsAlert .fail .block
+      s!"[\"guardrail_lattice:enforcer_action_parse_fallback_and_alert_outcome\",\"alert_and_unknown_action_fallback_to_block\",\"total={gsFallbackBlock.total}:should_block={gsFallbackBlock.shouldBlock}:blocking={gsFallbackBlock.blockingCount}:warnings={gsFallbackBlock.warningCount}\"]"
     , let privGit := discoveryRootIsPrivate true .okClean
       let privClaude := discoveryRootIsPrivate true .okClean
       let privNotFound := discoveryRootIsPrivate false .errNotFound
@@ -9428,10 +9462,10 @@ def exportTablePart1 : List String :=
       let tLite := measureTierTokensModel 1000 200 656 144 500 410 300 .lite
       let tMap := measureTierTokensModel 1000 200 656 144 500 410 300 .mapMode
       s!"[\"evolve_context_envelope:tier_measurer_non_rust_verbatim_and_fallback\",\"full_ext_includes_tests_full_subtracts_inline_and_lite_keeps_non_rust_verbatim\",\"full_ext={tFe}:full={tFull}:compact={tComp}:lite={tLite}:map={tMap}\"]"
-    , let (s1, m1, f1) := selectCascadingTier 1800 1300 1066 644 0 2000
-      let (s2, m2, f2) := selectCascadingTier 1800 1300 1066 644 0 1500
-      let (s3, m3, f3) := selectCascadingTier 1800 1300 1066 644 0 1100
-      let (s4, m4, f4) := selectCascadingTier 1800 1300 1066 644 0 700
+    , let (s1, m1, f1) := selectCascadingTierWithFallback 1800 1300 1066 644 0 2000 false false true true false
+      let (s2, m2, f2) := selectCascadingTierWithFallback 1800 1300 1066 644 0 1500 false false true true false
+      let (s3, m3, f3) := selectCascadingTierWithFallback 1800 1300 1066 644 0 1100 false false true true false
+      let (s4, m4, f4) := selectCascadingTierWithFallback 1800 1300 1066 644 0 700 false false true true false
       s!"[\"evolve_context_envelope:fit_tier_cascading_selection_and_downgrade_ledger\",\"cascades_full_extended_to_full_to_compact_to_lite_by_measured_budget\",\"at2000={s1.asStr}/{m1}/{f1}:at1500={s2.asStr}/{m2}/{f2}:at1100={s3.asStr}/{m3}/{f3}:at700={s4.asStr}/{m4}/{f4}\"]"
     , let pAg := isProtectedEvolvePath false true
       let pSaf := isProtectedEvolvePath false true

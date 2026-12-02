@@ -97,3 +97,76 @@ workflows:
     let doc = crate::swl::parser::parse_document(source).unwrap();
     assert!(validate_document(&doc).is_empty());
 }
+
+#[test]
+fn validate_document_rejects_unknown_guardrail_types_and_actions_and_accepts_case_insensitive() {
+    let bad_source = r#"
+version: "1.0"
+name: review
+agents:
+  architect:
+    model: mock-model
+workflows:
+  quick_review:
+    type: sequential
+    steps:
+      - delegate: architect
+      - guard:
+          type: bogus_step_type
+          condition: "true"
+          on_violation: ignore_it
+guardrails:
+  - name: bad_top
+    type: invalid_type
+    condition: "true"
+    on_violation: blok
+"#;
+    let doc: SwlDocument = serde_yaml::from_str(bad_source).unwrap();
+    let issues = validate_document(&doc);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.path == "guardrails.0.type" && i.message.contains("unknown guardrail type")),
+        "expected top-level type error, got: {issues:?}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.path == "guardrails.0.on_violation"
+                && i.message.contains("unknown on_violation")),
+        "expected top-level on_violation error, got: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(
+            |i| i.path.ends_with(".guard.type") && i.message.contains("unknown guardrail type")
+        ),
+        "expected step guard type error, got: {issues:?}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.path.ends_with(".guard.on_violation")
+                && i.message.contains("unknown on_violation")),
+        "expected step guard on_violation error, got: {issues:?}"
+    );
+
+    let good_case_source = r#"
+version: "1.0"
+name: review
+agents:
+  architect:
+    model: mock-model
+workflows:
+  quick_review:
+    type: sequential
+    steps:
+      - delegate: architect
+guardrails:
+  - name: case_ok
+    type: PreTool
+    condition: "!tool_input.contains('rm -rf')"
+    on_violation: BLOCK
+"#;
+    let good_doc = crate::swl::parser::parse_document(good_case_source).unwrap();
+    assert!(validate_document(&good_doc).is_empty());
+}

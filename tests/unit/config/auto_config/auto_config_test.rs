@@ -228,3 +228,142 @@ async fn test_streaming_and_function_calling_refuse_plaintext_remote_with_api_ke
     assert!(!configurator.test_streaming("m0").await);
     assert!(!configurator.test_function_calling("m0").await);
 }
+
+fn spawn_single_response_server(status: &'static str, body: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    format!("http://{}/v1", addr)
+}
+
+#[tokio::test]
+async fn test_fetch_models_rejects_stub_harness_responses() {
+    for payload in [
+        r#"{"is_stub":true,"data":[{"id":"boot-assistant"}]}"#,
+        r#"{"neural_inference":false,"data":[{"id":"boot-assistant"}]}"#,
+        r#"{"data":[{"id":"boot-assistant","is_stub":true}]}"#,
+        r#"{"data":[{"id":"real-model"},{"id":"stub-model","neural_inference":false}]}"#,
+    ] {
+        let url = spawn_single_response_server("200 OK", payload);
+        let configurator = AutoConfigurator::new(&url, None);
+        let err = configurator
+            .fetch_models()
+            .await
+            .expect_err("StubHarness /models payload must be rejected");
+        assert!(
+            err.to_string().contains("StubHarness"),
+            "unexpected error for {payload}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_fetch_models_skips_missing_or_blank_ids_without_fabricating_unknown() {
+    let payload = r#"{"data":[
+        {"owned_by":"vllm","max_model_len":32768},
+        {"id":"","owned_by":"vllm"},
+        {"id":"   ","owned_by":"vllm"},
+        {"id":"valid-model","owned_by":"vllm","max_model_len":65536}
+    ]}"#;
+    let url = spawn_single_response_server("200 OK", payload);
+    let configurator = AutoConfigurator::new(&url, None);
+    let models = configurator.fetch_models().await.unwrap();
+    assert_eq!(models.len(), 1, "only valid non-empty IDs should be kept");
+    assert_eq!(models[0].id, "valid-model");
+    assert_eq!(models[0].root, "valid-model");
+    assert_eq!(models[0].max_model_len, 65536);
+    assert!(
+        !models.iter().any(|m| m.id == "unknown"),
+        "missing id must never fabricate 'unknown'"
+    );
+}
+
+#[tokio::test]
+async fn test_fetch_models_connect_and_parse_errors_redact_url_in_alternate_format() {
+    // 1. Connect error against a closed loopback port with credentials + query string.
+    let closed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let secret_url = format!(
+        "http://user:topsecretpass@127.0.0.1:{}/v1?api_key=querysecret999",
+        closed_port
+    );
+    let configurator = AutoConfigurator::new(&secret_url, None);
+    let err = configurator
+        .fetch_models()
+        .await
+        .expect_err("connect to closed port must fail");
+    let display = format!("{err}");
+    let alternate = format!("{err:#}");
+    let debug = format!("{err:?}");
+    for rendered in [&display, &alternate, &debug] {
+        assert!(
+            !rendered.contains("topsecretpass"),
+            "leaked userinfo password in: {rendered}"
+        );
+        assert!(
+            !rendered.contains("querysecret999"),
+            "leaked query secret in: {rendered}"
+        );
+    }
+
+    // 2. Body-read / invalid JSON error against an endpoint carrying credentials + query string.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            // Advertise 512 bytes then close immediately to trigger a reqwest body-read error.
+            let resp = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 512\r\nconnection: close\r\n\r\n{\"data\":";
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let body_err_url = format!("http://user:bodypass42@{}/v1?api_key=bodyquery88", addr);
+    let configurator = AutoConfigurator::new(&body_err_url, None);
+    let err = configurator
+        .fetch_models()
+        .await
+        .expect_err("truncated /models body must fail");
+    let display = format!("{err}");
+    let alternate = format!("{err:#}");
+    let debug = format!("{err:?}");
+    for rendered in [&display, &alternate, &debug] {
+        assert!(
+            !rendered.contains("bodypass42"),
+            "leaked userinfo password in body error: {rendered}"
+        );
+        assert!(
+            !rendered.contains("bodyquery88"),
+            "leaked query secret in body error: {rendered}"
+        );
+    }
+}

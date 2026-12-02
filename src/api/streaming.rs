@@ -248,6 +248,7 @@ impl StreamingResponse {
                 started,
             });
             let prior_usage = super::usage::aggregate_receipts(&self.prior_attempts);
+            let response_url = self.response.url().as_str().to_string();
             let mut stream = self.response.bytes_stream();
             let mut buffer = String::new();
             let mut pending_utf8 = Vec::new();
@@ -515,8 +516,16 @@ impl StreamingResponse {
                         }
                     }
                     Err(e) => {
+                        let sanitized = super::client::ApiClient::sanitize_reqwest_error(
+                            &e,
+                            &[response_url.as_str()],
+                        );
                         if tx
-                            .send(Err(ApiError::Network(format!("Stream error: {}", e)).into()))
+                            .send(Err(ApiError::Network(format!(
+                                "Stream error: {}",
+                                sanitized
+                            ))
+                            .into()))
                             .await
                             .is_err()
                         {

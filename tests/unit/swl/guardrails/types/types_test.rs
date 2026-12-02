@@ -7,6 +7,10 @@ fn test_guardrail_type_from_str() {
         Some(GuardrailType::PreAgent)
     );
     assert_eq!(
+        GuardrailType::parse_str("PreAgent"),
+        Some(GuardrailType::PreAgent)
+    );
+    assert_eq!(
         GuardrailType::parse_str("post_agent"),
         Some(GuardrailType::PostAgent)
     );
@@ -15,9 +19,37 @@ fn test_guardrail_type_from_str() {
         Some(GuardrailType::PreTool)
     );
     assert_eq!(
+        GuardrailType::parse_str("PreTool"),
+        Some(GuardrailType::PreTool)
+    );
+    assert_eq!(
+        GuardrailType::parse_str("PRE_TOOL"),
+        Some(GuardrailType::PreTool)
+    );
+    assert_eq!(
         GuardrailType::parse_str("post_tool"),
         Some(GuardrailType::PostTool)
     );
+    assert_eq!(
+        GuardrailType::parse_str("PRE_WORKFLOW"),
+        Some(GuardrailType::PreWorkflow)
+    );
+    assert_eq!(
+        GuardrailType::parse_str("pre-workflow"),
+        Some(GuardrailType::PreWorkflow)
+    );
+    assert_eq!(
+        GuardrailType::parse_str("PostWorkflow"),
+        Some(GuardrailType::PostWorkflow)
+    );
+    assert_eq!(
+        GuardrailType::parse_str("post_workflow"),
+        Some(GuardrailType::PostWorkflow)
+    );
+    assert_eq!(GuardrailType::parse_str("pre"), None);
+    assert_eq!(GuardrailType::parse_str("post"), None);
+    assert_eq!(GuardrailType::parse_str("PRE"), None);
+    assert_eq!(GuardrailType::parse_str("POST"), None);
     assert_eq!(GuardrailType::parse_str("unknown"), None);
 }
 
@@ -28,7 +60,19 @@ fn test_violation_action_from_str() {
         Some(ViolationAction::Block)
     );
     assert_eq!(
+        ViolationAction::parse_str("BLOCK"),
+        Some(ViolationAction::Block)
+    );
+    assert_eq!(
+        ViolationAction::parse_str("Block"),
+        Some(ViolationAction::Block)
+    );
+    assert_eq!(
         ViolationAction::parse_str("warn"),
+        Some(ViolationAction::Warn)
+    );
+    assert_eq!(
+        ViolationAction::parse_str("WARN"),
         Some(ViolationAction::Warn)
     );
     assert_eq!(
@@ -36,7 +80,15 @@ fn test_violation_action_from_str() {
         Some(ViolationAction::Log)
     );
     assert_eq!(
+        ViolationAction::parse_str("LOG"),
+        Some(ViolationAction::Log)
+    );
+    assert_eq!(
         ViolationAction::parse_str("alert"),
+        Some(ViolationAction::Alert)
+    );
+    assert_eq!(
+        ViolationAction::parse_str("Alert"),
         Some(ViolationAction::Alert)
     );
     assert_eq!(ViolationAction::parse_str("unknown"), None);

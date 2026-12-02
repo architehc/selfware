@@ -144,6 +144,19 @@ impl YoloConfig {
         > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
         let normalized = normalize_input(operation);
+        let decoded_forms: Vec<String> =
+            match crate::safety::checker::validation::decode_shell_dollar_quotes(operation) {
+                Ok(decoded) => {
+                    let dec_norm = normalize_input(&decoded);
+                    let dequoted = normalize_input(
+                        &crate::safety::checker::validation::dequote_and_lowercase(
+                            &crate::safety::checker::validation::normalize_shell_command(&decoded),
+                        ),
+                    );
+                    vec![dec_norm, dequoted]
+                }
+                Err(_) => Vec::new(),
+            };
         let mut cache = FORBIDDEN_RE_CACHE.lock();
         self.forbidden_operations.iter().any(|f| {
             cache
@@ -153,7 +166,9 @@ impl YoloConfig {
                     Regex::new(&pattern).ok()
                 })
                 .as_ref()
-                .is_some_and(|re| re.is_match(&normalized))
+                .is_some_and(|re| {
+                    re.is_match(&normalized) || decoded_forms.iter().any(|df| re.is_match(df))
+                })
         })
     }
 
@@ -168,11 +183,19 @@ impl YoloConfig {
         } else {
             path
         };
-        let expanded = expand_home(clean_path);
-        let normalized = clean_path.trim_start_matches("./");
+        let expanded = expand_home(clean_path)
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let normalized = clean_path
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
         if self.protected_paths.iter().any(|p| {
-            let protected = expand_home(p);
-            let protected_norm = p.trim_start_matches("./");
+            let protected = expand_home(p).replace('\\', "/").to_ascii_lowercase();
+            let protected_norm = p
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_ascii_lowercase();
             expanded == protected
                 || expanded.starts_with(&format!("{protected}/"))
                 || expanded.ends_with(&format!("/{protected}"))
@@ -186,8 +209,9 @@ impl YoloConfig {
             return true;
         }
 
-        // Sensitive credential files (.env, secrets, ssh keys) are always protected from automated modification
-        let lower = normalized.to_lowercase();
+        // Sensitive credential files, gitdir pointers, and git executable-config vectors
+        // are always protected from automated modification regardless of case.
+        let lower = normalized.trim_end_matches('/');
         lower.contains("/secrets/")
             || lower.starts_with("secrets/")
             || lower == "secrets"
@@ -197,7 +221,24 @@ impl YoloConfig {
             || lower == ".env"
             || lower.contains("/.ssh/")
             || lower.starts_with(".ssh/")
+            || lower.ends_with("/.ssh")
             || lower == ".ssh"
+            || lower == ".git"
+            || lower.ends_with("/.git")
+            || lower == ".git/config"
+            || lower.ends_with("/.git/config")
+            || lower == ".git/config.worktree"
+            || lower.ends_with("/.git/config.worktree")
+            || lower == ".git/commondir"
+            || lower.ends_with("/.git/commondir")
+            || lower.starts_with(".git/hooks/")
+            || lower.contains("/.git/hooks/")
+            || lower == ".git/hooks"
+            || lower.ends_with("/.git/hooks")
+            || lower.starts_with(".git/modules/")
+            || lower.contains("/.git/modules/")
+            || lower.starts_with(".git/worktrees/")
+            || lower.contains("/.git/worktrees/")
     }
 
     /// Check whether a path matches any configured `denied_paths` glob pattern.
@@ -206,34 +247,44 @@ impl YoloConfig {
         if clean.is_empty() {
             return None;
         }
-        let clean_glob = crate::safety::checker::to_glob_form(clean);
-        let path_obj = std::path::Path::new(clean);
-        let file_name = path_obj
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or(clean);
+        let clean_fwd = clean.replace('\\', "/");
+        let clean_fwd = clean_fwd.trim_start_matches("./");
+        let clean_glob = crate::safety::checker::to_glob_form(clean_fwd);
+        let file_name = clean_fwd
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(clean_fwd);
+        let clean_lower = clean_fwd.to_ascii_lowercase();
+        let deny_opts = crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS;
 
         for pat in &self.denied_paths {
             let pat_glob = crate::safety::checker::to_glob_form(pat);
             if let Ok(matcher) = glob::Pattern::new(&pat_glob) {
-                if matcher.matches(&clean_glob) {
+                if matcher.matches_with(&clean_glob, deny_opts) {
                     return Some(pat.clone());
                 }
-                if !pat.contains('/') && !pat.contains('\\') && matcher.matches(file_name) {
+                if !pat.contains('/')
+                    && !pat.contains('\\')
+                    && matcher.matches_with(file_name, deny_opts)
+                {
                     return Some(pat.clone());
                 }
             }
             let pat_clean = pat.trim_start_matches("**/").trim_start_matches("./");
             if let Ok(matcher) = glob::Pattern::new(pat_clean) {
-                if matcher.matches(file_name) || matcher.matches(&clean_glob) {
+                if matcher.matches_with(file_name, deny_opts)
+                    || matcher.matches_with(&clean_glob, deny_opts)
+                {
                     return Some(pat.clone());
                 }
             }
-            if clean == pat_clean
-                || clean.ends_with(&format!("/{pat_clean}"))
-                || clean.starts_with(&format!("{pat_clean}/"))
-                || clean.contains(&format!("/{pat_clean}/"))
-                || clean.split('/').any(|seg| seg == pat_clean)
+            let pat_lower = pat_clean.replace('\\', "/").to_ascii_lowercase();
+            if clean_lower == pat_lower
+                || clean_lower.ends_with(&format!("/{pat_lower}"))
+                || clean_lower.starts_with(&format!("{pat_lower}/"))
+                || clean_lower.contains(&format!("/{pat_lower}/"))
+                || clean_lower.split('/').any(|seg| seg == pat_lower)
             {
                 return Some(pat.clone());
             }
@@ -466,8 +517,20 @@ impl YoloManager {
             ));
         }
 
-        // Check command arguments against protected paths
+        // Check command arguments against malformed quoting, forbidden ops, and protected paths
         for cmd in extract_all_command_strings(args) {
+            let decoded = match crate::safety::checker::validation::decode_shell_dollar_quotes(&cmd)
+            {
+                Ok(d) => d,
+                Err(_) => {
+                    return YoloDecision::Block(
+                        "Shell command contains malformed ANSI-C or locale quoting".to_string(),
+                    );
+                }
+            };
+            if self.config.is_forbidden(&cmd) || self.config.is_forbidden(&decoded) {
+                return YoloDecision::Block("Operation is in forbidden list".to_string());
+            }
             if let Some(p) = targets_protected_path(&cmd, &self.config.protected_paths) {
                 return YoloDecision::Block(format!("Command targets protected path '{p}'"));
             }
@@ -503,6 +566,19 @@ impl YoloManager {
                     .map(|s| s.to_string())
             };
             if let Some(cmd) = cmd_to_check.as_deref() {
+                let decoded_cmd =
+                    match crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            return YoloDecision::Block(
+                                "Shell command contains malformed ANSI-C or locale quoting"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                if self.config.is_forbidden(cmd) || self.config.is_forbidden(&decoded_cmd) {
+                    return YoloDecision::Block("Operation is in forbidden list".to_string());
+                }
                 if let Some(p) = targets_protected_path(cmd, &self.config.protected_paths) {
                     return YoloDecision::Block(format!(
                         "Shell command targets protected path '{p}'"
@@ -526,15 +602,21 @@ impl YoloManager {
                         ));
                     }
                     // A recursive reader reads every file below its root:
-                    // vet what it would reach, not only the words it names.
+                    // vet what it would reach (after ANSI-C / locale / line-
+                    // continuation decoding), not only the raw words.
                     let base = match args.get("cwd").and_then(|c| c.as_str()) {
                         Some(c) if !c.trim().is_empty() => {
                             crate::tools::workspace_root::current_path().join(c)
                         }
                         _ => crate::tools::workspace_root::current_path(),
                     };
+                    let mut recursive_cmds =
+                        crate::safety::recursive_read::lenient_commands(&decoded_cmd);
+                    if decoded_cmd.as_ref() != cmd {
+                        recursive_cmds.extend(crate::safety::recursive_read::lenient_commands(cmd));
+                    }
                     if let Some(why) = crate::safety::recursive_read::recursive_read_violation(
-                        &crate::safety::recursive_read::lenient_commands(cmd),
+                        &recursive_cmds,
                         &base,
                         &self.config.denied_paths,
                     ) {
@@ -580,13 +662,23 @@ impl YoloManager {
     ) {
         let op_id = self.operation_count.fetch_add(1, Ordering::SeqCst);
 
+        let redacted_result = match result {
+            AuditResult::Success => AuditResult::Success,
+            AuditResult::Failed(msg) => {
+                AuditResult::Failed(crate::safety::redact::redact_secrets(&msg).into_owned())
+            }
+            AuditResult::Blocked(msg) => {
+                AuditResult::Blocked(crate::safety::redact::redact_secrets(&msg).into_owned())
+            }
+        };
+
         let entry = AuditEntry {
             timestamp: Utc::now(),
             operation_id: op_id,
             tool_name: tool_name.to_string(),
             arguments_summary: summarize_args(args),
             auto_approved,
-            result,
+            result: redacted_result,
             duration_ms,
         };
 
@@ -934,37 +1026,137 @@ fn extract_path(args: &serde_json::Value) -> Option<String> {
 /// Returns `Some(reason)` if the mount should be blocked.
 fn check_volume_mount(mount: &str) -> Option<String> {
     let host_path = mount.split(':').next().unwrap_or("");
-    let expanded = expand_home(host_path);
-    if volume_host_path_is_dangerous(&expanded) {
+    if host_path.replace('\\', "/").starts_with('~') {
         return Some(format!("Volume mount '{}' is not allowed", mount));
     }
-    // The runtime follows a symlink in the bind source: judge the path by
-    // where it lands too, so `<workspace>/data -> /` is refused like `/`.
-    if let Some(resolved) =
-        crate::safety::checker::validation::resolve_volume_host_path_outside_workspace(&expanded)
-    {
-        if volume_host_path_is_dangerous(&resolved) {
-            return Some(format!("Volume mount '{}' is not allowed", mount));
-        }
+    let expanded = expand_home(host_path);
+    let workspace = crate::tools::workspace_root::current_path();
+    let root = workspace.canonicalize().unwrap_or(workspace);
+    if volume_host_path_is_dangerous(&expanded, &root, false) {
+        return Some(format!("Volume mount '{}' is not allowed", mount));
+    }
+    let mut spelled = expanded.trim().replace('\\', "/").to_ascii_lowercase();
+    while spelled.contains("//") {
+        spelled = spelled.replace("//", "/");
+    }
+    let spelled_is_tmp = spelled.trim_end_matches('/') == "/tmp";
+    let resolved = crate::safety::checker::validation::resolve_volume_host_path(&expanded, &root);
+    if volume_host_path_is_dangerous(&resolved, &root, spelled_is_tmp) {
+        return Some(format!("Volume mount '{}' is not allowed", mount));
     }
     None
 }
 
 /// The YOLO volume blocklist on one form of a host path (spelled or resolved).
-fn volume_host_path_is_dangerous(expanded: &str) -> bool {
-    // Block SSH directory mounts (including ~/.ssh and relative .ssh)
-    if expanded.contains("/.ssh") || expanded == ".ssh" || expanded.starts_with(".ssh/") {
+fn volume_host_path_is_dangerous(
+    expanded: &str,
+    workspace_root: &std::path::Path,
+    allow_canonical_private_tmp_root: bool,
+) -> bool {
+    let norm = expanded.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+
+    if segs.iter().any(|s| {
+        matches!(
+            *s,
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".git"
+                | ".selfware"
+                | ".kube"
+                | ".docker"
+                | ".azure"
+                | ".claude"
+                | ".codex"
+                | ".agents"
+                | ".qwen"
+                | ".superpowers"
+        )
+    }) {
+        return true;
+    }
+    let trimmed = lower.trim_end_matches('/');
+    for multi in [".config/gcloud", "library/keychains"] {
+        if trimmed == multi
+            || trimmed.starts_with(&format!("{multi}/"))
+            || trimmed.ends_with(&format!("/{multi}"))
+            || lower.contains(&format!("/{multi}/"))
+        {
+            return true;
+        }
+    }
+
+    if norm.starts_with('~') {
         return true;
     }
 
-    // Block dangerous system mounts
+    let is_bare_user_home = norm.starts_with('/')
+        && segs.len() <= 2
+        && segs
+            .first()
+            .is_some_and(|first| matches!(*first, "home" | "users"));
+    if is_bare_user_home {
+        return true;
+    }
+
+    let in_workspace = std::path::Path::new(expanded).starts_with(workspace_root);
+
     let dangerous_mounts = [
-        "/", "/etc", "/boot", "/usr", "/var", "/root", "/sys", "/proc", "/lib", "/lib64", "/opt",
+        "/",
+        "/etc",
+        "/private",
+        "/private/etc",
+        "/boot",
+        "/usr",
+        "/var",
+        "/private/var",
+        "/root",
+        "/sys",
+        "/proc",
+        "/lib",
+        "/lib64",
+        "/library",
+        "/volumes",
+        "/system",
+        "/opt",
         "/run",
+        "/home",
+        "/users",
     ];
     dangerous_mounts.iter().any(|dm| {
-        expanded == *dm
-            || (expanded.starts_with(dm) && expanded.as_bytes().get(dm.len()) == Some(&b'/'))
+        let matches_dm = if *dm == "/" {
+            norm.starts_with('/') && norm.trim_end_matches('/').is_empty()
+        } else {
+            trimmed == *dm
+                || (lower.starts_with(dm) && lower.as_bytes().get(dm.len()) == Some(&b'/'))
+        };
+        if !matches_dm {
+            return false;
+        }
+        if *dm == "/private"
+            && ((allow_canonical_private_tmp_root && trimmed == "/private/tmp")
+                || trimmed.starts_with("/private/tmp/"))
+        {
+            return false;
+        }
+        if in_workspace && trimmed != *dm && !is_bare_user_home {
+            let allowed_root = match *dm {
+                "/private" | "/private/var" => {
+                    trimmed != "/private"
+                        && trimmed != "/private/var"
+                        && (trimmed.starts_with("/private/var/")
+                            || trimmed.starts_with("/private/tmp/"))
+                }
+                "/home" | "/users" | "/var" => true,
+                _ => false,
+            };
+            if allowed_root {
+                return false;
+            }
+        }
+        true
     })
 }
 
@@ -999,10 +1191,28 @@ static DESTRUCTIVE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
 
 /// Check if a shell command is destructive
 fn is_destructive_command(cmd: &str) -> bool {
+    let Ok(decoded) = crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) else {
+        // Fail closed on malformed ANSI-C / locale quoting.
+        return true;
+    };
     let normalized = normalize_input(cmd);
-    DESTRUCTIVE_PATTERNS
+    if DESTRUCTIVE_PATTERNS
         .iter()
         .any(|re| re.is_match(&normalized))
+    {
+        return true;
+    }
+    let decoded_norm = normalize_input(&decoded);
+    if DESTRUCTIVE_PATTERNS
+        .iter()
+        .any(|re| re.is_match(&decoded_norm))
+    {
+        return true;
+    }
+    let dequoted = normalize_input(&crate::safety::checker::validation::dequote_and_lowercase(
+        &crate::safety::checker::validation::normalize_shell_command(&decoded),
+    ));
+    DESTRUCTIVE_PATTERNS.iter().any(|re| re.is_match(&dequoted))
 }
 
 /// High-signal sensitive path tokens (SSH/private keys, cloud/git
@@ -1021,9 +1231,13 @@ const SENSITIVE: &[&str] = &[
     ".env",
     "/environ",
     ".admitted_ledger.json",
+    "active_policy.json",
+    ".git/config",
+    ".git/hooks",
     ".selfware/skills",
     ".selfware/commands",
     ".selfware/killswitch",
+    ".selfware/active_policy.json",
 ];
 
 /// Whether any word of `cmd` runs a program that consumes file contents
@@ -1069,16 +1283,31 @@ fn command_uses_content_reader(cmd: &str) -> bool {
 /// command can evade this; see docs/limitations.md. Returns the matched
 /// sensitive token so the confirmation reason can name it.
 fn reads_sensitive_path(cmd: &str) -> Option<&'static str> {
-    if !command_uses_content_reader(cmd) {
+    let decoded = match crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) {
+        Ok(d) => d,
+        Err(_) => return Some("malformed ANSI-C / locale quoting"),
+    };
+    if !command_uses_content_reader(cmd) && !command_uses_content_reader(&decoded) {
         return None;
     }
-    sensitive_token_in(cmd)
+    sensitive_token_in(&decoded).or_else(|| sensitive_token_in(cmd))
 }
 
 /// The first [`SENSITIVE`] token `cmd` mentions, whatever program it runs.
 fn sensitive_token_in(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_lowercase();
-    SENSITIVE.iter().copied().find(|s| lower.contains(s))
+    let decoded = match crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) {
+        Ok(d) => d,
+        Err(_) => return Some("malformed ANSI-C / locale quoting"),
+    };
+    let check = |s: &str| {
+        let lower = s.replace('\\', "/").to_lowercase();
+        let stripped = lower.replace(['\'', '"'], "");
+        SENSITIVE
+            .iter()
+            .copied()
+            .find(|pat| lower.contains(pat) || stripped.contains(pat))
+    };
+    check(&decoded).or_else(|| check(cmd))
 }
 
 /// Split a shell command into candidate path tokens: whitespace and common
@@ -1109,10 +1338,14 @@ fn reads_denied_path(cmd: &str, denied_paths: &[String]) -> Option<String> {
     if denied_paths.is_empty() {
         return None;
     }
-    if !command_uses_content_reader(cmd) {
+    let decoded = match crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) {
+        Ok(d) => d,
+        Err(_) => return denied_paths.first().cloned(),
+    };
+    if !command_uses_content_reader(cmd) && !command_uses_content_reader(&decoded) {
         return None;
     }
-    denied_token_in(cmd, denied_paths)
+    denied_token_in(&decoded, denied_paths).or_else(|| denied_token_in(cmd, denied_paths))
 }
 
 /// The first `denied_paths` glob any path-shaped token of `cmd` matches
@@ -1122,12 +1355,18 @@ fn denied_token_in(cmd: &str, denied_paths: &[String]) -> Option<String> {
     if denied_paths.is_empty() {
         return None;
     }
+    let decoded = match crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) {
+        Ok(d) => d,
+        Err(_) => return denied_paths.first().cloned(),
+    };
     let mut tokens: Vec<&str> = Vec::new();
-    for tok in shell_path_tokens(cmd) {
-        tokens.push(tok);
-        if let Some((_, after)) = tok.rsplit_once(':') {
-            if !after.is_empty() && !tok.contains("://") {
-                tokens.push(after.trim_start_matches("./"));
+    for src in [decoded.as_ref(), cmd] {
+        for tok in shell_path_tokens(src) {
+            tokens.push(tok);
+            if let Some((_, after)) = tok.rsplit_once(':') {
+                if !after.is_empty() && !tok.contains("://") {
+                    tokens.push(after.trim_start_matches("./"));
+                }
             }
         }
     }
@@ -1141,27 +1380,34 @@ pub(crate) fn denied_glob_among(paths: &[&str], denied_paths: &[String]) -> Opti
 }
 
 fn denied_among(tokens: &[&str], denied_paths: &[String]) -> Option<String> {
+    let deny_opts = crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS;
     for pattern in denied_paths {
-        let compiled = match glob::Pattern::new(pattern) {
+        let pat_glob = crate::safety::checker::to_glob_form(pattern);
+        let compiled = match glob::Pattern::new(&pat_glob) {
             Ok(p) => p,
             Err(_) => continue,
         };
+        let pat_clean = pat_glob.trim_start_matches("**/").trim_start_matches("./");
+        let compiled_clean = glob::Pattern::new(pat_clean).ok();
         // A filename-only pattern (no '/', e.g. ".env") should match by the
         // token's basename; a path pattern (e.g. "**/.ssh/**") matches the
         // whole token.
-        let filename_only = !pattern.contains('/');
+        let filename_only = !pattern.contains('/') && !pattern.contains('\\');
         for tok in tokens {
-            if compiled.matches(tok) {
+            let tok_fwd = tok.replace('\\', "/");
+            let tok_clean = tok_fwd.trim_start_matches("./");
+            if compiled.matches_with(tok_clean, deny_opts)
+                || compiled.matches_with(&tok_fwd, deny_opts)
+                || compiled_clean
+                    .as_ref()
+                    .is_some_and(|m| m.matches_with(tok_clean, deny_opts))
+            {
                 return Some(pattern.clone());
             }
             if filename_only {
-                if let Some(base) = std::path::Path::new(tok)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                {
-                    if compiled.matches(base) {
-                        return Some(pattern.clone());
-                    }
+                let base = tok_clean.rsplit('/').next().unwrap_or(tok_clean);
+                if !base.is_empty() && compiled.matches_with(base, deny_opts) {
+                    return Some(pattern.clone());
                 }
             }
         }
@@ -1174,6 +1420,11 @@ fn targets_protected_path(cmd: &str, protected_paths: &[String]) -> Option<Strin
     if protected_paths.is_empty() {
         return None;
     }
+    let decoded = match crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) {
+        Ok(d) => d,
+        Err(_) => return protected_paths.first().cloned(),
+    };
+    let cmd = decoded.as_ref();
 
     // 1. Check direct output redirects and tee targets
     let mut redirect_targets =
@@ -1197,7 +1448,8 @@ fn targets_protected_path(cmd: &str, protected_paths: &[String]) -> Option<Strin
 
     // 3. Check for mutating / destructive commands targeting protected paths
     const MUTATING_COMMANDS: &[&str] = &[
-        "rm", "unlink", "rmdir", "mv", "touch", "truncate", "chmod", "chown", "shred", "cp",
+        "rm", "unlink", "rmdir", "mv", "touch", "truncate", "chmod", "chown", "shred", "cp", "ln",
+        "link", "install", "rsync",
     ];
 
     let tokens = shell_path_tokens(cmd);
@@ -1475,7 +1727,8 @@ pub(crate) fn headless_auto_edit_shell_guard_pass(
     denied_paths: &[String],
     protected_paths: &[String],
 ) -> bool {
-    !is_destructive_command(cmd)
+    crate::safety::checker::validation::decode_shell_dollar_quotes(cmd).is_ok()
+        && !is_destructive_command(cmd)
         && reads_sensitive_path(cmd).is_none()
         && reads_denied_path(cmd, denied_paths).is_none()
         && targets_protected_path(cmd, protected_paths).is_none()
@@ -1483,6 +1736,7 @@ pub(crate) fn headless_auto_edit_shell_guard_pass(
 
 fn path_matches_protected(path_str: &str, protected_paths: &[String]) -> Option<String> {
     let norm = path_str
+        .replace('\\', "/")
         .trim_matches(|c| c == '\'' || c == '"' || c == '`')
         .trim_start_matches("./")
         .trim_start_matches("~/")
@@ -1490,8 +1744,13 @@ fn path_matches_protected(path_str: &str, protected_paths: &[String]) -> Option<
     if norm.is_empty() {
         return None;
     }
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed == ".git" || trimmed.ends_with("/.git") {
+        return Some(".git".to_string());
+    }
     for p in protected_paths {
         let p_norm = p
+            .replace('\\', "/")
             .trim_start_matches("./")
             .trim_start_matches("~/")
             .to_lowercase();
@@ -1509,27 +1768,38 @@ fn path_matches_protected(path_str: &str, protected_paths: &[String]) -> Option<
     None
 }
 
-/// Summarize arguments for audit log (truncate long values)
-fn summarize_args(args: &serde_json::Value) -> String {
-    let mut summary = serde_json::Map::new();
-
-    if let Some(obj) = args.as_object() {
-        for (key, value) in obj {
-            let summarized = match value {
-                serde_json::Value::String(s) if s.len() > 100 => {
-                    serde_json::Value::String(format!(
-                        "{}... ({} chars)",
-                        s.chars().take(100).collect::<String>(),
-                        s.len()
-                    ))
-                }
-                other => other.clone(),
-            };
-            summary.insert(key.clone(), summarized);
+fn truncate_audit_value_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) if s.len() > 100 => {
+            let total = s.len();
+            let prefix: String = s.chars().take(100).collect();
+            *s = format!("{prefix}... ({total} chars)");
         }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                truncate_audit_value_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                truncate_audit_value_strings(val);
+            }
+        }
+        _ => {}
     }
+}
 
-    serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+/// Summarize arguments for audit log (redact secrets first, then truncate long values)
+fn summarize_args(args: &serde_json::Value) -> String {
+    let mut redacted = args.clone();
+    crate::safety::redact::redact_json(&mut redacted);
+    truncate_audit_value_strings(&mut redacted);
+
+    if let Some(summary) = redacted.as_object() {
+        serde_json::to_string(summary).unwrap_or_else(|_| "{}".to_string())
+    } else {
+        "{}".to_string()
+    }
 }
 
 /// Append an audit entry to file.

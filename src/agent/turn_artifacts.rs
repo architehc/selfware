@@ -235,6 +235,12 @@ pub struct EvidenceSnapshot {
     /// means the line totals above are a floor, not a total.
     #[serde(default)]
     pub unknown_size_obligations: usize,
+    /// Outstanding `BrokenByRemoval` obligations (deletions/removals whose
+    /// dependents have not yet been verified). Persisted explicitly so
+    /// cross-process activity receipts retain removal debt after citations are
+    /// stripped.
+    #[serde(default)]
+    pub removal_obligations: usize,
     /// Mutations that could not be attributed to a path, with their reasons.
     /// Persisted rather than debug-logged: this is the record that says whether
     /// the classifier's schema assumptions match real traffic.

@@ -36,15 +36,35 @@ async fn test_executor_disabled_config() {
 }
 
 #[tokio::test]
-async fn test_executor_fallback_success() {
+async fn test_executor_fallback_requires_registered_handler() {
     let executor = RecoveryExecutor::new(test_config());
     let strategy = test_strategy(vec![RecoveryAction::Fallback {
         target: "backup".to_string(),
     }]);
 
+    let unapplied = executor.execute(&strategy).await;
+    assert!(
+        !unapplied.success,
+        "Fallback without a registered handler must fail closed"
+    );
+    assert!(unapplied
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("no fallback handler"));
+
+    let switched = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let switched_clone = std::sync::Arc::clone(&switched);
+    executor.set_fallback_handler(move |target| {
+        switched_clone.lock().push(target.to_string());
+        Ok(())
+    });
+
     let result = executor.execute(&strategy).await;
     assert!(result.success);
     assert_eq!(result.actions_executed, vec!["fallback"]);
+    assert_eq!(result.fallback_target.as_deref(), Some("backup"));
+    assert_eq!(switched.lock().as_slice(), &["backup".to_string()]);
 }
 
 #[tokio::test]
@@ -74,16 +94,33 @@ async fn test_executor_restart_empty_component() {
 #[tokio::test]
 async fn test_executor_restart_with_state() {
     let executor = RecoveryExecutor::new(test_config());
-    let state_mgr = StateManager::new(SelfHealingConfig::default());
-    // Create a checkpoint so restore can find it
-    state_mgr.checkpoint("test", serde_json::json!({"key": "value"}));
+    let empty_mgr = StateManager::new(SelfHealingConfig::default());
 
     let strategy = test_strategy(vec![RecoveryAction::Restart {
         component: "agent".to_string(),
     }]);
 
+    // Without state manager or without checkpoint, Restart must fail honestly
+    // and never increment restores_performed.
+    let no_mgr = executor.execute(&strategy).await;
+    assert!(!no_mgr.success);
+    assert!(no_mgr.restored_checkpoint.is_none());
+
+    let no_ckpt = executor.execute_with_state(&strategy, &empty_mgr).await;
+    assert!(!no_ckpt.success);
+    assert_eq!(empty_mgr.summary().restores_performed, 0);
+
+    let state_mgr = StateManager::new(SelfHealingConfig::default());
+    // Create a checkpoint so restore can find it
+    let ckpt_id = state_mgr.checkpoint("test", serde_json::json!({"key": "value"}));
+
     let result = executor.execute_with_state(&strategy, &state_mgr).await;
     assert!(result.success);
+    assert_eq!(
+        result.restored_checkpoint.as_ref().map(|c| c.id.as_str()),
+        Some(ckpt_id.as_str())
+    );
+    assert_eq!(state_mgr.summary().restores_performed, 1);
 }
 
 #[tokio::test]
@@ -127,14 +164,24 @@ async fn test_executor_custom_action_empty_name() {
 #[tokio::test]
 async fn test_executor_custom_unknown_action() {
     let executor = RecoveryExecutor::new(test_config());
-    let strategy = test_strategy(vec![RecoveryAction::Custom {
-        name: "totally_unknown".to_string(),
-        params: HashMap::new(),
-    }]);
+    for unknown in ["totally_unknown", "reduce_tool_set"] {
+        let strategy = test_strategy(vec![RecoveryAction::Custom {
+            name: unknown.to_string(),
+            params: HashMap::new(),
+        }]);
 
-    // Unknown custom actions are treated as no-op signals (success)
-    let result = executor.execute(&strategy).await;
-    assert!(result.success);
+        // Unrecognized/unapplied custom actions must fail so they are never learned as recoveries.
+        let result = executor.execute(&strategy).await;
+        assert!(
+            !result.success,
+            "custom action '{unknown}' must fail closed"
+        );
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unsupported custom recovery action"));
+    }
 }
 
 #[tokio::test]
@@ -144,7 +191,7 @@ async fn test_executor_max_healing_attempts_abort() {
         max_healing_attempts: 1,
         ..SelfHealingConfig::default()
     };
-    let executor = RecoveryExecutor::new(config);
+    let executor = RecoveryExecutor::new(config).with_fallback_handler(|_| Ok(()));
 
     // Strategy with 3 actions but max_healing_attempts=1
     let strategy = test_strategy(vec![
@@ -166,7 +213,7 @@ async fn test_executor_max_healing_attempts_abort() {
 
 #[tokio::test]
 async fn test_executor_success_rate() {
-    let executor = RecoveryExecutor::new(test_config());
+    let executor = RecoveryExecutor::new(test_config()).with_fallback_handler(|_| Ok(()));
 
     // Execute a successful strategy
     let good_strategy = test_strategy(vec![RecoveryAction::Fallback {
@@ -185,7 +232,7 @@ async fn test_executor_success_rate() {
 
 #[tokio::test]
 async fn test_executor_history() {
-    let executor = RecoveryExecutor::new(test_config());
+    let executor = RecoveryExecutor::new(test_config()).with_fallback_handler(|_| Ok(()));
     assert_eq!(executor.history().len(), 0);
 
     let strategy = test_strategy(vec![RecoveryAction::Fallback {

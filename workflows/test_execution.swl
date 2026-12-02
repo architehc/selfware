@@ -43,15 +43,25 @@ workflows:
         action: echo
         input: "Cleaning up test environment"
 
+state:
+  fields:
+    - name: safe_mode
+      type: boolean
+      description: "Whether safe execution mode is enabled"
+      default: true
+    - name: duration
+      type: float
+      description: "Elapsed workflow duration in seconds"
+
 guardrails:
   - name: execution_timeout
-    type: timeout
-    condition: "step.duration > 300"
-    on_violation: fail
+    type: post_workflow
+    condition: "state.duration <= 300"
+    on_violation: block
     
   - name: safe_execution
-    type: block
-    condition: "env.SAFE_MODE == 'true'"
+    type: pre_workflow
+    condition: "state.safe_mode == true"
     on_violation: warn
 
 telemetry:

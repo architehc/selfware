@@ -5174,3 +5174,154 @@ async fn plain_no_change_banner_is_suppressed_only_for_tasks_without_implied_cha
     let banner = agent.outcome_banner(&warned).expect("⚠️ banners are kept");
     assert!(banner.starts_with("⚠️"), "{banner}");
 }
+
+#[tokio::test]
+async fn side_chat_cancelable_aborts_in_flight_call_when_cancelled() {
+    // Hold an accepted TCP connection open without responding so `side_chat`
+    // would block for its full cap unless cancellation wins the select!.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hold = tokio::spawn(async move {
+        if let Ok((_socket, _)) = listener.accept().await {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+
+    let config = mock_agent_config(format!("http://{addr}/v1"), false);
+    let agent = Agent::new(config).await.unwrap();
+    let cancel = agent.cancel_token();
+    let trigger = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+
+    let started = std::time::Instant::now();
+    let err = agent
+        .cancelable_side_chat(
+            vec![Message::user("synthesize")],
+            crate::api::client::SideCall::new("synthesis").time_cap_secs(30),
+        )
+        .await
+        .expect_err("cancel token must abort side_chat promptly");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "side_chat_cancelable took {:?} after cancel",
+        started.elapsed()
+    );
+    assert!(matches!(
+        err.downcast_ref::<crate::errors::AgentError>(),
+        Some(crate::errors::AgentError::Cancelled)
+    ));
+
+    let _ = trigger.await;
+    hold.abort();
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable on Windows CI"
+)]
+async fn synthesis_auto_write_blocked_path_does_not_credit_write() {
+    let cwd = crate::test_support::CwdGuard::hold();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn existing() -> i32 { 0 }\n",
+    )
+    .unwrap();
+    cwd.switch_to(dir.path());
+
+    let blocked_code_answer = "Write this to src/blocked_secret.rs:\n```rust\npub fn nope() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let f = 6;\n    let g = 7;\n    let h = 8;\n    a + b + c + d + e + f + g + h\n}\n```";
+    let server = MockLlmServer::builder()
+        .with_response("Analyzed.")
+        .with_response(blocked_code_answer)
+        .with_default_response(MockResponse::Text("Stopped.".to_string()))
+        .build()
+        .await;
+    let mut config = mock_agent_config(format!("{}/v1", server.url()), false);
+    config
+        .safety
+        .denied_paths
+        .push("**/blocked_secret.rs".to_string());
+    config.agent.max_iterations = 2;
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.messages.push(Message::user(
+        "<tool_result>prior read evidence</tool_result>".to_string(),
+    ));
+    agent.pending_synthesis = Some("Update target file".to_string());
+
+    let _ = agent.run_task("Update target file").await;
+
+    assert!(
+        !agent.has_written_any_file,
+        "a safety-blocked synthesis auto-write must never credit a file write"
+    );
+    assert!(
+        agent.messages.iter().any(|m| m
+            .content
+            .text()
+            .contains("Auto-writing the code from your response FAILED")),
+        "blocked auto-write must push honest failure directive"
+    );
+    assert!(
+        !agent
+            .messages
+            .iter()
+            .any(|m| m.content.text().contains("auto-written to file")),
+        "blocked auto-write must not claim code was written"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn cancelled_completion_gate_and_finalize_failure_mode_fail_closed() {
+    let config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.current_task_context = "Summarize the repository structure".to_string();
+    agent.last_assistant_response =
+        "Here is a substantial summary of the repository layout and modules.".to_string();
+
+    // Cancel the agent before gate/finalization checks run.
+    let token = agent.cancel_token();
+    token.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // check_completion_gate must fail closed when cancelled.
+    assert_eq!(
+        agent.check_completion_gate().await.as_deref(),
+        Some("cancelled")
+    );
+
+    // requirements_audit must fail closed when cancelled and must NOT record NotPerformed.
+    assert_eq!(
+        agent
+            .requirements_audit("Summarize the repository structure")
+            .await
+            .as_deref(),
+        Some("cancelled")
+    );
+    assert!(
+        agent.requirements_audit_status().is_none(),
+        "cancelled requirements_audit must not record NotPerformed"
+    );
+
+    // finalize_failure_mode on NaturalCompletion must NOT finalize or emit TaskCompleted when cancelled.
+    let mode = agent
+        .finalize_failure_mode(RunOutcome::NaturalCompletion)
+        .await;
+    assert!(
+        !agent.failure_mode_finalized,
+        "cancelled natural completion must not set failure_mode_finalized"
+    );
+    assert!(
+        agent.last_run_failure_mode.is_none(),
+        "cancelled natural completion must not latch last_run_failure_mode"
+    );
+    assert!(
+        !mode.kind.is_nonfailure(),
+        "cancelled finalization must not return a non-failure verdict: {:?}",
+        mode.kind
+    );
+}

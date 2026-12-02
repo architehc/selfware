@@ -471,26 +471,210 @@ async fn non_llama_html_server_is_rejected_by_is_boot_server_healthy() {
         "HTML SPA returning 200 OK must not be mistaken for a healthy llama-server"
     );
 
-    // 2. Spawn a mock llama-server returning 200 OK with JSON `{"status":"ok"}`
-    let llama_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let llama_port = llama_listener.local_addr().unwrap().port();
+    // 2. Spawn a generic foreign HTTP service returning bare `{"status":"ok"}` on `/health`
+    // and 404 on `/v1/models` — must NOT be mistaken for a loaded boot server.
+    let foreign_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let foreign_port = foreign_listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = llama_listener.accept() {
-            let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf);
-            let body = r#"{"status":"ok"}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes());
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = foreign_listener.accept() {
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = r#"{"status":"ok"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
         }
     });
     assert!(
-        super::is_boot_server_healthy(llama_port).await,
-        "Real llama-server JSON health response must pass"
+        !super::is_boot_server_healthy(foreign_port).await,
+        "Foreign HTTP service returning bare status:ok without a loaded model must be rejected"
     );
+
+    // 3. Spawn a server whose `/health` has `slots_idle` but `/v1/models` advertises `is_stub: true`
+    // — must still be rejected.
+    let spoofed_stub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let spoofed_stub_port = spoofed_stub_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = spoofed_stub_listener.accept() {
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","is_stub":true,"data":[{"id":"boot-assistant","is_stub":true}]}"#
+                } else {
+                    r#"{"status":"ok","slots_idle":1}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    assert!(
+        !super::is_boot_server_healthy(spoofed_stub_port).await,
+        "Stub /v1/models must be rejected even if /health included slots_idle"
+    );
+
+    // 4. Spawn a generic service returning bare `{"status":"ok"}` on `/health` AND a
+    // flag-less `/v1/models` catalog (no llama slots, no `owned_by: llamacpp`, no
+    // `meta`, no native engine proof) — MUST be rejected.
+    let generic_catalog_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let generic_catalog_port = generic_catalog_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = generic_catalog_listener.accept() {
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#
+                } else {
+                    r#"{"status":"ok"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    assert!(
+        !super::is_boot_server_healthy(generic_catalog_port).await,
+        "Generic status:ok plus flag-less /v1/models catalog must be rejected"
+    );
+
+    // 5. Spawn a server with `slots_idle: 0` (even if `model` is set on `/health`) and 404,
+    // non-JSON, or empty `data` on `/v1/models` — MUST be rejected.
+    for health_payload in [
+        r#"{"status":"ok","slots_idle":0}"#,
+        r#"{"status":"ok","slots_idle":0,"model":"boot-assistant"}"#,
+    ] {
+        for bad_models_resp in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot-a-json",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}",
+        ] {
+            let slots_only_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let slots_only_port = slots_only_listener.local_addr().unwrap().port();
+            let models_reply = bad_models_resp.to_string();
+            let health_reply = health_payload.to_string();
+            std::thread::spawn(move || {
+                for _ in 0..2 {
+                    if let Ok((mut stream, _)) = slots_only_listener.accept() {
+                        let mut buf = [0u8; 512];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.starts_with("GET /v1/models") {
+                            models_reply.clone()
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                health_reply.len(),
+                                health_reply
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            assert!(
+                !super::is_boot_server_healthy(slots_only_port).await,
+                "Server must fail when /v1/models is 404, non-JSON, or empty ({health_payload})"
+            );
+        }
+    }
+
+    // 6. Spawn a server with llama telemetry but an arbitrary non-boot model ID — MUST fail.
+    let unrelated_model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unrelated_model_port = unrelated_model_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = unrelated_model_listener.accept() {
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"unrelated-catalog-model","owned_by":"llamacpp"}]}"#
+                } else {
+                    r#"{"status":"ok","slots_idle":1}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    assert!(
+        !super::is_boot_server_healthy(unrelated_model_port).await,
+        "Arbitrary non-boot catalog ID must not pass generic boot server health verification"
+    );
+
+    // 7. Spawn a real llama-server or native-server shape: `/health` with slots OR
+    // native-engine proof OR `/v1/models` with `owned_by: "llamacpp"` + `meta` AND a
+    // matching configured boot model ID — MUST pass.
+    for (health_body, models_body) in [
+        (
+            r#"{"status":"ok","slots_idle":1,"slots_processing":0}"#,
+            r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#,
+        ),
+        (
+            r#"{"status":"ok"}"#,
+            r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":32768}}]}"#,
+        ),
+        (
+            r#"{"status":"ok","engine":"selfware-rust-native","neural_inference":true,"is_stub":false,"model":"boot-assistant"}"#,
+            r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"selfware-rust-native"}]}"#,
+        ),
+    ] {
+        let llama_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llama_port = llama_listener.local_addr().unwrap().port();
+        let h = health_body.to_string();
+        let m = models_body.to_string();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = llama_listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/models") {
+                        &m
+                    } else {
+                        &h
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        assert!(
+            super::is_boot_server_healthy(llama_port).await,
+            "Real llama-server with engine proof and configured boot model must pass"
+        );
+    }
 }
 
 /// Static source-level guard (AGENTS.md Rule 5): every file in `src/` that

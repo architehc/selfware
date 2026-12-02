@@ -249,7 +249,13 @@ pub async fn reap(
     let mut to_drain = Vec::new();
     for entry in &report.candidates {
         if entry.discovered {
-            registry.adopt(entry.resource.clone());
+            if let Err(err) = registry.adopt(entry.resource.clone()) {
+                tracing::warn!(
+                    id = %entry.resource.id,
+                    error = %err,
+                    "resource reaper: failed to persist adopted resource before drain"
+                );
+            }
         }
         to_drain.push(entry.resource.clone());
     }

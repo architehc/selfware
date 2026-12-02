@@ -45,47 +45,220 @@ impl GuardrailEnforcer {
         }
     }
 
-    /// Register guardrails from SWL document
+    /// Register guardrails from SWL document, returning an error if any
+    /// guardrail has an unknown/missing type or unknown violation action.
+    pub fn try_register_guardrails(
+        &mut self,
+        guardrails: &[Guardrail],
+    ) -> Result<(), SelfwareError> {
+        let mut defs = Vec::with_capacity(guardrails.len());
+        for (idx, guardrail) in guardrails.iter().enumerate() {
+            let name = guardrail
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("unnamed_{idx}"));
+            let raw_type = guardrail.guardrail_type.as_deref().ok_or_else(|| {
+                SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                    description: format!("Guardrail '{name}' is missing required 'type'"),
+                })
+            })?;
+            let guardrail_type = GuardrailType::parse_str(raw_type).ok_or_else(|| {
+                SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                    description: format!("Guardrail '{name}' has unknown type '{raw_type}'"),
+                })
+            })?;
+            let on_violation =
+                ViolationAction::parse_str(&guardrail.on_violation).ok_or_else(|| {
+                    SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                        description: format!(
+                            "Guardrail '{name}' has unknown on_violation action '{}'",
+                            guardrail.on_violation
+                        ),
+                    })
+                })?;
+
+            defs.push(GuardrailDef {
+                name,
+                guardrail_type,
+                condition: self.convert_condition(&guardrail.condition),
+                on_violation,
+                description: None,
+                severity: None,
+                tags: Vec::new(),
+            });
+        }
+
+        for def in defs {
+            if self.verbose {
+                info!(
+                    "Registered guardrail: {} ({})",
+                    def.name, def.guardrail_type
+                );
+            }
+            self.register_guardrail(def);
+        }
+        Ok(())
+    }
+
+    /// Convert a step-level `Guardrail` AST node into a `GuardrailDef`,
+    /// defaulting `type` to `default_type` when omitted and rejecting unknown
+    /// types or `on_violation` actions.
+    pub fn build_step_guardrail_def(
+        &self,
+        guardrail: &Guardrail,
+        default_type: GuardrailType,
+        fallback_name: &str,
+    ) -> Result<GuardrailDef, SelfwareError> {
+        let name = guardrail
+            .name
+            .clone()
+            .unwrap_or_else(|| fallback_name.to_string());
+        let guardrail_type = match guardrail.guardrail_type.as_deref() {
+            Some(raw_type) => GuardrailType::parse_str(raw_type).ok_or_else(|| {
+                SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                    description: format!("Step guardrail '{name}' has unknown type '{raw_type}'"),
+                })
+            })?,
+            None => default_type,
+        };
+        let on_violation =
+            ViolationAction::parse_str(&guardrail.on_violation).ok_or_else(|| {
+                SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                    description: format!(
+                        "Step guardrail '{name}' has unknown on_violation action '{}'",
+                        guardrail.on_violation
+                    ),
+                })
+            })?;
+        Ok(GuardrailDef {
+            name,
+            guardrail_type,
+            condition: self.convert_condition(&guardrail.condition),
+            on_violation,
+            description: None,
+            severity: None,
+            tags: Vec::new(),
+        })
+    }
+
+    /// Register guardrails from SWL document.
+    ///
+    /// If called directly bypassing `validate_document` / `try_register_guardrails`,
+    /// unknown `on_violation` actions fail closed as `Block` (never downgraded to
+    /// `Log`), and an unknown/missing `guardrail_type` registers a fail-closed
+    /// blocking guard across all checkpoints rather than silently dropping it.
     pub fn register_guardrails(&mut self, guardrails: &[Guardrail]) {
         for guardrail in guardrails {
-            if let Some(guardrail_type) = guardrail
-                .guardrail_type
-                .as_ref()
-                .and_then(|t| GuardrailType::parse_str(t))
-            {
-                let def = GuardrailDef {
-                    name: guardrail
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| "unnamed".to_string()),
-                    guardrail_type,
-                    condition: self.convert_condition(&guardrail.condition),
-                    on_violation: ViolationAction::parse_str(&guardrail.on_violation)
-                        .unwrap_or(ViolationAction::Log),
-                    description: None,
-                    severity: None,
-                    tags: Vec::new(),
-                };
-
-                if self.verbose {
-                    info!(
-                        "Registered guardrail: {} ({})",
-                        def.name, def.guardrail_type
+            let name = guardrail
+                .name
+                .clone()
+                .unwrap_or_else(|| "unnamed".to_string());
+            let on_violation =
+                ViolationAction::parse_str(&guardrail.on_violation).unwrap_or_else(|| {
+                    warn!(
+                        guardrail = %name,
+                        on_violation = %guardrail.on_violation,
+                        "Unknown guardrail on_violation action; failing closed as 'block'"
                     );
-                }
+                    ViolationAction::Block
+                });
 
-                self.guardrails.entry(guardrail_type).or_default().push(def);
+            match guardrail
+                .guardrail_type
+                .as_deref()
+                .and_then(GuardrailType::parse_str)
+            {
+                Some(guardrail_type) => {
+                    let def = GuardrailDef {
+                        name,
+                        guardrail_type,
+                        condition: self.convert_condition(&guardrail.condition),
+                        on_violation,
+                        description: None,
+                        severity: None,
+                        tags: Vec::new(),
+                    };
+
+                    if self.verbose {
+                        info!(
+                            "Registered guardrail: {} ({})",
+                            def.name, def.guardrail_type
+                        );
+                    }
+
+                    self.register_guardrail(def);
+                }
+                None => {
+                    let raw = guardrail.guardrail_type.as_deref().unwrap_or("<missing>");
+                    warn!(
+                        guardrail = %name,
+                        guardrail_type = %raw,
+                        "Unknown or missing guardrail type; registering fail-closed block across all checkpoints"
+                    );
+                    for gt in GuardrailType::all() {
+                        self.register_guardrail(GuardrailDef {
+                            name: name.clone(),
+                            guardrail_type: gt,
+                            condition: Condition::Code {
+                                language: format!("invalid_guardrail_type:{raw}"),
+                                content: String::new(),
+                            },
+                            on_violation: ViolationAction::Block,
+                            description: Some(format!("Invalid guardrail type '{raw}'")),
+                            severity: Some(GuardrailSeverity::Critical),
+                            tags: Vec::new(),
+                        });
+                    }
+                }
             }
         }
     }
 
-    /// Register a single guardrail definition
+    /// Register a single guardrail definition (deduplicated)
     pub fn register_guardrail(&mut self, guardrail: GuardrailDef) {
         let guardrail_type = guardrail.guardrail_type;
-        self.guardrails
-            .entry(guardrail_type)
-            .or_default()
-            .push(guardrail);
+        let entry = self.guardrails.entry(guardrail_type).or_default();
+        if !entry.contains(&guardrail) {
+            entry.push(guardrail);
+        }
+    }
+
+    /// Evaluate a single ad-hoc / step-level guardrail definition and record telemetry.
+    pub async fn check_single(
+        &self,
+        guardrail: &GuardrailDef,
+        context: &GuardrailContext,
+    ) -> GuardrailSummary {
+        let outcome = self.evaluate_guardrail(guardrail, context).await;
+        let mut summary = GuardrailSummary {
+            total_checked: 1,
+            ..Default::default()
+        };
+        match &outcome.result {
+            EvaluationResult::Pass => summary.passed = 1,
+            EvaluationResult::Fail { .. } => {
+                summary.failed = 1;
+                match outcome.action {
+                    ViolationAction::Block => summary.blocked = 1,
+                    ViolationAction::Warn => summary.warnings = 1,
+                    _ => {}
+                }
+            }
+            EvaluationResult::Error { .. } => {
+                summary.errors = 1;
+                match outcome.action {
+                    ViolationAction::Block => summary.blocked = 1,
+                    ViolationAction::Warn => summary.warnings = 1,
+                    _ => {}
+                }
+            }
+        }
+        summary.outcomes.push(outcome);
+        self.emit_telemetry(&summary, guardrail.guardrail_type, context)
+            .await;
+        increment_guardrail_checks(1);
+        increment_guardrail_violations(summary.failed as u64);
+        summary
     }
 
     /// Check guardrails of a specific type
@@ -187,8 +360,8 @@ impl GuardrailEnforcer {
         let duration_ms = start.elapsed().as_millis() as u64;
 
         // Handle the action based on result
-        if result.is_fail() {
-            match guardrail.on_violation {
+        match &result {
+            EvaluationResult::Fail { .. } => match guardrail.on_violation {
                 ViolationAction::Block => {
                     warn!(
                         guardrail = %guardrail.name,
@@ -217,13 +390,50 @@ impl GuardrailEnforcer {
                         "Guardrail violation - ALERT triggered"
                     );
                 }
+            },
+            EvaluationResult::Error { message } => match guardrail.on_violation {
+                ViolationAction::Block => {
+                    warn!(
+                        guardrail = %guardrail.name,
+                        guardrail_type = %guardrail.guardrail_type,
+                        error = %message,
+                        "Guardrail evaluation error - BLOCKING execution (fail closed)"
+                    );
+                }
+                ViolationAction::Warn => {
+                    warn!(
+                        guardrail = %guardrail.name,
+                        guardrail_type = %guardrail.guardrail_type,
+                        error = %message,
+                        "Guardrail evaluation error - WARNING issued"
+                    );
+                }
+                ViolationAction::Log => {
+                    info!(
+                        guardrail = %guardrail.name,
+                        guardrail_type = %guardrail.guardrail_type,
+                        error = %message,
+                        "Guardrail evaluation error - logged"
+                    );
+                }
+                ViolationAction::Alert => {
+                    warn!(
+                        guardrail = %guardrail.name,
+                        guardrail_type = %guardrail.guardrail_type,
+                        error = %message,
+                        "Guardrail evaluation error - ALERT triggered"
+                    );
+                }
+            },
+            EvaluationResult::Pass => {
+                if self.verbose {
+                    debug!(
+                        guardrail = %guardrail.name,
+                        guardrail_type = %guardrail.guardrail_type,
+                        "Guardrail check passed"
+                    );
+                }
             }
-        } else if self.verbose {
-            debug!(
-                guardrail = %guardrail.name,
-                guardrail_type = %guardrail.guardrail_type,
-                "Guardrail check passed"
-            );
         }
 
         GuardrailOutcome {

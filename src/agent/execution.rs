@@ -562,9 +562,11 @@ impl Agent {
         // check whose verified DONE answer clears the completion gate
         // completes the step with that answer — the loop's normal completion
         // path finalizes it (and enforces the hard budgets after the step).
-        if Box::pin(self.done_check_before_turn()).await
-            == Some(super::done_check::DoneResolution::Complete)
-        {
+        let done_resolution = Box::pin(self.done_check_before_turn()).await;
+        if self.is_cancelled() {
+            return Err(AgentError::for_current_shutdown().into());
+        }
+        if done_resolution == Some(super::done_check::DoneResolution::Complete) {
             return Ok(true);
         }
         self.execute_step_internal(false).await
@@ -805,6 +807,7 @@ impl Agent {
             Ok(()) if self.is_cancelled() => "not dispatched: cancelled".to_string(),
             Ok(()) => "not dispatched".to_string(),
         };
+        self.insert_missing_latest_assistant_tool_results(&unanswered_reason);
         let decision =
             super::turn_artifacts::classify_dispatch(&ctx.tool_names, &journal, &unanswered_reason);
         // Every dispatched turn, text or native, passes here: this is the one
@@ -823,6 +826,48 @@ impl Agent {
                 Err(anyhow::anyhow!(message))
             }
             _ => batch_result,
+        }
+    }
+
+    /// Insert synthetic error tool-result messages for any unanswered native
+    /// `tool_calls` on the latest `assistant` turn, splicing them immediately
+    /// after that assistant's contiguous `role == "tool"` run so they always
+    /// precede any trailing `user` message (e.g. a stale-citations notice).
+    pub(super) fn insert_missing_latest_assistant_tool_results(&mut self, reason: &str) {
+        let Some(last_assistant_idx) = self.messages.iter().rposition(|m| m.role == "assistant")
+        else {
+            return;
+        };
+        let Some(calls) = self.messages[last_assistant_idx].tool_calls.clone() else {
+            return;
+        };
+        if calls.is_empty() {
+            return;
+        }
+        let mut insert_pos = last_assistant_idx + 1;
+        while insert_pos < self.messages.len() && self.messages[insert_pos].role == "tool" {
+            insert_pos += 1;
+        }
+        let mut answered: std::collections::HashSet<String> = self.messages
+            [last_assistant_idx + 1..insert_pos]
+            .iter()
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        let mut synthetic = Vec::new();
+        for call in calls {
+            if answered.insert(call.id.clone()) {
+                let payload = serde_json::json!({
+                    "error": format!(
+                        "Tool '{}' was interrupted before completion ({}); re-run if needed.",
+                        call.function.name, reason
+                    )
+                })
+                .to_string();
+                synthetic.push(crate::api::types::Message::tool(payload, &call.id));
+            }
+        }
+        if !synthetic.is_empty() {
+            self.messages.splice(insert_pos..insert_pos, synthetic);
         }
     }
 
@@ -1339,13 +1384,18 @@ impl Agent {
             if clean.len() >= 40
                 && !super::verification::is_confused_response(&content)
                 && !super::verification::is_incomplete_action_response(&content)
-                && self.check_completion_gate().await.is_none()
             {
-                info!("Completion gate satisfied — accepting substantial final answer");
-                output::final_answer(&clean);
-                self.record_final_answer(&artifact_ctx, &clean).await;
-                self.last_assistant_response = clean;
-                return Ok(true);
+                let gate = self.check_completion_gate().await;
+                if self.is_cancelled() {
+                    return Err(AgentError::for_current_shutdown().into());
+                }
+                if gate.is_none() {
+                    info!("Completion gate satisfied — accepting substantial final answer");
+                    output::final_answer(&clean);
+                    self.record_final_answer(&artifact_ctx, &clean).await;
+                    self.last_assistant_response = clean;
+                    return Ok(true);
+                }
             }
         }
 
@@ -1365,12 +1415,18 @@ impl Agent {
             let looks_final = clean.len() >= 40
                 && !super::verification::is_incomplete_action_response(&content)
                 && !super::verification::is_confused_response(&content);
-            if looks_final && !truncated_by_length && self.check_completion_gate().await.is_none() {
-                info!("Read-only task: accepting substantial final answer");
-                output::final_answer(&clean);
-                self.record_final_answer(&artifact_ctx, &clean).await;
-                self.last_assistant_response = clean;
-                return Ok(true);
+            if looks_final && !truncated_by_length {
+                let gate = self.check_completion_gate().await;
+                if self.is_cancelled() {
+                    return Err(AgentError::for_current_shutdown().into());
+                }
+                if gate.is_none() {
+                    info!("Read-only task: accepting substantial final answer");
+                    output::final_answer(&clean);
+                    self.record_final_answer(&artifact_ctx, &clean).await;
+                    self.last_assistant_response = clean;
+                    return Ok(true);
+                }
             }
             // Track the LATEST substantial answer, not the longest ever seen — a
             // later corrected answer must not be discarded in favor of an earlier,
@@ -1397,6 +1453,9 @@ impl Agent {
                 // A hard cap guarantees termination, but cannot turn missing
                 // required evidence into a successful completion.
                 let rejection = self.check_completion_gate().await;
+                if self.is_cancelled() {
+                    return Err(AgentError::for_current_shutdown().into());
+                }
                 if rejection.is_none() {
                     info!(
                         "Read-only task: finalizing after {} no-tool turns (gate passed)",
@@ -1516,7 +1575,11 @@ impl Agent {
                 if self.consecutive_no_action_prompts >= 5 {
                     // Model is repeating itself many times. Only accept if
                     // the completion gate passes — otherwise nudge it.
-                    if self.check_completion_gate().await.is_none() {
+                    let gate = self.check_completion_gate().await;
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
+                    if gate.is_none() {
                         info!(
                             "Accepting repeated completion after {} identical responses (gate passed)",
                             self.consecutive_no_action_prompts
@@ -1649,7 +1712,11 @@ impl Agent {
             }
 
             // Check completion gate before accepting task as done
-            if let Some(gate_msg) = self.check_completion_gate().await {
+            let gate_verdict = self.check_completion_gate().await;
+            if self.is_cancelled() {
+                return Err(AgentError::for_current_shutdown().into());
+            }
+            if let Some(gate_msg) = gate_verdict {
                 info!("Completion gate rejected: {}", gate_msg);
                 // Visible one-line marker: the rejection is pushed as a user
                 // message and the info! log is suppressed in run mode, so
@@ -2074,7 +2141,11 @@ impl Agent {
         if self.current_task_requires_mutation() && contains_unwritten_code(&content) {
             if let Some((path, code)) = extract_code_and_path(&content).await {
                 let gate_ok = if self.config.agent.require_verification_before_completion {
-                    self.check_completion_gate().await.is_none()
+                    let gate = self.check_completion_gate().await;
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
+                    gate.is_none()
                 } else {
                     true
                 };
@@ -2084,24 +2155,36 @@ impl Agent {
                         code.lines().count(),
                         path
                     );
-                    let write_call: Vec<super::execution::CollectedToolCall> = vec![(
-                        "file_write".to_string(),
-                        serde_json::json!({"path": path, "content": code}).to_string(),
-                        None,
-                    )];
-                    self.execute_tool_batch(write_call).await?;
-                    self.write_post_execution_evidence().await;
-                    self.consecutive_read_only_steps = 0;
-                    self.seen_read_targets.clear();
-                    self.has_written_any_file = true;
-                    self.terminal_guard_hits = 0;
-                    self.messages.push(crate::api::types::Message::user(
-                        "<selfware_system_directive>\n\
-                         Code from your response was automatically written to a file. \
-                         Now verify with cargo check or cargo test.\n\
-                         </selfware_system_directive>"
-                            .to_string(),
-                    ));
+                    match self.execute_auto_write_batch(&path, &code).await? {
+                        Ok(()) => {
+                            self.write_post_execution_evidence().await;
+                            self.consecutive_read_only_steps = 0;
+                            self.seen_read_targets.clear();
+                            self.has_written_any_file = true;
+                            self.terminal_guard_hits = 0;
+                            self.messages.push(crate::api::types::Message::user(
+                                "<selfware_system_directive>\n\
+                                 Code from your response was automatically written to a file. \
+                                 Now verify with cargo check or cargo test.\n\
+                                 </selfware_system_directive>"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(reason) => {
+                            if !self.is_cancelled() {
+                                warn!(
+                                    "Auto-write from mixed response did not write file: {reason}"
+                                );
+                                self.messages.push(crate::api::types::Message::user(format!(
+                                    "<selfware_system_directive>\n\
+                                     Auto-writing the code from your response FAILED: {reason}. \
+                                     Nothing was written to disk. Write the code yourself with \
+                                     file_write or file_edit, then verify with cargo check or cargo test.\n\
+                                     </selfware_system_directive>"
+                                )));
+                            }
+                        }
+                    }
                 } else {
                     info!(
                         "Response contains code text for {} but completion gate not yet passed — deferring auto-write, nudging to use tools",
@@ -2340,17 +2423,12 @@ impl Agent {
                      // Then run cargo test to verify\n",
                     task.lines().next().unwrap_or("implement")
                 );
-                let calls: Vec<super::execution::CollectedToolCall> = vec![(
-                    "file_write".to_string(),
-                    serde_json::json!({"path": "src/lib.rs", "content": scaffold}).to_string(),
-                    None,
-                )];
-                self.consecutive_read_only_steps = 0;
-                self.seen_read_targets.clear();
-                self.terminal_guard_hits = 0;
-                match self.execute_tool_batch(calls).await {
-                    Ok(()) => {
+                match self.execute_auto_write_batch("src/lib.rs", &scaffold).await {
+                    Ok(Ok(())) => {
+                        self.consecutive_read_only_steps = 0;
+                        self.seen_read_targets.clear();
                         self.has_written_any_file = true;
+                        self.terminal_guard_hits = 0;
                         self.messages.push(crate::api::types::Message::user(
                             "<selfware_system_directive>\n\
                              A scaffold file was written to src/lib.rs. Now implement the full solution:\n\
@@ -2361,7 +2439,25 @@ impl Agent {
                                 .to_string(),
                         ));
                     }
+                    Ok(Err(reason)) => {
+                        if !self.is_cancelled() {
+                            self.consecutive_read_only_steps = 0;
+                            warn!("Scaffold write did not succeed: {}", reason);
+                            self.messages.push(crate::api::types::Message::user(format!(
+                                "<selfware_system_directive>\n\
+                                     Writing the scaffold to src/lib.rs FAILED: {reason}. \
+                                     Nothing was written to disk. Create src/lib.rs yourself with \
+                                     file_write containing your complete implementation (including \
+                                     a #[cfg(test)] mod tests block), then run cargo test to verify.\n\
+                                     </selfware_system_directive>"
+                            )));
+                        }
+                    }
                     Err(e) => {
+                        if self.is_cancelled() || super::is_cancellation_or_hard_budget_error(&e) {
+                            return Err(e);
+                        }
+                        self.consecutive_read_only_steps = 0;
                         // Honest status (AGENTS.md rule 3): the scaffold was NOT
                         // written — do not claim it was or credit a file write.
                         warn!("Scaffold write failed: {}", e);

@@ -238,9 +238,13 @@ pub fn apply_strict_patch(dir: &Path, patch: &str) -> bool {
         }
     }
 
+    if crate::evolution::daemon::diff_contains_symlink_mode(patch) {
+        return false;
+    }
+
     for edited in crate::evolution::daemon::patch_edited_paths(patch) {
         if crate::evolution::is_protected(&edited)
-            || crate::evolution::daemon::contained_path(dir, &edited).is_none()
+            || crate::evolution::daemon::contained_nonsymlink_path(dir, &edited).is_none()
         {
             return false;
         }
@@ -435,7 +439,8 @@ fn is_patch_already_applied(dir: &Path, patch: &str) -> bool {
                 if crate::evolution::is_protected(Path::new(file)) {
                     return false;
                 }
-                let Some(target) = crate::evolution::daemon::contained_path(dir, Path::new(file))
+                let Some(target) =
+                    crate::evolution::daemon::contained_nonsymlink_path(dir, Path::new(file))
                 else {
                     return false;
                 };
@@ -459,9 +464,13 @@ fn is_patch_already_applied(dir: &Path, patch: &str) -> bool {
         }
     }
 
+    if crate::evolution::daemon::diff_contains_symlink_mode(patch) {
+        return false;
+    }
+
     for edited in crate::evolution::daemon::patch_edited_paths(patch) {
         if crate::evolution::is_protected(&edited)
-            || crate::evolution::daemon::contained_path(dir, &edited).is_none()
+            || crate::evolution::daemon::contained_nonsymlink_path(dir, &edited).is_none()
         {
             return false;
         }

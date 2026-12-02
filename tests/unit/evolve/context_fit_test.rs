@@ -289,3 +289,45 @@ fn auto_fit_on_mixed_fixture_uses_the_aligned_lite_measurement() {
         "a budget below the real Lite cost must not pick Lite"
     );
 }
+
+#[test]
+fn tier_measurer_surfaces_used_fallback_when_node_source_is_unreadable() {
+    let (dir, graph) = fixture();
+    let measurer = TierMeasurer::new(&graph, dir.path());
+    let (_, lite_fb) = measurer.measure_with_fallback(&ContextMode::Lite);
+    let (_, compact_fb) = measurer.measure_with_fallback(&ContextMode::Compact);
+    assert!(!lite_fb, "readable fixture must not set used_fallback");
+    assert!(!compact_fb, "readable fixture must not set used_fallback");
+
+    let measured_outcome = fit_tier(&measurer, &budget_for(measurer.measure(&ContextMode::Lite)));
+    assert!(!measured_outcome.used_fallback);
+    assert_eq!(
+        measured_outcome.exact_measured_tokens(),
+        Some(measured_outcome.measured_tokens)
+    );
+
+    // Graph referencing an unreadable/missing .rs file -> fractional fallback is flagged.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut missing = Node::code("crate::missing", "src/missing.rs");
+    missing.tokens = 1000;
+    let missing_graph = Graph {
+        nodes: vec![missing],
+        edges: vec![],
+    };
+    let fb_measurer = TierMeasurer::new(&missing_graph, empty_dir.path());
+    let (fb_lite, fb_flag) = fb_measurer.measure_with_fallback(&ContextMode::Lite);
+    assert_eq!(fb_lite, 180);
+    assert!(
+        fb_flag,
+        "fractional fallback on missing source must set used_fallback"
+    );
+
+    let fb_outcome = fit_tier(&fb_measurer, &budget_for(500));
+    assert_eq!(fb_outcome.mode, ContextMode::Lite);
+    assert!(fb_outcome.used_fallback);
+    assert!(
+        !fb_outcome.fits,
+        "fallback-tainted tier must never report fits=true"
+    );
+    assert_eq!(fb_outcome.exact_measured_tokens(), None);
+}

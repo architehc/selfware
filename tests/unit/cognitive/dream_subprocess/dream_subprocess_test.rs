@@ -298,3 +298,110 @@ async fn test_gather_phase_parses_jsonl_and_md_and_skips_empty_json() {
         .iter()
         .any(|m| m.content == "Markdown memory entry"));
 }
+
+#[tokio::test]
+async fn test_autodream_timeout_and_kill_release_consolidation_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    struct MarkDropped(Arc<AtomicBool>);
+    impl Drop for MarkDropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let project = tempdir().unwrap();
+    let memory_dir = tempdir().unwrap();
+    let dream_config = DreamConfig::new().with_base_dir(memory_dir.path());
+    let lock_path = dream_config.state_path().join("dream.lock");
+
+    // Acquire and transfer the lock guard just like check_and_spawn_autodream does.
+    let mut state = DreamState::load(&dream_config.state_path()).unwrap();
+    assert!(state.acquire_consolidation_lock());
+    let lock_guard = state
+        .take_consolidation_lock_guard()
+        .expect("acquired DreamState must yield a DreamLockGuard");
+    assert!(lock_path.exists());
+
+    // Spawn a slow task holding the guard and trigger wait_with_timeout -> must abort,
+    // await task drop, and unlink dream.lock cleanly ONCE from the guard.
+    let task_dropped = Arc::new(AtomicBool::new(false));
+    let task_dropped_inner = Arc::clone(&task_dropped);
+    let slow_task = tokio::spawn(async move {
+        let _lock_guard = lock_guard;
+        let _drop_marker = MarkDropped(task_dropped_inner);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(DreamResult::failure("never reached"))
+    });
+    let mut handle = AutoDreamHandle {
+        task: Some(slow_task),
+        project_key: "timeout_test".to_string(),
+        start_time: std::time::Instant::now(),
+    };
+    let res = handle
+        .wait_with_timeout(Duration::from_millis(1))
+        .await
+        .unwrap();
+    assert!(!res.success);
+    assert!(
+        task_dropped.load(Ordering::SeqCst),
+        "timed-out autoDream must await task cancellation before returning"
+    );
+    assert!(
+        !lock_path.exists(),
+        "timed-out autoDream must remove dream.lock via its guard"
+    );
+
+    // Re-acquire + transfer guard immediately while `handle` (the timed-out old handle)
+    // is STILL alive, then drop `handle` -> must NOT delete the new dream's `dream.lock`!
+    let mut state2 = DreamState::load(&dream_config.state_path()).unwrap();
+    assert!(
+        state2.acquire_consolidation_lock(),
+        "next dream must be able to acquire lock after timeout"
+    );
+    let lock_guard2 = state2
+        .take_consolidation_lock_guard()
+        .expect("re-acquired DreamState must yield a DreamLockGuard");
+    assert!(lock_path.exists());
+    assert!(crate::cognitive::dream::is_dream_lock_active(&lock_path));
+
+    // Dropping the old timed-out AutoDreamHandle must NOT disturb the newer dream's lock.
+    drop(handle);
+    assert!(
+        lock_path.exists(),
+        "dropping old timed-out handle must NOT delete newer dream's dream.lock"
+    );
+    assert!(
+        crate::cognitive::dream::is_dream_lock_active(&lock_path),
+        "dropping old timed-out handle must keep newer dream's lock active"
+    );
+
+    let task2_dropped = Arc::new(AtomicBool::new(false));
+    let drop_marker2 = MarkDropped(Arc::clone(&task2_dropped));
+    let slow_task2 = tokio::spawn(async move {
+        let _lock_guard = lock_guard2;
+        let _drop_marker = drop_marker2;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(DreamResult::failure("never reached"))
+    });
+    let mut handle2 = AutoDreamHandle {
+        task: Some(slow_task2),
+        project_key: "kill_test".to_string(),
+        start_time: std::time::Instant::now(),
+    };
+    handle2.kill().await.unwrap();
+    assert!(
+        task2_dropped.load(Ordering::SeqCst),
+        "killed autoDream must await task cancellation before returning"
+    );
+    assert!(
+        !lock_path.exists(),
+        "killed autoDream must remove dream.lock via its guard"
+    );
+    // Calling kill() a second time on an already-stopped handle is a safe no-op.
+    handle2.kill().await.unwrap();
+    let _ = project;
+}

@@ -556,15 +556,17 @@ fn teardown_is_effect_driven_and_the_fallback_names_why() {
 /// A non-drainable resource (a bound port) owned by `task` in the global
 /// registry: its drain can only give up, so it ends `leaked` (LeakAlarm).
 fn register_port_for(task: &str) -> String {
-    crate::resources::ResourceRegistry::global().register_owned(
-        crate::resources::NewResource::new(
-            crate::resources::ResourceKind::Port,
-            crate::resources::ResourceHandle::Port { port: 1 },
-            "test port",
-        ),
-        task.to_string(),
-        None,
-    )
+    crate::resources::ResourceRegistry::global()
+        .register_owned(
+            crate::resources::NewResource::new(
+                crate::resources::ResourceKind::Port,
+                crate::resources::ResourceHandle::Port { port: 1 },
+                "test port",
+            ),
+            task.to_string(),
+            None,
+        )
+        .unwrap()
 }
 
 #[tokio::test]

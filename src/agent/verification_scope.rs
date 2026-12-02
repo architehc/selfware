@@ -395,7 +395,15 @@ impl VerificationRecord {
             (Some(_), None) | (None, Some(_)) => return false,
             (None, None) => {}
         }
-        if theirs.starts_with(&format!("{mine} ")) {
+        // A pass that skipped/excluded requested tests can only clear its own
+        // exact check identity (handled above), never a broader or different
+        // failure.
+        if !check_id_skips_requested_tests(&self.check_id)
+            && non_cargo_covers_narrowed(&mine, &theirs)
+        {
+            return true;
+        }
+        if mine == "go test ./..." && (theirs == "go test" || theirs == "go test .") {
             return true;
         }
         // A full script execution clears a syntax-only failure (`bash -n s.sh`
@@ -1121,6 +1129,392 @@ mod tests {
             "`failed=0` key-value tally must NOT be recognized as failure"
         );
     }
+
+    #[test]
+    fn non_cargo_compile_only_skip_and_workspace_flags_stay_in_check_id() {
+        for (cmd, expected) in [
+            ("go test -c", "go test -c"),
+            ("go test -v -count=1 ./...", "go test ./..."),
+            ("go test -run TestAuth ./...", "go test ./... -run=TestAuth"),
+            ("mvn test -DskipTests", "mvn test -DskipTests"),
+            ("mvn test -DskipTests=true", "mvn test -DskipTests=true"),
+            ("mvn test -DskipTests=false", "mvn test"),
+            (
+                "mvn test -Dmaven.test.skip=true",
+                "mvn test -Dmaven.test.skip=true",
+            ),
+            ("mvn test -pl core", "mvn test --projects=core"),
+            ("mvn --projects core test", "mvn test --projects=core"),
+            ("gradle test -x test", "gradle test -x=test"),
+            ("gradle -p sub test", "gradle test -p=sub"),
+            ("npm test --workspaces", "npm test --workspaces"),
+            ("npm -ws test", "npm test --workspaces"),
+            ("npm test -w pkg-a", "npm test --workspace=pkg-a"),
+            ("pnpm -r test", "pnpm test --recursive"),
+            ("pnpm --recursive test", "pnpm test --recursive"),
+            ("pnpm --filter pkg-a test", "pnpm test --filter=pkg-a"),
+            ("pnpm -F pkg-a test", "pnpm test --filter=pkg-a"),
+            ("pytest -k login -q", "pytest -k=login"),
+            (
+                "python3 -m pytest -k login -q",
+                "python3 -m pytest -k=login",
+            ),
+        ] {
+            assert_eq!(check_id_for("shell_exec", cmd), expected, "for `{cmd}`");
+        }
+
+        for skipped in [
+            "go test -c",
+            "mvn test -DskipTests",
+            "mvn test -DskipTests=true",
+            "mvn test -Dmaven.test.skip=true",
+            "gradle test -x test",
+            "pytest --collect-only",
+        ] {
+            let id = check_id_for("shell_exec", skipped);
+            assert!(
+                check_id_skips_requested_tests(&id),
+                "`{skipped}` (`{id}`) must be flagged as skipping test execution"
+            );
+        }
+        assert!(!check_id_skips_requested_tests(&check_id_for(
+            "shell_exec",
+            "mvn test -DskipTests=false"
+        )));
+        assert!(!check_id_skips_requested_tests(&check_id_for(
+            "shell_exec",
+            "go test ./..."
+        )));
+    }
+
+    #[test]
+    fn bare_or_skipped_runners_never_clear_broader_or_real_suites() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        for (bad_pass, real_failure) in [
+            ("go test -c", "go test"),
+            ("go test -c", "go test ./..."),
+            ("go test", "go test ./..."),
+            ("go test", "go test ./pkg"),
+            ("mvn test -DskipTests", "mvn test"),
+            ("mvn test -DskipTests=true", "mvn test"),
+            ("mvn test -Dmaven.test.skip=true", "mvn test"),
+            ("mvn test -pl core", "mvn test"),
+            ("gradle test -x test", "gradle test"),
+            ("npm test", "npm test --workspaces"),
+            ("npm test --workspaces", "npm test"),
+            ("npm test -w pkg-a", "npm test"),
+            ("pnpm test", "pnpm -r test"),
+            ("pnpm --filter pkg-a test", "pnpm -r test"),
+        ] {
+            assert!(
+                !pass(bad_pass).clears(&fail(real_failure)),
+                "passing `{bad_pass}` must NOT clear failing `{real_failure}`"
+            );
+        }
+
+        for (good_pass, narrow_failure) in [
+            ("pytest", "pytest --lf"),
+            ("pytest", "pytest --last-failed"),
+            ("pytest", "pytest -k login"),
+            ("go test ./...", "go test -run TestAuth ./..."),
+            ("go test ./...", "go test -short ./..."),
+            ("go test ./...", "go test"),
+            ("pnpm --recursive test", "pnpm -r test"),
+        ] {
+            assert!(
+                pass(good_pass).clears(&fail(narrow_failure)),
+                "passing `{good_pass}` must clear failing `{narrow_failure}`"
+            );
+        }
+    }
+
+    #[test]
+    fn non_cargo_selection_exclusion_and_skip_flags_keep_distinct_ids_and_skip_classification() {
+        for (cmd, expected) in [
+            (
+                "npm test -- --testPathPattern=auth",
+                "npm test --testPathPattern=auth",
+            ),
+            (
+                "npm test -- --testPathPattern auth",
+                "npm test --testPathPattern=auth",
+            ),
+            (
+                "npm test -- --testPathIgnorePatterns=e2e",
+                "npm test --testPathIgnorePatterns=e2e",
+            ),
+            ("npm test -- --exclude=e2e", "npm test --exclude=e2e"),
+            ("npm test -- --only", "npm test --only"),
+            ("npm test -- -i", "npm test -i"),
+            (
+                "npm test -- --runTestsByPath auth.test.js",
+                "npm test auth.test.js --runTestsByPath",
+            ),
+            ("npm test -- --grep auth", "npm test --grep=auth"),
+            ("npm test -- -t auth", "npm test -t=auth"),
+            (
+                "npm test -- --customFilter=auth",
+                "npm test --customFilter=auth",
+            ),
+            ("jest --testPathPattern=auth", "jest --testPathPattern=auth"),
+            (
+                "jest --testPathIgnorePatterns=e2e",
+                "jest --testPathIgnorePatterns=e2e",
+            ),
+            ("vitest --exclude=e2e", "vitest --exclude=e2e"),
+            ("pytest --ignore=e2e", "pytest --ignore=e2e"),
+            ("pytest --ignore e2e", "pytest --ignore=e2e"),
+            ("pytest --ignore-glob=*e2e*", "pytest --ignore-glob=*e2e*"),
+            (
+                "pytest --deselect=tests/test_a.py::test_slow",
+                "pytest --deselect=tests/test_a.py::test_slow",
+            ),
+            ("pytest --maxfail=1", "pytest --maxfail=1"),
+            ("pytest -m slow", "pytest -m=slow"),
+            (
+                "python3 -m pytest --ignore=e2e",
+                "python3 -m pytest --ignore=e2e",
+            ),
+            ("mvn verify -DskipITs", "mvn verify -DskipITs"),
+            ("mvn verify -DskipITs=true", "mvn verify -DskipITs=true"),
+            ("mvn verify -DskipITs=false", "mvn verify"),
+            ("./mvnw verify -DskipITs", "mvnw verify -DskipITs"),
+            (
+                "mvn test -Dsurefire.skip=true",
+                "mvn test -Dsurefire.skip=true",
+            ),
+            (
+                "mvn verify -Dfailsafe.skip=true",
+                "mvn verify -Dfailsafe.skip=true",
+            ),
+            ("mvn test -Dsurefire.skip=false", "mvn test"),
+            ("mvn test -Dtest=AuthTest", "mvn test -Dtest=AuthTest"),
+            ("mvn verify -Dit.test=AuthIT", "mvn verify -Dit.test=AuthIT"),
+            ("gradle test -x :test", "gradle test -x=:test"),
+            ("./gradlew test -x :test", "gradlew test -x=:test"),
+            (
+                "gradle test -x :subproject:test",
+                "gradle test -x=:subproject:test",
+            ),
+            ("gradle check -x :check", "gradle check -x=:check"),
+            (
+                "gradle check --exclude-task :integrationTest",
+                "gradle check -x=:integrationTest",
+            ),
+            (
+                "gradle test --tests com.example.AuthTest",
+                "gradle test --tests=com.example.AuthTest",
+            ),
+            ("go test -parallel 2 ./...", "go test ./..."),
+            (
+                "node --test --test-name-pattern=auth",
+                "node --test --test-name-pattern=auth",
+            ),
+            (
+                "node --test --test-skip-pattern=e2e",
+                "node --test --test-skip-pattern=e2e",
+            ),
+            (
+                "npm test -- --selectProjects unit",
+                "npm test --selectProjects=unit",
+            ),
+            ("npm test -- -o", "npm test --onlyChanged"),
+            (
+                "npm test -- --changedSince main",
+                "npm test --changedSince=main",
+            ),
+            ("pytest -o testpaths=unit", "pytest -o=testpaths=unit"),
+            ("gradle test -x :app:test", "gradle test -x=:app:test"),
+            ("gradle test -x *Test*", "gradle test -x=*Test*"),
+            ("gradle test -x javadoc", "gradle test -x=javadoc"),
+        ] {
+            assert_eq!(check_id_for("shell_exec", cmd), expected, "for `{cmd}`");
+        }
+
+        for skipped in [
+            "pytest --ignore=e2e",
+            "pytest --ignore-glob=*e2e*",
+            "pytest --deselect=tests/test_a.py::test_slow",
+            "pytest --co",
+            "python3 -m pytest --ignore=e2e",
+            "jest --testPathIgnorePatterns=e2e",
+            "npm test -- --testPathIgnorePatterns=e2e",
+            "vitest --exclude=e2e",
+            "mvn verify -DskipITs",
+            "mvn verify -DskipITs=true",
+            "./mvnw verify -DskipITs",
+            "mvn test -Dsurefire.skip=true",
+            "mvn test -Dsurefire.skipTests=true",
+            "mvn verify -Dfailsafe.skip=true",
+            "gradle test -x :test",
+            "./gradlew test -x :test",
+            "gradle test -x :subproject:test",
+            "gradle test -x :app:test",
+            "gradle test -x *Test*",
+            "gradle check -x :check",
+            "gradle check --exclude-task :integrationTest",
+            "node --test --test-skip-pattern=e2e",
+        ] {
+            let id = check_id_for("shell_exec", skipped);
+            assert!(
+                check_id_skips_requested_tests(&id),
+                "`{skipped}` (`{id}`) must trigger check_id_skips_requested_tests"
+            );
+        }
+
+        for not_skipped in [
+            "npm test -- --testPathPattern=auth",
+            "jest --testPathPattern=auth",
+            "pytest -k login",
+            "pytest -m unit",
+            "mvn verify -DskipITs=false",
+            "mvn test -Dsurefire.skip=false",
+            "mvn test -Dsurefire.skipTests=false",
+            "mvn verify -Dfailsafe.skip=false",
+            "gradle test --tests com.example.AuthTest",
+            "gradle test -x javadoc",
+            "node --test --test-name-pattern=auth",
+        ] {
+            let id = check_id_for("shell_exec", not_skipped);
+            assert!(
+                !check_id_skips_requested_tests(&id),
+                "`{not_skipped}` (`{id}`) executes tests and must NOT be marked skipped"
+            );
+        }
+
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        // None of the narrowed or test-skipping passes may clear an unrestricted failure.
+        for (bad_pass, unrestricted_fail) in [
+            ("npm test -- --testPathPattern=auth", "npm test"),
+            ("npm test -- --testPathIgnorePatterns=e2e", "npm test"),
+            ("npm test -- --exclude=e2e", "npm test"),
+            ("npm test -- --only", "npm test"),
+            ("npm test -- -i", "npm test"),
+            ("npm test -- --runTestsByPath auth.test.js", "npm test"),
+            ("npm test -- --customFilter=auth", "npm test"),
+            ("jest --testPathPattern=auth", "jest"),
+            ("jest --testPathIgnorePatterns=e2e", "jest"),
+            ("vitest --exclude=e2e", "vitest"),
+            ("pytest --ignore=e2e", "pytest"),
+            ("pytest --ignore-glob=*e2e*", "pytest"),
+            ("pytest --deselect=tests/test_a.py::test_slow", "pytest"),
+            ("pytest --maxfail=1", "pytest"),
+            ("mvn verify -DskipITs", "mvn verify"),
+            ("mvn test -Dsurefire.skip=true", "mvn test"),
+            ("mvn verify -Dfailsafe.skip=true", "mvn verify"),
+            ("gradle test -x :test", "gradle test"),
+            ("gradle test -x :subproject:test", "gradle test"),
+            ("gradle check -x :check", "gradle check"),
+            (
+                "gradle check --exclude-task :integrationTest",
+                "gradle check",
+            ),
+            ("node --test --test-name-pattern=auth", "node --test"),
+            ("node --test --test-skip-pattern=e2e", "node --test"),
+        ] {
+            assert!(
+                !pass(bad_pass).clears(&fail(unrestricted_fail)),
+                "passing `{bad_pass}` must NOT clear failing `{unrestricted_fail}`"
+            );
+            let mut ledger = VerificationLedger::default();
+            ledger.record(fail(unrestricted_fail));
+            ledger.record(pass(bad_pass));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "ledger must keep `{unrestricted_fail}` blocking after passing `{bad_pass}`"
+            );
+        }
+
+        // Unrestricted passes still clear narrowed / skipped failures.
+        for (full_pass, narrow_fail) in [
+            ("npm test", "npm test -- --testPathPattern=auth"),
+            ("jest", "jest --testPathPattern=auth"),
+            ("pytest", "pytest --ignore=e2e"),
+            ("mvn verify", "mvn verify -DskipITs"),
+            ("gradle test", "gradle test -x :test"),
+            ("node --test", "node --test --test-name-pattern=auth"),
+        ] {
+            assert!(
+                pass(full_pass).clears(&fail(narrow_fail)),
+                "passing `{full_pass}` must clear failing `{narrow_fail}`"
+            );
+        }
+    }
+
+    #[test]
+    fn dash_c_is_compile_only_for_go_and_config_path_for_pytest_jest_vitest() {
+        // Go `-c` remains compile-only (skips test execution).
+        let go_id = check_id_for("shell_exec", "go test -c");
+        assert_eq!(go_id, "go test -c");
+        assert!(
+            check_id_skips_requested_tests(&go_id),
+            "`go test -c` must still be treated as compile-only / skipping tests"
+        );
+        let go_pkg_id = check_id_for("shell_exec", "go test -c ./...");
+        assert_eq!(go_pkg_id, "go test ./... -c");
+        assert!(check_id_skips_requested_tests(&go_pkg_id));
+
+        // Pytest / Jest / Vitest `-c` and `--config` consume the config path
+        // into the check id without leaving a stray positional and do NOT set
+        // the skip bit.
+        for (cmd, expected) in [
+            ("pytest -c pytest.ini", "pytest -c=pytest.ini"),
+            ("pytest -c=pytest.ini", "pytest -c=pytest.ini"),
+            ("pytest -cpytest.ini", "pytest -c=pytest.ini"),
+            (
+                "python3 -m pytest -c pytest.ini",
+                "python3 -m pytest -c=pytest.ini",
+            ),
+            (
+                "pytest -c pytest.ini tests/test_auth.py",
+                "pytest tests/test_auth.py -c=pytest.ini",
+            ),
+            ("jest -c jest.config.js", "jest -c=jest.config.js"),
+            ("jest --config jest.config.js", "jest -c=jest.config.js"),
+            ("jest --config=jest.config.js", "jest -c=jest.config.js"),
+            (
+                "npm test -- -c jest.config.js",
+                "npm test -c=jest.config.js",
+            ),
+            ("npx jest -c jest.config.js", "npx jest -c=jest.config.js"),
+            ("vitest -c vitest.config.ts", "vitest -c=vitest.config.ts"),
+            (
+                "vitest --config vitest.config.ts",
+                "vitest -c=vitest.config.ts",
+            ),
+        ] {
+            let id = check_id_for("shell_exec", cmd);
+            assert_eq!(id, expected, "for `{cmd}`");
+            assert!(
+                !check_id_skips_requested_tests(&id),
+                "`{cmd}` (`{id}`) runs tests with a config file and must NOT skip tests"
+            );
+        }
+
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        // Same config clears its own failures and narrowed runs under that
+        // config (even when narrowing flags sort before `-c=…`).
+        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c=pytest.ini")));
+        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c pytest.ini --lf")));
+        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c pytest.ini -k auth")));
+        assert!(pass("jest -c jest.config.js").clears(&fail("jest --config jest.config.js")));
+        assert!(pass("jest -c jest.config.js")
+            .clears(&fail("jest -c jest.config.js --testPathPattern=auth")));
+        // A custom config file can change testpaths/addopts, so it does not
+        // forge clearance for an unrestricted default-config failure.
+        assert!(!pass("pytest -c pytest.ini").clears(&fail("pytest")));
+        assert!(!pass("jest -c jest.config.js").clears(&fail("jest")));
+        assert!(!pass("go test -c").clears(&fail("go test")));
+    }
 }
 
 /// Boolean flags of non-cargo runners that select a SUBSET of the suite
@@ -1622,11 +2016,7 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
         return shape.render();
     }
     let (segment_words, _assignments) = check_segment_words(text);
-    let words: Vec<&str> = segment_words
-        .into_iter()
-        .filter(|w| !w.starts_with('-') || SUBSET_BOOL_FLAGS.contains(w))
-        .collect();
-    match words.as_slice() {
+    match segment_words.as_slice() {
         [] => match tool {
             "cargo_test" => "cargo test".to_string(),
             "cargo_check" => "cargo check".to_string(),
@@ -1634,51 +2024,768 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
             "cargo_fmt" => "cargo fmt".to_string(),
             other => other.to_string(),
         },
-        // `python3 -m pytest` / `python3 -m unittest`: the module is the check,
-        // and it is behind a flag the filter above dropped.
+        // Shell syntax checks (`bash -n s.sh`) keep `-n` in place before the
+        // script path so `VerificationRecord::clears` matches `bash -n <script>`.
+        [shell, ..] if matches!(*shell, "bash" | "sh" | "zsh" | "dash") => {
+            let words: Vec<&str> = segment_words
+                .iter()
+                .copied()
+                .filter(|w| !w.starts_with('-') || SUBSET_BOOL_FLAGS.contains(w))
+                .collect();
+            words.join(" ")
+        }
+        // `python3 -m pytest` / `python3 -m unittest` / `node --test` / `node --check app.js`.
         [interp, rest @ ..] if interp.starts_with("python") || *interp == "node" => {
-            let has_m = text.split_whitespace().any(|w| w == "-m");
-            let (module, selectors) = if has_m {
-                let m = text
-                    .split_whitespace()
-                    .skip_while(|w| *w != "-m")
-                    .nth(1)
-                    .unwrap_or("script");
-                let sel = rest.iter().copied().filter(|w| *w != m).collect::<Vec<_>>();
-                (m, sel)
-            } else {
-                let m = rest.first().copied().unwrap_or("script");
-                let sel = if rest.len() > 1 {
-                    rest[1..].to_vec()
-                } else {
-                    Vec::new()
-                };
-                (m, sel)
-            };
-            // `-m` stays in the id: the id is shown to the model as the
-            // failing command, and `python3 pytest` is a different (usually
-            // non-existent) command — it runs a FILE named `pytest`.
-            let module = if has_m {
-                format!("-m {module}")
-            } else {
-                module.to_string()
-            };
-            if selectors.is_empty() {
-                format!("{interp} {module}")
-            } else {
-                format!("{interp} {module} {}", selectors.join(" "))
+            if let Some(m_pos) = rest.iter().position(|w| *w == "-m") {
+                let module = rest.get(m_pos + 1).copied().unwrap_or("script");
+                let mut remaining: Vec<&str> = Vec::with_capacity(rest.len());
+                for (idx, &w) in rest.iter().enumerate() {
+                    if idx == m_pos || idx == m_pos + 1 {
+                        continue;
+                    }
+                    // Drop cosmetic Python interpreter flags before `-m`
+                    // (e.g. `python3 -u -B -m pytest`), while keeping flags
+                    // like `-O` that alter test execution semantics.
+                    if idx < m_pos && matches!(w, "-u" | "-B" | "-E" | "-s" | "-q") {
+                        continue;
+                    }
+                    remaining.push(w);
+                }
+                let (positionals, mut kept_flags) = collect_non_cargo_tokens(module, &remaining);
+                kept_flags.sort();
+                kept_flags.dedup();
+                let mut out = format!("{interp} -m {module}");
+                for tok in positionals.into_iter().chain(kept_flags) {
+                    out.push(' ');
+                    out.push_str(&tok);
+                }
+                return out;
+            }
+            if *interp == "node" && rest.contains(&"--test") {
+                let (positionals, mut kept_flags) = collect_non_cargo_tokens("node", rest);
+                kept_flags.sort();
+                kept_flags.dedup();
+                let mut out = (*interp).to_string();
+                for tok in positionals.into_iter().chain(kept_flags) {
+                    out.push(' ');
+                    out.push_str(&tok);
+                }
+                return out;
+            }
+            let words: Vec<&str> = segment_words
+                .iter()
+                .copied()
+                .filter(|w| !w.starts_with('-') || SUBSET_BOOL_FLAGS.contains(w))
+                .collect();
+            match words.as_slice() {
+                [single] => (*single).to_string(),
+                [first, second, tail @ ..] => {
+                    if tail.is_empty() {
+                        format!("{first} {second}")
+                    } else {
+                        format!("{first} {second} {}", tail.join(" "))
+                    }
+                }
+                [] => interp.to_string(),
             }
         }
-        [single] => (*single).to_string(),
-        // `cargo test`, `npm run`, `go build`.
-        [first, second, rest @ ..] => {
-            if rest.is_empty() {
-                format!("{first} {second}")
-            } else {
-                format!("{first} {second} {}", rest.join(" "))
+        [first, rest @ ..] => {
+            let (positionals, mut kept_flags) = collect_non_cargo_tokens(first, rest);
+            kept_flags.sort();
+            kept_flags.dedup();
+            let mut out = (*first).to_string();
+            for tok in positionals.into_iter().chain(kept_flags) {
+                out.push(' ');
+                out.push_str(&tok);
             }
+            out
         }
     }
+}
+
+/// Split a non-cargo comparable check identity into leading non-flag tokens
+/// (program, subcommand, positional targets) and trailing flag tokens.
+fn split_non_cargo_id(id: &str) -> (Vec<&str>, std::collections::BTreeSet<&str>) {
+    let mut positionals = Vec::new();
+    let mut flags = std::collections::BTreeSet::new();
+    let mut in_flags = false;
+    for tok in id.split_whitespace() {
+        if !in_flags && tok.starts_with('-') && tok != "-" {
+            in_flags = true;
+        }
+        if in_flags {
+            flags.insert(tok);
+        } else {
+            positionals.push(tok);
+        }
+    }
+    (positionals, flags)
+}
+
+/// Whether a passing non-cargo check `mine` covers a narrower failing check
+/// `theirs`: same program/subcommand/positionals, every flag on `mine` is also
+/// present on `theirs`, and every extra flag on `theirs` is a known narrowing
+/// or test-skipping token.
+fn non_cargo_covers_narrowed(mine: &str, theirs: &str) -> bool {
+    let (mine_pos, mine_flags) = split_non_cargo_id(mine);
+    let (their_pos, their_flags) = split_non_cargo_id(theirs);
+    if mine_pos.is_empty() || mine_pos != their_pos {
+        return false;
+    }
+    if !mine_flags.is_subset(&their_flags) {
+        return false;
+    }
+    let mut extra = their_flags.difference(&mine_flags).copied().peekable();
+    extra.peek().is_some() && extra.all(is_known_narrowing_token)
+}
+
+fn maven_prop_enabled(lower_tok: &str, prop: &str) -> bool {
+    let Some(rest) = lower_tok.strip_prefix("-d") else {
+        return false;
+    };
+    rest == prop
+        || rest
+            .strip_prefix(prop)
+            .and_then(|s| s.strip_prefix('='))
+            .is_some_and(|val| !val.eq_ignore_ascii_case("false") && val != "0")
+}
+
+fn maven_skip_or_ignore_prop(lower_tok: &str) -> bool {
+    const SKIP_PROPS: &[&str] = &[
+        "skiptests",
+        "skipits",
+        "skiputs",
+        "skip.tests",
+        "skip.its",
+        "skip.integration.tests",
+        "skip.unit.tests",
+        "maven.test.skip",
+        "maven.test.skip.exec",
+        "surefire.skip",
+        "surefire.skipexec",
+        "failsafe.skip",
+        "failsafe.skipexec",
+        "failsafe.skipits",
+        "maven.test.failure.ignore",
+        "testfailureignore",
+    ];
+    if SKIP_PROPS
+        .iter()
+        .any(|prop| maven_prop_enabled(lower_tok, prop))
+        || lower_tok
+            .strip_prefix("-dexcludedgroups=")
+            .is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    if let Some(rest) = lower_tok.strip_prefix("-d") {
+        let (key, val) = match rest.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (rest, None),
+        };
+        if (key.starts_with("surefire.skip") || key.starts_with("failsafe.skip"))
+            && key != "surefire.skipafterfailurecount"
+            && key != "failsafe.skipafterfailurecount"
+            && val.is_none_or(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn gradle_excluded_task_skips_tests(raw_task: &str) -> bool {
+    let trimmed = raw_task.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let leaf = trimmed
+        .rsplit(':')
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let lower = leaf.to_ascii_lowercase();
+    let stripped = lower.trim_matches('*');
+    matches!(stripped, "test" | "tests" | "check" | "integrationtest")
+        || lower.ends_with("test")
+        || lower.ends_with("tests")
+        || lower.ends_with("check")
+        || stripped.ends_with("test")
+        || stripped.ends_with("tests")
+        || stripped.ends_with("check")
+}
+
+/// Whether `token` strictly narrows a non-cargo test suite (so a passing
+/// unrestricted run covers a failure carrying only narrowing tokens, while a
+/// narrowed pass never clears the unrestricted suite). Positional package /
+/// directory selectors (`./...`, `./pkg`), config flags (`-c=…`), and
+/// workspace flags (`--workspaces`, `--recursive`, `--filter=…`,
+/// `--projects=…`) are NOT narrowers.
+fn is_known_narrowing_token(token: &str) -> bool {
+    if matches!(
+        token,
+        "--lf"
+            | "--last-failed"
+            | "--ff"
+            | "--failed-first"
+            | "--sw"
+            | "--stepwise"
+            | "--stepwise-skip"
+            | "-short"
+            | "--onlychanged"
+            | "--only-changed"
+            | "--onlyChanged"
+            | "--changed"
+            | "--onlyFailures"
+            | "--findRelatedTests"
+            | "--runTestsByPath"
+            | "--only"
+            | "--test-only"
+            | "-i"
+            | "--invert"
+            | "-x"
+            | "--exitfirst"
+            | "-b"
+            | "--bail"
+            | "--passWithNoTests"
+            | "--collect-only"
+            | "--collectonly"
+            | "--co"
+            | "--listTests"
+            | "--list-tests"
+            | "--list"
+            | "--no-run"
+            | "--dry-run"
+    ) {
+        return true;
+    }
+    if token.starts_with("-k=")
+        || token.starts_with("-m=")
+        || token.starts_with("--ignore=")
+        || token.starts_with("--ignore-glob=")
+        || token.starts_with("--deselect=")
+        || token.starts_with("--maxfail=")
+        || token.starts_with("-run=")
+        || token.starts_with("--run=")
+        || token.starts_with("-skip=")
+        || token.starts_with("--skip=")
+        || token.starts_with("-list=")
+        || token.starts_with("--tests=")
+        || token.starts_with("-x=")
+        || token.starts_with("--exclude-task=")
+        || token.starts_with("-t=")
+        || token.starts_with("--testNamePattern=")
+        || token.starts_with("--test-name-pattern=")
+        || token.starts_with("--test-skip-pattern=")
+        || token.starts_with("--testPathPattern=")
+        || token.starts_with("--testPathPatterns=")
+        || token.starts_with("--testPathIgnorePatterns=")
+        || token.starts_with("--grep=")
+        || token.starts_with("--fgrep=")
+        || token.starts_with("--exclude=")
+        || token.starts_with("--spec=")
+        || token.starts_with("--changedSince=")
+        || token.starts_with("--shard=")
+        || token.starts_with("--test-shard=")
+        || token.starts_with("--testMatch=")
+        || token.starts_with("--testRegex=")
+        || token.starts_with("--bail=")
+    {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("-dtest=")
+        || lower.starts_with("-dit.test=")
+        || lower.starts_with("-dgroups=")
+        || lower.starts_with("-dexcludedgroups=")
+        || maven_skip_or_ignore_prop(&lower)
+}
+
+/// Whether `check_id` carries compile-only / skipped-test / test-exclusion /
+/// dry-run flags that prevented requested tests from running (`go test -c`,
+/// `mvn test -DskipTests`, `mvn verify -DskipITs`,
+/// `mvn test -Dsurefire.skip=true`, `gradle test -x=:test`,
+/// `pytest --ignore=e2e`, `jest --testPathIgnorePatterns=e2e`,
+/// `pytest --collect-only`, `--no-run`, `--dry-run`).
+pub fn check_id_skips_requested_tests(check_id: &str) -> bool {
+    let mut tokens = check_id.split_whitespace();
+    let runner = tokens.next().unwrap_or("");
+    let is_go = runner == "go";
+    let is_make = matches!(runner, "make" | "gmake");
+    let is_dotnet = runner == "dotnet";
+    tokens.any(|tok| {
+        if is_go
+            && (tok == "-c"
+                || (tok.starts_with("-c=") && !tok.eq_ignore_ascii_case("-c=false"))
+                || tok == "-n"
+                || tok.starts_with("-list="))
+        {
+            return true;
+        }
+        if is_make && matches!(tok, "-n" | "--just-print" | "--recon") {
+            return true;
+        }
+        if is_dotnet && tok == "-t" {
+            return true;
+        }
+        if matches!(
+            tok,
+            "--no-run"
+                | "--collect-only"
+                | "--collectonly"
+                | "--co"
+                | "--dry-run"
+                | "--listTests"
+                | "--list-tests"
+                | "--list"
+                | "--clearCache"
+        ) {
+            return true;
+        }
+        if tok
+            .strip_prefix("-x=")
+            .or_else(|| tok.strip_prefix("--exclude-task="))
+            .is_some_and(gradle_excluded_task_skips_tests)
+        {
+            return true;
+        }
+        if matches!(
+            tok,
+            "--ignore" | "--ignore-glob" | "--deselect" | "--testPathIgnorePatterns"
+        ) || tok.starts_with("--ignore=")
+            || tok.starts_with("--ignore-glob=")
+            || tok.starts_with("--deselect=")
+            || tok.starts_with("--testPathIgnorePatterns=")
+            || tok.starts_with("--exclude=")
+            || tok.starts_with("--test-skip-pattern=")
+            || tok.starts_with("-skip=")
+            || tok.starts_with("--skip=")
+        {
+            return true;
+        }
+        let lower = tok.to_ascii_lowercase();
+        maven_skip_or_ignore_prop(&lower)
+    })
+}
+
+/// Partition non-cargo runner arguments into positional targets/subcommands and
+/// canonicalized scope / narrowing / exclusion / skip-test flags. Only known
+/// cosmetic output and parallelism flags (`-q`, `-v`, `-count=1`,
+/// `--runInBand`, …) are dropped; every selection, exclusion, skip, config, or
+/// unrecognized flag is retained (fail-closed) so narrower or test-skipping
+/// invocations can never collapse onto the unrestricted check identity.
+fn collect_non_cargo_tokens(runner: &str, args: &[&str]) -> (Vec<String>, Vec<String>) {
+    let effective_runner = if matches!(
+        runner,
+        "npx" | "pnpx" | "bunx" | "uv" | "poetry" | "pipenv" | "hatch" | "pdm" | "bundle"
+    ) {
+        args.iter()
+            .copied()
+            .find(|w| {
+                matches!(
+                    *w,
+                    "pytest" | "unittest" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit"
+                )
+            })
+            .unwrap_or(runner)
+    } else {
+        runner
+    };
+    let is_js_runner = matches!(
+        effective_runner,
+        "jest" | "vitest" | "mocha" | "npm" | "pnpm" | "yarn" | "npx" | "bun" | "bunx" | "pnpx"
+    );
+
+    let mut positionals = Vec::new();
+    let mut kept_flags = Vec::new();
+    let mut iter = args.iter().copied().peekable();
+    while let Some(word) = iter.next() {
+        if word == "--" {
+            continue;
+        }
+        if !word.starts_with('-') || word == "-" {
+            positionals.push(word.to_string());
+            continue;
+        }
+        if matches!(effective_runner, "mvn" | "mvnw") {
+            if let Some(prop) = word.strip_prefix("-D") {
+                let lower = prop.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "skiptests=false"
+                        | "skipits=false"
+                        | "skiputs=false"
+                        | "skip.tests=false"
+                        | "skip.its=false"
+                        | "skip.integration.tests=false"
+                        | "skip.unit.tests=false"
+                        | "maven.test.skip=false"
+                        | "maven.test.skip.exec=false"
+                        | "surefire.skip=false"
+                        | "surefire.skipexec=false"
+                        | "failsafe.skip=false"
+                        | "failsafe.skipexec=false"
+                        | "failsafe.skipits=false"
+                        | "maven.test.failure.ignore=false"
+                        | "testfailureignore=false"
+                ) || ((lower.starts_with("surefire.skip") || lower.starts_with("failsafe.skip"))
+                    && lower.ends_with("=false"))
+                {
+                    continue;
+                }
+                if maven_skip_or_ignore_prop(&format!("-d{lower}"))
+                    || lower.starts_with("test=")
+                    || lower.starts_with("it.test=")
+                    || lower.starts_with("groups=")
+                    || lower.starts_with("excludedgroups=")
+                    || lower.starts_with("surefire.")
+                    || lower.starts_with("failsafe.")
+                    || lower.starts_with("failifnotests=")
+                {
+                    kept_flags.push(word.to_string());
+                }
+                continue;
+            }
+            if word.len() > 2 && word.starts_with("-P") && !word.starts_with("-P=") {
+                kept_flags.push(format!("-P={}", &word[2..]));
+                continue;
+            }
+        }
+
+        let (flag, inline_value) = match word.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (word, None),
+        };
+        // Pytest combined short output-only flags (`-sv`, `-vv`, `-qv`, `-ra`,
+        // `-rfE`, …) are cosmetic and dropped before short-flag splitting.
+        if effective_runner == "pytest"
+            && inline_value.is_none()
+            && flag.starts_with('-')
+            && !flag.starts_with("--")
+            && flag.len() > 1
+        {
+            let tail = &flag[1..];
+            if tail.chars().all(|c| matches!(c, 'v' | 'q' | 's')) {
+                continue;
+            }
+            if tail.starts_with('r') && tail.len() > 1 {
+                continue;
+            }
+        }
+        let (flag, inline_value) = if effective_runner != "go"
+            && flag.len() > 2
+            && !flag.starts_with("--")
+            && inline_value.is_none()
+            && flag != "-short"
+            && flag != "-race"
+            && flag != "-ws"
+            && flag != "-pl"
+            && flag != "-am"
+            && flag != "-amd"
+            && flag != "-ntp"
+            && flag != "-nsu"
+            && flag.is_char_boundary(2)
+            && (matches!(&flag[..2], "-w" | "-F" | "-k" | "-x" | "-p" | "-P" | "-C")
+                || (&flag[..2] == "-c"
+                    && matches!(
+                        effective_runner,
+                        "pytest" | "jest" | "vitest" | "mocha" | "gradle" | "gradlew"
+                    ))
+                || (&flag[..2] == "-m" && effective_runner == "pytest"))
+        {
+            (&flag[..2], Some(&flag[2..]))
+        } else {
+            (flag, inline_value)
+        };
+
+        match flag {
+            "-c" if effective_runner == "go" => {
+                if inline_value.is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+                    continue;
+                }
+                match inline_value {
+                    Some(v) => kept_flags.push(format!("-c={v}")),
+                    None => kept_flags.push("-c".to_string()),
+                }
+            }
+            "-c" | "--config" | "--config-file"
+                if effective_runner == "pytest"
+                    || is_js_runner
+                    || matches!(effective_runner, "gradle" | "gradlew") =>
+            {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-c={v}"));
+            }
+            "--settings-file" if matches!(effective_runner, "gradle" | "gradlew") => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-c={v}"));
+            }
+            "-c" | "--lax-checksums" | "-C" | "--strict-checksums"
+                if matches!(effective_runner, "mvn" | "mvnw") => {}
+            "-list" | "--list" if effective_runner == "go" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-list={v}"));
+            }
+            "--lf" | "--last-failed" | "--ff" | "--failed-first" | "--sw" | "--stepwise"
+            | "--stepwise-skip" | "-short" | "--onlychanged" | "--only-changed"
+            | "--onlyChanged" | "--changed" | "--onlyFailures" | "--findRelatedTests"
+            | "--runTestsByPath" | "--only" | "--test-only" | "--invert" | "--check"
+            | "--no-run" | "--collect-only" | "--collectonly" | "--co" | "--dry-run"
+            | "--listTests" | "--list-tests" | "--list" | "--clearCache" | "--passWithNoTests"
+            | "--bail" | "--exitfirst" | "-race" | "--test" => match inline_value {
+                Some(v) => kept_flags.push(format!("{flag}={v}")),
+                None => kept_flags.push(flag.to_string()),
+            },
+            "-o" if is_js_runner => {
+                kept_flags.push("--onlyChanged".to_string());
+            }
+            "-i" if is_js_runner => {
+                kept_flags.push("-i".to_string());
+            }
+            "-i" | "--info" if matches!(effective_runner, "gradle" | "gradlew") => {}
+            "-b" if is_js_runner => match inline_value {
+                Some(v) => kept_flags.push(format!("-b={v}")),
+                None => kept_flags.push("-b".to_string()),
+            },
+            "-b" | "--build-file" if matches!(effective_runner, "gradle" | "gradlew") => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-b={v}"));
+            }
+            "-f" if matches!(
+                effective_runner,
+                "jest" | "npm" | "pnpm" | "yarn" | "npx" | "bun"
+            ) =>
+            {
+                kept_flags.push("-f".to_string());
+            }
+            "-f" | "--fgrep" if effective_runner == "mocha" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("--fgrep={v}"));
+            }
+            "-f" | "--file" if matches!(effective_runner, "mvn" | "mvnw" | "make" | "gmake") => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-f={v}"));
+            }
+            "-n" if matches!(
+                effective_runner,
+                "make" | "gmake" | "go" | "bash" | "sh" | "zsh" | "dash"
+            ) =>
+            {
+                kept_flags.push("-n".to_string());
+            }
+            "-n" if effective_runner == "pytest" => {
+                let _ = flag_value(inline_value, &mut iter);
+            }
+            "--workspaces" | "-ws" => {
+                kept_flags.push("--workspaces".to_string());
+            }
+            "-r" | "--recursive" if matches!(effective_runner, "pnpm" | "npm" | "yarn" | "bun") => {
+                kept_flags.push("--recursive".to_string());
+            }
+            "-r" if effective_runner == "pytest" => {
+                let _ = flag_value(inline_value, &mut iter);
+            }
+            "-am" | "--also-make" | "-amd" | "--also-make-dependents"
+                if matches!(effective_runner, "mvn" | "mvnw") =>
+            {
+                kept_flags.push(flag.to_string());
+            }
+            "-w" | "--workspace" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("--workspace={v}"));
+            }
+            "-F" | "--filter" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("--filter={v}"));
+            }
+            "-pl" | "--projects" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("--projects={v}"));
+            }
+            "-P" | "--activate-profiles" if matches!(effective_runner, "mvn" | "mvnw") => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-P={v}"));
+            }
+            "-P" | "--project-prop" if matches!(effective_runner, "gradle" | "gradlew") => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-P={v}"));
+            }
+            "-p" | "--project" | "--project-dir" => {
+                let v = flag_value(inline_value, &mut iter);
+                if !matches!(effective_runner, "pytest" | "go") {
+                    kept_flags.push(format!("-p={v}"));
+                }
+            }
+            "-x" | "--exclude-task" if matches!(effective_runner, "gradle" | "gradlew") => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-x={v}"));
+            }
+            "-x" if effective_runner == "pytest" => {
+                kept_flags.push("-x".to_string());
+            }
+            "-x" if effective_runner == "go" => {}
+            "--tests" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("--tests={v}"));
+            }
+            "-k" if matches!(effective_runner, "make" | "gmake") => {}
+            "-k" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-k={v}"));
+            }
+            "-m" if effective_runner == "pytest" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-m={v}"));
+            }
+            "--ignore" | "--ignore-glob" | "--deselect" | "--maxfail" | "--rootdir"
+            | "--confcutdir" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("{flag}={v}"));
+            }
+            "-run" | "--run" if effective_runner == "go" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-run={v}"));
+            }
+            "--run" if is_js_runner && inline_value.is_none() => {}
+            "-skip" | "--skip" if effective_runner == "go" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-skip={v}"));
+            }
+            "-bench" | "--bench" | "-tags" | "--tags" | "-fuzz" | "--fuzz"
+                if effective_runner == "go" =>
+            {
+                let v = flag_value(inline_value, &mut iter);
+                let canon = flag.trim_start_matches('-');
+                kept_flags.push(format!("-{canon}={v}"));
+            }
+            "-t" if is_js_runner => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-t={v}"));
+            }
+            "--testNamePattern"
+            | "--test-name-pattern"
+            | "--test-skip-pattern"
+            | "--testPathPattern"
+            | "--testPathPatterns"
+            | "--testPathIgnorePatterns"
+            | "--grep"
+            | "--fgrep"
+            | "--exclude"
+            | "--spec"
+            | "--changedSince"
+            | "--selectProjects"
+            | "--shard"
+            | "--test-shard"
+            | "--testMatch"
+            | "--testRegex" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("{flag}={v}"));
+            }
+            "-g" if is_js_runner => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("--grep={v}"));
+            }
+            "--cwd" | "-C" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("{flag}={v}"));
+            }
+            "-count" | "--count" | "-timeout" | "--timeout" | "-parallel" | "--parallel"
+            | "-cpu" | "--cpu" | "-covermode" | "-coverprofile" | "-coverpkg" | "-memprofile"
+            | "-cpuprofile" | "-blockprofile" | "-mutexprofile" | "-trace" | "-outputdir"
+                if effective_runner == "go" =>
+            {
+                let _ = flag_value(inline_value, &mut iter);
+            }
+            "-o" | "--override-ini" if effective_runner == "pytest" => {
+                let v = flag_value(inline_value, &mut iter);
+                kept_flags.push(format!("-o={v}"));
+            }
+            "--color" | "--tb" | "--capture" | "--show-capture" | "--verbosity" | "--junitxml"
+            | "--junit-xml" | "--html" | "--basetemp" | "--log-level" | "--log-cli-level"
+            | "--durations" | "--durations-min" | "--dist"
+                if effective_runner == "pytest" =>
+            {
+                let _ = flag_value(inline_value, &mut iter);
+            }
+            "--maxWorkers" | "--maxConcurrency" | "--reporters" | "--reporter" | "--outputFile"
+            | "--cacheDirectory" | "--testTimeout" | "--loglevel"
+                if is_js_runner =>
+            {
+                let _ = flag_value(inline_value, &mut iter);
+            }
+            "--console" | "--warning-mode" | "--max-workers" | "-g" | "--gradle-user-home"
+                if matches!(effective_runner, "gradle" | "gradlew") =>
+            {
+                let _ = flag_value(inline_value, &mut iter);
+            }
+            "-T" | "--threads" | "-l" | "--log-file"
+                if matches!(effective_runner, "mvn" | "mvnw") =>
+            {
+                let _ = flag_value(inline_value, &mut iter);
+            }
+            // Cosmetic output, verbosity, caching, and daemon flags.
+            "-q"
+            | "--quiet"
+            | "--silent"
+            | "-v"
+            | "-vv"
+            | "-vvv"
+            | "--verbose"
+            | "--no-color"
+            | "--no-colors"
+            | "--colors"
+            | "--color"
+            | "--runInBand"
+            | "--no-cache"
+            | "--ci"
+            | "--no-header"
+            | "--no-summary"
+            | "--showlocals"
+            | "--full-trace"
+            | "--disable-warnings"
+            | "--json"
+            | "--cover"
+            | "--no-daemon"
+            | "--daemon"
+            | "--stacktrace"
+            | "--full-stacktrace"
+            | "--parallel"
+            | "--no-parallel"
+            | "--build-cache"
+            | "--no-build-cache"
+            | "--configuration-cache"
+            | "--no-configuration-cache"
+            | "--rerun-tasks"
+            | "--offline"
+            | "--scan"
+            | "--no-scan"
+            | "--refresh-dependencies"
+            | "--batch-mode"
+            | "--errors"
+            | "--debug"
+            | "--no-transfer-progress"
+            | "--update-snapshots"
+            | "--no-snapshot-updates"
+            | "--show-version"
+            | "--no-coverage"
+            | "--coverage"
+            | "--expand"
+            | "--no-stack-trace"
+            | "--forceExit"
+            | "--detectOpenHandles" => {}
+            "-B" | "-X" | "-e" | "-V" | "-ntp" | "-o" | "-U" | "-nsu"
+                if matches!(effective_runner, "mvn" | "mvnw") => {}
+            "-d" | "-s" | "-S" if matches!(effective_runner, "gradle" | "gradlew") => {}
+            "-s" | "-l" if effective_runner == "pytest" => {}
+            "-json" | "-cover" | "-a" if effective_runner == "go" => {}
+            // Fail-closed: retain any unrecognized flag so new selection or
+            // exclusion flags can never silently collapse onto the base check.
+            other => match inline_value {
+                Some(v) => kept_flags.push(format!("{other}={v}")),
+                None => kept_flags.push(other.to_string()),
+            },
+        }
+    }
+    (positionals, kept_flags)
 }
 
 /// Outstanding verification failures, one per check identity.
@@ -1869,6 +2976,9 @@ impl VerificationLedger {
                 continue;
             };
             let pass_id = check_id_for(&call.tool_name, cmd);
+            if check_id_skips_requested_tests(&pass_id) {
+                continue;
+            }
             let pass_comp = comparable_id(&pass_id);
             self.outstanding.retain(|failed| {
                 !(last_successful_verification_mutation_sequence >= failed.mutation_sequence

@@ -58,6 +58,7 @@ pub struct WorkspaceGraphSummary {
     pub dependency_edges: usize,
     pub contains_edges: usize,
     pub cycle_count: usize,
+    pub focus_matched: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +92,46 @@ pub fn render_workspace_graph(
 ) -> Result<String> {
     let graph = build_workspace_graph(options)?;
     let renderer = GraphRenderer::new().with_direction("LR").cluster();
-    Ok(renderer.render(&graph, format))
+    let rendered = renderer.render(&graph, format);
+    if let (false, Some(focus)) = (
+        graph.focus_matched,
+        options
+            .focus
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let safe_focus = focus.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
+        return Ok(match format {
+            OutputFormat::Ascii => {
+                format!("Focus: {safe_focus} (no matching nodes found)\n{rendered}")
+            }
+            OutputFormat::Dot => {
+                format!("// Focus: {safe_focus} (no matching nodes found)\n{rendered}")
+            }
+            OutputFormat::Mermaid => {
+                format!("%% Focus: {safe_focus} (no matching nodes found)\n{rendered}")
+            }
+            OutputFormat::PlantUml => {
+                format!("' Focus: {safe_focus} (no matching nodes found)\n{rendered}")
+            }
+            OutputFormat::Json => {
+                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&rendered) {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "focus".to_string(),
+                            serde_json::Value::String(focus.to_string()),
+                        );
+                        obj.insert("focus_matched".to_string(), serde_json::Value::Bool(false));
+                    }
+                    serde_json::to_string_pretty(&value).unwrap_or(rendered)
+                } else {
+                    rendered
+                }
+            }
+        });
+    }
+    Ok(rendered)
 }
 
 pub fn summarize_graph(graph: &CodeGraph) -> WorkspaceGraphSummary {
@@ -132,6 +172,7 @@ pub fn summarize_graph(graph: &CodeGraph) -> WorkspaceGraphSummary {
         dependency_edges,
         contains_edges,
         cycle_count: graph.find_cycles().len(),
+        focus_matched: graph.focus_matched,
     }
 }
 
@@ -237,9 +278,14 @@ fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
                     add_import_edges(
                         &mut graph,
                         &mut edge_keys,
+                        file,
+                        &root,
+                        &workspace_name,
                         source_id,
                         linker.extract_imports(&content, "rust"),
+                        &file_nodes,
                         &symbols_by_name,
+                        &symbol_file_by_id,
                     );
                 }
             }
@@ -303,24 +349,160 @@ fn symbol_kind_to_node_type(kind: &SymbolKind) -> NodeType {
     }
 }
 
+fn resolve_module_file(
+    base_dir: &Path,
+    segments: &[&str],
+    file_nodes: &HashMap<PathBuf, String>,
+) -> Option<PathBuf> {
+    if segments.is_empty() {
+        let mod_rs = base_dir.join("mod.rs");
+        if file_nodes.contains_key(&mod_rs) {
+            return Some(mod_rs);
+        }
+        let lib_rs = base_dir.join("lib.rs");
+        if file_nodes.contains_key(&lib_rs) {
+            return Some(lib_rs);
+        }
+        return None;
+    }
+
+    let mut joined = base_dir.to_path_buf();
+    for seg in segments {
+        joined.push(seg);
+    }
+    let rs_candidate = joined.with_extension("rs");
+    if file_nodes.contains_key(&rs_candidate) {
+        return Some(rs_candidate);
+    }
+    let mod_candidate = joined.join("mod.rs");
+    if file_nodes.contains_key(&mod_candidate) {
+        return Some(mod_candidate);
+    }
+    None
+}
+
+fn source_module_dir(source_file: &Path) -> PathBuf {
+    let file_name = source_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        source_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        // For `src/foo.rs`, `self::bar` lives under `src/foo/bar.rs`, while
+        // `super::baz` lives in `src/baz.rs` (`source_file.parent()`).
+        source_file.with_extension("")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_import_edges(
     graph: &mut CodeGraph,
     edge_keys: &mut HashSet<(String, String, EdgeType)>,
+    source_file: &Path,
+    root: &Path,
+    workspace_name: &str,
     source_id: &str,
     imports: Vec<String>,
+    file_nodes: &HashMap<PathBuf, String>,
     symbols_by_name: &HashMap<String, Vec<String>>,
+    symbol_file_by_id: &HashMap<String, PathBuf>,
 ) {
+    let src_root = root.join("src");
+    let crate_ident = workspace_name.replace('-', "_");
+
     for import in imports {
-        let short_name = import.rsplit("::").next().unwrap_or(&import);
-        let Some(targets) = symbols_by_name.get(short_name) else {
+        let raw_segments: Vec<&str> = import.split("::").filter(|s| !s.is_empty()).collect();
+        if raw_segments.is_empty() {
             continue;
+        }
+
+        let first = raw_segments[0];
+        if matches!(first, "std" | "core" | "alloc") {
+            continue;
+        }
+
+        // Determine base directory and remaining path segments for module resolution.
+        let (base_dir, rel_segments, is_workspace_scoped): (PathBuf, &[&str], bool) = match first {
+            "crate" => (src_root.clone(), &raw_segments[1..], true),
+            "self" => (source_module_dir(source_file), &raw_segments[1..], true),
+            "super" => {
+                let mut dir = source_module_dir(source_file);
+                let mut idx = 0usize;
+                while idx < raw_segments.len() && raw_segments[idx] == "super" {
+                    if let Some(parent) = dir.parent() {
+                        if parent.starts_with(root) {
+                            dir = parent.to_path_buf();
+                        }
+                    }
+                    idx += 1;
+                }
+                (dir, &raw_segments[idx..], true)
+            }
+            other if other == crate_ident => (src_root.clone(), &raw_segments[1..], true),
+            other => {
+                let top_exists = resolve_module_file(&src_root, &[other], file_nodes).is_some();
+                (src_root.clone(), &raw_segments[..], top_exists)
+            }
         };
 
-        for target_id in targets.iter().take(3) {
+        let mut resolved_targets: Vec<String> = Vec::new();
+
+        // 1. Entire import path resolves directly to a workspace module file (`use crate::model;`).
+        if let Some(target_file) = resolve_module_file(&base_dir, rel_segments, file_nodes) {
+            if target_file != source_file {
+                if let Some(file_id) = file_nodes.get(&target_file) {
+                    resolved_targets.push(file_id.clone());
+                }
+            }
+        } else if rel_segments.len() >= 2 {
+            // 2. Module prefix resolves to a workspace file (`use crate::model::Widget;`).
+            let mod_prefix = &rel_segments[..rel_segments.len() - 1];
+            let short_name = rel_segments[rel_segments.len() - 1];
+            if let Some(target_file) = resolve_module_file(&base_dir, mod_prefix, file_nodes) {
+                if target_file != source_file {
+                    let in_file: Vec<String> = symbols_by_name
+                        .get(short_name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|id| symbol_file_by_id.get(*id) == Some(&target_file))
+                        .cloned()
+                        .collect();
+                    if let [only_symbol] = in_file.as_slice() {
+                        resolved_targets.push(only_symbol.clone());
+                    } else if in_file.is_empty() {
+                        if let Some(file_id) = file_nodes.get(&target_file) {
+                            resolved_targets.push(file_id.clone());
+                        }
+                    }
+                }
+            } else if is_workspace_scoped {
+                // Unresolved intermediate module inside workspace scope (e.g. inline mod / re-export):
+                // only attach if the short name is globally unique across the workspace.
+                if let Some([only_target]) = symbols_by_name.get(short_name).map(Vec::as_slice) {
+                    if symbol_file_by_id.get(only_target).map(PathBuf::as_path) != Some(source_file)
+                    {
+                        resolved_targets.push(only_target.clone());
+                    }
+                }
+            }
+        } else if is_workspace_scoped && rel_segments.len() == 1 {
+            let short_name = rel_segments[0];
+            if let Some([only_target]) = symbols_by_name.get(short_name).map(Vec::as_slice) {
+                if symbol_file_by_id.get(only_target).map(PathBuf::as_path) != Some(source_file) {
+                    resolved_targets.push(only_target.clone());
+                }
+            }
+        }
+
+        for target_id in resolved_targets {
             let key = (source_id.to_string(), target_id.clone(), EdgeType::Imports);
             if edge_keys.insert(key) {
                 graph.add_edge(
-                    GraphEdge::new(source_id, target_id, EdgeType::Imports).with_label(&import),
+                    GraphEdge::new(source_id, &target_id, EdgeType::Imports).with_label(&import),
                 );
             }
         }
@@ -393,7 +575,9 @@ fn filter_graph(graph: &CodeGraph, focus: &str, depth: usize, max_nodes: usize) 
         .collect::<Vec<_>>();
 
     if matches.is_empty() {
-        return graph.clone();
+        let mut empty = graph.subgraph(&[]);
+        empty.focus_matched = false;
+        return empty;
     }
 
     matches.sort();

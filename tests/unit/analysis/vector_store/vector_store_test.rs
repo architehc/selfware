@@ -1401,11 +1401,10 @@ fn test_cached_extract_rust_symbol_all_types() {
         chunker.extract_rust_symbol("impl<T> MyStruct {", ChunkType::Impl),
         Some("MyStruct".to_string())
     );
-    // The regex matches the first word after `impl`, which is the trait name
-    // in `impl Trait for Type` form. This matches the original behavior.
+    // `impl Trait for Type` extracts the implementing type (`MyStruct`).
     assert_eq!(
         chunker.extract_rust_symbol("impl Display for MyStruct {", ChunkType::Impl),
-        Some("Display".to_string())
+        Some("MyStruct".to_string())
     );
     assert_eq!(
         chunker.extract_rust_symbol("mod utils {", ChunkType::Module),
@@ -1903,5 +1902,54 @@ fn test_vector_collection_add_chunk_replaces_existing_id_and_remove_cleans_file_
     assert!(
         collection.files().is_empty(),
         "removing the last chunk for a file must remove its empty file_index entry"
+    );
+}
+
+#[test]
+fn test_chunk_rust_ignores_braces_and_semicolons_in_strings_comments_and_lifetimes() {
+    let chunker = CodeChunker::default();
+    let content = r##"pub struct Marker;
+
+pub fn parse_payload<'a>(input: &'a str) -> &'a str {
+    let fake_close = "}";
+    let raw = r#" } ; { "#;
+    let ch = '}';
+    // } ; comment
+    /* nested /* } */ comment */
+    let _ = (fake_close, raw, ch);
+    input
+}
+
+impl std::fmt::Display for Marker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "}")
+    }
+}
+"##;
+    let chunks = chunker.chunk_rust(content, Path::new("src/lib.rs"));
+    assert_eq!(chunks.len(), 3, "{chunks:?}");
+
+    assert_eq!(chunks[0].metadata.chunk_type, ChunkType::Struct);
+    assert_eq!(chunks[0].metadata.symbol_name.as_deref(), Some("Marker"));
+    assert_eq!(
+        (chunks[0].metadata.start_line, chunks[0].metadata.end_line),
+        (1, 1)
+    );
+
+    assert_eq!(chunks[1].metadata.chunk_type, ChunkType::Function);
+    assert_eq!(
+        chunks[1].metadata.symbol_name.as_deref(),
+        Some("parse_payload")
+    );
+    assert_eq!(
+        (chunks[1].metadata.start_line, chunks[1].metadata.end_line),
+        (3, 11)
+    );
+
+    assert_eq!(chunks[2].metadata.chunk_type, ChunkType::Impl);
+    assert_eq!(chunks[2].metadata.symbol_name.as_deref(), Some("Marker"));
+    assert_eq!(
+        (chunks[2].metadata.start_line, chunks[2].metadata.end_line),
+        (13, 17)
     );
 }

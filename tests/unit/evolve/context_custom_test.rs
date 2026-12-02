@@ -183,8 +183,81 @@ fn unreadable_source_falls_back_to_per_node_fraction() {
         composer.estimate_tokens(),
         (0.18_f64 * 1000.0).round() as usize
     );
+    let summary = composer.summary();
+    assert!(
+        summary.used_fallback,
+        "ContextSummary must flag used_fallback when an included node took the 0.18 fraction"
+    );
+
+    let (real_dir, real_graph, _) = rust_fixture();
+    let mut real_composer = ContextComposer::with_root(real_graph, real_dir.path());
+    real_composer.set_mode(ContextMode::Lite);
+    assert!(
+        !real_composer.summary().used_fallback,
+        "ContextSummary must keep used_fallback=false when all included nodes were measured"
+    );
 
     let mut composer = ContextComposer::with_root(Graph::default(), dir.path());
     composer.set_mode(ContextMode::Compact);
     assert_eq!(composer.estimate_tokens(), 0);
+    assert!(!composer.summary().used_fallback);
+}
+
+#[test]
+fn mode_sizes_layer_summaries_and_source_buckets_propagate_used_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut missing = Node::code("crate::missing", "src/does_not_exist.rs");
+    missing.tokens = 1_000;
+    missing.files = 1;
+    let graph = Graph {
+        nodes: vec![missing],
+        edges: vec![],
+    };
+
+    let mut composer = ContextComposer::with_root(graph, dir.path());
+    let sizes = composer.mode_sizes();
+    let by_mode = |name: &str| {
+        sizes
+            .iter()
+            .find(|s| s.mode == name)
+            .expect("expected selectable mode")
+    };
+    assert!(
+        by_mode("lite").used_fallback,
+        "mode_sizes(lite) must propagate used_fallback when a .rs source is unreadable"
+    );
+    assert!(
+        by_mode("compact").used_fallback,
+        "mode_sizes(compact) must propagate used_fallback when a .rs source is unreadable"
+    );
+    assert!(!by_mode("full").used_fallback);
+    assert!(!by_mode("full_extended").used_fallback);
+
+    composer.set_mode(ContextMode::Lite);
+    let summary = composer.summary();
+    assert!(summary.used_fallback);
+    assert!(
+        summary.production.used_fallback,
+        "production bucket must propagate used_fallback"
+    );
+    assert!(!summary.tests.used_fallback);
+    assert!(!summary.examples.used_fallback);
+    assert_eq!(summary.layers.len(), 1);
+    assert!(
+        summary.layers[0].used_fallback,
+        "layer summary must propagate used_fallback"
+    );
+
+    // Positive control: readable sources keep used_fallback == false everywhere.
+    let (real_dir, real_graph, _) = rust_fixture();
+    let mut real_composer = ContextComposer::with_root(real_graph, real_dir.path());
+    assert!(
+        real_composer.mode_sizes().iter().all(|s| !s.used_fallback),
+        "readable sources must keep mode_sizes used_fallback=false"
+    );
+    real_composer.set_mode(ContextMode::Lite);
+    let real_summary = real_composer.summary();
+    assert!(!real_summary.used_fallback);
+    assert!(!real_summary.production.used_fallback);
+    assert!(real_summary.layers.iter().all(|l| !l.used_fallback));
 }

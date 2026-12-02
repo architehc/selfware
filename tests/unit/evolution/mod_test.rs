@@ -368,3 +368,26 @@ fn test_llm_config_debug_redacts_endpoint_and_api_key() {
     assert!(!rendered.contains("secret-token-value"), "{rendered}");
     assert!(rendered.contains("[REDACTED]"), "{rendered}");
 }
+
+#[test]
+fn test_is_protected_rejects_case_variants_for_nonexistent_paths() {
+    for protected_case in [
+        "src/Safety/new.rs",
+        "src/Evolve/foo.rs",
+        "src/Evolution/bar.rs",
+        "src/Testing/baz.rs",
+        "agents.md",
+        "Claude.md",
+        "cargo.toml",
+        ".Selfware/KILLSWITCH",
+        "Formal/NewProof.lean",
+    ] {
+        assert!(
+            is_protected(std::path::Path::new(protected_case)),
+            "case-variant protected path '{protected_case}' must be rejected even when non-existent"
+        );
+    }
+    // Non-protected sibling names remain allowed.
+    assert!(!is_protected(std::path::Path::new("src/tools/normal.rs")));
+    assert!(!is_protected(std::path::Path::new("src/safety_notes.rs")));
+}

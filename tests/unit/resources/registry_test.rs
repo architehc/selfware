@@ -19,7 +19,9 @@ fn persists_atomically_and_reloads() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state").join("resources.json");
     let reg = ResourceRegistry::at_path_as(&path, session("a"));
-    let id = reg.register_owned(port(8080), "t1".into(), Some("agent-x".into()));
+    let id = reg
+        .register_owned(port(8080), "t1".into(), Some("agent-x".into()))
+        .unwrap();
 
     let text = std::fs::read_to_string(&path).unwrap();
     let file: RegistryFile = serde_json::from_str(&text).unwrap();
@@ -112,8 +114,8 @@ fn two_sessions_sharing_the_file_keep_each_others_entries() {
     let path = dir.path().join("resources.json");
     let a = ResourceRegistry::at_path_as(&path, session("a"));
     let b = ResourceRegistry::at_path_as(&path, session("b"));
-    let ia = a.register_owned(port(1), "ta".into(), None);
-    let ib = b.register_owned(port(2), "tb".into(), None);
+    let ia = a.register_owned(port(1), "ta".into(), None).unwrap();
+    let ib = b.register_owned(port(2), "tb".into(), None).unwrap();
     // `a` writes again after `b`: must not drop `b`'s entry.
     assert!(a.release(&ia, "test: observed exit"));
 
@@ -130,8 +132,8 @@ fn old_released_entries_are_pruned() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("resources.json");
     let reg = ResourceRegistry::at_path_as(&path, session("a"));
-    let old = reg.register_owned(port(1), "t".into(), None);
-    reg.update(&old, |r| r.state = ResourceState::Released);
+    let old = reg.register_owned(port(1), "t".into(), None).unwrap();
+    assert!(reg.update(&old, |r| r.state = ResourceState::Released));
     {
         let mut inner = reg.lock();
         let r = inner
@@ -142,7 +144,7 @@ fn old_released_entries_are_pruned() {
             .unwrap();
         r.updated_at = Utc::now() - chrono::Duration::days(RELEASED_RETENTION_DAYS + 1);
     }
-    let fresh = reg.register_owned(port(2), "t".into(), None);
+    let fresh = reg.register_owned(port(2), "t".into(), None).unwrap();
     assert!(reg.get(&old).is_none());
     assert!(reg.get(&fresh).is_some());
 }
@@ -150,8 +152,8 @@ fn old_released_entries_are_pruned() {
 #[test]
 fn release_where_only_releases_matches() {
     let reg = ResourceRegistry::in_memory_as(session("a"));
-    let a = reg.register_owned(port(1), "t".into(), None);
-    let b = reg.register_owned(port(2), "t".into(), None);
+    let a = reg.register_owned(port(1), "t".into(), None).unwrap();
+    let b = reg.register_owned(port(2), "t".into(), None).unwrap();
     let n = reg.release_where("test: closed", |r| {
         matches!(r.handle, ResourceHandle::Port { port: 2 })
     });
@@ -164,7 +166,7 @@ fn release_where_only_releases_matches() {
 #[tokio::test]
 async fn register_uses_the_scoped_task_owner_else_the_session() {
     let reg = ResourceRegistry::in_memory_as(session("a"));
-    let outside = reg.register(port(1));
+    let outside = reg.register(port(1)).unwrap();
     assert_eq!(
         reg.get(&outside).unwrap().owner_task,
         context::session_owner()
@@ -173,9 +175,9 @@ async fn register_uses_the_scoped_task_owner_else_the_session() {
     let owner = Owner::new().with_agent("reviewer");
     let inside = context::scope(owner.clone(), async {
         // Before the checkpoint exists: still the session.
-        let early = reg.register(port(2));
+        let early = reg.register(port(2)).unwrap();
         assert!(context::set_current_task("task-42"));
-        (early, reg.register(port(3)))
+        (early, reg.register(port(3)).unwrap())
     })
     .await;
     assert_eq!(
@@ -209,7 +211,7 @@ fn unreadable_file_is_ignored_not_fatal() {
     std::fs::write(&path, "{ not json").unwrap();
     let reg = ResourceRegistry::at_path_as(&path, session("a"));
     assert!(reg.unreleased().is_empty());
-    let id = reg.register_owned(port(1), "t".into(), None);
+    let id = reg.register_owned(port(1), "t".into(), None).unwrap();
     assert!(ResourceRegistry::at_path_as(&path, session("b"))
         .get(&id)
         .is_some());
@@ -320,7 +322,9 @@ fn logged_registry() -> (
 #[test]
 fn every_state_change_is_a_recorded_resource_transition() {
     let (_dir, reg, log) = logged_registry();
-    let id = reg.register_owned(port(9000), "task-7".into(), None);
+    let id = reg
+        .register_owned(port(9000), "task-7".into(), None)
+        .unwrap();
     reg.transition(&id, ResourceEvent::Drain, "teardown: draining", None)
         .unwrap();
     assert!(reg.release(&id, "test: confirmed gone"));
@@ -366,7 +370,7 @@ fn every_state_change_is_a_recorded_resource_transition() {
 #[test]
 fn a_refused_transition_is_a_typed_error_that_changes_nothing() {
     let (_dir, reg, log) = logged_registry();
-    let id = reg.register_owned(port(9001), "t".into(), None);
+    let id = reg.register_owned(port(9001), "t".into(), None).unwrap();
     let before = log.read_all().0.len();
     let err = reg
         .transition(&id, ResourceEvent::Ready, "bogus", Some("n".into()))
@@ -395,7 +399,7 @@ fn a_refused_transition_is_a_typed_error_that_changes_nothing() {
 #[test]
 fn entering_leaked_raises_the_leak_alarm() {
     let (_dir, reg, _log) = logged_registry();
-    let id = reg.register_owned(port(9002), "t".into(), None);
+    let id = reg.register_owned(port(9002), "t".into(), None).unwrap();
     assert!(reg
         .transition(&id, ResourceEvent::Drain, "d", None)
         .unwrap()
@@ -423,18 +427,22 @@ fn a_restarted_managed_process_points_its_entry_at_the_new_pid() {
         start_time: Some(start),
         managed_id: Some("web".into()),
     };
-    let id = reg.register_owned(
-        NewResource::new(ResourceKind::Process, managed(100, 1), "web: npm run dev"),
-        "t".into(),
-        None,
-    );
+    let id = reg
+        .register_owned(
+            NewResource::new(ResourceKind::Process, managed(100, 1), "web: npm run dev"),
+            "t".into(),
+            None,
+        )
+        .unwrap();
     // Another session's process with the same managed id is not ours.
     let other = ResourceRegistry::at_path_as(&path, session("b"));
-    let theirs = other.register_owned(
-        NewResource::new(ResourceKind::Process, managed(300, 3), "web"),
-        "u".into(),
-        None,
-    );
+    let theirs = other
+        .register_owned(
+            NewResource::new(ResourceKind::Process, managed(300, 3), "web"),
+            "u".into(),
+            None,
+        )
+        .unwrap();
 
     assert!(crate::resources::refresh_managed_process(
         &reg,
@@ -465,4 +473,142 @@ fn a_restarted_managed_process_points_its_entry_at_the_new_pid() {
     assert!(!crate::resources::refresh_managed_process(
         &reg, "unknown", 5, None
     ));
+}
+
+#[test]
+fn register_owned_propagates_persist_error_and_rolls_back_in_memory_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("not_a_directory");
+    std::fs::write(&blocker, b"file-blocking-parent-dir").unwrap();
+    let unwritable_path = blocker.join("resources.json");
+    let log = crate::lifecycle::EventLog::at(dir.path().join("events.jsonl"));
+    let reg = ResourceRegistry::at_path_as(&unwritable_path, session("s-err"))
+        .with_event_log(log.clone());
+
+    let err = reg
+        .register_owned(port(9191), "task-err".into(), None)
+        .expect_err("register_owned must fail when registry file cannot be persisted");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected descriptive persistence error"
+    );
+    assert!(
+        reg.unreleased().is_empty(),
+        "failed persistence must roll back the in-memory resource entry"
+    );
+    assert!(
+        reg.snapshot().sessions.is_empty(),
+        "failed persistence must roll back session_recorded state"
+    );
+    assert!(
+        log.read_all().0.is_empty(),
+        "failed persistence must not emit a bogus registered lifecycle event"
+    );
+}
+
+#[test]
+fn adopt_update_transition_and_release_propagate_persist_errors_and_roll_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state").join("resources.json");
+    let log = crate::lifecycle::EventLog::at(dir.path().join("events.jsonl"));
+    let reg = ResourceRegistry::at_path_as(&path, session("s-ok")).with_event_log(log.clone());
+
+    let id = reg
+        .register_owned(port(9292), "task-1".into(), None)
+        .unwrap();
+    let baseline_events = log.read_all().0.len();
+    assert_eq!(baseline_events, 1);
+
+    // Replace the registry file with a directory so `write_bytes_atomically` fails
+    // deterministically on every OS (even as root).
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    // 1. `update`, `set_handle`, and `reown` must fail and roll back in-memory state.
+    assert!(
+        !reg.update(&id, |r| r.label = "mutated-label".into()),
+        "update must return false on persistence failure"
+    );
+    assert_eq!(reg.get(&id).unwrap().label, "port");
+
+    assert!(
+        !reg.set_handle(&id, ResourceHandle::Port { port: 9999 }),
+        "set_handle must return false on persistence failure"
+    );
+    assert_eq!(
+        reg.get(&id).unwrap().handle,
+        ResourceHandle::Port { port: 9292 }
+    );
+
+    assert!(
+        !reg.reown(&id, "task-other".into()),
+        "reown must return false on persistence failure"
+    );
+    assert_eq!(reg.get(&id).unwrap().owner_task, "task-1");
+
+    // 2. `transition` must return Persist, roll back state/note, and emit no lifecycle event.
+    let trans_err = reg
+        .transition(
+            &id,
+            ResourceEvent::Drain,
+            "teardown: draining",
+            Some("draining-note".into()),
+        )
+        .expect_err("transition must fail when registry persistence fails");
+    assert!(
+        matches!(trans_err, TransitionError::Persist { id: ref rid, .. } if rid == &id),
+        "expected TransitionError::Persist, got: {trans_err:?}"
+    );
+    let after_trans = reg.get(&id).unwrap();
+    assert_eq!(after_trans.state, ResourceState::Live);
+    assert_eq!(after_trans.note, None);
+    assert_eq!(
+        log.read_all().0.len(),
+        baseline_events,
+        "failed transition must not append a lifecycle event"
+    );
+
+    // 3. `release` must report false and keep the resource unreleased when persistence fails.
+    assert!(
+        !reg.release(&id, "observed exit"),
+        "release must return false when registry persistence fails"
+    );
+    assert_eq!(reg.get(&id).unwrap().state, ResourceState::Live);
+    assert_eq!(log.read_all().0.len(), baseline_events);
+
+    // 4. `adopt` must return Err, roll back the in-memory entry, and emit no lifecycle event.
+    let external = Resource {
+        id: "res-adopted-fail".into(),
+        kind: ResourceKind::Port,
+        owner_task: "task-reaper".into(),
+        owner_agent: None,
+        session: "s-dead".into(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        state: ResourceState::Orphaned,
+        handle: ResourceHandle::Port { port: 7777 },
+        keep: false,
+        label: "orphan".into(),
+        note: None,
+    };
+    let adopt_err = reg
+        .adopt(external.clone())
+        .expect_err("adopt must propagate persistence failure");
+    assert!(!adopt_err.to_string().is_empty());
+    assert!(
+        reg.get(&external.id).is_none(),
+        "failed adopt must roll back the newly inserted in-memory resource"
+    );
+    assert_eq!(
+        log.read_all().0.len(),
+        baseline_events,
+        "failed adopt must not emit a bogus adopted lifecycle event"
+    );
+
+    // 5. Re-adopting an existing id when persistence fails must restore the prior record.
+    let mut overwrite = reg.get(&id).unwrap();
+    overwrite.label = "overwritten-label".into();
+    assert!(reg.adopt(overwrite).is_err());
+    assert_eq!(reg.get(&id).unwrap().label, "port");
+    assert_eq!(log.read_all().0.len(), baseline_events);
 }

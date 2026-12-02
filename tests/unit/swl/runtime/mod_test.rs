@@ -384,3 +384,424 @@ fn test_max_tool_iterations_config() {
 
     assert_eq!(runtime.max_tool_iterations, 100);
 }
+
+#[tokio::test]
+async fn test_base_runtime_honors_declared_steps_and_step_guards() {
+    use crate::swl::parser::parse_document;
+
+    let source = r#"
+version: "1.0"
+name: base_step_guard_test
+agents:
+  first:
+    model: test-model
+  second:
+    model: test-model
+  unlisted:
+    model: test-model
+workflows:
+  parallel_guarded:
+    type: parallel
+    steps:
+      - delegate: second
+      - guard:
+          name: stop_second
+          condition: "false"
+          on_violation: block
+  map_reduce_declared:
+    type: map_reduce
+    map:
+      targets: [second]
+    reduce:
+      agent: first
+"#;
+    let doc = parse_document(source).unwrap();
+    let runtime = SwlRuntime::new_dry_run();
+
+    let err = runtime
+        .execute_workflow(&doc, "parallel_guarded", HashMap::new())
+        .await
+        .expect_err("step guard must block in base SwlRuntime parallel mode");
+    assert!(err.to_string().contains("stop_second"));
+
+    let mr_wf = doc.workflows.get("map_reduce_declared").unwrap();
+    let declared_map = guarded::resolve_declared_agents(&doc, mr_wf).unwrap();
+    assert_eq!(
+        declared_map
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>(),
+        vec!["second"],
+        "map phase must resolve only declared map targets, not all doc.agents"
+    );
+}
+
+async fn spawn_mock_llm_server_for_base<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+    F: Fn(&str) -> String + Send + Sync + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body_str = match header_end {
+                    Some(end) => String::from_utf8_lossy(&raw[end..]).to_string(),
+                    None => String::from_utf8_lossy(&raw).to_string(),
+                };
+                let resp_body = h(&body_str);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}/v1", addr.port()), server)
+}
+
+fn mock_text_resp(content: &str) -> String {
+    serde_json::json!({
+        "id": "base-mock-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8 }
+    })
+    .to_string()
+}
+
+fn mock_tool_resp(call_id: &str, name: &str, arguments: &str) -> String {
+    serde_json::json!({
+        "id": "base-mock-tool",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+#[cfg(not(target_os = "windows"))]
+async fn test_base_runtime_enforces_parallel_post_guards_barriers_and_all_step_checkpoints() {
+    use crate::swl::parser::parse_document;
+    use std::sync::atomic::AtomicUsize;
+
+    let after_guard_calls = Arc::new(AtomicUsize::new(0));
+    let after_guard_clone = Arc::clone(&after_guard_calls);
+
+    let (endpoint, server) = spawn_mock_llm_server_for_base(move |body| {
+        if body.contains("\"role\":\"tool\"")
+            || body.contains("\"role\": \"tool\"")
+            || body.contains("<tool_result>")
+            || body.contains("tool_call_id")
+            || body.contains("exit_code")
+        {
+            return mock_text_resp("done");
+        }
+        if body.contains("BASE_LEAKER") {
+            mock_text_resp("secret password: abc")
+        } else if body.contains("BASE_AFTER") {
+            after_guard_clone.fetch_add(1, Ordering::SeqCst);
+            mock_text_resp("should not run")
+        } else if body.contains("BASE_BAD_TOOL") {
+            mock_tool_resp("c1", "shell_exec", r#"{"command":"echo forbidden_cmd"}"#)
+        } else if body.contains("BASE_GOOD_TOOL") {
+            mock_tool_resp("c2", "shell_exec", r#"{"command":"echo clean_cmd"}"#)
+        } else {
+            mock_text_resp("clean output")
+        }
+    })
+    .await;
+
+    let config = crate::config::Config {
+        endpoint,
+        api_key: None,
+        ..Default::default()
+    };
+    let client = Arc::new(ApiClient::new(&config).unwrap());
+
+    let source = r#"
+version: "1.0"
+name: base_runtime_guard_suite
+agents:
+  clean_a:
+    model: test-model
+    instruction: BASE_CLEAN_A
+  leaker:
+    model: test-model
+    instruction: BASE_LEAKER
+  clean_b:
+    model: test-model
+    instruction: BASE_CLEAN_B
+  after_agent:
+    model: test-model
+    instruction: BASE_AFTER
+  bad_tool_agent:
+    model: test-model
+    instruction: BASE_BAD_TOOL
+    tools: [shell_exec]
+  good_tool_agent:
+    model: test-model
+    instruction: BASE_GOOD_TOOL
+    tools: [shell_exec]
+workflows:
+  par_all_checked:
+    type: parallel
+    steps:
+      - delegate: clean_a
+      - delegate: leaker
+      - delegate: clean_b
+      - guard:
+          name: par_no_pw
+          condition: "!agent_output.contains('password:')"
+          on_violation: block
+  par_barrier_stops_after:
+    type: parallel
+    steps:
+      - delegate: clean_a
+      - guard:
+          name: stop_barrier
+          condition: "false"
+          on_violation: block
+      - delegate: after_agent
+  step_pre_wf:
+    type: sequential
+    steps:
+      - delegate: clean_a
+        guard:
+          name: base_pre_wf
+          type: pre_workflow
+          condition: "false"
+          on_violation: block
+  step_post_wf:
+    type: sequential
+    steps:
+      - delegate: clean_a
+        guard:
+          name: base_post_wf
+          type: post_workflow
+          condition: "false"
+          on_violation: block
+  unhosted_pre_tool:
+    type: sequential
+    steps:
+      - delegate: clean_a
+        guard:
+          name: base_unhosted_pre_tool
+          type: pre_tool
+          condition: "true"
+          on_violation: block
+  unhosted_post_tool:
+    type: sequential
+    steps:
+      - delegate: clean_a
+        guard:
+          name: base_unhosted_post_tool
+          type: post_tool
+          condition: "true"
+          on_violation: block
+  hosted_pre_tool_block:
+    type: sequential
+    steps:
+      - delegate: bad_tool_agent
+        guard:
+          name: base_pre_tool_block
+          type: pre_tool
+          condition: "!tool_input.contains('forbidden_cmd')"
+          on_violation: block
+  hosted_post_tool_block:
+    type: sequential
+    steps:
+      - delegate: bad_tool_agent
+        guard:
+          name: base_post_tool_block
+          type: post_tool
+          condition: "!tool_output.contains('forbidden_cmd')"
+          on_violation: block
+  hosted_tool_pass:
+    type: sequential
+    steps:
+      - delegate: good_tool_agent
+        guard:
+          name: base_tool_ok
+          type: pre_tool
+          condition: "!tool_input.contains('forbidden_cmd')"
+          on_violation: block
+"#;
+    let doc: crate::swl::parser::SwlDocument = serde_yaml::from_str(source).unwrap();
+
+    // Parallel post-guard checks every agent output deterministically.
+    for _ in 0..5 {
+        let err = SwlRuntime::new(Arc::clone(&client))
+            .execute_workflow(&doc, "par_all_checked", HashMap::new())
+            .await
+            .expect_err("SwlRuntime parallel post-guard must block on leaking sibling");
+        assert!(err.to_string().contains("par_no_pw"));
+    }
+
+    // Barrier guard stops later agents in parallel step list.
+    let err_barrier = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "par_barrier_stops_after", HashMap::new())
+        .await
+        .expect_err("barrier must block");
+    assert!(err_barrier.to_string().contains("stop_barrier"));
+    assert_eq!(after_guard_calls.load(Ordering::SeqCst), 0);
+
+    // PreWorkflow / PostWorkflow step guards execute on SwlRuntime.
+    let err_pre_wf = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "step_pre_wf", HashMap::new())
+        .await
+        .expect_err("SwlRuntime must enforce pre_workflow step guard");
+    assert!(err_pre_wf.to_string().contains("base_pre_wf"));
+
+    let err_post_wf = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "step_post_wf", HashMap::new())
+        .await
+        .expect_err("SwlRuntime must enforce post_workflow step guard");
+    assert!(err_post_wf.to_string().contains("base_post_wf"));
+
+    // Unhosted blocking pre_tool / post_tool step guards fail closed on SwlRuntime.
+    let err_unhosted_pre = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "unhosted_pre_tool", HashMap::new())
+        .await
+        .expect_err("unhosted pre_tool step guard must fail closed on SwlRuntime");
+    assert!(err_unhosted_pre
+        .to_string()
+        .contains("base_unhosted_pre_tool"));
+
+    let err_unhosted_post = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "unhosted_post_tool", HashMap::new())
+        .await
+        .expect_err("unhosted post_tool step guard must fail closed on SwlRuntime");
+    assert!(err_unhosted_post
+        .to_string()
+        .contains("base_unhosted_post_tool"));
+
+    // Hosted pre_tool / post_tool step guards execute on tool calls in SwlRuntime.
+    let err_pre_tool = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "hosted_pre_tool_block", HashMap::new())
+        .await
+        .expect_err("hosted pre_tool step guard must block forbidden command");
+    assert!(err_pre_tool.to_string().contains("base_pre_tool_block"));
+
+    let err_post_tool = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "hosted_post_tool_block", HashMap::new())
+        .await
+        .expect_err("hosted post_tool step guard must block forbidden tool output");
+    assert!(err_post_tool.to_string().contains("base_post_tool_block"));
+
+    let ok_tool = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc, "hosted_tool_pass", HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(ok_tool.status, ExecutionStatus::Completed);
+
+    // Document-level pre_tool guardrail is registered on SwlRuntime's enforcer and blocks tool calls.
+    let doc_pre_tool_swl = r#"
+version: "1.0"
+name: base_doc_pre_tool
+agents:
+  bad_tool_agent:
+    model: test-model
+    instruction: BASE_BAD_TOOL
+    tools: [shell_exec]
+workflows:
+  run_bad:
+    type: sequential
+    steps:
+      - delegate: bad_tool_agent
+guardrails:
+  - name: doc_block_forbidden
+    type: pre_tool
+    condition: "!tool_input.contains('forbidden_cmd')"
+    on_violation: block
+"#;
+    let doc_pre_tool = parse_document(doc_pre_tool_swl).unwrap();
+    let err_doc = SwlRuntime::new(Arc::clone(&client))
+        .execute_workflow(&doc_pre_tool, "run_bad", HashMap::new())
+        .await
+        .expect_err("document-level pre_tool guardrail must be enforced on SwlRuntime");
+    assert!(err_doc.to_string().contains("pre-tool guardrails"));
+
+    // Shipped test_execution.swl succeeds on SwlRuntime with state.duration recorded.
+    let test_exec_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/test_execution.swl");
+    let test_exec_doc = parse_document(&std::fs::read_to_string(test_exec_path).unwrap()).unwrap();
+    let dry_base = SwlRuntime::new_dry_run();
+    let dry_res = dry_base
+        .execute_workflow(&test_exec_doc, "main_flow", HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(dry_res.status, ExecutionStatus::Completed);
+    assert!(dry_base
+        .get_context()
+        .await
+        .get_json("duration")
+        .and_then(|v| v.as_f64())
+        .is_some());
+
+    server.abort();
+}

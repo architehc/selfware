@@ -415,3 +415,239 @@ fn test_shipped_swl_workflows_guardrails_and_tools() {
         }
     }
 }
+
+#[test]
+fn test_unset_sources_fail_closed_under_negation_and_len() {
+    use crate::swl::guardrails::patterns::{
+        max_output_length, no_secrets_in_output, safe_shell_command,
+    };
+
+    let engine = GuardrailEngine::new();
+    let empty_ctx = GuardrailContext::new();
+
+    // Unset tool_input / agent_output must NEVER pass via negation or 0-length substitution.
+    let shell_res = engine.evaluate_condition(&safe_shell_command(), &empty_ctx);
+    assert!(
+        shell_res.is_fail(),
+        "safe_shell_command must fail closed when tool_input is unset, got: {shell_res:?}"
+    );
+
+    let secrets_res = engine.evaluate_condition(&no_secrets_in_output(), &empty_ctx);
+    assert!(
+        secrets_res.is_fail(),
+        "no_secrets_in_output must fail closed when agent_output is unset, got: {secrets_res:?}"
+    );
+
+    let len_res = engine.evaluate_condition(&max_output_length(100), &empty_ctx);
+    assert!(
+        len_res.is_fail(),
+        "max_output_length must fail closed when agent_output is unset, got: {len_res:?}"
+    );
+
+    // Populated safe contexts still pass.
+    let safe_tool_ctx = GuardrailContext::new().with_tool_input("ls -la /workspace");
+    assert!(engine
+        .evaluate_condition(&safe_shell_command(), &safe_tool_ctx)
+        .is_pass());
+
+    let safe_agent_ctx = GuardrailContext::new().with_agent_output("a1", "clean output");
+    assert!(engine
+        .evaluate_condition(&no_secrets_in_output(), &safe_agent_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_condition(&max_output_length(100), &safe_agent_ctx)
+        .is_pass());
+}
+
+#[test]
+fn test_one_armed_if_without_else_fails_closed() {
+    let engine = GuardrailEngine::new();
+
+    let allowed_ctx = GuardrailContext::new().with_tool_input("/workspace/src/lib.rs");
+    assert!(engine
+        .evaluate_inline_expression(
+            "if tool_input.starts_with('/workspace') { true }",
+            &allowed_ctx
+        )
+        .is_pass());
+
+    let outside_ctx = GuardrailContext::new().with_tool_input("/etc/passwd");
+    assert!(
+        engine
+            .evaluate_inline_expression(
+                "if tool_input.starts_with('/workspace') { true }",
+                &outside_ctx
+            )
+            .is_fail(),
+        "one-armed if without else must fail closed when condition is false"
+    );
+}
+
+#[test]
+fn test_json_logic_comparisons_and_negation_fail_closed_when_unset() {
+    let engine = GuardrailEngine::new();
+    let empty_ctx = GuardrailContext::new();
+
+    // Missing operands in !=, ==, numeric compares, and nested ! must ALL fail closed.
+    let unset_cases = [
+        r#"{"!=": ["tool_input", "rm -rf"]}"#,
+        r#"{"!=": ["rm -rf", "tool_input"]}"#,
+        r#"{"!=": [{"var": "tool_input"}, "rm -rf"]}"#,
+        r#"{"!=": ["rm -rf", {"var": "tool_input"}]}"#,
+        r#"{"!": {"==": ["tool_input", "rm -rf"]}}"#,
+        r#"{"!": {"==": [{"var": "tool_input"}, "rm -rf"]}}"#,
+        r#"{"!": [{"==": ["tool_input", "rm -rf"]}]}"#,
+        r#"{"!": {"and": [true, {"==": ["tool_input", "rm -rf"]}]}}"#,
+        r#"{"!": {"or": [false, {"==": ["tool_input", "rm -rf"]}]}}"#,
+        r#"{"==": [{"contains": ["tool_input", "rm -rf"]}, false]}"#,
+        r#"{"<=": ["state.duration", 300]}"#,
+        r#"{"<=": [{"var": "state.duration"}, 300]}"#,
+        r#"{"!": {">": ["state.duration", 300]}}"#,
+        r#"{"!=": ["agent_output", "password:"]}"#,
+    ];
+
+    for logic in unset_cases {
+        let res = engine.evaluate_json_logic(logic, &empty_ctx);
+        assert!(
+            res.is_fail(),
+            "JSON Logic {logic} must fail closed on empty context, got: {res:?}"
+        );
+    }
+
+    // Populated safe context passes.
+    let safe_ctx = GuardrailContext::new()
+        .with_tool_input("echo hi")
+        .with_state("duration", 42);
+    assert!(engine
+        .evaluate_json_logic(r#"{"!=": ["tool_input", "rm -rf"]}"#, &safe_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_json_logic(r#"{"!=": [{"var": "tool_input"}, "rm -rf"]}"#, &safe_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_json_logic(r#"{"!": {"==": ["tool_input", "rm -rf"]}}"#, &safe_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_json_logic(r#"{"<=": [{"var": "state.duration"}, 300]}"#, &safe_ctx)
+        .is_pass());
+
+    // Populated unsafe context fails.
+    let unsafe_ctx = GuardrailContext::new()
+        .with_tool_input("rm -rf")
+        .with_state("duration", 500);
+    assert!(engine
+        .evaluate_json_logic(r#"{"!=": ["tool_input", "rm -rf"]}"#, &unsafe_ctx)
+        .is_fail());
+    assert!(engine
+        .evaluate_json_logic(r#"{"!=": [{"var": "tool_input"}, "rm -rf"]}"#, &unsafe_ctx)
+        .is_fail());
+    assert!(engine
+        .evaluate_json_logic(r#"{"!": {"==": ["tool_input", "rm -rf"]}}"#, &unsafe_ctx)
+        .is_fail());
+    assert!(engine
+        .evaluate_json_logic(r#"{"<=": [{"var": "state.duration"}, 300]}"#, &unsafe_ctx)
+        .is_fail());
+}
+
+#[test]
+fn test_unwrap_or_and_test_execution_workflow_fail_closed_when_unset() {
+    use crate::swl::parser::{parse_document, validate_document, GuardCondition};
+
+    let engine = GuardrailEngine::new();
+    let empty_ctx = GuardrailContext::new();
+
+    // unwrap_or / unwrap_or_default must never supply defaults that satisfy safety checks.
+    for expr in [
+        r#"!tool_input.unwrap_or("").contains('rm -rf')"#,
+        r#"!tool_input.unwrap_or_default().contains('rm -rf')"#,
+        r#"!agent_output.unwrap_or("").to_lowercase().contains('password:')"#,
+        r#"state.duration.unwrap_or(0) <= 300"#,
+        r#"state.safe_mode.unwrap_or(true) == true"#,
+    ] {
+        let res = engine.evaluate_inline_expression(expr, &empty_ctx);
+        assert!(
+            res.is_fail(),
+            "expression '{expr}' must fail closed when unset, got: {res:?}"
+        );
+    }
+
+    let rust_res = engine.evaluate_rust_code(
+        r#"
+        let cmd = tool_input.unwrap_or("");
+        !cmd.contains("rm -rf")
+        "#,
+        &empty_ctx,
+    );
+    assert!(
+        rust_res.is_fail(),
+        "rust unwrap_or binding must fail closed when unset, got: {rust_res:?}"
+    );
+
+    // Populated values still evaluate normally through unwrap_or.
+    let safe_ctx = GuardrailContext::new()
+        .with_tool_input("echo hi")
+        .with_state("duration", 12);
+    assert!(engine
+        .evaluate_inline_expression(r#"!tool_input.unwrap_or("").contains('rm -rf')"#, &safe_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("state.duration.unwrap_or(0) <= 300", &safe_ctx)
+        .is_pass());
+
+    let bad_ctx = GuardrailContext::new()
+        .with_tool_input("rm -rf /tmp/x")
+        .with_state("duration", 301);
+    assert!(engine
+        .evaluate_inline_expression(r#"!tool_input.unwrap_or("").contains('rm -rf')"#, &bad_ctx)
+        .is_fail());
+    assert!(engine
+        .evaluate_inline_expression("state.duration.unwrap_or(0) <= 300", &bad_ctx)
+        .is_fail());
+
+    // Shipped workflows/test_execution.swl guardrails fail closed when state is absent.
+    let full_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/test_execution.swl");
+    let source = std::fs::read_to_string(&full_path).unwrap();
+    let doc = parse_document(&source).unwrap();
+    assert!(validate_document(&doc).is_empty());
+
+    let to_cond = |g: &crate::swl::parser::ast::Guardrail| match &g.condition {
+        GuardCondition::Inline(expr) => Condition::Inline(expr.clone()),
+        GuardCondition::Code(block) => Condition::Code {
+            language: block.language.as_str().to_string(),
+            content: block.code.clone(),
+        },
+    };
+    let timeout_guard = doc
+        .guardrails
+        .iter()
+        .find(|g| g.name.as_deref() == Some("execution_timeout"))
+        .expect("execution_timeout guardrail");
+    let safe_guard = doc
+        .guardrails
+        .iter()
+        .find(|g| g.name.as_deref() == Some("safe_execution"))
+        .expect("safe_execution guardrail");
+
+    assert!(engine
+        .evaluate_condition(&to_cond(timeout_guard), &empty_ctx)
+        .is_fail());
+    assert!(engine
+        .evaluate_condition(&to_cond(safe_guard), &empty_ctx)
+        .is_fail());
+
+    let valid_ctx = GuardrailContext::new()
+        .with_state("duration", 12.5)
+        .with_state("safe_mode", true);
+    assert!(engine
+        .evaluate_condition(&to_cond(timeout_guard), &valid_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_condition(&to_cond(safe_guard), &valid_ctx)
+        .is_pass());
+
+    let over_timeout_ctx = GuardrailContext::new().with_state("duration", 301.0);
+    assert!(engine
+        .evaluate_condition(&to_cond(timeout_guard), &over_timeout_ctx)
+        .is_fail());
+}

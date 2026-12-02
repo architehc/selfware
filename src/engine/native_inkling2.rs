@@ -53,14 +53,20 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::compute_backend::{
+    ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
+};
 use super::gguf_loader::{GgufArray, GgufModelFile, GgufTokenizer, GgufValue};
 use super::gguf_preflight::GgmlType;
+use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, row_byte_size, uses_q8_0_activation, vec_dot_row_q8_0, Q8_0Activation,
+    dequantize_row, matvec_batch_q8_0, row_byte_size, uses_q8_0_activation, vec_dot_row_q8_0,
+    Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, ShortConvState,
+    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
+    ShortConvState,
 };
 use super::moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
@@ -1034,7 +1040,7 @@ impl MatvecPool {
         let w = &raw_file[mat.range.clone()];
 
         let work_ops = mat.out_rows.saturating_mul(mat.in_cols);
-        if self.num_threads <= 1 || mat.out_rows < 64 || work_ops < 262_144 {
+        if self.num_threads <= 1 || mat.out_rows < 64 || work_ops < 524_288 {
             for (row, slot) in out.iter_mut().enumerate() {
                 let row_off = row * mat.row_bytes;
                 *slot = vec_dot_row_q8_0(
@@ -1175,6 +1181,9 @@ struct ScratchBuffers {
     exp_gate_up: Vec<f32>,
     exp_hidden: Vec<f32>,
     exp_out: Vec<f32>,
+    exp_gate_up_batch: Vec<f32>,
+    exp_hidden_batch: Vec<f32>,
+    exp_out_batch: Vec<f32>,
     moe_out: Vec<f32>,
     shexp_gate: Vec<f32>,
     shexp_up: Vec<f32>,
@@ -1248,6 +1257,9 @@ impl ScratchBuffers {
             exp_gate_up: vec![0.0f32; 2 * max_ff_exp],
             exp_hidden: vec![0.0f32; max_ff_exp],
             exp_out: vec![0.0f32; cfg.n_embd],
+            exp_gate_up_batch: vec![0.0f32; max_expert_used * 2 * max_ff_exp],
+            exp_hidden_batch: vec![0.0f32; max_expert_used * max_ff_exp],
+            exp_out_batch: vec![0.0f32; max_expert_used * cfg.n_embd],
             moe_out: vec![0.0f32; cfg.n_embd],
             shexp_gate: vec![0.0f32; max_shexp_ff],
             shexp_up: vec![0.0f32; max_shexp_ff],
@@ -1379,13 +1391,500 @@ pub fn format_inkling2_chat_prompt_with_effort(
 }
 
 // ============================================================================
+// Unified Multi-GPU Executor, Fused Metal MoE Scratch & Prefill Batching
+// ============================================================================
+
+/// Minimum multiply-add work (`out_rows * in_cols`) required to dispatch a
+/// projection to GPU. Smaller matrices (64-rank loop controllers, 128-row
+/// MoE router, attention sink and dynamic conv projections) stay on CPU where
+/// execution takes <10 µs without GPU synchronization latency.
+const GPU_MIN_MATVEC_OPS: usize = 262_144;
+
+/// Maximum prompt tokens micro-batched together during CPU prompt prefill
+/// (`k_quants::matvec_batch_q8_0`).
+const PREFILL_CPU_BATCH_SIZE: usize = 8;
+
+/// Maximum prompt tokens micro-batched together during Metal GPU prompt prefill
+/// (`MetalBatchEncoder::encode_matvec_multi_token`).
+const PREFILL_METAL_BATCH_SIZE: usize = 16;
+
+/// Maximum number of retained multi-turn `KvPrefixCheckpoint` snapshots.
+const MAX_PREFIX_CHECKPOINTS: usize = 4;
+
+/// Measured heap ceiling across retained `KvPrefixCheckpoint` snapshots (the
+/// newest end-of-prompt checkpoint is always retained so multi-turn reuse stays
+/// active even above this ceiling).
+const MAX_PREFIX_CHECKPOINT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Returns `true` iff `[range.start .. range.end)` lies completely within one
+/// `MetalWeightRegion` `maxBufferLength` chunk (so `resolve_slice` cannot fail
+/// with a chunk-straddling error mid-token).
+#[inline]
+fn metal_range_within_single_chunk(
+    metal: &MetalComputeBackend,
+    region: &MetalWeightRegion,
+    range: &Range<usize>,
+) -> bool {
+    let region_len = region.byte_len();
+    if range.start >= range.end || range.end > region_len {
+        return false;
+    }
+    if region.chunk_count() <= 1 {
+        return true;
+    }
+    let page_size = region.page_size().max(1);
+    let max_buf = (metal.device_info().max_buffer_length as usize).max(page_size);
+    let chunk_cap = if page_size.is_power_of_two() {
+        (max_buf & !(page_size - 1)).max(page_size)
+    } else {
+        ((max_buf / page_size) * page_size).max(page_size)
+    };
+    range.start / chunk_cap == (range.end - 1) / chunk_cap
+}
+
+/// Returns `true` iff `mat` crosses [`GPU_MIN_MATVEC_OPS`], uses a quantization
+/// format compiled for `gpu`, and is addressable in a single GPU buffer slice.
+#[inline]
+fn gpu_matrix_eligible(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
+    if !gpu.supports_qtype(mat.qtype)
+        || mat.out_rows.saturating_mul(mat.in_cols) < GPU_MIN_MATVEC_OPS
+    {
+        return false;
+    }
+    if let Some((metal, region)) = gpu.as_metal() {
+        metal_range_within_single_chunk(metal, region, &mat.range)
+    } else {
+        gpu.can_resolve_slice(mat.qtype, mat.range.start, mat.range.len())
+    }
+}
+
+/// Inspect every loaded projection at model-open time so `compute_backend()`
+/// honestly reports `gpu.kind()` ONLY when at least one projection will
+/// actually dispatch on the GPU, and warn upfront if any Metal projection
+/// straddles a `maxBufferLength` chunk boundary (it will cleanly run on CPU).
+fn inspect_gpu_projection_eligibility(
+    gpu: &GpuComputeExecutor,
+    output_weight: &MatrixRef,
+    layers: &[Inkling2LayerWeights],
+) -> bool {
+    let mut any_eligible = false;
+    let mut straddling_count = 0usize;
+
+    let mut check_mat = |mat: &MatrixRef| {
+        if gpu_matrix_eligible(gpu, mat) {
+            any_eligible = true;
+        } else if let Some((metal, region)) = gpu.as_metal() {
+            if gpu.supports_qtype(mat.qtype)
+                && mat.out_rows.saturating_mul(mat.in_cols) >= GPU_MIN_MATVEC_OPS
+                && !metal_range_within_single_chunk(metal, region, &mat.range)
+            {
+                straddling_count += 1;
+            }
+        }
+    };
+
+    check_mat(output_weight);
+    for layer in layers {
+        check_mat(&layer.wq);
+        check_mat(&layer.wk);
+        check_mat(&layer.wv);
+        check_mat(&layer.wo);
+        check_mat(&layer.wqkv_gate);
+        check_mat(&layer.attn_rel);
+        check_mat(&layer.ffn_gate_inp);
+        for e in 0..layer.ffn_gate_up_exps.n_experts {
+            let m = layer.ffn_gate_up_exps.expert_matrix(e);
+            check_mat(&m);
+        }
+        for e in 0..layer.ffn_down_exps.n_experts {
+            let m = layer.ffn_down_exps.expert_matrix(e);
+            check_mat(&m);
+        }
+        if let Some(sh) = &layer.shared_expert {
+            check_mat(&sh.gate);
+            check_mat(&sh.up);
+            check_mat(&sh.down);
+        }
+    }
+
+    if straddling_count > 0 {
+        tracing::warn!(
+            straddling_tensors = straddling_count,
+            "NativeInkling2Engine detected Metal weight slices straddling a maxBufferLength chunk boundary; those projections will cleanly fall back to CPU"
+        );
+    }
+
+    any_eligible
+}
+
+/// Reusable shared-memory (`MTLResourceStorageModeShared`) Metal scratch
+/// buffers for:
+/// 1. Zero-allocation single-command-buffer fused sparse MoE decode across all
+///    `top_k` active experts (plus optional shared expert):
+///    `gate_up` (all experts concurrently) -> `memory_barrier` ->
+///    `encode_situ_glu_batch` -> `memory_barrier` ->
+///    `down` (all experts concurrently) -> `memory_barrier` ->
+///    `encode_moe_weighted_sum` -> ONE `commit_and_wait`.
+/// 2. Multi-token batched Metal prompt prefill (`B = 1..=16`) via
+///    `encode_matvec_multi_token`.
+///
+/// **CRITICAL DROP ORDER**: `metal_moe` MUST be declared BEFORE `gpu` and
+/// `gguf` on [`NativeInkling2Engine`] so all scratch `MTLBuffer`s drop before
+/// the `MTLDevice` and before `GgufModelFile` unmaps the backing `mmap`.
+struct InklingMetalMoEScratch {
+    x_buf: MetalBuffer,
+    gate_up_buf: MetalBuffer,
+    act_buf: MetalBuffer,
+    down_buf: MetalBuffer,
+    out_buf: MetalBuffer,
+    routing_weights: Vec<f32>,
+    shexp_gate_up_buf: Option<MetalBuffer>,
+    shexp_act_buf: Option<MetalBuffer>,
+    shexp_out_buf: Option<MetalBuffer>,
+    prefill_x_buf: MetalBuffer,
+    prefill_out_buf: MetalBuffer,
+}
+
+impl InklingMetalMoEScratch {
+    fn new(metal: &MetalComputeBackend, cfg: &Inkling2Config, max_shexp_ff: usize) -> Result<Self> {
+        let max_head = cfg.n_head.iter().copied().max().unwrap_or(1);
+        let max_head_kv = cfg.n_head_kv.iter().copied().max().unwrap_or(1);
+        let max_ff_exp = cfg.n_ff_exp.iter().copied().max().unwrap_or(1);
+        let max_expert_used = cfg.n_expert_used.iter().copied().max().unwrap_or(1);
+        let max_q_dim = max_head * cfg.head_dim_k;
+        let max_kv_dim = max_head_kv * cfg.head_dim_k;
+        let max_r_dim = max_head * cfg.n_relative;
+
+        let x_buf = metal.alloc_shared_f32(cfg.n_embd)?;
+        let gate_up_buf = metal.alloc_shared_f32(max_expert_used * 2 * max_ff_exp)?;
+        let act_buf = metal.alloc_shared_f32(max_expert_used * max_ff_exp)?;
+        let down_buf = metal.alloc_shared_f32(max_expert_used * cfg.n_embd)?;
+        let out_buf = metal.alloc_shared_f32(cfg.n_embd)?;
+
+        let (shexp_gate_up_buf, shexp_act_buf, shexp_out_buf) = if max_shexp_ff > 0 {
+            (
+                Some(metal.alloc_shared_f32(2 * max_shexp_ff)?),
+                Some(metal.alloc_shared_f32(max_shexp_ff)?),
+                Some(metal.alloc_shared_f32(cfg.n_embd)?),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let prefill_x_elems =
+            PREFILL_METAL_BATCH_SIZE * (3 * cfg.n_embd).max(max_q_dim).max(max_shexp_ff);
+        let prefill_out_elems = PREFILL_METAL_BATCH_SIZE
+            * (2 * max_q_dim + max_r_dim + 2 * max_kv_dim)
+                .max(cfg.n_embd)
+                .max(2 * max_shexp_ff)
+                .max(cfg.n_expert);
+        let prefill_x_buf = metal.alloc_shared_f32(prefill_x_elems)?;
+        let prefill_out_buf = metal.alloc_shared_f32(prefill_out_elems)?;
+
+        Ok(Self {
+            x_buf,
+            gate_up_buf,
+            act_buf,
+            down_buf,
+            out_buf,
+            routing_weights: Vec::with_capacity(max_expert_used),
+            shexp_gate_up_buf,
+            shexp_act_buf,
+            shexp_out_buf,
+            prefill_x_buf,
+            prefill_out_buf,
+        })
+    }
+}
+
+/// Execute the ENTIRE sparse MoE block (`top_k` active routed experts plus
+/// optional shared expert) inside ONE single concurrent Metal command buffer
+/// with zero intermediate CPU↔GPU synchronization!
+#[allow(clippy::too_many_arguments)]
+fn run_fused_metal_moe(
+    metal: &MetalComputeBackend,
+    region: &MetalWeightRegion,
+    moe: &mut InklingMetalMoEScratch,
+    layer: &Inkling2LayerWeights,
+    normed: &[f32],
+    router_sel: &[(usize, f32)],
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    include_shared_expert: bool,
+    moe_out: &mut [f32],
+) -> Result<()> {
+    let k_used = router_sel.len();
+    let n_embd = normed.len();
+    let n_ff_exp = layer.n_ff_exp;
+    let gate_up_len = 2 * n_ff_exp;
+
+    // 1. Direct UMA memcpy of normed hidden vector + gather routing weights.
+    moe.x_buf.as_mut_slice::<f32>()?[..n_embd].copy_from_slice(normed);
+    moe.routing_weights.clear();
+    moe.routing_weights
+        .extend(router_sel.iter().map(|&(_, w)| w));
+
+    // 2. ONE concurrent Metal command buffer across all 4 fused MoE stages.
+    let mut batch = metal.begin_concurrent_batch()?;
+
+    // Stage 1: ALL `k_used` active experts' `gate_up` (+ optional `shexp.{gate,up}`) concurrently.
+    for (sel_i, &(exp_idx, _)) in router_sel.iter().enumerate() {
+        let mat = layer.ffn_gate_up_exps.expert_matrix(exp_idx);
+        batch.encode_matvec_quant(
+            mat.qtype,
+            region,
+            mat.range.start,
+            mat.out_rows,
+            mat.in_cols,
+            &moe.x_buf,
+            0,
+            &moe.gate_up_buf,
+            sel_i * gate_up_len * std::mem::size_of::<f32>(),
+        )?;
+    }
+    if include_shared_expert {
+        if let (Some(sh), Some(sh_gu)) = (&layer.shared_expert, moe.shexp_gate_up_buf.as_ref()) {
+            let sh_ff = sh.gate.out_rows;
+            batch.encode_matvec_quant(
+                sh.gate.qtype,
+                region,
+                sh.gate.range.start,
+                sh.gate.out_rows,
+                sh.gate.in_cols,
+                &moe.x_buf,
+                0,
+                sh_gu,
+                0,
+            )?;
+            batch.encode_matvec_quant(
+                sh.up.qtype,
+                region,
+                sh.up.range.start,
+                sh.up.out_rows,
+                sh.up.in_cols,
+                &moe.x_buf,
+                0,
+                sh_gu,
+                sh_ff * std::mem::size_of::<f32>(),
+            )?;
+        }
+    }
+
+    batch.memory_barrier()?;
+
+    // Stage 2: Exact SiTU-GLU on GPU across all `k_used` active experts (+ optional shared expert).
+    batch.encode_situ_glu_batch(
+        &moe.gate_up_buf,
+        0,
+        &moe.act_buf,
+        0,
+        k_used,
+        n_ff_exp,
+        situ_beta,
+        situ_linear_beta,
+    )?;
+    if include_shared_expert {
+        if let (Some(sh), Some(sh_gu), Some(sh_act)) = (
+            &layer.shared_expert,
+            moe.shexp_gate_up_buf.as_ref(),
+            moe.shexp_act_buf.as_ref(),
+        ) {
+            batch.encode_situ_glu_batch(
+                sh_gu,
+                0,
+                sh_act,
+                0,
+                1,
+                sh.gate.out_rows,
+                situ_beta,
+                situ_linear_beta,
+            )?;
+        }
+    }
+
+    batch.memory_barrier()?;
+
+    // Stage 3: ALL `k_used` active experts' `down` (+ optional `shexp.down`) concurrently.
+    for (sel_i, &(exp_idx, _)) in router_sel.iter().enumerate() {
+        let mat = layer.ffn_down_exps.expert_matrix(exp_idx);
+        batch.encode_matvec_quant(
+            mat.qtype,
+            region,
+            mat.range.start,
+            mat.out_rows,
+            mat.in_cols,
+            &moe.act_buf,
+            sel_i * n_ff_exp * std::mem::size_of::<f32>(),
+            &moe.down_buf,
+            sel_i * n_embd * std::mem::size_of::<f32>(),
+        )?;
+    }
+    if include_shared_expert {
+        if let (Some(sh), Some(sh_act), Some(sh_out)) = (
+            &layer.shared_expert,
+            moe.shexp_act_buf.as_ref(),
+            moe.shexp_out_buf.as_ref(),
+        ) {
+            batch.encode_matvec_quant(
+                sh.down.qtype,
+                region,
+                sh.down.range.start,
+                sh.down.out_rows,
+                sh.down.in_cols,
+                sh_act,
+                0,
+                sh_out,
+                0,
+            )?;
+        }
+    }
+
+    batch.memory_barrier()?;
+
+    // Stage 4: Fused GPU weighted sum (+ optional shared expert addition) into `out_buf`.
+    let shared_arg = if include_shared_expert {
+        moe.shexp_out_buf.as_ref().map(|b| (b, 0usize))
+    } else {
+        None
+    };
+    batch.encode_moe_weighted_sum(
+        &moe.down_buf,
+        0,
+        &moe.routing_weights,
+        shared_arg,
+        &moe.out_buf,
+        0,
+        n_embd,
+    )?;
+
+    // 3. ONE SINGLE synchronization for the entire MoE block!
+    batch.commit_and_wait()?;
+    moe_out.copy_from_slice(&moe.out_buf.as_slice::<f32>()?[..n_embd]);
+    Ok(())
+}
+
+/// Transient multi-token prompt prefill scratch buffers allocated only for the
+/// duration of `prefill_tokens` (`tokens.len() >= 2`) so steady-state decode
+/// carries zero extra RAM footprint.
+struct PrefillBatchScratch {
+    x: Vec<f32>,
+    inp_sa: Vec<f32>,
+    ffn_inp: Vec<f32>,
+    prelude_x: Vec<f32>,
+    norm_blocks: Vec<Vec<Vec<f32>>>,
+    prelude_norm_blocks: Vec<Vec<Vec<f32>>>,
+    bank_norm_states: Vec<Vec<Vec<f32>>>,
+    messages: Vec<[Vec<f32>; LOOP_CTRL_COUNT]>,
+    inputs_q: Vec<f32>,
+    inputs_k: Vec<f32>,
+    inputs_v: Vec<f32>,
+    ctrl_cat: Vec<f32>,
+    ctrl_gate: Vec<f32>,
+    ctrl_gain: Vec<f32>,
+    ctrl_forget: Vec<f32>,
+    q: Vec<f32>,
+    k_raw: Vec<f32>,
+    k: Vec<f32>,
+    v_raw: Vec<f32>,
+    v: Vec<f32>,
+    k_dyn_taps: Vec<f32>,
+    v_dyn_taps: Vec<f32>,
+    r: Vec<f32>,
+    sinks: Vec<f32>,
+    attn_gate: Vec<f32>,
+    attn_ctx: Vec<f32>,
+    proj_raw: Vec<f32>,
+    proj: Vec<f32>,
+    normed: Vec<f32>,
+    router_logits: Vec<f32>,
+    moe_out: Vec<f32>,
+    shexp_gate: Vec<f32>,
+    shexp_up: Vec<f32>,
+    shexp_out: Vec<f32>,
+    active_experts: Vec<Vec<ExpertKey>>,
+}
+
+impl PrefillBatchScratch {
+    fn new(cfg: &Inkling2Config, max_batch: usize, max_shexp_ff: usize) -> Self {
+        let max_head = cfg.n_head.iter().copied().max().unwrap_or(1);
+        let max_head_kv = cfg.n_head_kv.iter().copied().max().unwrap_or(1);
+        let max_expert_used = cfg.n_expert_used.iter().copied().max().unwrap_or(1);
+        let max_q_dim = max_head * cfg.head_dim_k;
+        let max_kv_dim = max_head_kv * cfg.head_dim_k;
+        let max_blocks = cfg.n_phys.div_ceil(cfg.attn_res_block_size) + 4;
+        let n_embd = cfg.n_embd;
+
+        Self {
+            x: vec![0.0f32; max_batch * n_embd],
+            inp_sa: vec![0.0f32; max_batch * n_embd],
+            ffn_inp: vec![0.0f32; max_batch * n_embd],
+            prelude_x: vec![0.0f32; max_batch * n_embd],
+            norm_blocks: (0..max_batch)
+                .map(|_| Vec::with_capacity(max_blocks))
+                .collect(),
+            prelude_norm_blocks: (0..max_batch)
+                .map(|_| Vec::with_capacity(max_blocks))
+                .collect(),
+            bank_norm_states: (0..max_batch)
+                .map(|_| Vec::with_capacity(max_blocks))
+                .collect(),
+            messages: (0..max_batch)
+                .map(|_| core::array::from_fn(|_| vec![0.0f32; n_embd]))
+                .collect(),
+            inputs_q: vec![0.0f32; max_batch * n_embd],
+            inputs_k: vec![0.0f32; max_batch * n_embd],
+            inputs_v: vec![0.0f32; max_batch * n_embd],
+            ctrl_cat: vec![0.0f32; max_batch * 2 * n_embd],
+            ctrl_gate: vec![0.0f32; max_batch * cfg.gate_rank],
+            ctrl_gain: vec![0.0f32; max_batch * n_embd],
+            ctrl_forget: vec![0.0f32; max_batch * n_embd],
+            q: vec![0.0f32; max_batch * max_q_dim],
+            k_raw: vec![0.0f32; max_batch * max_kv_dim],
+            k: vec![0.0f32; max_batch * max_kv_dim],
+            v_raw: vec![0.0f32; max_batch * max_kv_dim],
+            v: vec![0.0f32; max_batch * max_kv_dim],
+            k_dyn_taps: vec![0.0f32; max_batch * cfg.shortconv_l_cache * max_head_kv],
+            v_dyn_taps: vec![0.0f32; max_batch * cfg.shortconv_l_cache * max_head_kv],
+            r: vec![0.0f32; max_batch * cfg.n_relative * max_head],
+            sinks: vec![0.0f32; max_batch * max_head],
+            attn_gate: vec![0.0f32; max_batch * max_q_dim],
+            attn_ctx: vec![0.0f32; max_batch * max_q_dim],
+            proj_raw: vec![0.0f32; max_batch * n_embd],
+            proj: vec![0.0f32; max_batch * n_embd],
+            normed: vec![0.0f32; max_batch * n_embd],
+            router_logits: vec![0.0f32; max_batch * cfg.n_expert],
+            moe_out: vec![0.0f32; max_batch * n_embd],
+            shexp_gate: vec![0.0f32; max_batch * max_shexp_ff],
+            shexp_up: vec![0.0f32; max_batch * max_shexp_ff],
+            shexp_out: vec![0.0f32; max_batch * n_embd],
+            active_experts: (0..max_batch)
+                .map(|_| Vec::with_capacity(cfg.n_slot * max_expert_used))
+                .collect(),
+        }
+    }
+}
+
+// ============================================================================
 // Pure-Rust Inkling-2-Mini Looped MoE Neural Inference Engine
 // ============================================================================
 
 /// Pure-Rust in-process Tier 4 `inkling2_loop` neural inference engine
 /// (`EngineKind::InProcessRust`).
 pub struct NativeInkling2Engine {
+    /// Pre-allocated shared-memory Metal scratch buffers for fused single-CB
+    /// MoE decode and multi-token Metal prefill. MUST be declared BEFORE `gpu`
+    /// and `gguf` so all scratch `MTLBuffer`s drop before the Metal device and
+    /// before `GgufModelFile` unmaps the backing `mmap`.
+    metal_moe: Option<InklingMetalMoEScratch>,
+    /// Unified multi-GPU runtime executor (`AppleMetal`, `NvidiaCuda`, or
+    /// `AmdMlirHip`) and zero-copy/uploaded weight backing. MUST be declared
+    /// BEFORE `gguf` so GPU weight mappings release before `GgufModelFile`
+    /// unmaps the backing `mmap`.
+    gpu: Option<GpuComputeExecutor>,
     gguf: GgufModelFile,
+    /// `true` iff `self.gpu` is `Some` AND at least one loaded projection
+    /// passes GPU dispatch eligibility (ensuring honest `compute_backend()`).
+    has_gpu_eligible_projection: bool,
     model_id: String,
     config: Inkling2Config,
     tokenizer: GgufTokenizer,
@@ -1397,10 +1896,20 @@ pub struct NativeInkling2Engine {
     output_res_query: Vec<f32>,
     layers: Vec<Inkling2LayerWeights>,
     loop_layers: Vec<LoopLayerWeights>,
+    max_shexp_ff: usize,
+    /// Optional token ID for `<|message_user|>` used to identify natural
+    /// system-prompt prefix checkpoint boundaries in Inkling-2 chat prompts.
+    user_msg_token_id: Option<u32>,
     /// Unified paged KV cache + recurrent ShortConv state container:
     /// - indices `0..n_slot`: Attention KV (SWA ring or Full paged)
     /// - indices `n_slot..2*n_slot`: 4-stream causal ShortConv state per logical slot
     kv_cache: KvCache,
+    /// Exact token IDs currently materialized in `self.kv_cache`.
+    /// Invariant: `self.cached_prompt_tokens.len() == self.kv_cache.seq_len()`.
+    cached_prompt_tokens: Vec<u32>,
+    /// Bounded lossless KV + ShortConv checkpoints at turn/prefix boundaries
+    /// (sorted by ascending `seq_len`).
+    prefix_checkpoints: Vec<KvPrefixCheckpoint>,
     residency: MoeResidencyPlanner,
     scratch: ScratchBuffers,
     pool: MatvecPool,
@@ -1464,6 +1973,16 @@ impl NativeInkling2Engine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
         model_id: String,
+    ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device(gguf, max_context, kv_precision, model_id, None)
+    }
+
+    fn from_gguf_with_kv_and_device(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        model_id: String,
+        device_override: Option<ComputeDevicePreference>,
     ) -> Result<Self> {
         let mut config = Inkling2Config::from_gguf(&gguf, max_context)?;
         let tokenizer = gguf.load_tokenizer()?;
@@ -1897,8 +2416,71 @@ impl NativeInkling2Engine {
             }
         };
 
+        let device_pref = ComputeDevicePreference::resolve(device_override);
+        // SAFETY: `metal_moe` and `gpu` are declared BEFORE `gguf` on
+        // `NativeInkling2Engine`. Rust drops struct fields in declaration order,
+        // guaranteeing scratch `MTLBuffer`s and zero-copy GPU weight mappings
+        // release strictly before `GgufModelFile` unmaps the backing `mmap`.
+        // `UnixMmap`'s virtual address is stable across moves of `GgufModelFile`.
+        let gpu = unsafe {
+            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())?
+        };
+        let has_gpu_eligible_projection = gpu
+            .as_ref()
+            .is_some_and(|g| inspect_gpu_projection_eligibility(g, &output_weight, &layers));
+
+        let metal_moe = if has_gpu_eligible_projection {
+            if let Some((metal, _region)) = gpu.as_ref().and_then(GpuComputeExecutor::as_metal) {
+                match InklingMetalMoEScratch::new(metal, &config, max_shexp_ff) {
+                    Ok(bufs) => Some(bufs),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "NativeInkling2Engine Metal MoE scratch allocation failed; using standard GPU/CPU dispatch"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref g) = gpu {
+            if has_gpu_eligible_projection {
+                tracing::info!(
+                    backend = %g.kind(),
+                    gpu = %g.device_name(),
+                    zero_copy = g.is_zero_copy(),
+                    weight_bytes = g.weight_bytes(),
+                    fused_metal_moe = metal_moe.is_some(),
+                    "NativeInkling2Engine activated unified GPU compute backend"
+                );
+            } else {
+                tracing::debug!(
+                    backend = %g.kind(),
+                    gpu = %g.device_name(),
+                    "NativeInkling2Engine loaded GPU executor, but no projections cross GPU dispatch threshold; executing on CPU SIMD"
+                );
+            }
+        }
+
+        let user_msg_token_id = {
+            let toks = tokenizer.encode("<|message_user|>");
+            if toks.len() == 1 {
+                Some(toks[0])
+            } else {
+                None
+            }
+        };
+
         Ok(Self {
+            metal_moe,
+            gpu,
             gguf,
+            has_gpu_eligible_projection,
             model_id: resolved_model_id,
             config,
             tokenizer,
@@ -1910,7 +2492,11 @@ impl NativeInkling2Engine {
             output_res_query,
             layers,
             loop_layers,
+            max_shexp_ff,
+            user_msg_token_id,
             kv_cache,
+            cached_prompt_tokens: Vec::new(),
+            prefix_checkpoints: Vec::new(),
             residency,
             scratch,
             pool,
@@ -1930,6 +2516,18 @@ impl NativeInkling2Engine {
     /// Runtime-detected CPU SIMD tier.
     pub fn cpu_isa(&self) -> CpuIsa {
         self.cpu_isa
+    }
+
+    /// Active pure-Rust compute backend: returns the GPU backend kind ONLY when
+    /// a GPU executor is open AND at least one loaded projection passes GPU
+    /// dispatch eligibility; otherwise honestly reports [`ComputeBackendKind::CpuSimd`].
+    pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.has_gpu_eligible_projection {
+            if let Some(gpu) = self.gpu.as_ref() {
+                return gpu.kind();
+            }
+        }
+        ComputeBackendKind::CpuSimd
     }
 
     /// Engine execution kind ([`EngineKind::InProcessRust`]).
@@ -1959,24 +2557,87 @@ impl NativeInkling2Engine {
         self.residency.telemetry()
     }
 
+    /// Number of prompt/sequence tokens currently retained in the live KV and
+    /// `ShortConv` prefix cache (`0` after [`Self::reset_kv`]).
+    pub fn cached_prefix_len(&self) -> usize {
+        if self.cached_prompt_tokens.len() == self.kv_cache.seq_len() {
+            self.cached_prompt_tokens.len()
+        } else {
+            0
+        }
+    }
+
     /// Clear all attention KV pages (releasing unused pages back to the
-    /// allocator) and zero all `ShortConv` recurrent ring buffers.
+    /// allocator), zero all `ShortConv` recurrent ring buffers, and drop any
+    /// retained multi-turn prefix checkpoints.
     pub fn reset_kv(&mut self) {
         self.kv_cache.clear();
         self.kv_cache.shrink_to_fit();
+        self.cached_prompt_tokens.clear();
+        self.prefix_checkpoints.clear();
+    }
+
+    /// Record a lossless prefix checkpoint while bounding retained count and
+    /// heap footprint (always preserving the newest end-of-prompt checkpoint).
+    fn record_prefix_checkpoint(&mut self, ckpt: KvPrefixCheckpoint) {
+        self.prefix_checkpoints
+            .retain(|c| c.seq_len() != ckpt.seq_len());
+        self.prefix_checkpoints.push(ckpt);
+        self.prefix_checkpoints
+            .sort_by_key(KvPrefixCheckpoint::seq_len);
+
+        while self.prefix_checkpoints.len() > MAX_PREFIX_CHECKPOINTS {
+            self.prefix_checkpoints.remove(0);
+        }
+        while self.prefix_checkpoints.len() > 1 {
+            let total_bytes: usize = self
+                .prefix_checkpoints
+                .iter()
+                .map(KvCache::checkpoint_bytes)
+                .sum();
+            if total_bytes <= MAX_PREFIX_CHECKPOINT_BYTES {
+                break;
+            }
+            // Evict the largest non-final checkpoint (breaking ties by oldest)
+            // so compact system-prefix boundaries survive alongside the latest
+            // turn-end checkpoint whenever possible.
+            let evict_idx = self.prefix_checkpoints[..self.prefix_checkpoints.len() - 1]
+                .iter()
+                .enumerate()
+                .max_by(|(ia, a), (ib, b)| {
+                    KvCache::checkpoint_bytes(a)
+                        .cmp(&KvCache::checkpoint_bytes(b))
+                        .then_with(|| ib.cmp(ia))
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            self.prefix_checkpoints.remove(evict_idx);
+        }
     }
 
     /// Run one autoregressive forward step for `token_id` at sequence position
     /// `pos` and return the unpadded final vocabulary logits slice.
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
-        self.forward_step(token_id, pos, true)?;
+        if let Err(err) = self.forward_step(token_id, pos, true) {
+            self.reset_kv();
+            return Err(err);
+        }
+        if pos == self.cached_prompt_tokens.len()
+            && self.cached_prompt_tokens.len() + 1 == self.kv_cache.seq_len()
+        {
+            self.cached_prompt_tokens.push(token_id);
+        } else {
+            self.cached_prompt_tokens.clear();
+            self.prefix_checkpoints.clear();
+        }
         Ok(&self.scratch.logits)
     }
 
     /// Generate completion tokens with explicit [`NativeGenOptions`].
     pub fn generate(&mut self, prompt: &str, opts: &NativeGenOptions) -> Result<NativeGenResult> {
         let mut sink = |_piece: &str| true;
-        let (res, _finish) = self.generate_streaming_internal(prompt, opts, &mut sink)?;
+        let (res, _finish, _reused) =
+            self.generate_streaming_internal(prompt, opts, false, &mut sink)?;
         Ok(NativeGenResult {
             text: res.text,
             token_ids: res.token_ids,
@@ -2012,17 +2673,46 @@ impl NativeInkling2Engine {
             include_special_tokens: false,
             stop_token_ids: Vec::new(),
         };
-        let (res, _cancelled) = self.generate_streaming_internal(prompt, &opts, on_piece)?;
+        let (res, _cancelled, _reused) =
+            self.generate_streaming_internal(prompt, &opts, false, on_piece)?;
         Ok(res)
+    }
+
+    /// Stream tokens while reusing any shared leading prompt prefix already
+    /// resident in the KV and `ShortConv` cache (restoring a lossless
+    /// [`KvPrefixCheckpoint`] when rolling back past earlier turn suffixes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming_with_prefix_reuse(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let opts = NativeGenOptions {
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let (res, _cancelled, reused) =
+            self.generate_streaming_internal(prompt, &opts, true, on_piece)?;
+        Ok((res, reused))
     }
 
     fn generate_streaming_internal(
         &mut self,
         prompt: &str,
         opts: &NativeGenOptions,
+        reuse_prefix: bool,
         on_piece: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<(NativeStreamResult, bool)> {
-        self.reset_kv();
+    ) -> Result<(NativeStreamResult, bool, usize)> {
         let prompt_ids = self.tokenizer.encode(prompt);
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
@@ -2035,15 +2725,126 @@ impl NativeInkling2Engine {
         let prompt_tokens = prompt_ids.len();
         let mut rng = SplitMix64::new(opts.seed);
 
-        // Prefill: skip expensive 200k-row lm_head until the final prompt token.
+        let reused_tokens = if reuse_prefix {
+            if self.cached_prompt_tokens.len() != self.kv_cache.seq_len() {
+                self.reset_kv();
+            }
+            let common = self
+                .cached_prompt_tokens
+                .iter()
+                .zip(prompt_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            // Always run at least the final prompt token so `self.scratch.logits`
+            // is freshly evaluated for the last prompt position.
+            let max_reusable = common.min(prompt_tokens.saturating_sub(1));
+
+            if max_reusable > 0 && self.kv_cache.can_truncate_prefix_losslessly(max_reusable) {
+                self.kv_cache.truncate(max_reusable);
+                self.cached_prompt_tokens.truncate(max_reusable);
+                self.prefix_checkpoints
+                    .retain(|c| c.seq_len() <= max_reusable);
+                max_reusable
+            } else if max_reusable > 0 {
+                let best_ckpt = self
+                    .prefix_checkpoints
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        let len = c.seq_len();
+                        len > 0
+                            && len <= max_reusable
+                            && len <= self.kv_cache.seq_len()
+                            && c.token_hash()
+                                == KvPrefixCheckpoint::hash_token_ids(&prompt_ids[..len])
+                    })
+                    .cloned();
+                if let Some(ckpt) = best_ckpt {
+                    match self.kv_cache.restore_prefix_checkpoint(&ckpt) {
+                        Ok(()) => {
+                            let len = ckpt.seq_len();
+                            self.cached_prompt_tokens.truncate(len);
+                            self.prefix_checkpoints.retain(|c| c.seq_len() <= len);
+                            len
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                seq_len = ckpt.seq_len(),
+                                "Inkling-2 prefix checkpoint restore failed; falling back to cold prefill"
+                            );
+                            self.reset_kv();
+                            0
+                        }
+                    }
+                } else {
+                    self.reset_kv();
+                    0
+                }
+            } else {
+                self.reset_kv();
+                0
+            }
+        } else {
+            self.reset_kv();
+            0
+        };
+
+        debug_assert_eq!(self.cached_prompt_tokens.len(), reused_tokens);
+        debug_assert_eq!(self.kv_cache.seq_len(), reused_tokens);
+
+        // Prefill: micro-batched (`B = 1..=8` CPU / `B = 1..=16` Metal), skipping
+        // the expensive unpadded vocabulary lm_head until the final prompt token.
         let prefill_start = Instant::now();
-        for (pos, &tok) in prompt_ids.iter().enumerate() {
-            let is_last = pos + 1 == prompt_tokens;
-            self.forward_step(tok, pos, is_last)?;
+        if reuse_prefix {
+            let mut ckpt_stops: Vec<usize> = Vec::with_capacity(4);
+            if let Some(u_tok) = self.user_msg_token_id {
+                if let Some(first_u) = prompt_ids.iter().position(|&t| t == u_tok) {
+                    if first_u > reused_tokens && first_u < prompt_tokens - 1 {
+                        ckpt_stops.push(first_u);
+                    }
+                }
+                if let Some(last_u) = prompt_ids.iter().rposition(|&t| t == u_tok) {
+                    if last_u > reused_tokens && last_u < prompt_tokens - 1 {
+                        ckpt_stops.push(last_u);
+                    }
+                }
+            }
+            if prompt_tokens >= 2 && prompt_tokens - 1 > reused_tokens {
+                ckpt_stops.push(prompt_tokens - 1);
+            }
+            ckpt_stops.push(prompt_tokens);
+            ckpt_stops.sort_unstable();
+            ckpt_stops.dedup();
+
+            let mut cursor = reused_tokens;
+            for stop in ckpt_stops {
+                let seg = &prompt_ids[cursor..stop];
+                let compute_last = stop == prompt_tokens;
+                if let Err(err) = self.prefill_tokens(seg, cursor, compute_last) {
+                    self.reset_kv();
+                    return Err(err);
+                }
+                self.cached_prompt_tokens.extend_from_slice(seg);
+                debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
+                let hash = KvPrefixCheckpoint::hash_token_ids(&self.cached_prompt_tokens);
+                let ckpt = self.kv_cache.capture_prefix_checkpoint_with_hash(hash);
+                self.record_prefix_checkpoint(ckpt);
+                cursor = stop;
+            }
+        } else {
+            if let Err(err) = self.prefill_tokens(&prompt_ids, 0, true) {
+                self.reset_kv();
+                return Err(err);
+            }
+            self.cached_prompt_tokens.extend_from_slice(&prompt_ids);
+            debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
         }
+
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-        let prompt_tps = if prefill_ms > 0.0 {
-            (prompt_tokens as f64) / (prefill_ms / 1000.0)
+        let prefilled_tokens = prompt_tokens.saturating_sub(reused_tokens);
+        let prompt_tps = if prefill_ms > 0.0 && prefilled_tokens > 0 {
+            (prefilled_tokens as f64) / (prefill_ms / 1000.0)
         } else {
             0.0
         };
@@ -2064,6 +2865,7 @@ impl NativeInkling2Engine {
                     kv_stats,
                 },
                 false,
+                reused_tokens,
             ));
         }
 
@@ -2105,7 +2907,12 @@ impl NativeInkling2Engine {
             if generated_ids.len() >= opts.max_tokens || pos >= self.config.max_context {
                 break;
             }
-            self.forward_step(next_tok, pos, true)?;
+            if let Err(err) = self.forward_step(next_tok, pos, true) {
+                self.reset_kv();
+                return Err(err);
+            }
+            self.cached_prompt_tokens.push(next_tok);
+            debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
             decode_steps += 1;
             pos += 1;
             next_tok = sample_logits(
@@ -2155,6 +2962,7 @@ impl NativeInkling2Engine {
                 kv_stats,
             },
             callback_stopped,
+            reused_tokens,
         ))
     }
 
@@ -2277,18 +3085,43 @@ impl NativeInkling2Engine {
                 &mut self.scratch.normed,
             );
 
-            if uses_q8_0_activation(self.output_weight.qtype) {
-                self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
+            let mut gpu_out_done = false;
+            if let Some(gpu) = self
+                .gpu
+                .as_ref()
+                .filter(|g| gpu_matrix_eligible(g, &self.output_weight))
+            {
+                match gpu.matvec_quant(
+                    self.output_weight.qtype,
+                    self.output_weight.range.start,
+                    self.output_weight.out_rows,
+                    self.output_weight.in_cols,
+                    &self.scratch.normed,
+                    &mut self.scratch.logits,
+                ) {
+                    Ok(()) => gpu_out_done = true,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Inkling-2 GPU output.weight dispatch failed; falling back to CPU"
+                        );
+                    }
+                }
             }
-            let raw_file = self.gguf.raw_bytes();
-            self.pool.matvec_with_act(
-                raw_file,
-                &self.output_weight,
-                &self.scratch.normed,
-                &self.scratch.act_q8,
-                &mut self.scratch.logits,
-                self.cpu_isa,
-            )?;
+            if !gpu_out_done {
+                if uses_q8_0_activation(self.output_weight.qtype) {
+                    self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
+                }
+                let raw_file = self.gguf.raw_bytes();
+                self.pool.matvec_with_act(
+                    raw_file,
+                    &self.output_weight,
+                    &self.scratch.normed,
+                    &self.scratch.act_q8,
+                    &mut self.scratch.logits,
+                    self.cpu_isa,
+                )?;
+            }
 
             if self.config.final_logit_softcapping > 0.0 {
                 let cap = self.config.final_logit_softcapping;
@@ -2297,6 +3130,1249 @@ impl NativeInkling2Engine {
                     *logit = cap * (*logit * inv_cap).tanh();
                 }
             }
+        }
+
+        Ok(())
+    }
+
+    /// Prefill a slice of prompt tokens starting at sequence position `pos0`,
+    /// using micro-batched multi-token GEMM (`B = 1..=8` CPU / `B = 1..=16`
+    /// Metal) whenever `tokens.len() >= 2` while preserving Inkling-2's looped
+    /// recurrent depth passes, causal ShortConv state, and paged KV appends
+    /// identically.
+    fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() == 1 {
+            return self.forward_step(tokens[0], pos0, compute_last_logits);
+        }
+
+        let max_batch = if self.has_gpu_eligible_projection
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .is_some()
+        {
+            PREFILL_METAL_BATCH_SIZE
+        } else {
+            PREFILL_CPU_BATCH_SIZE
+        };
+        let alloc_batch = tokens.len().min(max_batch);
+        let mut bscratch = PrefillBatchScratch::new(&self.config, alloc_batch, self.max_shexp_ff);
+
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk_len = (tokens.len() - offset).min(max_batch);
+            let is_last_chunk = offset + chunk_len == tokens.len();
+            if chunk_len == 1 {
+                self.forward_step(
+                    tokens[offset],
+                    pos0 + offset,
+                    compute_last_logits && is_last_chunk,
+                )?;
+            } else {
+                self.forward_batch(
+                    &tokens[offset..offset + chunk_len],
+                    pos0 + offset,
+                    compute_last_logits && is_last_chunk,
+                    &mut bscratch,
+                )?;
+            }
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Execute a micro-batch of `B >= 2` consecutive prompt tokens through the
+    /// complete Inkling-2 looped transformer graph (prelude -> `n_passes`
+    /// looped core -> epilogue -> optional final-token logits).
+    fn forward_batch(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        compute_last_logits: bool,
+        bscratch: &mut PrefillBatchScratch,
+    ) -> Result<()> {
+        let batch_size = tokens.len();
+        ensure!(batch_size >= 1, "forward_batch requires non-empty tokens");
+        ensure!(
+            pos0 + batch_size <= self.config.max_context,
+            "sequence range {}..{} exceeds max_context {}",
+            pos0,
+            pos0 + batch_size,
+            self.config.max_context
+        );
+
+        let n_embd = self.config.n_embd;
+        let rms_eps = self.config.rms_eps;
+        let core_start = self.config.core_start;
+        let core_end = self.config.core_end;
+        let n_phys = self.config.n_phys;
+        let n_passes = self.config.n_passes;
+
+        // 1. Token embedding lookup + `token_embd_norm.weight` RMSNorm for all B tokens.
+        let mut taus = [1.0f32; PREFILL_METAL_BATCH_SIZE];
+        ensure!(
+            batch_size <= taus.len(),
+            "forward_batch size {batch_size} exceeds maximum {}",
+            taus.len()
+        );
+        {
+            let raw_file = self.gguf.raw_bytes();
+            for (t, &token_id) in tokens.iter().enumerate() {
+                let tok_idx = token_id as usize;
+                ensure!(
+                    tok_idx < self.config.vocab_size_unpadded,
+                    "token_id {token_id} out of range for vocab_size_unpadded {}",
+                    self.config.vocab_size_unpadded
+                );
+                let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+                let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
+                let x_t = &mut bscratch.x[t * n_embd..(t + 1) * n_embd];
+                dequantize_row(self.token_embd.qtype, emb_row, x_t)?;
+                rms_norm_inplace(x_t, &self.token_embd_norm, rms_eps);
+
+                let pos = pos0 + t;
+                let ratio = ((pos as f32) + 1.0) / (self.config.log_scale_floor as f32);
+                taus[t] = 1.0f32 + self.config.log_scale_alpha * ratio.max(1.0).ln();
+
+                bscratch.norm_blocks[t].clear();
+                bscratch.active_experts[t].clear();
+            }
+        }
+
+        // 2. Prelude layers: `0..core_start` (`il == ip`).
+        for il in 0..core_start {
+            self.run_layer_batch(
+                il,
+                il,
+                pos0,
+                batch_size,
+                &taus[..batch_size],
+                None,
+                bscratch,
+            )?;
+        }
+
+        // Save per-token prelude state before executing `n_passes` over `[core_start, core_end)`.
+        bscratch.prelude_x[..batch_size * n_embd]
+            .copy_from_slice(&bscratch.x[..batch_size * n_embd]);
+        for t in 0..batch_size {
+            bscratch.prelude_norm_blocks[t].clear();
+            for blk in &bscratch.norm_blocks[t] {
+                bscratch.prelude_norm_blocks[t].push(blk.clone());
+            }
+        }
+        let prelude_block_count = bscratch.prelude_norm_blocks[0].len();
+
+        // 3. Looped core passes (`pass = 0..n_passes`).
+        for pass in 0..n_passes {
+            if pass > 0 {
+                let bank_start = prelude_block_count + 1;
+                for t in 0..batch_size {
+                    bscratch.bank_norm_states[t].clear();
+                    for blk in bscratch.norm_blocks[t][bank_start..].iter().rev() {
+                        bscratch.bank_norm_states[t].push(blk.clone());
+                    }
+                    let mut norm_bank_out = vec![0.0f32; n_embd];
+                    rms_norm_unweighted_into(
+                        &bscratch.x[t * n_embd..(t + 1) * n_embd],
+                        MIX_AND_CTRL_RMS_EPS,
+                        &mut norm_bank_out,
+                    );
+                    bscratch.bank_norm_states[t].push(norm_bank_out);
+
+                    bscratch.norm_blocks[t].clear();
+                    for blk in &bscratch.prelude_norm_blocks[t] {
+                        bscratch.norm_blocks[t].push(blk.clone());
+                    }
+                }
+                bscratch.x[..batch_size * n_embd]
+                    .copy_from_slice(&bscratch.prelude_x[..batch_size * n_embd]);
+            }
+
+            for ip in core_start..core_end {
+                let il = if pass == 0 {
+                    ip
+                } else {
+                    n_phys + (pass - 1) * (core_end - core_start) + (ip - core_start)
+                };
+                let loop_idx = if pass > 0 {
+                    Some(ip - core_start)
+                } else {
+                    None
+                };
+                self.run_layer_batch(
+                    il,
+                    ip,
+                    pos0,
+                    batch_size,
+                    &taus[..batch_size],
+                    loop_idx,
+                    bscratch,
+                )?;
+            }
+        }
+
+        // 4. Epilogue layers: `core_end..n_phys` (`il == ip`).
+        for il in core_end..n_phys {
+            self.run_layer_batch(
+                il,
+                il,
+                pos0,
+                batch_size,
+                &taus[..batch_size],
+                None,
+                bscratch,
+            )?;
+        }
+
+        // Record each token's routed expert activations in exact sequential token order.
+        for t in 0..batch_size {
+            let _ = self
+                .residency
+                .record_activations(&bscratch.active_experts[t], 0);
+        }
+
+        // 5. Final depth mix + output RMSNorm + unpadded lm_head + softcap for the LAST token.
+        if compute_last_logits {
+            let last = batch_size - 1;
+            let x_last = &bscratch.x[last * n_embd..(last + 1) * n_embd];
+            rms_norm_unweighted_into(x_last, MIX_AND_CTRL_RMS_EPS, &mut self.scratch.norm_cur);
+            mix_normalized_into(
+                &bscratch.norm_blocks[last],
+                &self.scratch.norm_cur,
+                &self.output_res_query,
+                &mut self.scratch.mix_scores,
+                &mut self.scratch.proj,
+                self.cpu_isa,
+            );
+            rms_norm_into(
+                &self.scratch.proj,
+                &self.output_norm,
+                rms_eps,
+                &mut self.scratch.normed,
+            );
+
+            let mut gpu_out_done = false;
+            if let Some(gpu) = self
+                .gpu
+                .as_ref()
+                .filter(|g| gpu_matrix_eligible(g, &self.output_weight))
+            {
+                match gpu.matvec_quant(
+                    self.output_weight.qtype,
+                    self.output_weight.range.start,
+                    self.output_weight.out_rows,
+                    self.output_weight.in_cols,
+                    &self.scratch.normed,
+                    &mut self.scratch.logits,
+                ) {
+                    Ok(()) => gpu_out_done = true,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Inkling-2 GPU output.weight dispatch failed during batched prefill; falling back to CPU"
+                        );
+                    }
+                }
+            }
+            if !gpu_out_done {
+                if uses_q8_0_activation(self.output_weight.qtype) {
+                    self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
+                }
+                let raw_file = self.gguf.raw_bytes();
+                self.pool.matvec_with_act(
+                    raw_file,
+                    &self.output_weight,
+                    &self.scratch.normed,
+                    &self.scratch.act_q8,
+                    &mut self.scratch.logits,
+                    self.cpu_isa,
+                )?;
+            }
+
+            if self.config.final_logit_softcapping > 0.0 {
+                let cap = self.config.final_logit_softcapping;
+                let inv_cap = 1.0 / cap;
+                for logit in self.scratch.logits.iter_mut() {
+                    *logit = cap * (*logit * inv_cap).tanh();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer_batch(
+        &mut self,
+        il: usize,
+        ip: usize,
+        pos0: usize,
+        batch_size: usize,
+        taus: &[f32],
+        loop_idx: Option<usize>,
+        bscratch: &mut PrefillBatchScratch,
+    ) -> Result<()> {
+        let raw_file = self.gguf.raw_bytes();
+        let isa = self.cpu_isa;
+        let num_threads = self.pool.num_threads;
+        let n_embd = self.config.n_embd;
+        let head_dim = self.config.head_dim_k;
+        let n_rel = self.config.n_relative;
+        let n_conv = self.config.shortconv_l_cache;
+        let rms_eps = self.config.rms_eps;
+        let qk_clip = self.config.qk_clip;
+        let rel_clip = self.config.relative_clip;
+        let block_size = self.config.attn_res_block_size;
+        let n_slot = self.config.n_slot;
+        let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let layer = &self.layers[ip];
+        let is_swa = layer.is_swa;
+        let n_head = layer.n_head;
+        let n_head_kv = layer.n_head_kv;
+        let gqa_group = n_head / n_head_kv;
+        let q_len = n_head * head_dim;
+        let kv_len_ch = n_head_kv * head_dim;
+        let r_len = n_head * n_rel;
+        let n_extent = layer.n_extent;
+        let sc_slot = n_slot + il;
+        let dyn_taps_len = n_conv * n_head_kv;
+        let b_embd = batch_size * n_embd;
+
+        // Save incoming residual stream `inpSA` for all B tokens.
+        bscratch.inp_sa[..b_embd].copy_from_slice(&bscratch.x[..b_embd]);
+
+        // Cross-pass messages from each token's previous pass bank when `pass > 0`.
+        if let Some(l_idx) = loop_idx {
+            let loop_w = &self.loop_layers[l_idx];
+            for t in 0..batch_size {
+                for ctrl in 0..LOOP_CTRL_COUNT {
+                    let query = &loop_w.msg_query[ctrl * n_embd..(ctrl + 1) * n_embd];
+                    mix_prestacked_into(
+                        &bscratch.bank_norm_states[t],
+                        query,
+                        &mut self.scratch.mix_scores,
+                        &mut bscratch.messages[t][ctrl],
+                        isa,
+                    );
+                }
+            }
+        }
+
+        // Attention inputs via Attention Residuals for all B tokens.
+        if let Some(res_q) = &layer.attn_res_query {
+            for t in 0..batch_size {
+                let x_t = &bscratch.x[t * n_embd..(t + 1) * n_embd];
+                rms_norm_unweighted_into(x_t, MIX_AND_CTRL_RMS_EPS, &mut self.scratch.norm_cur);
+                if is_swa {
+                    mix_normalized_into(
+                        &bscratch.norm_blocks[t],
+                        &self.scratch.norm_cur,
+                        res_q,
+                        &mut self.scratch.mix_scores,
+                        &mut bscratch.inputs_q[t * n_embd..(t + 1) * n_embd],
+                        isa,
+                    );
+                    if loop_idx.is_some() {
+                        bscratch.inputs_k[t * n_embd..(t + 1) * n_embd]
+                            .copy_from_slice(&bscratch.inputs_q[t * n_embd..(t + 1) * n_embd]);
+                        bscratch.inputs_v[t * n_embd..(t + 1) * n_embd]
+                            .copy_from_slice(&bscratch.inputs_q[t * n_embd..(t + 1) * n_embd]);
+                    }
+                } else {
+                    mix_normalized_into(
+                        &bscratch.norm_blocks[t],
+                        &self.scratch.norm_cur,
+                        &res_q[0..n_embd],
+                        &mut self.scratch.mix_scores,
+                        &mut bscratch.inputs_q[t * n_embd..(t + 1) * n_embd],
+                        isa,
+                    );
+                    mix_normalized_into(
+                        &bscratch.norm_blocks[t],
+                        &self.scratch.norm_cur,
+                        &res_q[n_embd..2 * n_embd],
+                        &mut self.scratch.mix_scores,
+                        &mut bscratch.inputs_k[t * n_embd..(t + 1) * n_embd],
+                        isa,
+                    );
+                    mix_normalized_into(
+                        &bscratch.norm_blocks[t],
+                        &self.scratch.norm_cur,
+                        &res_q[2 * n_embd..3 * n_embd],
+                        &mut self.scratch.mix_scores,
+                        &mut bscratch.inputs_v[t * n_embd..(t + 1) * n_embd],
+                        isa,
+                    );
+                }
+            }
+        } else {
+            bscratch.inputs_q[..b_embd].copy_from_slice(&bscratch.x[..b_embd]);
+            if !is_swa || loop_idx.is_some() {
+                bscratch.inputs_k[..b_embd].copy_from_slice(&bscratch.x[..b_embd]);
+                bscratch.inputs_v[..b_embd].copy_from_slice(&bscratch.x[..b_embd]);
+            }
+        }
+
+        // Cross-pass loop control modulation on Q, K, V inputs (batched across B tokens).
+        if let Some(l_idx) = loop_idx {
+            let loop_w = &self.loop_layers[l_idx];
+            apply_loop_control_batch(
+                raw_file,
+                &mut bscratch.inputs_q[..b_embd],
+                &bscratch.messages[..batch_size],
+                loop_w,
+                LOOP_CTRL_Q,
+                batch_size,
+                n_embd,
+                &mut bscratch.ctrl_cat,
+                &mut bscratch.ctrl_gate,
+                &mut bscratch.ctrl_gain,
+                &mut bscratch.ctrl_forget,
+                isa,
+                num_threads,
+            )?;
+            apply_loop_control_batch(
+                raw_file,
+                &mut bscratch.inputs_k[..b_embd],
+                &bscratch.messages[..batch_size],
+                loop_w,
+                LOOP_CTRL_K,
+                batch_size,
+                n_embd,
+                &mut bscratch.ctrl_cat,
+                &mut bscratch.ctrl_gate,
+                &mut bscratch.ctrl_gain,
+                &mut bscratch.ctrl_forget,
+                isa,
+                num_threads,
+            )?;
+            apply_loop_control_batch(
+                raw_file,
+                &mut bscratch.inputs_v[..b_embd],
+                &bscratch.messages[..batch_size],
+                loop_w,
+                LOOP_CTRL_V,
+                batch_size,
+                n_embd,
+                &mut bscratch.ctrl_cat,
+                &mut bscratch.ctrl_gate,
+                &mut bscratch.ctrl_gain,
+                &mut bscratch.ctrl_forget,
+                isa,
+                num_threads,
+            )?;
+        }
+
+        // Pre-attention RMSNorms across all B tokens.
+        let shared_qkv_input = match &layer.attn_norms {
+            AttnNormVariant::Swa { attn_norm } => {
+                for t in 0..batch_size {
+                    rms_norm_inplace(
+                        &mut bscratch.inputs_q[t * n_embd..(t + 1) * n_embd],
+                        attn_norm,
+                        rms_eps,
+                    );
+                }
+                if loop_idx.is_some() {
+                    for t in 0..batch_size {
+                        rms_norm_inplace(
+                            &mut bscratch.inputs_k[t * n_embd..(t + 1) * n_embd],
+                            attn_norm,
+                            rms_eps,
+                        );
+                        rms_norm_inplace(
+                            &mut bscratch.inputs_v[t * n_embd..(t + 1) * n_embd],
+                            attn_norm,
+                            rms_eps,
+                        );
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+            AttnNormVariant::Full {
+                q_inp_norm,
+                k_inp_norm,
+                v_inp_norm,
+                ..
+            } => {
+                for t in 0..batch_size {
+                    rms_norm_inplace(
+                        &mut bscratch.inputs_q[t * n_embd..(t + 1) * n_embd],
+                        q_inp_norm,
+                        rms_eps,
+                    );
+                    rms_norm_inplace(
+                        &mut bscratch.inputs_k[t * n_embd..(t + 1) * n_embd],
+                        k_inp_norm,
+                        rms_eps,
+                    );
+                    rms_norm_inplace(
+                        &mut bscratch.inputs_v[t * n_embd..(t + 1) * n_embd],
+                        v_inp_norm,
+                        rms_eps,
+                    );
+                }
+                false
+            }
+        };
+
+        // Batched attention input projections:
+        // On Metal, encode ALL eligible projections (`wq`, `wqkv_gate`, `attn_rel`,
+        // `wk`, `wv`) in ONE concurrent `encode_matvec_multi_token` command buffer!
+        // All remaining projections (and any GPU fallback) run batched on CPU via
+        // `k_quants::matvec_batch_q8_0`.
+        let mut use_metal_wq = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.as_metal().is_some() && gpu_matrix_eligible(g, &layer.wq));
+        let mut use_metal_gate = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.as_metal().is_some() && gpu_matrix_eligible(g, &layer.wqkv_gate));
+        let mut use_metal_rel = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.as_metal().is_some() && gpu_matrix_eligible(g, &layer.attn_rel));
+        let mut use_metal_wk = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.as_metal().is_some() && gpu_matrix_eligible(g, &layer.wk));
+        let mut use_metal_wv = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.as_metal().is_some() && gpu_matrix_eligible(g, &layer.wv));
+
+        if use_metal_wq || use_metal_gate || use_metal_rel || use_metal_wk || use_metal_wv {
+            if let (Some((metal, region)), Some(moe)) = (
+                self.gpu.as_ref().and_then(GpuComputeExecutor::as_metal),
+                self.metal_moe.as_mut(),
+            ) {
+                let x_need = if shared_qkv_input { b_embd } else { 3 * b_embd };
+                let out_q_off = 0usize;
+                let out_gate_off = if use_metal_wq { batch_size * q_len } else { 0 };
+                let out_rel_off = out_gate_off
+                    + if use_metal_gate {
+                        batch_size * q_len
+                    } else {
+                        0
+                    };
+                let out_k_off = out_rel_off + if use_metal_rel { batch_size * r_len } else { 0 };
+                let out_v_off = out_k_off
+                    + if use_metal_wk {
+                        batch_size * kv_len_ch
+                    } else {
+                        0
+                    };
+                let out_total = out_v_off
+                    + if use_metal_wv {
+                        batch_size * kv_len_ch
+                    } else {
+                        0
+                    };
+
+                let f32_sz = std::mem::size_of::<f32>();
+                if moe.prefill_x_buf.byte_len() >= x_need * f32_sz
+                    && moe.prefill_out_buf.byte_len() >= out_total * f32_sz
+                {
+                    let metal_res = (|| -> Result<()> {
+                        {
+                            let x_dst = moe.prefill_x_buf.as_mut_slice::<f32>()?;
+                            x_dst[..b_embd].copy_from_slice(&bscratch.inputs_q[..b_embd]);
+                            if !shared_qkv_input {
+                                x_dst[b_embd..2 * b_embd]
+                                    .copy_from_slice(&bscratch.inputs_k[..b_embd]);
+                                x_dst[2 * b_embd..3 * b_embd]
+                                    .copy_from_slice(&bscratch.inputs_v[..b_embd]);
+                            }
+                        }
+                        let k_x_off = if shared_qkv_input { 0 } else { b_embd * f32_sz };
+                        let v_x_off = if shared_qkv_input {
+                            0
+                        } else {
+                            2 * b_embd * f32_sz
+                        };
+
+                        let mut batch = metal.begin_concurrent_batch()?;
+                        if use_metal_wq {
+                            batch.encode_matvec_multi_token(
+                                layer.wq.qtype,
+                                region,
+                                layer.wq.range.start,
+                                layer.wq.out_rows,
+                                layer.wq.in_cols,
+                                batch_size,
+                                &moe.prefill_x_buf,
+                                0,
+                                &moe.prefill_out_buf,
+                                out_q_off * f32_sz,
+                            )?;
+                        }
+                        if use_metal_gate {
+                            batch.encode_matvec_multi_token(
+                                layer.wqkv_gate.qtype,
+                                region,
+                                layer.wqkv_gate.range.start,
+                                layer.wqkv_gate.out_rows,
+                                layer.wqkv_gate.in_cols,
+                                batch_size,
+                                &moe.prefill_x_buf,
+                                0,
+                                &moe.prefill_out_buf,
+                                out_gate_off * f32_sz,
+                            )?;
+                        }
+                        if use_metal_rel {
+                            batch.encode_matvec_multi_token(
+                                layer.attn_rel.qtype,
+                                region,
+                                layer.attn_rel.range.start,
+                                layer.attn_rel.out_rows,
+                                layer.attn_rel.in_cols,
+                                batch_size,
+                                &moe.prefill_x_buf,
+                                0,
+                                &moe.prefill_out_buf,
+                                out_rel_off * f32_sz,
+                            )?;
+                        }
+                        if use_metal_wk {
+                            batch.encode_matvec_multi_token(
+                                layer.wk.qtype,
+                                region,
+                                layer.wk.range.start,
+                                layer.wk.out_rows,
+                                layer.wk.in_cols,
+                                batch_size,
+                                &moe.prefill_x_buf,
+                                k_x_off,
+                                &moe.prefill_out_buf,
+                                out_k_off * f32_sz,
+                            )?;
+                        }
+                        if use_metal_wv {
+                            batch.encode_matvec_multi_token(
+                                layer.wv.qtype,
+                                region,
+                                layer.wv.range.start,
+                                layer.wv.out_rows,
+                                layer.wv.in_cols,
+                                batch_size,
+                                &moe.prefill_x_buf,
+                                v_x_off,
+                                &moe.prefill_out_buf,
+                                out_v_off * f32_sz,
+                            )?;
+                        }
+                        batch.commit_and_wait()?;
+
+                        let out_src = moe.prefill_out_buf.as_slice::<f32>()?;
+                        if use_metal_wq {
+                            bscratch.q[..batch_size * q_len].copy_from_slice(
+                                &out_src[out_q_off..out_q_off + batch_size * q_len],
+                            );
+                        }
+                        if use_metal_gate {
+                            bscratch.attn_gate[..batch_size * q_len].copy_from_slice(
+                                &out_src[out_gate_off..out_gate_off + batch_size * q_len],
+                            );
+                        }
+                        if use_metal_rel {
+                            bscratch.r[..batch_size * r_len].copy_from_slice(
+                                &out_src[out_rel_off..out_rel_off + batch_size * r_len],
+                            );
+                        }
+                        if use_metal_wk {
+                            bscratch.k_raw[..batch_size * kv_len_ch].copy_from_slice(
+                                &out_src[out_k_off..out_k_off + batch_size * kv_len_ch],
+                            );
+                        }
+                        if use_metal_wv {
+                            bscratch.v_raw[..batch_size * kv_len_ch].copy_from_slice(
+                                &out_src[out_v_off..out_v_off + batch_size * kv_len_ch],
+                            );
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = metal_res {
+                        tracing::warn!(
+                            error = %err,
+                            layer = ip,
+                            batch_size,
+                            "Inkling-2 Metal multi-token attention batch failed; falling back to CPU"
+                        );
+                        use_metal_wq = false;
+                        use_metal_gate = false;
+                        use_metal_rel = false;
+                        use_metal_wk = false;
+                        use_metal_wv = false;
+                    }
+                } else {
+                    use_metal_wq = false;
+                    use_metal_gate = false;
+                    use_metal_rel = false;
+                    use_metal_wk = false;
+                    use_metal_wv = false;
+                }
+            } else {
+                use_metal_wq = false;
+                use_metal_gate = false;
+                use_metal_rel = false;
+                use_metal_wk = false;
+                use_metal_wv = false;
+            }
+        }
+
+        // Remaining batched CPU projections (or fallback on GPU error).
+        if !use_metal_wq {
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &layer.wq,
+                &bscratch.inputs_q[..b_embd],
+                &mut bscratch.q[..batch_size * q_len],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+        }
+        if !use_metal_rel {
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &layer.attn_rel,
+                &bscratch.inputs_q[..b_embd],
+                &mut bscratch.r[..batch_size * r_len],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+        }
+        cpu_matvec_batch(
+            raw_file,
+            &layer.attn_sink_proj,
+            &bscratch.inputs_q[..b_embd],
+            &mut bscratch.sinks[..batch_size * n_head],
+            batch_size,
+            isa,
+            num_threads,
+        )?;
+        if !use_metal_gate {
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &layer.wqkv_gate,
+                &bscratch.inputs_q[..b_embd],
+                &mut bscratch.attn_gate[..batch_size * q_len],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+        }
+
+        let k_in_flat = if shared_qkv_input {
+            &bscratch.inputs_q[..b_embd]
+        } else {
+            &bscratch.inputs_k[..b_embd]
+        };
+        let v_in_flat = if shared_qkv_input {
+            &bscratch.inputs_q[..b_embd]
+        } else {
+            &bscratch.inputs_v[..b_embd]
+        };
+
+        if !use_metal_wk {
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &layer.wk,
+                k_in_flat,
+                &mut bscratch.k_raw[..batch_size * kv_len_ch],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+        }
+        if !use_metal_wv {
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &layer.wv,
+                v_in_flat,
+                &mut bscratch.v_raw[..batch_size * kv_len_ch],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+        }
+        if let AttnNormVariant::Full {
+            k_conv_proj,
+            v_conv_proj,
+            ..
+        } = &layer.attn_norms
+        {
+            cpu_matvec_batch(
+                raw_file,
+                k_conv_proj,
+                k_in_flat,
+                &mut bscratch.k_dyn_taps[..batch_size * dyn_taps_len],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+            cpu_matvec_batch(
+                raw_file,
+                v_conv_proj,
+                v_in_flat,
+                &mut bscratch.v_dyn_taps[..batch_size * dyn_taps_len],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+        }
+
+        // Exact causal short convolutions on K and V across all B tokens
+        // (reading pre-batch `sc_state` + intra-batch causal history).
+        {
+            let sc_state = self.kv_cache.shortconv_state(sc_slot)?;
+            let k_dyn = if is_swa {
+                None
+            } else {
+                Some((
+                    &bscratch.k_dyn_taps[..batch_size * dyn_taps_len],
+                    dyn_taps_len,
+                ))
+            };
+            let v_dyn = if is_swa {
+                None
+            } else {
+                Some((
+                    &bscratch.v_dyn_taps[..batch_size * dyn_taps_len],
+                    dyn_taps_len,
+                ))
+            };
+            run_short_conv_batch(
+                &bscratch.k_raw[..batch_size * kv_len_ch],
+                batch_size,
+                kv_len_ch,
+                &layer.attn_k_conv,
+                k_dyn,
+                sc_state,
+                0,
+                n_conv,
+                &mut bscratch.k[..batch_size * kv_len_ch],
+            )?;
+            run_short_conv_batch(
+                &bscratch.v_raw[..batch_size * kv_len_ch],
+                batch_size,
+                kv_len_ch,
+                &layer.attn_v_conv,
+                v_dyn,
+                sc_state,
+                kv_len_ch,
+                n_conv,
+                &mut bscratch.v[..batch_size * kv_len_ch],
+            )?;
+        }
+
+        // Per-token causal Q/K/R clipping, V RMSNorm, KV append, causal GQA, and sigmoid gate.
+        for (t, &tau) in taus.iter().enumerate().take(batch_size) {
+            let pos = pos0 + t;
+            let q_tok = &mut bscratch.q[t * q_len..(t + 1) * q_len];
+            let r_tok = &mut bscratch.r[t * r_len..(t + 1) * r_len];
+            let k_tok = &mut bscratch.k[t * kv_len_ch..(t + 1) * kv_len_ch];
+            let v_tok = &mut bscratch.v[t * kv_len_ch..(t + 1) * kv_len_ch];
+
+            for h in 0..n_head {
+                let q_slice = &mut q_tok[h * head_dim..(h + 1) * head_dim];
+                let q_scale = &layer.attn_q_clip[h * head_dim..(h + 1) * head_dim];
+                clip_inplace(q_slice, Some(q_scale), qk_clip);
+
+                let r_slice = &mut r_tok[h * n_rel..(h + 1) * n_rel];
+                let r_scale = &layer.attn_rel_clip[h * n_rel..(h + 1) * n_rel];
+                clip_inplace(r_slice, Some(r_scale), rel_clip);
+
+                if !is_swa && tau != 1.0 {
+                    for v in q_slice.iter_mut() {
+                        *v *= tau;
+                    }
+                    for v in r_slice.iter_mut() {
+                        *v *= tau;
+                    }
+                }
+            }
+            for kh in 0..n_head_kv {
+                let k_slice = &mut k_tok[kh * head_dim..(kh + 1) * head_dim];
+                clip_inplace(k_slice, None, qk_clip);
+
+                let v_slice = &mut v_tok[kh * head_dim..(kh + 1) * head_dim];
+                rms_norm_unweighted_inplace(v_slice, rms_eps);
+            }
+
+            self.kv_cache.append_kv(il, pos, k_tok, v_tok)?;
+
+            let valid_range = self.kv_cache.valid_range(il, pos + 1);
+            let kv_len = valid_range.len();
+            let kv_layer = self.kv_cache.attention_layer(il)?;
+            let sinks_tok = &bscratch.sinks[t * n_head..(t + 1) * n_head];
+            let attn_ctx_tok = &mut bscratch.attn_ctx[t * q_len..(t + 1) * q_len];
+
+            for h in 0..n_head {
+                let kv_h = h / gqa_group;
+                let q_head = &q_tok[h * head_dim..(h + 1) * head_dim];
+                let r_head = &r_tok[h * n_rel..(h + 1) * n_rel];
+                let sink_logit = sinks_tok[h];
+                let scores = &mut self.scratch.attn_scores[..kv_len];
+
+                let mut max_score = sink_logit;
+                for (idx, past) in valid_range.clone().enumerate() {
+                    let dot = kv_layer.dot_q_k_head(
+                        past,
+                        kv_h,
+                        q_head,
+                        &mut self.scratch.kv_head_scratch,
+                        isa,
+                    )?;
+                    let dist = pos - past;
+                    let rel_bias = if dist < n_extent {
+                        let row = &layer.attn_rel_bias[dist * n_rel..(dist + 1) * n_rel];
+                        dot_f32_slice(row, r_head, isa)
+                    } else {
+                        0.0
+                    };
+                    let s = dot * attn_scale + rel_bias;
+                    scores[idx] = s;
+                    if s > max_score {
+                        max_score = s;
+                    }
+                }
+
+                let mut exp_sum = (sink_logit - max_score).exp();
+                for s in scores.iter_mut() {
+                    let e = (*s - max_score).exp();
+                    *s = e;
+                    exp_sum += e;
+                }
+                let inv_sum = 1.0 / exp_sum;
+                for s in scores.iter_mut() {
+                    *s *= inv_sum;
+                }
+
+                let out_head = &mut attn_ctx_tok[h * head_dim..(h + 1) * head_dim];
+                out_head.fill(0.0);
+                for (idx, past) in valid_range.clone().enumerate() {
+                    kv_layer.axpy_v_head(
+                        past,
+                        kv_h,
+                        scores[idx],
+                        out_head,
+                        &mut self.scratch.kv_head_scratch,
+                    )?;
+                }
+            }
+
+            let gate_tok = &bscratch.attn_gate[t * q_len..(t + 1) * q_len];
+            for (dst, &g) in attn_ctx_tok.iter_mut().zip(gate_tok.iter()) {
+                *dst *= sigmoid(g);
+            }
+        }
+
+        // Batched output projection `wo @ attn_ctx[0..B]` + causal `attn_post_conv`.
+        dispatch_matvec_batch(
+            self.gpu.as_ref(),
+            self.metal_moe.as_mut(),
+            raw_file,
+            &layer.wo,
+            &bscratch.attn_ctx[..batch_size * q_len],
+            &mut bscratch.proj_raw[..b_embd],
+            batch_size,
+            isa,
+            num_threads,
+        )?;
+        {
+            let sc_state = self.kv_cache.shortconv_state(sc_slot)?;
+            run_short_conv_batch(
+                &bscratch.proj_raw[..b_embd],
+                batch_size,
+                n_embd,
+                &layer.attn_post_conv,
+                None,
+                sc_state,
+                2 * kv_len_ch,
+                n_conv,
+                &mut bscratch.proj[..b_embd],
+            )?;
+        }
+
+        // Attention-residual block boundary vs residual add + MoE input mix.
+        for t in 0..batch_size {
+            let range = t * n_embd..(t + 1) * n_embd;
+            if ip.is_multiple_of(block_size) {
+                let mut norm_inp_sa = vec![0.0f32; n_embd];
+                rms_norm_unweighted_into(
+                    &bscratch.inp_sa[range.clone()],
+                    MIX_AND_CTRL_RMS_EPS,
+                    &mut norm_inp_sa,
+                );
+                bscratch.norm_blocks[t].push(norm_inp_sa);
+                bscratch.x[range.clone()].copy_from_slice(&bscratch.proj[range.clone()]);
+            } else {
+                for ((dst, &prev), &delta) in bscratch.x[range.clone()]
+                    .iter_mut()
+                    .zip(bscratch.inp_sa[range.clone()].iter())
+                    .zip(bscratch.proj[range.clone()].iter())
+                {
+                    *dst = prev + delta;
+                }
+            }
+            bscratch.ffn_inp[range.clone()].copy_from_slice(&bscratch.x[range.clone()]);
+
+            rms_norm_unweighted_into(
+                &bscratch.x[range.clone()],
+                MIX_AND_CTRL_RMS_EPS,
+                &mut self.scratch.norm_cur,
+            );
+            mix_normalized_into(
+                &bscratch.norm_blocks[t],
+                &self.scratch.norm_cur,
+                &layer.ffn_res_query,
+                &mut self.scratch.mix_scores,
+                &mut bscratch.proj[range],
+                isa,
+            );
+        }
+
+        if let Some(l_idx) = loop_idx {
+            let loop_w = &self.loop_layers[l_idx];
+            apply_loop_control_batch(
+                raw_file,
+                &mut bscratch.proj[..b_embd],
+                &bscratch.messages[..batch_size],
+                loop_w,
+                LOOP_CTRL_FFN,
+                batch_size,
+                n_embd,
+                &mut bscratch.ctrl_cat,
+                &mut bscratch.ctrl_gate,
+                &mut bscratch.ctrl_gain,
+                &mut bscratch.ctrl_forget,
+                isa,
+                num_threads,
+            )?;
+        }
+
+        for t in 0..batch_size {
+            let range = t * n_embd..(t + 1) * n_embd;
+            rms_norm_into(
+                &bscratch.proj[range.clone()],
+                &layer.ffn_norm,
+                rms_eps,
+                &mut bscratch.normed[range],
+            );
+        }
+
+        // Batched Sparse MoE router projection (`ffn_gate_inp @ normed[0..B]`).
+        let n_expert = self.config.n_expert;
+        dispatch_matvec_batch(
+            self.gpu.as_ref(),
+            self.metal_moe.as_mut(),
+            raw_file,
+            &layer.ffn_gate_inp,
+            &bscratch.normed[..b_embd],
+            &mut bscratch.router_logits[..batch_size * n_expert],
+            batch_size,
+            isa,
+            num_threads,
+        )?;
+
+        // Batched optional shared expert across all B tokens (`shexp.{gate, up, down}`).
+        let situ_beta = self.config.situ_beta;
+        let inv_situ_beta = 1.0 / situ_beta;
+        let situ_lb = self.config.situ_linear_beta;
+        let inv_situ_lb = if situ_lb > 0.0 { 1.0 / situ_lb } else { 0.0 };
+        if let Some(shexp) = &layer.shared_expert {
+            let sh_ff = shexp.gate.out_rows;
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &shexp.gate,
+                &bscratch.normed[..b_embd],
+                &mut bscratch.shexp_gate[..batch_size * sh_ff],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &shexp.up,
+                &bscratch.normed[..b_embd],
+                &mut bscratch.shexp_up[..batch_size * sh_ff],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+            for (g, &u) in bscratch.shexp_gate[..batch_size * sh_ff]
+                .iter_mut()
+                .zip(bscratch.shexp_up[..batch_size * sh_ff].iter())
+            {
+                let act = situ_beta * (*g * inv_situ_beta).tanh() * sigmoid(*g);
+                let lin = if situ_lb > 0.0 {
+                    situ_lb * (u * inv_situ_lb).tanh()
+                } else {
+                    u
+                };
+                *g = act * lin;
+            }
+            dispatch_matvec_batch(
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &shexp.down,
+                &bscratch.shexp_gate[..batch_size * sh_ff],
+                &mut bscratch.shexp_out[..b_embd],
+                batch_size,
+                isa,
+                num_threads,
+            )?;
+        }
+
+        // Routed sparse MoE per token (using fused single-CB Metal MoE when eligible!).
+        let k_used = layer.n_expert_used;
+        let w_scale =
+            if self.config.expert_weights_scale != 0.0 && self.config.expert_weights_scale != 1.0 {
+                self.config.expert_weights_scale
+            } else {
+                1.0
+            };
+        for t in 0..batch_size {
+            let r_logits = &bscratch.router_logits[t * n_expert..(t + 1) * n_expert];
+            self.scratch.router_sel.clear();
+            for e in 0..n_expert {
+                let p = sigmoid(r_logits[e]);
+                self.scratch.router_probs[e] = p;
+                let sel = match &layer.ffn_exp_probs_b {
+                    Some(bias) => p + bias[e],
+                    None => p,
+                };
+                self.scratch.router_sel.push((e, sel));
+            }
+            if k_used < self.scratch.router_sel.len() {
+                self.scratch
+                    .router_sel
+                    .select_nth_unstable_by(k_used - 1, |a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                self.scratch.router_sel.truncate(k_used);
+            }
+            self.scratch
+                .router_sel
+                .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut w_sum = 0.0f32;
+            for slot in &mut self.scratch.router_sel {
+                let p = self.scratch.router_probs[slot.0];
+                slot.1 = p;
+                w_sum += p;
+            }
+            let inv_w_sum = 1.0f32 / (w_sum + EXPERT_WEIGHTS_NORM_EPS);
+            for slot in &mut self.scratch.router_sel {
+                slot.1 = (slot.1 * inv_w_sum) * w_scale;
+                bscratch.active_experts[t].push(ExpertKey {
+                    layer: ip as u16,
+                    expert: slot.0 as u16,
+                });
+            }
+
+            let normed_t = &bscratch.normed[t * n_embd..(t + 1) * n_embd];
+            let moe_out_t = &mut bscratch.moe_out[t * n_embd..(t + 1) * n_embd];
+            execute_moe_token(
+                ip,
+                layer,
+                self.gpu.as_ref(),
+                self.metal_moe.as_mut(),
+                raw_file,
+                &self.pool,
+                isa,
+                normed_t,
+                &self.scratch.router_sel[..k_used],
+                situ_beta,
+                situ_lb,
+                false, // shared expert already batched across all B tokens above
+                moe_out_t,
+                &mut self.scratch.act_q8,
+                &mut self.scratch.exp_gate_up,
+                &mut self.scratch.exp_hidden,
+                &mut self.scratch.exp_out,
+                &mut self.scratch.exp_gate_up_batch,
+                &mut self.scratch.exp_hidden_batch,
+                &mut self.scratch.exp_out_batch,
+                &mut self.scratch.shexp_gate,
+                &mut self.scratch.shexp_up,
+            )?;
+
+            if layer.shared_expert.is_some() {
+                let sh_t = &bscratch.shexp_out[t * n_embd..(t + 1) * n_embd];
+                for (acc, &val) in moe_out_t.iter_mut().zip(sh_t.iter()) {
+                    *acc += val;
+                }
+            }
+        }
+
+        // FFN post-convolution + push all 4 staged conv channels in exact causal token order.
+        let conv_total = 2 * kv_len_ch + 2 * n_embd;
+        {
+            let sc_state = self.kv_cache.shortconv_state_mut(sc_slot)?;
+            run_short_conv_batch(
+                &bscratch.moe_out[..b_embd],
+                batch_size,
+                n_embd,
+                &layer.ffn_post_conv,
+                None,
+                sc_state,
+                2 * kv_len_ch + n_embd,
+                n_conv,
+                &mut bscratch.proj[..b_embd],
+            )?;
+            for t in 0..batch_size {
+                self.scratch.conv_next[0..kv_len_ch]
+                    .copy_from_slice(&bscratch.k_raw[t * kv_len_ch..(t + 1) * kv_len_ch]);
+                self.scratch.conv_next[kv_len_ch..2 * kv_len_ch]
+                    .copy_from_slice(&bscratch.v_raw[t * kv_len_ch..(t + 1) * kv_len_ch]);
+                self.scratch.conv_next[2 * kv_len_ch..2 * kv_len_ch + n_embd]
+                    .copy_from_slice(&bscratch.proj_raw[t * n_embd..(t + 1) * n_embd]);
+                self.scratch.conv_next[2 * kv_len_ch + n_embd..conv_total]
+                    .copy_from_slice(&bscratch.moe_out[t * n_embd..(t + 1) * n_embd]);
+                sc_state.push(&self.scratch.conv_next[..conv_total])?;
+            }
+        }
+
+        // Final layer residual: `cur = ffn_inp + ffn_out`.
+        for ((dst, &prev), &delta) in bscratch.x[..b_embd]
+            .iter_mut()
+            .zip(bscratch.ffn_inp[..b_embd].iter())
+            .zip(bscratch.proj[..b_embd].iter())
+        {
+            *dst = prev + delta;
         }
 
         Ok(())
@@ -2482,33 +4558,141 @@ impl NativeInkling2Engine {
             }
         };
 
-        // Q, R, sink_proj, and wqkv_gate all share `inputs_q`.
-        let need_q8_q = uses_q8_0_activation(layer.wq.qtype)
-            || uses_q8_0_activation(layer.attn_rel.qtype)
+        // Large attention projections (`wq`, `wqkv_gate`, `attn_rel`, `wk`, `wv`)
+        // execute concurrently in ONE GPU command buffer (`matvec_quant_batch`,
+        // deduplicating shared input slices) with automatic CPU fallback on any
+        // GPU dispatch error (e.g. chunk-straddling weight slice).
+        let mut use_gpu_wq = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| gpu_matrix_eligible(g, &layer.wq));
+        let mut use_gpu_gate = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| gpu_matrix_eligible(g, &layer.wqkv_gate));
+        let mut use_gpu_rel = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| gpu_matrix_eligible(g, &layer.attn_rel));
+        let mut use_gpu_wk = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| gpu_matrix_eligible(g, &layer.wk));
+        let mut use_gpu_wv = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| gpu_matrix_eligible(g, &layer.wv));
+
+        if let Some(gpu) = self.gpu.as_ref() {
+            if use_gpu_wq || use_gpu_gate || use_gpu_rel || use_gpu_wk || use_gpu_wv {
+                let k_in = if shared_qkv_input {
+                    &self.scratch.inputs_q[..]
+                } else {
+                    &self.scratch.inputs_k[..]
+                };
+                let v_in = if shared_qkv_input {
+                    &self.scratch.inputs_q[..]
+                } else {
+                    &self.scratch.inputs_v[..]
+                };
+                let mut jobs: Vec<GpuMatvecJob<'_>> = Vec::with_capacity(5);
+                if use_gpu_wq {
+                    jobs.push(GpuMatvecJob {
+                        qtype: layer.wq.qtype,
+                        byte_offset: layer.wq.range.start,
+                        out_rows: layer.wq.out_rows,
+                        in_cols: layer.wq.in_cols,
+                        x: &self.scratch.inputs_q,
+                        out: &mut self.scratch.q[..q_len],
+                    });
+                }
+                if use_gpu_gate {
+                    jobs.push(GpuMatvecJob {
+                        qtype: layer.wqkv_gate.qtype,
+                        byte_offset: layer.wqkv_gate.range.start,
+                        out_rows: layer.wqkv_gate.out_rows,
+                        in_cols: layer.wqkv_gate.in_cols,
+                        x: &self.scratch.inputs_q,
+                        out: &mut self.scratch.attn_gate[..q_len],
+                    });
+                }
+                if use_gpu_rel {
+                    jobs.push(GpuMatvecJob {
+                        qtype: layer.attn_rel.qtype,
+                        byte_offset: layer.attn_rel.range.start,
+                        out_rows: layer.attn_rel.out_rows,
+                        in_cols: layer.attn_rel.in_cols,
+                        x: &self.scratch.inputs_q,
+                        out: &mut self.scratch.r[..r_len],
+                    });
+                }
+                if use_gpu_wk {
+                    jobs.push(GpuMatvecJob {
+                        qtype: layer.wk.qtype,
+                        byte_offset: layer.wk.range.start,
+                        out_rows: layer.wk.out_rows,
+                        in_cols: layer.wk.in_cols,
+                        x: k_in,
+                        out: &mut self.scratch.k_raw[..kv_len_ch],
+                    });
+                }
+                if use_gpu_wv {
+                    jobs.push(GpuMatvecJob {
+                        qtype: layer.wv.qtype,
+                        byte_offset: layer.wv.range.start,
+                        out_rows: layer.wv.out_rows,
+                        in_cols: layer.wv.in_cols,
+                        x: v_in,
+                        out: &mut self.scratch.v_raw[..kv_len_ch],
+                    });
+                }
+                if let Err(err) = gpu.matvec_quant_batch(&mut jobs) {
+                    tracing::warn!(
+                        error = %err,
+                        layer = ip,
+                        "Inkling-2 GPU attention batch dispatch failed; falling back to CPU"
+                    );
+                    use_gpu_wq = false;
+                    use_gpu_gate = false;
+                    use_gpu_rel = false;
+                    use_gpu_wk = false;
+                    use_gpu_wv = false;
+                }
+            }
+        }
+
+        // Remaining CPU projections sharing `inputs_q`.
+        let need_q8_q = (!use_gpu_wq && uses_q8_0_activation(layer.wq.qtype))
+            || (!use_gpu_rel && uses_q8_0_activation(layer.attn_rel.qtype))
             || uses_q8_0_activation(layer.attn_sink_proj.qtype)
-            || uses_q8_0_activation(layer.wqkv_gate.qtype)
+            || (!use_gpu_gate && uses_q8_0_activation(layer.wqkv_gate.qtype))
             || (shared_qkv_input
-                && (uses_q8_0_activation(layer.wk.qtype) || uses_q8_0_activation(layer.wv.qtype)));
+                && ((!use_gpu_wk && uses_q8_0_activation(layer.wk.qtype))
+                    || (!use_gpu_wv && uses_q8_0_activation(layer.wv.qtype))));
         if need_q8_q {
             self.scratch.act_q8.quantize_into(&self.scratch.inputs_q)?;
         }
 
-        self.pool.matvec_with_act(
-            raw_file,
-            &layer.wq,
-            &self.scratch.inputs_q,
-            &self.scratch.act_q8,
-            &mut self.scratch.q[..q_len],
-            isa,
-        )?;
-        self.pool.matvec_with_act(
-            raw_file,
-            &layer.attn_rel,
-            &self.scratch.inputs_q,
-            &self.scratch.act_q8,
-            &mut self.scratch.r[..r_len],
-            isa,
-        )?;
+        if !use_gpu_wq {
+            self.pool.matvec_with_act(
+                raw_file,
+                &layer.wq,
+                &self.scratch.inputs_q,
+                &self.scratch.act_q8,
+                &mut self.scratch.q[..q_len],
+                isa,
+            )?;
+        }
+        if !use_gpu_rel {
+            self.pool.matvec_with_act(
+                raw_file,
+                &layer.attn_rel,
+                &self.scratch.inputs_q,
+                &self.scratch.act_q8,
+                &mut self.scratch.r[..r_len],
+                isa,
+            )?;
+        }
         self.pool.matvec_with_act(
             raw_file,
             &layer.attn_sink_proj,
@@ -2517,36 +4701,42 @@ impl NativeInkling2Engine {
             &mut self.scratch.sinks[..n_head],
             isa,
         )?;
-        self.pool.matvec_with_act(
-            raw_file,
-            &layer.wqkv_gate,
-            &self.scratch.inputs_q,
-            &self.scratch.act_q8,
-            &mut self.scratch.attn_gate[..q_len],
-            isa,
-        )?;
+        if !use_gpu_gate {
+            self.pool.matvec_with_act(
+                raw_file,
+                &layer.wqkv_gate,
+                &self.scratch.inputs_q,
+                &self.scratch.act_q8,
+                &mut self.scratch.attn_gate[..q_len],
+                isa,
+            )?;
+        }
 
-        // K and V projections (+ optional dynamic conv taps on full-attention layers).
+        // Remaining CPU K/V projections (+ dynamic conv taps on full-attention layers).
         let dyn_taps_len = n_conv * n_head_kv;
         if shared_qkv_input {
-            self.pool.matvec_with_act(
-                raw_file,
-                &layer.wk,
-                &self.scratch.inputs_q,
-                &self.scratch.act_q8,
-                &mut self.scratch.k_raw[..kv_len_ch],
-                isa,
-            )?;
-            self.pool.matvec_with_act(
-                raw_file,
-                &layer.wv,
-                &self.scratch.inputs_q,
-                &self.scratch.act_q8,
-                &mut self.scratch.v_raw[..kv_len_ch],
-                isa,
-            )?;
+            if !use_gpu_wk {
+                self.pool.matvec_with_act(
+                    raw_file,
+                    &layer.wk,
+                    &self.scratch.inputs_q,
+                    &self.scratch.act_q8,
+                    &mut self.scratch.k_raw[..kv_len_ch],
+                    isa,
+                )?;
+            }
+            if !use_gpu_wv {
+                self.pool.matvec_with_act(
+                    raw_file,
+                    &layer.wv,
+                    &self.scratch.inputs_q,
+                    &self.scratch.act_q8,
+                    &mut self.scratch.v_raw[..kv_len_ch],
+                    isa,
+                )?;
+            }
         } else {
-            let need_q8_k = uses_q8_0_activation(layer.wk.qtype)
+            let need_q8_k = (!use_gpu_wk && uses_q8_0_activation(layer.wk.qtype))
                 || matches!(
                     &layer.attn_norms,
                     AttnNormVariant::Full { k_conv_proj, .. }
@@ -2555,14 +4745,16 @@ impl NativeInkling2Engine {
             if need_q8_k {
                 self.scratch.act_q8.quantize_into(&self.scratch.inputs_k)?;
             }
-            self.pool.matvec_with_act(
-                raw_file,
-                &layer.wk,
-                &self.scratch.inputs_k,
-                &self.scratch.act_q8,
-                &mut self.scratch.k_raw[..kv_len_ch],
-                isa,
-            )?;
+            if !use_gpu_wk {
+                self.pool.matvec_with_act(
+                    raw_file,
+                    &layer.wk,
+                    &self.scratch.inputs_k,
+                    &self.scratch.act_q8,
+                    &mut self.scratch.k_raw[..kv_len_ch],
+                    isa,
+                )?;
+            }
             if let AttnNormVariant::Full { k_conv_proj, .. } = &layer.attn_norms {
                 self.pool.matvec_with_act(
                     raw_file,
@@ -2574,7 +4766,7 @@ impl NativeInkling2Engine {
                 )?;
             }
 
-            let need_q8_v = uses_q8_0_activation(layer.wv.qtype)
+            let need_q8_v = (!use_gpu_wv && uses_q8_0_activation(layer.wv.qtype))
                 || matches!(
                     &layer.attn_norms,
                     AttnNormVariant::Full { v_conv_proj, .. }
@@ -2583,14 +4775,16 @@ impl NativeInkling2Engine {
             if need_q8_v {
                 self.scratch.act_q8.quantize_into(&self.scratch.inputs_v)?;
             }
-            self.pool.matvec_with_act(
-                raw_file,
-                &layer.wv,
-                &self.scratch.inputs_v,
-                &self.scratch.act_q8,
-                &mut self.scratch.v_raw[..kv_len_ch],
-                isa,
-            )?;
+            if !use_gpu_wv {
+                self.pool.matvec_with_act(
+                    raw_file,
+                    &layer.wv,
+                    &self.scratch.inputs_v,
+                    &self.scratch.act_q8,
+                    &mut self.scratch.v_raw[..kv_len_ch],
+                    isa,
+                )?;
+            }
             if let AttnNormVariant::Full { v_conv_proj, .. } = &layer.attn_norms {
                 self.pool.matvec_with_act(
                     raw_file,
@@ -2742,20 +4936,46 @@ impl NativeInkling2Engine {
             *dst *= sigmoid(g);
         }
 
-        // Output projection `wo @ attn_ctx` + `attn_post_conv`.
-        if uses_q8_0_activation(layer.wo.qtype) {
-            self.scratch
-                .act_q8
-                .quantize_into(&self.scratch.attn_ctx[..q_len])?;
+        // Output projection `wo @ attn_ctx` + `attn_post_conv` (with clean CPU fallback on GPU error).
+        let mut gpu_wo_done = false;
+        if let Some(gpu) = self
+            .gpu
+            .as_ref()
+            .filter(|g| gpu_matrix_eligible(g, &layer.wo))
+        {
+            match gpu.matvec_quant(
+                layer.wo.qtype,
+                layer.wo.range.start,
+                layer.wo.out_rows,
+                layer.wo.in_cols,
+                &self.scratch.attn_ctx[..q_len],
+                &mut self.scratch.proj_raw,
+            ) {
+                Ok(()) => gpu_wo_done = true,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        layer = ip,
+                        "Inkling-2 GPU attn_output dispatch failed; falling back to CPU"
+                    );
+                }
+            }
         }
-        self.pool.matvec_with_act(
-            raw_file,
-            &layer.wo,
-            &self.scratch.attn_ctx[..q_len],
-            &self.scratch.act_q8,
-            &mut self.scratch.proj_raw,
-            isa,
-        )?;
+        if !gpu_wo_done {
+            if uses_q8_0_activation(layer.wo.qtype) {
+                self.scratch
+                    .act_q8
+                    .quantize_into(&self.scratch.attn_ctx[..q_len])?;
+            }
+            self.pool.matvec_with_act(
+                raw_file,
+                &layer.wo,
+                &self.scratch.attn_ctx[..q_len],
+                &self.scratch.act_q8,
+                &mut self.scratch.proj_raw,
+                isa,
+            )?;
+        }
         {
             let sc_state = self.kv_cache.shortconv_state(sc_slot)?;
             run_short_conv(
@@ -2828,17 +5048,43 @@ impl NativeInkling2Engine {
         );
 
         // Sparse MoE router (`F32` matvec + sigmoid + unbiased selection bias).
-        if uses_q8_0_activation(layer.ffn_gate_inp.qtype) {
-            self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
+        let mut gpu_router_done = false;
+        if let Some(gpu) = self
+            .gpu
+            .as_ref()
+            .filter(|g| gpu_matrix_eligible(g, &layer.ffn_gate_inp))
+        {
+            match gpu.matvec_quant(
+                layer.ffn_gate_inp.qtype,
+                layer.ffn_gate_inp.range.start,
+                layer.ffn_gate_inp.out_rows,
+                layer.ffn_gate_inp.in_cols,
+                &self.scratch.normed,
+                &mut self.scratch.router_logits,
+            ) {
+                Ok(()) => gpu_router_done = true,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        layer = ip,
+                        "Inkling-2 GPU router dispatch failed; falling back to CPU"
+                    );
+                }
+            }
         }
-        self.pool.matvec_with_act(
-            raw_file,
-            &layer.ffn_gate_inp,
-            &self.scratch.normed,
-            &self.scratch.act_q8,
-            &mut self.scratch.router_logits,
-            isa,
-        )?;
+        if !gpu_router_done {
+            if uses_q8_0_activation(layer.ffn_gate_inp.qtype) {
+                self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
+            }
+            self.pool.matvec_with_act(
+                raw_file,
+                &layer.ffn_gate_inp,
+                &self.scratch.normed,
+                &self.scratch.act_q8,
+                &mut self.scratch.router_logits,
+                isa,
+            )?;
+        }
 
         self.scratch.router_sel.clear();
         for e in 0..self.config.n_expert {
@@ -2864,7 +5110,7 @@ impl NativeInkling2Engine {
             .router_sel
             .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        // Gather unbiased sigmoid probabilities, normalize (`+ 1e-20`), and scale.
+        // Gather unbiased sigmoid probabilities, normalize (`+ 1e-20`), scale, and record residency.
         let mut w_sum = 0.0f32;
         for slot in &mut self.scratch.router_sel {
             let p = self.scratch.router_probs[slot.0];
@@ -2880,140 +5126,38 @@ impl NativeInkling2Engine {
             };
         for slot in &mut self.scratch.router_sel {
             slot.1 = (slot.1 * inv_w_sum) * w_scale;
-        }
-
-        // Zero-copy sparse execution over ONLY the `k_used` active experts!
-        let n_ff_exp = layer.n_ff_exp;
-        let gate_up_len = 2 * n_ff_exp;
-        let gate_up_uses_q8 = uses_q8_0_activation(layer.ffn_gate_up_exps.qtype);
-        let down_uses_q8 = uses_q8_0_activation(layer.ffn_down_exps.qtype);
-        if gate_up_uses_q8 && !down_uses_q8 {
-            self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
-        }
-
-        let situ_beta = self.config.situ_beta;
-        let inv_situ_beta = 1.0 / situ_beta;
-        let situ_lb = self.config.situ_linear_beta;
-        let inv_situ_lb = if situ_lb > 0.0 { 1.0 / situ_lb } else { 0.0 };
-
-        self.scratch.moe_out.fill(0.0);
-        for sel_i in 0..k_used {
-            let (exp_idx, exp_weight) = self.scratch.router_sel[sel_i];
             self.scratch.active_experts.push(ExpertKey {
                 layer: ip as u16,
-                expert: exp_idx as u16,
+                expert: slot.0 as u16,
             });
-
-            if gate_up_uses_q8 && down_uses_q8 {
-                self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
-            }
-            let gate_up_mat = layer.ffn_gate_up_exps.expert_matrix(exp_idx);
-            self.pool.matvec_with_act(
-                raw_file,
-                &gate_up_mat,
-                &self.scratch.normed,
-                &self.scratch.act_q8,
-                &mut self.scratch.exp_gate_up[..gate_up_len],
-                isa,
-            )?;
-
-            // SiTU-GLU: `beta * tanh(gate/beta) * sigmoid(gate) * lb * tanh(up/lb)`
-            let (gate_slice, up_slice) = self.scratch.exp_gate_up[..gate_up_len].split_at(n_ff_exp);
-            for ((dst, &g), &u) in self.scratch.exp_hidden[..n_ff_exp]
-                .iter_mut()
-                .zip(gate_slice.iter())
-                .zip(up_slice.iter())
-            {
-                let act = situ_beta * (g * inv_situ_beta).tanh() * sigmoid(g);
-                let lin = if situ_lb > 0.0 {
-                    situ_lb * (u * inv_situ_lb).tanh()
-                } else {
-                    u
-                };
-                *dst = act * lin;
-            }
-
-            if down_uses_q8 {
-                self.scratch
-                    .act_q8
-                    .quantize_into(&self.scratch.exp_hidden[..n_ff_exp])?;
-            }
-            let down_mat = layer.ffn_down_exps.expert_matrix(exp_idx);
-            self.pool.matvec_with_act(
-                raw_file,
-                &down_mat,
-                &self.scratch.exp_hidden[..n_ff_exp],
-                &self.scratch.act_q8,
-                &mut self.scratch.exp_out,
-                isa,
-            )?;
-
-            for (acc, &val) in self
-                .scratch
-                .moe_out
-                .iter_mut()
-                .zip(self.scratch.exp_out.iter())
-            {
-                *acc += exp_weight * val;
-            }
         }
 
-        // Optional shared expert (absent in stock Inkling-2-Mini).
-        if let Some(shexp) = &layer.shared_expert {
-            let sh_ff = shexp.gate.out_rows;
-            if uses_q8_0_activation(shexp.gate.qtype) || uses_q8_0_activation(shexp.up.qtype) {
-                self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
-            }
-            self.pool.matvec_with_act(
-                raw_file,
-                &shexp.gate,
-                &self.scratch.normed,
-                &self.scratch.act_q8,
-                &mut self.scratch.shexp_gate[..sh_ff],
-                isa,
-            )?;
-            self.pool.matvec_with_act(
-                raw_file,
-                &shexp.up,
-                &self.scratch.normed,
-                &self.scratch.act_q8,
-                &mut self.scratch.shexp_up[..sh_ff],
-                isa,
-            )?;
-            for (g, &u) in self.scratch.shexp_gate[..sh_ff]
-                .iter_mut()
-                .zip(self.scratch.shexp_up[..sh_ff].iter())
-            {
-                let act = situ_beta * (*g * inv_situ_beta).tanh() * sigmoid(*g);
-                let lin = if situ_lb > 0.0 {
-                    situ_lb * (u * inv_situ_lb).tanh()
-                } else {
-                    u
-                };
-                *g = act * lin;
-            }
-            if uses_q8_0_activation(shexp.down.qtype) {
-                self.scratch
-                    .act_q8
-                    .quantize_into(&self.scratch.shexp_gate[..sh_ff])?;
-            }
-            self.pool.matvec_with_act(
-                raw_file,
-                &shexp.down,
-                &self.scratch.shexp_gate[..sh_ff],
-                &self.scratch.act_q8,
-                &mut self.scratch.exp_out,
-                isa,
-            )?;
-            for (acc, &val) in self
-                .scratch
-                .moe_out
-                .iter_mut()
-                .zip(self.scratch.exp_out.iter())
-            {
-                *acc += val;
-            }
-        }
+        // Zero-copy sparse MoE over ONLY the `k_used` active experts (+ optional shared expert),
+        // fused into ONE single Metal command buffer when Metal-eligible!
+        execute_moe_token(
+            ip,
+            layer,
+            self.gpu.as_ref(),
+            self.metal_moe.as_mut(),
+            raw_file,
+            &self.pool,
+            isa,
+            &self.scratch.normed,
+            &self.scratch.router_sel[..k_used],
+            self.config.situ_beta,
+            self.config.situ_linear_beta,
+            true,
+            &mut self.scratch.moe_out,
+            &mut self.scratch.act_q8,
+            &mut self.scratch.exp_gate_up,
+            &mut self.scratch.exp_hidden,
+            &mut self.scratch.exp_out,
+            &mut self.scratch.exp_gate_up_batch,
+            &mut self.scratch.exp_hidden_batch,
+            &mut self.scratch.exp_out_batch,
+            &mut self.scratch.shexp_gate,
+            &mut self.scratch.shexp_up,
+        )?;
 
         // FFN post-convolution + push all 4 staged conv channels into logical slot `sc_slot`.
         let conv_total = 2 * kv_len_ch + 2 * n_embd;
@@ -3047,6 +5191,543 @@ impl NativeInkling2Engine {
     }
 }
 
+/// Execute sparse MoE for one token (`router_sel.len()` active experts + optional
+/// shared expert):
+/// 1. Fast path: ONE single concurrent Metal command buffer via
+///    [`run_fused_metal_moe`] (`gate_up` -> `situ_glu_batch` -> `down` ->
+///    `moe_weighted_sum`) with zero intermediate CPU↔GPU synchronization!
+/// 2. Fallback path: general `GpuComputeExecutor` batch dispatch or CPU
+///    `MatvecPool`, with automatic CPU fallback on any GPU dispatch error so a
+///    loaded engine never fails mid-token.
+#[allow(clippy::too_many_arguments)]
+fn execute_moe_token(
+    layer_idx: usize,
+    layer: &Inkling2LayerWeights,
+    gpu: Option<&GpuComputeExecutor>,
+    metal_moe: Option<&mut InklingMetalMoEScratch>,
+    raw_file: &[u8],
+    pool: &MatvecPool,
+    isa: CpuIsa,
+    normed: &[f32],
+    router_sel: &[(usize, f32)],
+    situ_beta: f32,
+    situ_lb: f32,
+    include_shared_expert: bool,
+    moe_out: &mut [f32],
+    act_q8: &mut Q8_0Activation,
+    exp_gate_up: &mut [f32],
+    exp_hidden: &mut [f32],
+    exp_out: &mut [f32],
+    exp_gate_up_batch: &mut [f32],
+    exp_hidden_batch: &mut [f32],
+    exp_out_batch: &mut [f32],
+    shexp_gate: &mut [f32],
+    shexp_up: &mut [f32],
+) -> Result<()> {
+    let k_used = router_sel.len();
+    let n_embd = normed.len();
+    let n_ff_exp = layer.n_ff_exp;
+    let gate_up_len = 2 * n_ff_exp;
+    let inv_situ_beta = 1.0 / situ_beta;
+    let inv_situ_lb = if situ_lb > 0.0 { 1.0 / situ_lb } else { 0.0 };
+
+    let mut gate_up_gpu = gpu.is_some_and(|g| {
+        k_used > 0
+            && router_sel
+                .iter()
+                .all(|&(e, _)| gpu_matrix_eligible(g, &layer.ffn_gate_up_exps.expert_matrix(e)))
+    });
+    let mut down_gpu = gpu.is_some_and(|g| {
+        k_used > 0
+            && router_sel
+                .iter()
+                .all(|&(e, _)| gpu_matrix_eligible(g, &layer.ffn_down_exps.expert_matrix(e)))
+    });
+
+    let mut moe_done = false;
+    let mut shared_expert_handled = false;
+
+    // Fast path: FUSED SINGLE-COMMAND-BUFFER METAL MoE DECODE!
+    if gate_up_gpu && down_gpu && (1..=1024).contains(&k_used) {
+        if let (Some(g), Some(moe_scratch)) = (gpu, metal_moe) {
+            if let Some((metal, region)) = g.as_metal() {
+                let shexp_fused = include_shared_expert
+                    && moe_scratch.shexp_gate_up_buf.is_some()
+                    && moe_scratch.shexp_act_buf.is_some()
+                    && moe_scratch.shexp_out_buf.is_some()
+                    && layer.shared_expert.as_ref().is_some_and(|sh| {
+                        gpu_matrix_eligible(g, &sh.gate)
+                            && gpu_matrix_eligible(g, &sh.up)
+                            && gpu_matrix_eligible(g, &sh.down)
+                    });
+                match run_fused_metal_moe(
+                    metal,
+                    region,
+                    moe_scratch,
+                    layer,
+                    normed,
+                    router_sel,
+                    situ_beta,
+                    situ_lb,
+                    shexp_fused,
+                    moe_out,
+                ) {
+                    Ok(()) => {
+                        moe_done = true;
+                        shared_expert_handled = shexp_fused;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            layer = layer_idx,
+                            "Inkling-2 fused single-CB Metal MoE failed; falling back to CPU"
+                        );
+                        gate_up_gpu = false;
+                        down_gpu = false;
+                    }
+                }
+            }
+        }
+    }
+
+    if !moe_done {
+        moe_out.fill(0.0);
+
+        if gate_up_gpu || down_gpu {
+            let mut shexp_batched = include_shared_expert
+                && gate_up_gpu
+                && down_gpu
+                && gpu.is_some_and(|g| {
+                    layer.shared_expert.as_ref().is_some_and(|sh| {
+                        gpu_matrix_eligible(g, &sh.gate)
+                            && gpu_matrix_eligible(g, &sh.up)
+                            && gpu_matrix_eligible(g, &sh.down)
+                    })
+                });
+
+            // Stage 1: `gate_up` across all active experts (with clean CPU fallback on GPU error).
+            if gate_up_gpu {
+                let g = gpu.expect("gate_up_gpu checked");
+                let mut jobs: Vec<GpuMatvecJob<'_>> = Vec::with_capacity(k_used + 2);
+                for (sel_i, out_chunk) in exp_gate_up_batch[..k_used * gate_up_len]
+                    .chunks_exact_mut(gate_up_len)
+                    .enumerate()
+                {
+                    let exp_idx = router_sel[sel_i].0;
+                    let mat = layer.ffn_gate_up_exps.expert_matrix(exp_idx);
+                    jobs.push(GpuMatvecJob {
+                        qtype: mat.qtype,
+                        byte_offset: mat.range.start,
+                        out_rows: mat.out_rows,
+                        in_cols: mat.in_cols,
+                        x: normed,
+                        out: out_chunk,
+                    });
+                }
+                if shexp_batched {
+                    if let Some(shexp) = &layer.shared_expert {
+                        let sh_ff = shexp.gate.out_rows;
+                        jobs.push(GpuMatvecJob {
+                            qtype: shexp.gate.qtype,
+                            byte_offset: shexp.gate.range.start,
+                            out_rows: shexp.gate.out_rows,
+                            in_cols: shexp.gate.in_cols,
+                            x: normed,
+                            out: &mut shexp_gate[..sh_ff],
+                        });
+                        jobs.push(GpuMatvecJob {
+                            qtype: shexp.up.qtype,
+                            byte_offset: shexp.up.range.start,
+                            out_rows: shexp.up.out_rows,
+                            in_cols: shexp.up.in_cols,
+                            x: normed,
+                            out: &mut shexp_up[..sh_ff],
+                        });
+                    }
+                }
+                if let Err(err) = g.matvec_quant_batch(&mut jobs) {
+                    tracing::warn!(
+                        error = %err,
+                        layer = layer_idx,
+                        "Inkling-2 GPU MoE gate_up batch failed; falling back to CPU"
+                    );
+                    gate_up_gpu = false;
+                    shexp_batched = false;
+                }
+            }
+            if !gate_up_gpu {
+                if uses_q8_0_activation(layer.ffn_gate_up_exps.qtype) {
+                    act_q8.quantize_into(normed)?;
+                }
+                for (sel_i, out_chunk) in exp_gate_up_batch[..k_used * gate_up_len]
+                    .chunks_exact_mut(gate_up_len)
+                    .enumerate()
+                {
+                    let exp_idx = router_sel[sel_i].0;
+                    let mat = layer.ffn_gate_up_exps.expert_matrix(exp_idx);
+                    pool.matvec_with_act(raw_file, &mat, normed, act_q8, out_chunk, isa)?;
+                }
+            }
+
+            // Stage 2: Exact SiTU-GLU across all active experts.
+            for (gu_chunk, hid_chunk) in exp_gate_up_batch[..k_used * gate_up_len]
+                .chunks_exact(gate_up_len)
+                .zip(exp_hidden_batch[..k_used * n_ff_exp].chunks_exact_mut(n_ff_exp))
+            {
+                let (gate_slice, up_slice) = gu_chunk.split_at(n_ff_exp);
+                for ((dst, &g), &u) in hid_chunk
+                    .iter_mut()
+                    .zip(gate_slice.iter())
+                    .zip(up_slice.iter())
+                {
+                    let act = situ_beta * (g * inv_situ_beta).tanh() * sigmoid(g);
+                    let lin = if situ_lb > 0.0 {
+                        situ_lb * (u * inv_situ_lb).tanh()
+                    } else {
+                        u
+                    };
+                    *dst = act * lin;
+                }
+            }
+            if shexp_batched {
+                if let Some(shexp) = &layer.shared_expert {
+                    let sh_ff = shexp.gate.out_rows;
+                    for (g, &u) in shexp_gate[..sh_ff].iter_mut().zip(shexp_up[..sh_ff].iter()) {
+                        let act = situ_beta * (*g * inv_situ_beta).tanh() * sigmoid(*g);
+                        let lin = if situ_lb > 0.0 {
+                            situ_lb * (u * inv_situ_lb).tanh()
+                        } else {
+                            u
+                        };
+                        *g = act * lin;
+                    }
+                }
+            }
+
+            // Stage 3: `down` across all active experts (with clean CPU fallback on GPU error).
+            if down_gpu {
+                let g = gpu.expect("down_gpu checked");
+                let mut jobs: Vec<GpuMatvecJob<'_>> = Vec::with_capacity(k_used + 1);
+                for ((sel_i, hid_chunk), out_chunk) in exp_hidden_batch[..k_used * n_ff_exp]
+                    .chunks_exact(n_ff_exp)
+                    .enumerate()
+                    .zip(exp_out_batch[..k_used * n_embd].chunks_exact_mut(n_embd))
+                {
+                    let exp_idx = router_sel[sel_i].0;
+                    let mat = layer.ffn_down_exps.expert_matrix(exp_idx);
+                    jobs.push(GpuMatvecJob {
+                        qtype: mat.qtype,
+                        byte_offset: mat.range.start,
+                        out_rows: mat.out_rows,
+                        in_cols: mat.in_cols,
+                        x: hid_chunk,
+                        out: out_chunk,
+                    });
+                }
+                if shexp_batched {
+                    if let Some(shexp) = &layer.shared_expert {
+                        let sh_ff = shexp.gate.out_rows;
+                        jobs.push(GpuMatvecJob {
+                            qtype: shexp.down.qtype,
+                            byte_offset: shexp.down.range.start,
+                            out_rows: shexp.down.out_rows,
+                            in_cols: shexp.down.in_cols,
+                            x: &shexp_gate[..sh_ff],
+                            out: exp_out,
+                        });
+                    }
+                }
+                if let Err(err) = g.matvec_quant_batch(&mut jobs) {
+                    tracing::warn!(
+                        error = %err,
+                        layer = layer_idx,
+                        "Inkling-2 GPU MoE down batch failed; falling back to CPU"
+                    );
+                    down_gpu = false;
+                    shexp_batched = false;
+                }
+            }
+            if down_gpu {
+                for (sel_i, out_chunk) in exp_out_batch[..k_used * n_embd]
+                    .chunks_exact(n_embd)
+                    .enumerate()
+                {
+                    let exp_weight = router_sel[sel_i].1;
+                    for (acc, &val) in moe_out.iter_mut().zip(out_chunk.iter()) {
+                        *acc += exp_weight * val;
+                    }
+                }
+                if shexp_batched {
+                    for (acc, &val) in moe_out.iter_mut().zip(exp_out.iter()) {
+                        *acc += val;
+                    }
+                    shared_expert_handled = true;
+                }
+            } else {
+                let down_uses_q8 = uses_q8_0_activation(layer.ffn_down_exps.qtype);
+                for (sel_i, hid_chunk) in exp_hidden_batch[..k_used * n_ff_exp]
+                    .chunks_exact(n_ff_exp)
+                    .enumerate()
+                {
+                    let (exp_idx, exp_weight) = router_sel[sel_i];
+                    if down_uses_q8 {
+                        act_q8.quantize_into(hid_chunk)?;
+                    }
+                    let down_mat = layer.ffn_down_exps.expert_matrix(exp_idx);
+                    pool.matvec_with_act(raw_file, &down_mat, hid_chunk, act_q8, exp_out, isa)?;
+                    for (acc, &val) in moe_out.iter_mut().zip(exp_out.iter()) {
+                        *acc += exp_weight * val;
+                    }
+                }
+            }
+        } else {
+            let gate_up_uses_q8 = uses_q8_0_activation(layer.ffn_gate_up_exps.qtype);
+            let down_uses_q8 = uses_q8_0_activation(layer.ffn_down_exps.qtype);
+            if gate_up_uses_q8 && !down_uses_q8 {
+                act_q8.quantize_into(normed)?;
+            }
+
+            for &(exp_idx, exp_weight) in router_sel {
+                if gate_up_uses_q8 && down_uses_q8 {
+                    act_q8.quantize_into(normed)?;
+                }
+                let gate_up_mat = layer.ffn_gate_up_exps.expert_matrix(exp_idx);
+                pool.matvec_with_act(
+                    raw_file,
+                    &gate_up_mat,
+                    normed,
+                    act_q8,
+                    &mut exp_gate_up[..gate_up_len],
+                    isa,
+                )?;
+
+                // SiTU-GLU: `beta * tanh(gate/beta) * sigmoid(gate) * lb * tanh(up/lb)`
+                let (gate_slice, up_slice) = exp_gate_up[..gate_up_len].split_at(n_ff_exp);
+                for ((dst, &g), &u) in exp_hidden[..n_ff_exp]
+                    .iter_mut()
+                    .zip(gate_slice.iter())
+                    .zip(up_slice.iter())
+                {
+                    let act = situ_beta * (g * inv_situ_beta).tanh() * sigmoid(g);
+                    let lin = if situ_lb > 0.0 {
+                        situ_lb * (u * inv_situ_lb).tanh()
+                    } else {
+                        u
+                    };
+                    *dst = act * lin;
+                }
+
+                if down_uses_q8 {
+                    act_q8.quantize_into(&exp_hidden[..n_ff_exp])?;
+                }
+                let down_mat = layer.ffn_down_exps.expert_matrix(exp_idx);
+                pool.matvec_with_act(
+                    raw_file,
+                    &down_mat,
+                    &exp_hidden[..n_ff_exp],
+                    act_q8,
+                    exp_out,
+                    isa,
+                )?;
+
+                for (acc, &val) in moe_out.iter_mut().zip(exp_out.iter()) {
+                    *acc += exp_weight * val;
+                }
+            }
+        }
+    }
+
+    // Optional shared expert (absent in stock Inkling-2-Mini).
+    if include_shared_expert && !shared_expert_handled {
+        if let Some(shexp) = &layer.shared_expert {
+            let sh_ff = shexp.gate.out_rows;
+            if uses_q8_0_activation(shexp.gate.qtype) || uses_q8_0_activation(shexp.up.qtype) {
+                act_q8.quantize_into(normed)?;
+            }
+            pool.matvec_with_act(
+                raw_file,
+                &shexp.gate,
+                normed,
+                act_q8,
+                &mut shexp_gate[..sh_ff],
+                isa,
+            )?;
+            pool.matvec_with_act(
+                raw_file,
+                &shexp.up,
+                normed,
+                act_q8,
+                &mut shexp_up[..sh_ff],
+                isa,
+            )?;
+            for (g, &u) in shexp_gate[..sh_ff].iter_mut().zip(shexp_up[..sh_ff].iter()) {
+                let act = situ_beta * (*g * inv_situ_beta).tanh() * sigmoid(*g);
+                let lin = if situ_lb > 0.0 {
+                    situ_lb * (u * inv_situ_lb).tanh()
+                } else {
+                    u
+                };
+                *g = act * lin;
+            }
+            if uses_q8_0_activation(shexp.down.qtype) {
+                act_q8.quantize_into(&shexp_gate[..sh_ff])?;
+            }
+            pool.matvec_with_act(
+                raw_file,
+                &shexp.down,
+                &shexp_gate[..sh_ff],
+                act_q8,
+                exp_out,
+                isa,
+            )?;
+            for (acc, &val) in moe_out.iter_mut().zip(exp_out.iter()) {
+                *acc += val;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// CPU multi-token batched matvec helper delegating directly to
+/// [`k_quants::matvec_batch_q8_0`] across `batch_size` contiguous vectors.
+fn cpu_matvec_batch(
+    raw_file: &[u8],
+    mat: &MatrixRef,
+    x_flat: &[f32],
+    out_flat: &mut [f32],
+    batch_size: usize,
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    let w = &raw_file[mat.range.clone()];
+    let xs: Vec<&[f32]> = x_flat.chunks_exact(mat.in_cols).take(batch_size).collect();
+    let mut outs: Vec<&mut [f32]> = out_flat
+        .chunks_exact_mut(mat.out_rows)
+        .take(batch_size)
+        .collect();
+    matvec_batch_q8_0(
+        mat.qtype,
+        w,
+        mat.out_rows,
+        mat.in_cols,
+        &xs,
+        &mut outs,
+        isa,
+        num_threads,
+    )
+}
+
+/// Dispatch a multi-token prefill GEMM `[B, in_cols] -> [B, out_rows]` onto
+/// Metal (`encode_matvec_multi_token` / `matvec_quant_multi_token`) when
+/// eligible, falling back cleanly to CPU [`k_quants::matvec_batch_q8_0`] on
+/// non-Metal hosts, small matrices, or any GPU dispatch error.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_matvec_batch(
+    gpu: Option<&GpuComputeExecutor>,
+    metal_moe: Option<&mut InklingMetalMoEScratch>,
+    raw_file: &[u8],
+    mat: &MatrixRef,
+    x_flat: &[f32],
+    out_flat: &mut [f32],
+    batch_size: usize,
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    if let Some(g) = gpu.filter(|g| gpu_matrix_eligible(g, mat)) {
+        if let Some((metal, region)) = g.as_metal() {
+            let x_elems = batch_size * mat.in_cols;
+            let out_elems = batch_size * mat.out_rows;
+            let f32_sz = std::mem::size_of::<f32>();
+            let metal_res = if let Some(moe) = metal_moe.filter(|m| {
+                m.prefill_x_buf.byte_len() >= x_elems * f32_sz
+                    && m.prefill_out_buf.byte_len() >= out_elems * f32_sz
+            }) {
+                (|| -> Result<()> {
+                    moe.prefill_x_buf.as_mut_slice::<f32>()?[..x_elems]
+                        .copy_from_slice(&x_flat[..x_elems]);
+                    let mut batch = metal.begin_batch()?;
+                    batch.encode_matvec_multi_token(
+                        mat.qtype,
+                        region,
+                        mat.range.start,
+                        mat.out_rows,
+                        mat.in_cols,
+                        batch_size,
+                        &moe.prefill_x_buf,
+                        0,
+                        &moe.prefill_out_buf,
+                        0,
+                    )?;
+                    batch.commit_and_wait()?;
+                    out_flat[..out_elems]
+                        .copy_from_slice(&moe.prefill_out_buf.as_slice::<f32>()?[..out_elems]);
+                    Ok(())
+                })()
+            } else {
+                metal.matvec_quant_multi_token(
+                    mat.qtype,
+                    region,
+                    mat.range.start,
+                    mat.out_rows,
+                    mat.in_cols,
+                    batch_size,
+                    &x_flat[..x_elems],
+                    &mut out_flat[..out_elems],
+                )
+            };
+            match metal_res {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        qtype = %mat.qtype.name(),
+                        batch_size,
+                        "Inkling-2 Metal multi-token prefill GEMM failed; falling back to CPU"
+                    );
+                }
+            }
+        } else {
+            // Non-Metal GPU (CUDA / AMD HIP): dispatch all B tokens via
+            // `GpuComputeExecutor::matvec_quant_batch` with clean CPU fallback.
+            let mut jobs: Vec<GpuMatvecJob<'_>> = x_flat
+                .chunks_exact(mat.in_cols)
+                .zip(out_flat.chunks_exact_mut(mat.out_rows))
+                .take(batch_size)
+                .map(|(x, out)| GpuMatvecJob {
+                    qtype: mat.qtype,
+                    byte_offset: mat.range.start,
+                    out_rows: mat.out_rows,
+                    in_cols: mat.in_cols,
+                    x,
+                    out,
+                })
+                .collect();
+            match g.matvec_quant_batch(&mut jobs) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        backend = %g.kind(),
+                        qtype = %mat.qtype.name(),
+                        batch_size,
+                        "Inkling-2 GPU prefill batch dispatch failed; falling back to CPU"
+                    );
+                }
+            }
+        }
+    }
+    cpu_matvec_batch(
+        raw_file,
+        mat,
+        x_flat,
+        out_flat,
+        batch_size,
+        isa,
+        num_threads,
+    )
+}
+
 impl NativeCausalModel for NativeInkling2Engine {
     fn model_id(&self) -> &str {
         &self.model_id
@@ -3058,6 +5739,10 @@ impl NativeCausalModel for NativeInkling2Engine {
 
     fn cpu_isa(&self) -> CpuIsa {
         self.cpu_isa
+    }
+
+    fn compute_backend(&self) -> ComputeBackendKind {
+        NativeInkling2Engine::compute_backend(self)
     }
 
     fn max_context(&self) -> usize {
@@ -3083,6 +5768,36 @@ impl NativeCausalModel for NativeInkling2Engine {
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<NativeStreamResult> {
         NativeInkling2Engine::generate_streaming(
+            self,
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            on_piece,
+        )
+    }
+
+    fn supports_prefix_cache(&self) -> bool {
+        true
+    }
+
+    fn cached_prefix_len(&self) -> usize {
+        NativeInkling2Engine::cached_prefix_len(self)
+    }
+
+    fn generate_streaming_with_prefix_reuse(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        NativeInkling2Engine::generate_streaming_with_prefix_reuse(
             self,
             prompt,
             max_tokens,
@@ -3339,6 +6054,85 @@ fn apply_loop_control(
     Ok(())
 }
 
+/// Batched cross-pass loop controller modulation across `batch_size` prompt
+/// tokens, reusing `ctrl_down`, `ctrl_gain`, and `ctrl_forget` weights via
+/// [`cpu_matvec_batch`] (`0 ULP` bit-identical to [`apply_loop_control`]).
+#[allow(clippy::too_many_arguments)]
+fn apply_loop_control_batch(
+    raw_file: &[u8],
+    cur_batch: &mut [f32],
+    messages_batch: &[[Vec<f32>; LOOP_CTRL_COUNT]],
+    loop_w: &LoopLayerWeights,
+    ctrl: usize,
+    batch_size: usize,
+    n_embd: usize,
+    ctrl_cat: &mut [f32],
+    ctrl_gate: &mut [f32],
+    ctrl_gain: &mut [f32],
+    ctrl_forget: &mut [f32],
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    let cat_stride = 2 * n_embd;
+    for t in 0..batch_size {
+        let cur_t = &cur_batch[t * n_embd..(t + 1) * n_embd];
+        let msg_t = &messages_batch[t][ctrl];
+        let (cat_cur, cat_msg) =
+            ctrl_cat[t * cat_stride..(t + 1) * cat_stride].split_at_mut(n_embd);
+        rms_norm_unweighted_into(cur_t, MIX_AND_CTRL_RMS_EPS, cat_cur);
+        rms_norm_unweighted_into(msg_t, MIX_AND_CTRL_RMS_EPS, cat_msg);
+    }
+
+    let down_mat = &loop_w.ctrl_down[ctrl];
+    let gate_rank = down_mat.out_rows;
+    cpu_matvec_batch(
+        raw_file,
+        down_mat,
+        &ctrl_cat[..batch_size * cat_stride],
+        &mut ctrl_gate[..batch_size * gate_rank],
+        batch_size,
+        isa,
+        num_threads,
+    )?;
+
+    let gain_mat = &loop_w.ctrl_gain[ctrl];
+    let forget_mat = &loop_w.ctrl_forget[ctrl];
+    cpu_matvec_batch(
+        raw_file,
+        gain_mat,
+        &ctrl_gate[..batch_size * gate_rank],
+        &mut ctrl_gain[..batch_size * n_embd],
+        batch_size,
+        isa,
+        num_threads,
+    )?;
+    cpu_matvec_batch(
+        raw_file,
+        forget_mat,
+        &ctrl_gate[..batch_size * gate_rank],
+        &mut ctrl_forget[..batch_size * n_embd],
+        batch_size,
+        isa,
+        num_threads,
+    )?;
+
+    for (t, msgs_t) in messages_batch.iter().enumerate().take(batch_size) {
+        let range = t * n_embd..(t + 1) * n_embd;
+        let msg_t = &msgs_t[ctrl];
+        for (((c, &m), &g_raw), &f_raw) in cur_batch[range.clone()]
+            .iter_mut()
+            .zip(msg_t.iter())
+            .zip(ctrl_gain[range.clone()].iter())
+            .zip(ctrl_forget[range].iter())
+        {
+            let gain = g_raw.tanh();
+            let forget = f_raw.tanh();
+            *c = (*c - forget * *c) + gain * m;
+        }
+    }
+    Ok(())
+}
+
 /// Causal short convolution with residual and optional per-head input-dependent
 /// dynamic taps (exact match to `llama_model_inkling2::graph::convolve`).
 #[allow(clippy::too_many_arguments)]
@@ -3401,6 +6195,89 @@ fn run_short_conv(
     let inv_scale = 1.0f32 / (denom_terms as f32).sqrt();
     for dst in out.iter_mut() {
         *dst *= inv_scale;
+    }
+    Ok(())
+}
+
+/// Exact batched causal short convolution across `batch_size` consecutive
+/// prompt tokens (`cur_batch`: `[B, n_channels]`), reading pre-batch history
+/// from `sc_state` for lags extending before token `0` and intra-batch history
+/// from `cur_batch[t - lag]` for lags `<= t` (`0 ULP` bit-identical to
+/// sequential [`run_short_conv`] + `push`).
+#[allow(clippy::too_many_arguments)]
+fn run_short_conv_batch(
+    cur_batch: &[f32],
+    batch_size: usize,
+    n_channels: usize,
+    static_taps: &[f32],
+    dyn_taps_batch: Option<(&[f32], usize)>,
+    sc_state: &ShortConvState,
+    channel_offset: usize,
+    n_conv: usize,
+    out_batch: &mut [f32],
+) -> Result<()> {
+    let d_conv = n_conv - 1;
+    let w_cur = &static_taps[d_conv * n_channels..(d_conv + 1) * n_channels];
+
+    for t in 0..batch_size {
+        let cur = &cur_batch[t * n_channels..(t + 1) * n_channels];
+        let out = &mut out_batch[t * n_channels..(t + 1) * n_channels];
+
+        for ((dst, &x_val), &w_val) in out.iter_mut().zip(cur.iter()).zip(w_cur.iter()) {
+            *dst = x_val + x_val * w_val;
+        }
+
+        for j in 0..d_conv {
+            let lag = d_conv - j;
+            let hist: &[f32] = if lag <= t {
+                let prev = t - lag;
+                &cur_batch[prev * n_channels..(prev + 1) * n_channels]
+            } else {
+                &sc_state.history_lag(lag - t)?[channel_offset..channel_offset + n_channels]
+            };
+            let w_tap = &static_taps[j * n_channels..(j + 1) * n_channels];
+            for ((dst, &h_val), &w_val) in out.iter_mut().zip(hist.iter()).zip(w_tap.iter()) {
+                *dst += h_val * w_val;
+            }
+        }
+
+        let denom_terms = if let Some((dyn_all, dyn_stride)) = dyn_taps_batch {
+            let dyn_t = &dyn_all[t * dyn_stride..(t + 1) * dyn_stride];
+            let n_heads = dyn_stride / n_conv;
+            let head_dim = n_channels / n_heads;
+            for h in 0..n_heads {
+                let tap = dyn_t[h * n_conv];
+                let start = h * head_dim;
+                let end = start + head_dim;
+                for (dst, &x_val) in out[start..end].iter_mut().zip(cur[start..end].iter()) {
+                    *dst += x_val * tap;
+                }
+            }
+            for lag in 1..n_conv {
+                let hist: &[f32] = if lag <= t {
+                    let prev = t - lag;
+                    &cur_batch[prev * n_channels..(prev + 1) * n_channels]
+                } else {
+                    &sc_state.history_lag(lag - t)?[channel_offset..channel_offset + n_channels]
+                };
+                for h in 0..n_heads {
+                    let tap = dyn_t[h * n_conv + lag];
+                    let start = h * head_dim;
+                    let end = start + head_dim;
+                    for (dst, &h_val) in out[start..end].iter_mut().zip(hist[start..end].iter()) {
+                        *dst += h_val * tap;
+                    }
+                }
+            }
+            2 * n_conv + 1
+        } else {
+            n_conv + 1
+        };
+
+        let inv_scale = 1.0f32 / (denom_terms as f32).sqrt();
+        for dst in out.iter_mut() {
+            *dst *= inv_scale;
+        }
     }
     Ok(())
 }
@@ -4464,6 +7341,1140 @@ mod tests {
         );
         for (a, b) in out.iter().zip(norm_cur.iter()) {
             assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    fn build_metal_threshold_inkling2_gguf() -> Vec<u8> {
+        build_metal_threshold_inkling2_gguf_ex(4, 2, false)
+    }
+
+    fn build_metal_threshold_inkling2_gguf_ex(
+        n_expert: usize,
+        n_expert_used: usize,
+        include_shared_expert: bool,
+    ) -> Vec<u8> {
+        use super::super::quant_kernels::{pack_q2_0_block, QK_Q2_0};
+
+        // Dimensions sized >= GPU_MIN_MATVEC_OPS (262,144) so attention batch,
+        // `wo`, fused single-CB Sparse MoE (`gate_up` + `situ_glu_batch` +
+        // `down` + `moe_weighted_sum`), optional shared expert, and
+        // `output.weight` ALL execute on the real Apple Metal GPU path in tests.
+        let n_phys = 4usize;
+        let core_start = 2usize;
+        let core_end = 4usize;
+        let n_passes = 2usize;
+        let block_size = 2usize;
+        let n_embd = 512usize;
+        let n_head = 4usize;
+        let n_head_kv = 4usize;
+        let head_dim = 128usize;
+        let n_embd_q = n_head * head_dim; // 512
+        let n_embd_kv = n_head_kv * head_dim; // 512
+        let n_rel = 16usize;
+        let n_swa = 4usize;
+        let n_rel_extent = 6usize;
+        let l_cache = 4usize;
+        let n_ff_exp = 512usize;
+        let gate_rank = 16usize;
+
+        let b2u = gpt2_bytes_to_unicode();
+        let mut vocab: Vec<String> = (0..256).map(|b| b2u[b].to_string()).collect();
+        let mut token_types = vec![TOKEN_TYPE_NORMAL; 256];
+        for idx in 256..512 {
+            vocab.push(format!("<|tok_{idx}|>"));
+            token_types.push(TOKEN_TYPE_CONTROL);
+        }
+        let vocab_unpadded = vocab.len(); // 512
+        let vocab_padded = vocab_unpadded + 16; // 528
+
+        let swa_pattern = vec![true, false, true, false];
+
+        let encode_q2_0_matrix = |in_cols: usize, out_rows: usize, seed: usize| -> Vec<u8> {
+            assert_eq!(in_cols % QK_Q2_0, 0);
+            let blocks = in_cols / QK_Q2_0;
+            let mut buf = Vec::with_capacity(out_rows * blocks * 18);
+            for r in 0..out_rows {
+                for b in 0..blocks {
+                    let mut vals = [0i8; QK_Q2_0];
+                    for (j, slot) in vals.iter_mut().enumerate() {
+                        let h = (r
+                            .wrapping_mul(31)
+                            .wrapping_add(b.wrapping_mul(17))
+                            .wrapping_add(j.wrapping_mul(13))
+                            .wrapping_add(seed))
+                            % 4;
+                        *slot = (h as i8) - 1;
+                    }
+                    let scale = 0.03 + 0.01 * ((r % 5) as f32);
+                    buf.extend_from_slice(&pack_q2_0_block(&vals, scale));
+                }
+            }
+            buf
+        };
+
+        let kvs = vec![
+            (
+                "general.architecture",
+                TestKvVal::Str("inkling2_loop".into()),
+            ),
+            (
+                "general.name",
+                TestKvVal::Str("Metal-Threshold-Inkling2".into()),
+            ),
+            ("inkling2_loop.block_count", TestKvVal::U32(n_phys as u32)),
+            ("inkling2_loop.context_length", TestKvVal::U32(32)),
+            (
+                "inkling2_loop.embedding_length",
+                TestKvVal::U32(n_embd as u32),
+            ),
+            (
+                "inkling2_loop.feed_forward_length",
+                TestKvVal::U32(n_ff_exp as u32),
+            ),
+            (
+                "inkling2_loop.expert_feed_forward_length",
+                TestKvVal::U32(n_ff_exp as u32),
+            ),
+            (
+                "inkling2_loop.attention.head_count",
+                TestKvVal::U32Arr(vec![n_head as u32; n_phys]),
+            ),
+            (
+                "inkling2_loop.attention.head_count_kv",
+                TestKvVal::U32Arr(vec![n_head_kv as u32; n_phys]),
+            ),
+            (
+                "inkling2_loop.attention.key_length",
+                TestKvVal::U32(head_dim as u32),
+            ),
+            (
+                "inkling2_loop.attention.value_length",
+                TestKvVal::U32(head_dim as u32),
+            ),
+            (
+                "inkling2_loop.attention.layer_norm_rms_epsilon",
+                TestKvVal::F32(1e-6),
+            ),
+            ("inkling2_loop.attention.qk_clip", TestKvVal::F32(8.0)),
+            (
+                "inkling2_loop.attention.relative_length",
+                TestKvVal::U32(n_rel as u32),
+            ),
+            (
+                "inkling2_loop.attention.relative_extent",
+                TestKvVal::U32(n_rel_extent as u32),
+            ),
+            ("inkling2_loop.attention.relative_clip", TestKvVal::F32(4.0)),
+            ("inkling2_loop.attention.log_scale_floor", TestKvVal::U32(4)),
+            (
+                "inkling2_loop.attention.log_scale_alpha",
+                TestKvVal::F32(0.1),
+            ),
+            (
+                "inkling2_loop.attention.sliding_window",
+                TestKvVal::U32(n_swa as u32),
+            ),
+            (
+                "inkling2_loop.attention.sliding_window_pattern",
+                TestKvVal::BoolArr(swa_pattern.clone()),
+            ),
+            (
+                "inkling2_loop.attn_res.block_size",
+                TestKvVal::U32(block_size as u32),
+            ),
+            (
+                "inkling2_loop.shortconv.l_cache",
+                TestKvVal::U32(l_cache as u32),
+            ),
+            (
+                "inkling2_loop.expert_count",
+                TestKvVal::U32(n_expert as u32),
+            ),
+            (
+                "inkling2_loop.expert_used_count",
+                TestKvVal::U32(n_expert_used as u32),
+            ),
+            ("inkling2_loop.activation.situ_beta", TestKvVal::F32(4.0)),
+            (
+                "inkling2_loop.activation.situ_linear_beta",
+                TestKvVal::F32(25.0),
+            ),
+            ("inkling2_loop.expert_weights_scale", TestKvVal::F32(4.0)),
+            (
+                "inkling2_loop.final_logit_softcapping",
+                TestKvVal::F32(30.0),
+            ),
+            (
+                "inkling2_loop.vocab_size",
+                TestKvVal::U32(vocab_padded as u32),
+            ),
+            (
+                "inkling2_loop.vocab_size_unpadded",
+                TestKvVal::U32(vocab_unpadded as u32),
+            ),
+            (
+                "inkling2_loop.loop.start",
+                TestKvVal::U32(core_start as u32),
+            ),
+            ("inkling2_loop.loop.end", TestKvVal::U32(core_end as u32)),
+            ("inkling2_loop.loop.count", TestKvVal::U32(n_passes as u32)),
+            (
+                "inkling2_loop.loop.gate_rank",
+                TestKvVal::U32(gate_rank as u32),
+            ),
+            ("inkling2_loop.loop.varying", TestKvVal::Bool(false)),
+            ("tokenizer.ggml.model", TestKvVal::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", TestKvVal::Str("inkling2".into())),
+            ("tokenizer.ggml.tokens", TestKvVal::StrArr(vocab)),
+            ("tokenizer.ggml.token_type", TestKvVal::I32Arr(token_types)),
+            ("tokenizer.ggml.eos_token_id", TestKvVal::U32(511)),
+            ("tokenizer.ggml.eot_token_id", TestKvVal::U32(511)),
+            ("tokenizer.ggml.add_bos_token", TestKvVal::Bool(false)),
+        ];
+
+        let mut tensors = vec![
+            TestTensor {
+                name: "token_embd.weight".into(),
+                dims: vec![n_embd as u64, vocab_padded as u64],
+                qtype: GgmlType::Bf16,
+                bytes: encode_bf16_slice(&det_weights(n_embd * vocab_padded, 1, 0.2)),
+            },
+            TestTensor {
+                name: "token_embd_norm.weight".into(),
+                dims: vec![n_embd as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&vec![1.0; n_embd]),
+            },
+            TestTensor {
+                name: "output.weight".into(),
+                dims: vec![n_embd as u64, vocab_padded as u64],
+                qtype: GgmlType::Q2_0,
+                bytes: encode_q2_0_matrix(n_embd, vocab_padded, 2),
+            },
+            TestTensor {
+                name: "output_norm.weight".into(),
+                dims: vec![n_embd as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&vec![1.0; n_embd]),
+            },
+            TestTensor {
+                name: "output_res_query.weight".into(),
+                dims: vec![n_embd as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(n_embd, 3, 0.15)),
+            },
+        ];
+
+        for (i, &is_swa) in swa_pattern.iter().enumerate() {
+            let n_extent = if is_swa { n_swa } else { n_rel_extent };
+            let s = (i + 1) * 100;
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_q.weight"),
+                dims: vec![n_embd as u64, n_embd_q as u64],
+                qtype: GgmlType::Q2_0,
+                bytes: encode_q2_0_matrix(n_embd, n_embd_q, s + 1),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_k.weight"),
+                dims: vec![n_embd as u64, n_embd_kv as u64],
+                qtype: GgmlType::Q2_0,
+                bytes: encode_q2_0_matrix(n_embd, n_embd_kv, s + 2),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_v.weight"),
+                dims: vec![n_embd as u64, n_embd_kv as u64],
+                qtype: GgmlType::Q2_0,
+                bytes: encode_q2_0_matrix(n_embd, n_embd_kv, s + 3),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_output.weight"),
+                dims: vec![n_embd_q as u64, n_embd as u64],
+                qtype: GgmlType::Q2_0,
+                bytes: encode_q2_0_matrix(n_embd_q, n_embd, s + 4),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_gate.weight"),
+                dims: vec![n_embd as u64, n_embd_q as u64],
+                qtype: GgmlType::Bf16,
+                bytes: encode_bf16_slice(&det_weights(n_embd * n_embd_q, s + 5, 0.15)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_q_clip.weight"),
+                dims: vec![head_dim as u64, n_head as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&vec![1.0; head_dim * n_head]),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_sink_proj.weight"),
+                dims: vec![n_embd as u64, n_head as u64],
+                qtype: GgmlType::Bf16,
+                bytes: encode_bf16_slice(&det_weights(n_embd * n_head, s + 6, 0.1)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_rel.weight"),
+                dims: vec![n_embd as u64, (n_rel * n_head) as u64],
+                qtype: GgmlType::Bf16,
+                bytes: encode_bf16_slice(&det_weights(n_embd * n_rel * n_head, s + 7, 0.1)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_rel_bias.weight"),
+                dims: vec![n_rel as u64, n_extent as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(n_rel * n_extent, s + 8, 0.1)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_rel_clip.weight"),
+                dims: vec![n_rel as u64, n_head as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&vec![1.0; n_rel * n_head]),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_k_conv.weight"),
+                dims: vec![l_cache as u64, n_embd_kv as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(l_cache * n_embd_kv, s + 9, 0.1)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_v_conv.weight"),
+                dims: vec![l_cache as u64, n_embd_kv as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(l_cache * n_embd_kv, s + 10, 0.1)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.attn_post_conv.weight"),
+                dims: vec![l_cache as u64, n_embd as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(l_cache * n_embd, s + 11, 0.1)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.ffn_post_conv.weight"),
+                dims: vec![l_cache as u64, n_embd as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(l_cache * n_embd, s + 12, 0.1)),
+            });
+
+            if is_swa {
+                tensors.push(TestTensor {
+                    name: format!("blk.{i}.attn_norm.weight"),
+                    dims: vec![n_embd as u64],
+                    qtype: GgmlType::F32,
+                    bytes: encode_f32_slice(&vec![1.0; n_embd]),
+                });
+            } else {
+                for nm in ["attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm"] {
+                    tensors.push(TestTensor {
+                        name: format!("blk.{i}.{nm}.weight"),
+                        dims: vec![n_embd as u64],
+                        qtype: GgmlType::F32,
+                        bytes: encode_f32_slice(&vec![1.0; n_embd]),
+                    });
+                }
+                tensors.push(TestTensor {
+                    name: format!("blk.{i}.attn_k_conv_proj.weight"),
+                    dims: vec![n_embd as u64, (l_cache * n_head_kv) as u64],
+                    qtype: GgmlType::Bf16,
+                    bytes: encode_bf16_slice(&det_weights(
+                        n_embd * l_cache * n_head_kv,
+                        s + 13,
+                        0.1,
+                    )),
+                });
+                tensors.push(TestTensor {
+                    name: format!("blk.{i}.attn_v_conv_proj.weight"),
+                    dims: vec![n_embd as u64, (l_cache * n_head_kv) as u64],
+                    qtype: GgmlType::Bf16,
+                    bytes: encode_bf16_slice(&det_weights(
+                        n_embd * l_cache * n_head_kv,
+                        s + 14,
+                        0.1,
+                    )),
+                });
+            }
+
+            if i > 0 {
+                let n_q = if is_swa { 1 } else { 3 };
+                let dims = if n_q == 1 {
+                    vec![n_embd as u64]
+                } else {
+                    vec![n_embd as u64, n_q as u64]
+                };
+                tensors.push(TestTensor {
+                    name: format!("blk.{i}.attn_res_query.weight"),
+                    dims,
+                    qtype: GgmlType::F32,
+                    bytes: encode_f32_slice(&det_weights(n_embd * n_q, s + 15, 0.15)),
+                });
+            }
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.ffn_res_query.weight"),
+                dims: vec![n_embd as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(n_embd, s + 16, 0.15)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.ffn_norm.weight"),
+                dims: vec![n_embd as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&vec![1.0; n_embd]),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.ffn_gate_inp.weight"),
+                dims: vec![n_embd as u64, n_expert as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(n_embd * n_expert, s + 17, 0.2)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.exp_probs_b.bias"),
+                dims: vec![n_expert as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(n_expert, s + 18, 0.1)),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.ffn_gate_up_exps.weight"),
+                dims: vec![n_embd as u64, (2 * n_ff_exp) as u64, n_expert as u64],
+                qtype: GgmlType::Q2_0,
+                bytes: encode_q2_0_matrix(n_embd, 2 * n_ff_exp * n_expert, s + 19),
+            });
+            tensors.push(TestTensor {
+                name: format!("blk.{i}.ffn_down_exps.weight"),
+                dims: vec![n_ff_exp as u64, n_embd as u64, n_expert as u64],
+                qtype: GgmlType::Q2_0,
+                bytes: encode_q2_0_matrix(n_ff_exp, n_embd * n_expert, s + 20),
+            });
+            if include_shared_expert {
+                let sh_ff = 512usize; // 512 * 512 = 262,144 >= GPU_MIN_MATVEC_OPS
+                tensors.push(TestTensor {
+                    name: format!("blk.{i}.ffn_gate_shexp.weight"),
+                    dims: vec![n_embd as u64, sh_ff as u64],
+                    qtype: GgmlType::Q2_0,
+                    bytes: encode_q2_0_matrix(n_embd, sh_ff, s + 21),
+                });
+                tensors.push(TestTensor {
+                    name: format!("blk.{i}.ffn_up_shexp.weight"),
+                    dims: vec![n_embd as u64, sh_ff as u64],
+                    qtype: GgmlType::Q2_0,
+                    bytes: encode_q2_0_matrix(n_embd, sh_ff, s + 22),
+                });
+                tensors.push(TestTensor {
+                    name: format!("blk.{i}.ffn_down_shexp.weight"),
+                    dims: vec![sh_ff as u64, n_embd as u64],
+                    qtype: GgmlType::Q2_0,
+                    bytes: encode_q2_0_matrix(sh_ff, n_embd, s + 23),
+                });
+            }
+        }
+
+        for il in core_start..core_end {
+            let lseed = 5000 + il * 50;
+            tensors.push(TestTensor {
+                name: format!("blk.{il}.loop_msg_query.weight"),
+                dims: vec![n_embd as u64, LOOP_CTRL_COUNT as u64],
+                qtype: GgmlType::F32,
+                bytes: encode_f32_slice(&det_weights(n_embd * LOOP_CTRL_COUNT, lseed, 0.2)),
+            });
+            for (c_idx, cname) in ["q", "k", "v", "ffn"].iter().enumerate() {
+                tensors.push(TestTensor {
+                    name: format!("blk.{il}.loop_{cname}_ctrl_down.weight"),
+                    dims: vec![(2 * n_embd) as u64, gate_rank as u64],
+                    qtype: GgmlType::F32,
+                    bytes: encode_f32_slice(&det_weights(
+                        2 * n_embd * gate_rank,
+                        lseed + 1 + c_idx * 3,
+                        0.15,
+                    )),
+                });
+                tensors.push(TestTensor {
+                    name: format!("blk.{il}.loop_{cname}_ctrl_gain.weight"),
+                    dims: vec![gate_rank as u64, n_embd as u64],
+                    qtype: GgmlType::F32,
+                    bytes: encode_f32_slice(&det_weights(
+                        gate_rank * n_embd,
+                        lseed + 2 + c_idx * 3,
+                        0.15,
+                    )),
+                });
+                tensors.push(TestTensor {
+                    name: format!("blk.{il}.loop_{cname}_ctrl_forget.weight"),
+                    dims: vec![gate_rank as u64, n_embd as u64],
+                    qtype: GgmlType::F32,
+                    bytes: encode_f32_slice(&det_weights(
+                        gate_rank * n_embd,
+                        lseed + 3 + c_idx * 3,
+                        0.15,
+                    )),
+                });
+            }
+        }
+
+        build_gguf_bytes(&kvs, &tensors)
+    }
+
+    #[test]
+    fn inkling2_cpu_vs_metal_batched_moe_parity_and_backend_reporting() {
+        let bytes = build_metal_threshold_inkling2_gguf();
+
+        let mut cpu_engine = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes.clone()).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "inkling2-cpu".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .expect("CPU Inkling2 load");
+        assert_eq!(cpu_engine.compute_backend(), ComputeBackendKind::CpuSimd);
+        assert_eq!(
+            NativeCausalModel::compute_backend(&cpu_engine),
+            ComputeBackendKind::CpuSimd
+        );
+
+        if !MetalComputeBackend::is_available() {
+            let err = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(bytes).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "inkling2-metal".into(),
+                Some(ComputeDevicePreference::Metal),
+            );
+            assert!(err.is_err());
+            return;
+        }
+
+        let mut metal_engine = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "inkling2-metal".into(),
+            Some(ComputeDevicePreference::Metal),
+        )
+        .expect("Metal Inkling2 load");
+        assert_eq!(
+            metal_engine.compute_backend(),
+            ComputeBackendKind::AppleMetal
+        );
+        assert_eq!(
+            NativeCausalModel::compute_backend(&metal_engine),
+            ComputeBackendKind::AppleMetal
+        );
+
+        let mut cpu_logits = Vec::new();
+        let mut metal_logits = Vec::new();
+        for (pos, tok) in [65u32, 66, 67].into_iter().enumerate() {
+            cpu_logits = cpu_engine.forward_logits(tok, pos).unwrap().to_vec();
+            metal_logits = metal_engine.forward_logits(tok, pos).unwrap().to_vec();
+        }
+        let max_diff = cpu_logits
+            .iter()
+            .zip(metal_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-3,
+            "CPU vs Metal logits diverged on batched Inkling2 MoE: max_diff={max_diff:.6e}"
+        );
+
+        let opts = NativeGenOptions {
+            max_tokens: 4,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+        let cpu_res = cpu_engine.generate("Hi", &opts).expect("CPU gen");
+        let metal_res = metal_engine.generate("Hi", &opts).expect("Metal gen");
+        assert_eq!(
+            cpu_res.token_ids, metal_res.token_ids,
+            "CPU vs Metal greedy token mismatch on Inkling2"
+        );
+    }
+
+    #[test]
+    fn inkling2_device_selection_fail_closed_and_honest_backend_reporting() {
+        use super::super::gpu_amd_mlir::AmdMlirComputeBackend;
+        use super::super::gpu_cuda::CudaComputeBackend;
+
+        // 1. Sub-threshold micro Inkling-2 (all projections < GPU_MIN_MATVEC_OPS):
+        //    even under `Auto`, `compute_backend()` MUST honestly report `CpuSimd`
+        //    because zero projections cross the GPU dispatch gate (Slice 2 Suggestion 2).
+        let micro_bytes = build_micro_inkling2_gguf(&default_micro_spec());
+        let micro_auto = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(micro_bytes.clone()).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "micro-auto".into(),
+            Some(ComputeDevicePreference::Auto),
+        )
+        .expect("micro Auto load");
+        assert_eq!(
+            micro_auto.compute_backend(),
+            ComputeBackendKind::CpuSimd,
+            "sub-threshold micro Inkling-2 must report CpuSimd honestly"
+        );
+        assert!(micro_auto.metal_moe.is_none());
+
+        // 2. Explicit unavailable accelerators MUST fail closed (Slice 2 Bug 1).
+        if !CudaComputeBackend::probe().is_available() {
+            let err = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(micro_bytes.clone()).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "micro-cuda".into(),
+                Some(ComputeDevicePreference::Cuda),
+            );
+            assert!(
+                err.is_err(),
+                "explicit Cuda preference must fail closed when CUDA is unavailable"
+            );
+            let err_ord = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(micro_bytes.clone()).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "micro-cuda-1".into(),
+                Some(ComputeDevicePreference::CudaOrdinal(1)),
+            );
+            assert!(
+                err_ord.is_err(),
+                "explicit CudaOrdinal preference must fail closed when CUDA is unavailable"
+            );
+        }
+        if !AmdMlirComputeBackend::probe().is_gpu_available() {
+            let err = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(micro_bytes.clone()).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "micro-amd".into(),
+                Some(ComputeDevicePreference::AmdMlir),
+            );
+            assert!(
+                err.is_err(),
+                "explicit AmdMlir preference must fail closed when AMD HIP GPU is unavailable"
+            );
+        }
+        if !MetalComputeBackend::is_available() {
+            let err = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(micro_bytes.clone()).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "micro-metal".into(),
+                Some(ComputeDevicePreference::Metal),
+            );
+            assert!(
+                err.is_err(),
+                "explicit Metal preference must fail closed when Metal is unavailable"
+            );
+        }
+
+        // 3. Explicit Cpu always succeeds and stays on CpuSimd.
+        let micro_cpu = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(micro_bytes).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "micro-cpu".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .expect("micro Cpu load");
+        assert_eq!(micro_cpu.compute_backend(), ComputeBackendKind::CpuSimd);
+
+        // 4. Threshold Inkling-2 under `Auto` activates Metal on macOS and
+        //    honestly reports `AppleMetal` (with fused `metal_moe` ready).
+        if MetalComputeBackend::is_available() {
+            let thresh_bytes = build_metal_threshold_inkling2_gguf();
+            let thresh_auto = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(thresh_bytes).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "thresh-auto".into(),
+                Some(ComputeDevicePreference::Auto),
+            )
+            .expect("threshold Auto load");
+            assert_eq!(
+                thresh_auto.compute_backend(),
+                ComputeBackendKind::AppleMetal
+            );
+            assert!(thresh_auto.metal_moe.is_some());
+        }
+    }
+
+    #[test]
+    fn inkling2_fused_single_cb_8_expert_moe_metal_matches_cpu() {
+        if !MetalComputeBackend::is_available() {
+            return;
+        }
+
+        // 10 routed experts with top_k = 8 (matching Inkling-2-Mini's 8 active experts)
+        // PLUS a threshold-sized shared expert (`shexp`) so BOTH routed 8-expert and
+        // shared-expert fusion execute in ONE single Metal command buffer!
+        let bytes = build_metal_threshold_inkling2_gguf_ex(10, 8, true);
+
+        let mut cpu_engine = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes.clone()).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "inkling2-8e-cpu".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .expect("CPU 8-expert Inkling2 load");
+        let mut metal_engine = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "inkling2-8e-metal".into(),
+            Some(ComputeDevicePreference::Metal),
+        )
+        .expect("Metal 8-expert Inkling2 load");
+
+        assert_eq!(
+            metal_engine.compute_backend(),
+            ComputeBackendKind::AppleMetal
+        );
+        assert!(
+            metal_engine.metal_moe.is_some(),
+            "expected pre-allocated InklingMetalMoEScratch for fused single-CB MoE"
+        );
+
+        // 1. Direct single-layer MoE block parity check: fused single-CB Metal MoE
+        //    vs CPU MoE MUST match within `< 1e-4`!
+        let n_embd = cpu_engine.config.n_embd;
+        let normed = det_weights(n_embd, 9001, 0.5);
+        let router_sel: Vec<(usize, f32)> =
+            (0..8).map(|k| (k, (k as f32 + 1.0) / 36.0 * 4.0)).collect();
+        let mut cpu_moe_out = vec![0.0f32; n_embd];
+        let mut metal_moe_out = vec![0.0f32; n_embd];
+
+        execute_moe_token(
+            0,
+            &cpu_engine.layers[0],
+            None,
+            None,
+            cpu_engine.gguf.raw_bytes(),
+            &cpu_engine.pool,
+            cpu_engine.cpu_isa,
+            &normed,
+            &router_sel,
+            cpu_engine.config.situ_beta,
+            cpu_engine.config.situ_linear_beta,
+            true,
+            &mut cpu_moe_out,
+            &mut cpu_engine.scratch.act_q8,
+            &mut cpu_engine.scratch.exp_gate_up,
+            &mut cpu_engine.scratch.exp_hidden,
+            &mut cpu_engine.scratch.exp_out,
+            &mut cpu_engine.scratch.exp_gate_up_batch,
+            &mut cpu_engine.scratch.exp_hidden_batch,
+            &mut cpu_engine.scratch.exp_out_batch,
+            &mut cpu_engine.scratch.shexp_gate,
+            &mut cpu_engine.scratch.shexp_up,
+        )
+        .expect("CPU 8-expert MoE");
+
+        {
+            let (metal, region) = metal_engine
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .expect("Metal backend active");
+            let moe_scratch = metal_engine
+                .metal_moe
+                .as_mut()
+                .expect("InklingMetalMoEScratch active");
+            run_fused_metal_moe(
+                metal,
+                region,
+                moe_scratch,
+                &metal_engine.layers[0],
+                &normed,
+                &router_sel,
+                metal_engine.config.situ_beta,
+                metal_engine.config.situ_linear_beta,
+                true,
+                &mut metal_moe_out,
+            )
+            .expect("fused single-CB Metal 8-expert MoE");
+        }
+
+        let moe_max_diff = cpu_moe_out
+            .iter()
+            .zip(metal_moe_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            moe_max_diff < 1e-4,
+            "fused single-CB 8-expert Metal MoE diverged from CPU: max_diff={moe_max_diff:.6e}"
+        );
+
+        // 2. Full end-to-end greedy generation parity across all looped layers!
+        let opts = NativeGenOptions {
+            max_tokens: 6,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+        let cpu_res = cpu_engine.generate("Hello", &opts).expect("CPU gen");
+        let metal_res = metal_engine.generate("Hello", &opts).expect("Metal gen");
+        assert_eq!(
+            cpu_res.token_ids, metal_res.token_ids,
+            "CPU vs fused single-CB Metal 8-expert greedy tokens diverged"
+        );
+        assert_eq!(cpu_res.text, metal_res.text);
+    }
+
+    #[test]
+    fn inkling2_batched_prefill_matches_single_token_prefill_identically() {
+        // 1. CPU micro Inkling-2: prompt length 11 (> PREFILL_CPU_BATCH_SIZE = 8,
+        //    > SWA window 4, > log_scale_floor 4, with looped core + non-zero loop
+        //    controllers + 4-stream ShortConv + shared expert).
+        let bytes = build_micro_inkling2_gguf(&default_micro_spec());
+        let mut single_eng = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes.clone()).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "micro-single".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+        let mut batch_eng = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes).unwrap(),
+            32,
+            Some(KvPrecision::F32),
+            "micro-batch".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+
+        let prompt_toks = [65u32, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75];
+        for (pos, &tok) in prompt_toks.iter().enumerate() {
+            single_eng
+                .forward_step(tok, pos, pos + 1 == prompt_toks.len())
+                .unwrap();
+        }
+        batch_eng.prefill_tokens(&prompt_toks, 0, true).unwrap();
+
+        assert_eq!(
+            batch_eng.scratch.logits, single_eng.scratch.logits,
+            "CPU batched prefill logits must be bit-identical to single-token prefill"
+        );
+        assert_eq!(batch_eng.kv_stats(), single_eng.kv_stats());
+        let batch_res = batch_eng.residency_telemetry();
+        let single_res = single_eng.residency_telemetry();
+        assert_eq!(batch_res.total_experts, single_res.total_experts);
+        assert_eq!(batch_res.vram_experts, single_res.vram_experts);
+        assert_eq!(batch_res.ram_experts, single_res.ram_experts);
+        assert_eq!(batch_res.nvme_experts, single_res.nvme_experts);
+        assert_eq!(batch_res.vram_used_bytes, single_res.vram_used_bytes);
+        assert_eq!(batch_res.ram_used_bytes, single_res.ram_used_bytes);
+        assert_eq!(batch_res.vram_hits, single_res.vram_hits);
+        assert_eq!(batch_res.ram_hits, single_res.ram_hits);
+        assert_eq!(batch_res.nvme_misses, single_res.nvme_misses);
+        assert_eq!(batch_res.gpu_hit_rate, single_res.gpu_hit_rate);
+
+        // Continue decoding 4 more tokens from both engines to verify KV + ShortConv
+        // states produced by batched prefill are 100% bit-identical to single-token.
+        for step in 0..4usize {
+            let tok = 80u32 + step as u32;
+            let pos = prompt_toks.len() + step;
+            let l_single = single_eng.forward_logits(tok, pos).unwrap().to_vec();
+            let l_batch = batch_eng.forward_logits(tok, pos).unwrap().to_vec();
+            assert_eq!(
+                l_batch, l_single,
+                "post-prefill decode step {step} diverged between batched and single-token prefill"
+            );
+        }
+
+        // 2. Metal threshold Inkling-2 (on macOS): prompt length 19 (> PREFILL_METAL_BATCH_SIZE = 16)
+        //    exercises multi-token Metal GEMM (`encode_matvec_multi_token` chunk 16 + remainder 3).
+        if MetalComputeBackend::is_available() {
+            let m_bytes = build_metal_threshold_inkling2_gguf();
+            let mut m_single = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(m_bytes.clone()).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "metal-single".into(),
+                Some(ComputeDevicePreference::Metal),
+            )
+            .unwrap();
+            let mut m_batch = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(m_bytes).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "metal-batch".into(),
+                Some(ComputeDevicePreference::Metal),
+            )
+            .unwrap();
+
+            let m_toks: Vec<u32> = (65u32..84).collect(); // 19 tokens
+            for (pos, &tok) in m_toks.iter().enumerate() {
+                m_single
+                    .forward_step(tok, pos, pos + 1 == m_toks.len())
+                    .unwrap();
+            }
+            m_batch.prefill_tokens(&m_toks, 0, true).unwrap();
+
+            let max_diff = m_single
+                .scratch
+                .logits
+                .iter()
+                .zip(m_batch.scratch.logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "Metal batched prefill vs single-token prefill diverged: max_diff={max_diff:.6e}"
+            );
+            let mut rng_a = SplitMix64::new(0);
+            let mut rng_b = SplitMix64::new(0);
+            let mut next_a = sample_logits(&m_single.scratch.logits, 0.0, 0, 1.0, &mut rng_a);
+            let mut next_b = sample_logits(&m_batch.scratch.logits, 0.0, 0, 1.0, &mut rng_b);
+            assert_eq!(next_a, next_b);
+            for step in 0..3usize {
+                let pos = m_toks.len() + step;
+                m_single.forward_step(next_a, pos, true).unwrap();
+                m_batch.forward_step(next_b, pos, true).unwrap();
+                next_a = sample_logits(&m_single.scratch.logits, 0.0, 0, 1.0, &mut rng_a);
+                next_b = sample_logits(&m_batch.scratch.logits, 0.0, 0, 1.0, &mut rng_b);
+                assert_eq!(
+                    next_a, next_b,
+                    "Metal batched prefill post-decode token mismatch at step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_multi_turn_prefix_reuse_matches_cold_prefill_bit_exact() {
+        let bytes = build_micro_inkling2_gguf(&default_micro_spec());
+        let mut warm = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes.clone()).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            "micro-warm".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+        let mut cold = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            "micro-cold".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+
+        assert!(NativeCausalModel::supports_prefix_cache(&warm));
+        assert_eq!(NativeCausalModel::cached_prefix_len(&warm), 0);
+
+        let mut sink = |_s: &str| true;
+
+        // Scenario 1: Turn 1 (length > SWA window 4) followed by Turn 2 extending
+        // Turn 1's prompt -> restores lossless `KvPrefixCheckpoint` (SWA + Full + ShortConv)!
+        let turn1_prompt = "Hello world!"; // 12 tokens (> SWA window 4)
+        let (r1_warm, hit1) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            turn1_prompt,
+            4,
+            0.0,
+            40,
+            0.95,
+            7,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(hit1, 0);
+        assert_eq!(
+            NativeCausalModel::cached_prefix_len(&warm),
+            warm.kv_stats().seq_len
+        );
+        assert!(NativeCausalModel::cached_prefix_len(&warm) >= r1_warm.prompt_tokens);
+
+        let turn2_prompt = "Hello world! Tell me more.";
+        let (r2_warm, hit2) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            turn2_prompt,
+            6,
+            0.0,
+            40,
+            0.95,
+            7,
+            &mut sink,
+        )
+        .unwrap();
+        let r2_cold = NativeCausalModel::generate_streaming(
+            &mut cold,
+            turn2_prompt,
+            6,
+            0.0,
+            40,
+            0.95,
+            7,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(
+            hit2, r1_warm.prompt_tokens,
+            "Turn 2 should reuse all Turn 1 prompt tokens via KvPrefixCheckpoint"
+        );
+        assert_eq!(
+            r2_warm.token_ids, r2_cold.token_ids,
+            "Turn 2 prefix reuse must match cold prefill bit-exact"
+        );
+        assert_eq!(r2_warm.text, r2_cold.text);
+        assert_eq!(warm.cached_prefix_len(), warm.kv_stats().seq_len);
+
+        // Scenario 2: Exact continuation (`cached_prompt_tokens` == Turn 3 prefix) ->
+        // hits `can_truncate_prefix_losslessly` with zero rollback!
+        let cached_so_far_len = warm.cached_prefix_len();
+        let mut exact_cont_bytes = Vec::new();
+        for &tok in &warm.cached_prompt_tokens {
+            warm.tokenizer
+                .decode_token_bytes(tok, false, &mut exact_cont_bytes);
+        }
+        let exact_cont_prompt = format!("{}??", String::from_utf8_lossy(&exact_cont_bytes));
+        let exact_cont_ids = warm.tokenizer.encode(&exact_cont_prompt);
+        if exact_cont_ids.starts_with(&warm.cached_prompt_tokens)
+            && exact_cont_ids.len() > cached_so_far_len
+        {
+            let (r_exact_warm, hit_exact) =
+                NativeCausalModel::generate_streaming_with_prefix_reuse(
+                    &mut warm,
+                    &exact_cont_prompt,
+                    5,
+                    0.0,
+                    40,
+                    0.95,
+                    11,
+                    &mut sink,
+                )
+                .unwrap();
+            let r_exact_cold = NativeCausalModel::generate_streaming(
+                &mut cold,
+                &exact_cont_prompt,
+                5,
+                0.0,
+                40,
+                0.95,
+                11,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(hit_exact, cached_so_far_len);
+            assert_eq!(r_exact_warm.token_ids, r_exact_cold.token_ids);
+            assert_eq!(r_exact_warm.text, r_exact_cold.text);
+        }
+
+        // Scenario 3: Identical repeated prompt -> reuses `prompt_tokens - 1` tokens!
+        let (r_rep_warm, hit_rep) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            turn2_prompt,
+            6,
+            0.0,
+            40,
+            0.95,
+            7,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(
+            hit_rep > 0,
+            "repeated prompt should reuse cached prefix checkpoint"
+        );
+        assert_eq!(r_rep_warm.token_ids, r2_cold.token_ids);
+        assert_eq!(r_rep_warm.text, r2_cold.text);
+
+        // Scenario 4: Chat-template shared system prompt branching (`[SYS, U1]` -> `[SYS, U2]`)!
+        let chat_a = warm.format_chat_prompt(
+            &[
+                NativeChatMessage::new("system", "SYS"),
+                NativeChatMessage::new("user", "Alpha"),
+            ],
+            None,
+        );
+        let chat_b = warm.format_chat_prompt(
+            &[
+                NativeChatMessage::new("system", "SYS"),
+                NativeChatMessage::new("user", "Beta"),
+            ],
+            None,
+        );
+        let (_ra, _hit_a) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm, &chat_a, 4, 0.0, 40, 0.95, 19, &mut sink,
+        )
+        .unwrap();
+        let (rb_warm, hit_b) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm, &chat_b, 5, 0.0, 40, 0.95, 19, &mut sink,
+        )
+        .unwrap();
+        let rb_cold = NativeCausalModel::generate_streaming(
+            &mut cold, &chat_b, 5, 0.0, 40, 0.95, 19, &mut sink,
+        )
+        .unwrap();
+        assert!(
+            hit_b > 0,
+            "shared system+effort chat prefix must be reused across divergent user turns"
+        );
+        assert_eq!(rb_warm.token_ids, rb_cold.token_ids);
+        assert_eq!(rb_warm.text, rb_cold.text);
+
+        // Scenario 5: Divergent prompt & `reset_kv()` invariant cleanup.
+        let (r_div_warm, hit_div) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            "Completely unrelated prompt",
+            4,
+            0.0,
+            40,
+            0.95,
+            23,
+            &mut sink,
+        )
+        .unwrap();
+        let r_div_cold = NativeCausalModel::generate_streaming(
+            &mut cold,
+            "Completely unrelated prompt",
+            4,
+            0.0,
+            40,
+            0.95,
+            23,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(hit_div, 0);
+        assert_eq!(r_div_warm.token_ids, r_div_cold.token_ids);
+
+        NativeCausalModel::reset_kv(&mut warm);
+        assert_eq!(NativeCausalModel::cached_prefix_len(&warm), 0);
+        assert_eq!(warm.kv_stats().seq_len, 0);
+        assert!(warm.prefix_checkpoints.is_empty());
+
+        // Scenario 6: Metal threshold multi-turn prefix reuse bit-exact token match!
+        if MetalComputeBackend::is_available() {
+            let m_bytes = build_metal_threshold_inkling2_gguf();
+            let mut m_warm = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(m_bytes.clone()).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "metal-warm".into(),
+                Some(ComputeDevicePreference::Metal),
+            )
+            .unwrap();
+            let mut m_cold = NativeInkling2Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::from_bytes(m_bytes).unwrap(),
+                32,
+                Some(KvPrecision::F32),
+                "metal-cold".into(),
+                Some(ComputeDevicePreference::Metal),
+            )
+            .unwrap();
+
+            let p1 = "Hello world!";
+            let p2 = "Hello world! Next";
+            let (m1, mhit1) = m_warm
+                .generate_streaming_with_prefix_reuse(p1, 3, 0.0, 40, 0.95, 5, &mut sink)
+                .unwrap();
+            assert_eq!(mhit1, 0);
+            let (m2_warm, mhit2) = m_warm
+                .generate_streaming_with_prefix_reuse(p2, 5, 0.0, 40, 0.95, 5, &mut sink)
+                .unwrap();
+            let m2_cold = m_cold
+                .generate_streaming(p2, 5, 0.0, 40, 0.95, 5, &mut sink)
+                .unwrap();
+            assert_eq!(mhit2, m1.prompt_tokens);
+            assert_eq!(m2_warm.token_ids, m2_cold.token_ids);
+            assert_eq!(m2_warm.text, m2_cold.text);
         }
     }
 }

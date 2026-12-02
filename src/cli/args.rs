@@ -832,6 +832,77 @@ impl EngineKvMode {
     }
 }
 
+/// Pure-Rust compute accelerator selection for `selfware engine run --device`
+/// and `selfware engine serve --device`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EngineDeviceMode {
+    /// Automatically pick the fastest available accelerator (Apple Metal, CUDA, AMD MLIR/HIP, or CPU SIMD)
+    #[default]
+    Auto,
+    /// Force pure-Rust CPU SIMD (AVX-512VNNI / AVX2 / NEON / Scalar)
+    Cpu,
+    /// Force pure-Rust Apple Silicon Metal GPU compute
+    Metal,
+    /// Force pure-Rust NVIDIA CUDA (PTX / NVRTC) GPU compute
+    Cuda,
+    /// Force a specific NVIDIA CUDA GPU device ordinal (`cuda:<N>`)
+    CudaOrdinal(usize),
+    /// Force pure-Rust AMD MLIR / AMDGCN / ROCm HIP GPU compute
+    AmdMlir,
+    /// Force a specific AMD ROCm/HIP GPU device ordinal (`amd-mlir:<N>`)
+    AmdMlirOrdinal(usize),
+}
+
+impl EngineDeviceMode {
+    pub(crate) fn to_preference(self) -> crate::engine::ComputeDevicePreference {
+        match self {
+            Self::Auto => crate::engine::ComputeDevicePreference::Auto,
+            Self::Cpu => crate::engine::ComputeDevicePreference::Cpu,
+            Self::Metal => crate::engine::ComputeDevicePreference::Metal,
+            Self::Cuda => crate::engine::ComputeDevicePreference::Cuda,
+            Self::CudaOrdinal(ord) => crate::engine::ComputeDevicePreference::CudaOrdinal(ord),
+            Self::AmdMlir => crate::engine::ComputeDevicePreference::AmdMlir,
+            Self::AmdMlirOrdinal(ord) => {
+                crate::engine::ComputeDevicePreference::AmdMlirOrdinal(ord)
+            }
+        }
+    }
+
+    pub(crate) fn from_preference(pref: crate::engine::ComputeDevicePreference) -> Self {
+        match pref {
+            crate::engine::ComputeDevicePreference::Auto => Self::Auto,
+            crate::engine::ComputeDevicePreference::Cpu => Self::Cpu,
+            crate::engine::ComputeDevicePreference::Metal => Self::Metal,
+            crate::engine::ComputeDevicePreference::Cuda => Self::Cuda,
+            crate::engine::ComputeDevicePreference::CudaOrdinal(ord) => Self::CudaOrdinal(ord),
+            crate::engine::ComputeDevicePreference::AmdMlir => Self::AmdMlir,
+            crate::engine::ComputeDevicePreference::AmdMlirOrdinal(ord) => {
+                Self::AmdMlirOrdinal(ord)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for EngineDeviceMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_preference())
+    }
+}
+
+impl std::str::FromStr for EngineDeviceMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        crate::engine::ComputeDevicePreference::from_cli_str(s)
+            .map(Self::from_preference)
+            .ok_or_else(|| {
+                format!(
+                    "invalid compute device `{s}` (expected: auto, cpu, metal, cuda, cuda:<N>, amd-mlir, rocm, or amd-mlir:<N>)"
+                )
+            })
+    }
+}
+
 /// Subcommands of `selfware engine`.
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum EngineCommands {
@@ -898,6 +969,9 @@ pub(crate) enum EngineCommands {
         /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
         #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
         kv: EngineKvMode,
+        /// Pure-Rust compute device: auto, cpu, metal, cuda, cuda:<N>, amd-mlir, or amd-mlir:<N> (default: auto)
+        #[arg(long, default_value_t = EngineDeviceMode::Auto)]
+        device: EngineDeviceMode,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -919,6 +993,15 @@ pub(crate) enum EngineCommands {
         /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
         #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
         kv: EngineKvMode,
+        /// Pure-Rust compute device: auto, cpu, metal, cuda, cuda:<N>, amd-mlir, or amd-mlir:<N> (default: auto)
+        #[arg(long, default_value_t = EngineDeviceMode::Auto)]
+        device: EngineDeviceMode,
+        /// Retain KV-cache prefix state across multi-turn requests when supported by the model
+        #[arg(long, default_value_t = false)]
+        prefix_cache: bool,
+        /// Idle timeout in seconds before automatically evicting a retained KV prefix cache (0 disables idle eviction; default: 300)
+        #[arg(long, default_value_t = 300)]
+        prefix_cache_idle_secs: u64,
     },
 }
 

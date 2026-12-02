@@ -7,17 +7,26 @@
 //!   in-process model is served through a single battle-tested HTTP + SSE layer.
 //! - Dedicated OS inference thread (`selfware-native-infer`): CPU-bound GEMV and
 //!   attention decode never execute on Tokio's async reactor threads. Requests
-//!   flow through a bounded [`tokio::sync::mpsc`] queue
+//!   flow through a bounded [`std::sync::mpsc::sync_channel`] queue
 //!   ([`NATIVE_QUEUE_CAPACITY`] = 16); saturation returns HTTP `503` with a
 //!   structured OpenAI error payload rather than growing memory unboundedly.
-//! - Low-RAM hygiene: [`NativeCausalModel::reset_kv`] runs after every completed,
-//!   errored, or cancelled request so KV allocations do not leak across
-//!   thousands of requests, and dropping an SSE client aborts generation on the
-//!   very next token via `on_piece -> false`.
+//! - Low-RAM hygiene & optional multi-turn KV prefix reuse:
+//!   - By default ([`NativeServerConfig::default`]), [`NativeCausalModel::reset_kv`]
+//!     runs after every completed, errored, or cancelled request so KV
+//!     allocations do not leak across thousands of requests.
+//!   - When [`NativeServerConfig::prefix_cache`] is enabled on a model where
+//!     [`NativeCausalModel::supports_prefix_cache`] is `true`, shared prompt
+//!     prefixes are reused across turns via
+//!     [`NativeCausalModel::generate_streaming_with_prefix_reuse`], errors and
+//!     client disconnects still always invoke [`NativeCausalModel::reset_kv`],
+//!     and automatic idle eviction reclaims KV memory after
+//!     [`NativeServerConfig::prefix_cache_idle_timeout`].
+//!   - Dropping an SSE client aborts generation on the very next token via
+//!     `on_piece -> false`.
 //! - OpenAI-compatible endpoints:
 //!   - `GET /health` (honest telemetry with `"neural_inference": true`,
-//!     `"is_stub": false`, `"engine": "selfware-rust-native"`, and live
-//!     [`KvCacheStats`])
+//!     `"is_stub": false`, `"engine": "selfware-rust-native"`, live
+//!     [`KvCacheStats`], and live [`PrefixCacheTelemetry`])
 //!   - `GET /v1/models` and `GET /models`
 //!   - `POST /v1/chat/completions` and `POST /chat/completions` (both
 //!     non-streaming JSON with tool-call extraction via
@@ -27,8 +36,10 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::extract::rejection::JsonRejection;
@@ -48,6 +59,7 @@ use tokio::task::JoinHandle as TaskJoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use super::compute_backend::ComputeBackendKind;
 use super::kv_cache::KvCacheStats;
 use super::quant_kernels::CpuIsa;
 use super::EngineKind;
@@ -64,9 +76,93 @@ pub const NATIVE_QUEUE_CAPACITY: usize = 16;
 /// `max_tokens` is provided by the caller.
 pub const DEFAULT_MAX_TOKENS: usize = 512;
 
+/// Default idle timeout (in seconds) before evicting a retained multi-turn KV
+/// prefix cache when prefix caching is enabled.
+pub const DEFAULT_PREFIX_CACHE_IDLE_SECS: u64 = 300;
+
 // ============================================================================
 // Unified Pure-Rust Causal Engine Trait & Data Types
 // ============================================================================
+
+/// Configuration for the in-process pure-Rust OpenAI HTTP server spawned by
+/// [`spawn_native_openai_server_with_config`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeServerConfig {
+    /// Retain KV-cache prefix state across turns when supported by the model
+    /// ([`NativeCausalModel::supports_prefix_cache`] returns `true`).
+    ///
+    /// Defaults to `false` so [`spawn_native_openai_server`] preserves
+    /// deterministic per-request [`NativeCausalModel::reset_kv`] cleanup.
+    pub prefix_cache: bool,
+    /// Automatically call [`NativeCausalModel::reset_kv`] after this duration
+    /// of inactivity while a prefix is retained in KV cache.
+    ///
+    /// Defaults to 300 seconds ([`DEFAULT_PREFIX_CACHE_IDLE_SECS`]). Setting
+    /// [`Duration::ZERO`] disables automatic idle eviction.
+    pub prefix_cache_idle_timeout: Duration,
+}
+
+impl Default for NativeServerConfig {
+    fn default() -> Self {
+        Self {
+            prefix_cache: false,
+            prefix_cache_idle_timeout: Duration::from_secs(DEFAULT_PREFIX_CACHE_IDLE_SECS),
+        }
+    }
+}
+
+impl NativeServerConfig {
+    /// Construct a [`NativeServerConfig`] from environment variables:
+    /// - `SELFWARE_NATIVE_PREFIX_CACHE`: `1`, `true`, `yes`, or `on`
+    ///   (case-insensitive) enables multi-turn KV prefix reuse.
+    /// - `SELFWARE_NATIVE_PREFIX_CACHE_IDLE_SECS`: idle eviction timeout in
+    ///   seconds (`u64`, default `300`; `0` disables automatic idle eviction).
+    pub fn from_env() -> Self {
+        Self::from_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_env_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        if let Some(raw) = lookup("SELFWARE_NATIVE_PREFIX_CACHE") {
+            cfg.prefix_cache = parse_truthy_env(&raw);
+        }
+        if let Some(raw) = lookup("SELFWARE_NATIVE_PREFIX_CACHE_IDLE_SECS") {
+            if let Ok(secs) = raw.trim().parse::<u64>() {
+                cfg.prefix_cache_idle_timeout = Duration::from_secs(secs);
+            }
+        }
+        cfg
+    }
+}
+
+fn parse_truthy_env(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Measured telemetry for multi-turn KV prefix reuse and idle eviction exposed
+/// via `GET /health`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixCacheTelemetry {
+    /// Whether prefix caching is active for this server and model pair
+    /// (`config.prefix_cache && model.supports_prefix_cache()`).
+    pub enabled: bool,
+    /// Prompt prefix tokens reused by the most recent completed request.
+    pub hit_tokens: usize,
+    /// Total completed requests that reused at least one cached prefix token.
+    pub total_hits: u64,
+    /// Total completed requests that reused zero cached prefix tokens.
+    pub total_misses: u64,
+    /// Cumulative prompt prefill tokens skipped via KV prefix reuse.
+    pub saved_prefill_tokens: u64,
+    /// Prompt tokens currently retained in the live KV prefix cache.
+    pub cached_tokens: usize,
+}
 
 /// A single normalized role/content message passed to a [`NativeCausalModel`]
 /// prompt formatter.
@@ -114,7 +210,8 @@ pub struct NativeStreamResult {
 }
 
 /// Architecture-agnostic interface for in-process pure-Rust causal language
-/// models served by [`spawn_native_openai_server`].
+/// models served by [`spawn_native_openai_server`] and
+/// [`spawn_native_openai_server_with_config`].
 pub trait NativeCausalModel: Send + 'static {
     /// Canonical model identifier exposed via `/health`, `/v1/models`, and
     /// completion responses.
@@ -125,6 +222,12 @@ pub trait NativeCausalModel: Send + 'static {
 
     /// Runtime-selected CPU SIMD tier executing this engine's kernels.
     fn cpu_isa(&self) -> CpuIsa;
+
+    /// Active pure-Rust compute backend (`apple-metal`, `nvidia-cuda`,
+    /// `amd-mlir-hip`, or `cpu-simd`).
+    fn compute_backend(&self) -> ComputeBackendKind {
+        ComputeBackendKind::CpuSimd
+    }
 
     /// Maximum supported context window in tokens.
     fn max_context(&self) -> usize;
@@ -154,6 +257,47 @@ pub trait NativeCausalModel: Send + 'static {
         seed: u64,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<NativeStreamResult>;
+
+    /// Whether this model supports retaining KV/recurrent state across
+    /// turns to skip re-prefilling shared prompt prefixes.
+    fn supports_prefix_cache(&self) -> bool {
+        false
+    }
+
+    /// Number of prompt tokens currently retained in the live KV prefix cache.
+    fn cached_prefix_len(&self) -> usize {
+        0
+    }
+
+    /// Generate up to `max_tokens` while attempting to reuse any shared
+    /// leading prompt prefix already resident in the KV cache.
+    ///
+    /// Returns `(result, reused_prompt_tokens)`. Default implementation
+    /// resets KV and delegates to [`Self::generate_streaming`] with `0`
+    /// reused tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_with_prefix_reuse(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        self.reset_kv();
+        let res = self.generate_streaming(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            on_piece,
+        )?;
+        Ok((res, 0))
+    }
 
     /// Reset and reclaim per-request KV-cache / recurrent-state memory between
     /// requests.
@@ -528,12 +672,12 @@ impl Drop for CancelOnDrop {
 
 enum StreamTokenEvent {
     Piece(String),
-    Finished(NativeStreamResult),
+    Finished(NativeStreamResult, usize),
     Error(String),
 }
 
 enum JobSink {
-    Unary(oneshot::Sender<std::result::Result<NativeStreamResult, String>>),
+    Unary(oneshot::Sender<std::result::Result<(NativeStreamResult, usize), String>>),
     Stream(mpsc::UnboundedSender<StreamTokenEvent>),
 }
 
@@ -549,14 +693,142 @@ struct InferenceJob {
     sink: JobSink,
 }
 
+fn refresh_health_telemetry(
+    model: &dyn NativeCausalModel,
+    latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
+    prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
+    update_prefix: impl FnOnce(&mut PrefixCacheTelemetry, usize),
+) {
+    let refreshed_kv = model.kv_stats();
+    let cached_tokens = model.cached_prefix_len();
+    {
+        let mut kv_guard = latest_kv_stats
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *kv_guard = refreshed_kv;
+    }
+    {
+        let mut prefix_guard = prefix_telemetry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        update_prefix(&mut prefix_guard, cached_tokens);
+    }
+}
+
+fn evict_idle_prefix(
+    model: &mut dyn NativeCausalModel,
+    latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
+    prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
+    has_retained_prefix: &mut bool,
+) {
+    if !*has_retained_prefix {
+        return;
+    }
+    debug!("evicting idle native KV prefix cache after inactivity timeout");
+    model.reset_kv();
+    *has_retained_prefix = false;
+    refresh_health_telemetry(model, latest_kv_stats, prefix_telemetry, |t, cached| {
+        t.cached_tokens = cached;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_turn_kv_and_telemetry(
+    model: &mut dyn NativeCausalModel,
+    prefix_cache_active: bool,
+    outcome: &Result<(NativeStreamResult, usize)>,
+    was_cancelled: bool,
+    latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
+    prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
+    has_retained_prefix: &mut bool,
+    last_activity: &mut Instant,
+) {
+    match outcome {
+        Ok((_res, hit_tokens)) if prefix_cache_active && !was_cancelled => {
+            // Retain KV prefix state across turns and refresh `/health`
+            // telemetry BEFORE delivering the HTTP/SSE response so callers
+            // observing completion deterministically see updated prefix stats.
+            *has_retained_prefix = true;
+            *last_activity = Instant::now();
+            let hit = *hit_tokens;
+            refresh_health_telemetry(model, latest_kv_stats, prefix_telemetry, |t, cached| {
+                t.hit_tokens = hit;
+                if hit > 0 {
+                    t.total_hits = t.total_hits.saturating_add(1);
+                    t.saved_prefill_tokens = t.saved_prefill_tokens.saturating_add(hit as u64);
+                } else {
+                    t.total_misses = t.total_misses.saturating_add(1);
+                }
+                t.cached_tokens = cached;
+            });
+        }
+        _ => {
+            // Reclaim KV memory and refresh `/health` telemetry BEFORE
+            // delivering the HTTP/SSE response or error so callers observing
+            // completion deterministically see post-reset KV state and
+            // partial/corrupted state never poisons the next turn.
+            model.reset_kv();
+            *has_retained_prefix = false;
+            refresh_health_telemetry(model, latest_kv_stats, prefix_telemetry, |t, cached| {
+                t.hit_tokens = 0;
+                t.cached_tokens = cached;
+            });
+        }
+    }
+}
+
 fn run_inference_worker(
     mut model: Box<dyn NativeCausalModel>,
-    mut job_rx: mpsc::Receiver<InferenceJob>,
+    job_rx: std_mpsc::Receiver<InferenceJob>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
+    prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
     global_shutdown: Arc<AtomicBool>,
+    config: NativeServerConfig,
 ) {
-    while let Some(job) = job_rx.blocking_recv() {
-        if global_shutdown.load(Ordering::Acquire) || job.cancel.load(Ordering::Acquire) {
+    let prefix_cache_active = config.prefix_cache && model.supports_prefix_cache();
+    let idle_timeout = config.prefix_cache_idle_timeout;
+    let mut has_retained_prefix = false;
+    let mut last_activity = Instant::now();
+
+    loop {
+        let job = if prefix_cache_active && has_retained_prefix && !idle_timeout.is_zero() {
+            let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
+            if remaining.is_zero() {
+                evict_idle_prefix(
+                    model.as_mut(),
+                    &latest_kv_stats,
+                    &prefix_telemetry,
+                    &mut has_retained_prefix,
+                );
+                continue;
+            }
+            match job_rx.recv_timeout(remaining) {
+                Ok(job) => job,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    if global_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    evict_idle_prefix(
+                        model.as_mut(),
+                        &latest_kv_stats,
+                        &prefix_telemetry,
+                        &mut has_retained_prefix,
+                    );
+                    continue;
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match job_rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            }
+        };
+
+        if global_shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if job.cancel.load(Ordering::Acquire) {
             continue;
         }
 
@@ -566,63 +838,118 @@ fn run_inference_worker(
 
         match job.sink {
             JobSink::Unary(reply_tx) => {
+                let mut aborted = false;
                 let mut on_piece = |_piece: &str| {
-                    !job_cancel.load(Ordering::Acquire) && !shutdown_flag.load(Ordering::Acquire)
+                    if job_cancel.load(Ordering::Acquire) || shutdown_flag.load(Ordering::Acquire) {
+                        aborted = true;
+                        return false;
+                    }
+                    true
                 };
-                let outcome = model.generate_streaming(
-                    &prompt,
-                    job.max_tokens,
-                    job.temperature,
-                    job.top_k,
-                    job.top_p,
-                    job.seed,
-                    &mut on_piece,
+                let outcome = if prefix_cache_active {
+                    model.generate_streaming_with_prefix_reuse(
+                        &prompt,
+                        job.max_tokens,
+                        job.temperature,
+                        job.top_k,
+                        job.top_p,
+                        job.seed,
+                        &mut on_piece,
+                    )
+                } else {
+                    model
+                        .generate_streaming(
+                            &prompt,
+                            job.max_tokens,
+                            job.temperature,
+                            job.top_k,
+                            job.top_p,
+                            job.seed,
+                            &mut on_piece,
+                        )
+                        .map(|res| (res, 0usize))
+                };
+
+                let was_cancelled = aborted
+                    || job_cancel.load(Ordering::Acquire)
+                    || shutdown_flag.load(Ordering::Acquire)
+                    || reply_tx.is_closed()
+                    || matches!(&outcome, Ok((res, _)) if res.finish_reason == "cancelled");
+
+                finalize_turn_kv_and_telemetry(
+                    model.as_mut(),
+                    prefix_cache_active,
+                    &outcome,
+                    was_cancelled,
+                    &latest_kv_stats,
+                    &prefix_telemetry,
+                    &mut has_retained_prefix,
+                    &mut last_activity,
                 );
-                // Reclaim KV memory and refresh `/health` telemetry BEFORE
-                // delivering the HTTP response so callers observing completion
-                // deterministically see post-reset KV state on all OSes.
-                model.reset_kv();
-                let refreshed_stats = model.kv_stats();
-                let mut guard = latest_kv_stats
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *guard = refreshed_stats;
-                drop(guard);
 
                 let payload = outcome.map_err(|err| err.to_string());
                 let _ = reply_tx.send(payload);
             }
             JobSink::Stream(event_tx) => {
+                let mut aborted = false;
                 let mut on_piece = |piece: &str| {
                     if job_cancel.load(Ordering::Acquire) || shutdown_flag.load(Ordering::Acquire) {
+                        aborted = true;
                         return false;
                     }
-                    event_tx
+                    if event_tx
                         .send(StreamTokenEvent::Piece(piece.to_owned()))
-                        .is_ok()
+                        .is_err()
+                    {
+                        aborted = true;
+                        return false;
+                    }
+                    true
                 };
-                let outcome = model.generate_streaming(
-                    &prompt,
-                    job.max_tokens,
-                    job.temperature,
-                    job.top_k,
-                    job.top_p,
-                    job.seed,
-                    &mut on_piece,
+                let outcome = if prefix_cache_active {
+                    model.generate_streaming_with_prefix_reuse(
+                        &prompt,
+                        job.max_tokens,
+                        job.temperature,
+                        job.top_k,
+                        job.top_p,
+                        job.seed,
+                        &mut on_piece,
+                    )
+                } else {
+                    model
+                        .generate_streaming(
+                            &prompt,
+                            job.max_tokens,
+                            job.temperature,
+                            job.top_k,
+                            job.top_p,
+                            job.seed,
+                            &mut on_piece,
+                        )
+                        .map(|res| (res, 0usize))
+                };
+
+                let was_cancelled = aborted
+                    || job_cancel.load(Ordering::Acquire)
+                    || shutdown_flag.load(Ordering::Acquire)
+                    || event_tx.is_closed()
+                    || matches!(&outcome, Ok((res, _)) if res.finish_reason == "cancelled");
+
+                finalize_turn_kv_and_telemetry(
+                    model.as_mut(),
+                    prefix_cache_active,
+                    &outcome,
+                    was_cancelled,
+                    &latest_kv_stats,
+                    &prefix_telemetry,
+                    &mut has_retained_prefix,
+                    &mut last_activity,
                 );
-                // Always reclaim/reset KV memory before emitting the terminal
-                // SSE event so `/health` immediately reflects reclaimed memory.
-                model.reset_kv();
-                let refreshed_stats = model.kv_stats();
-                let mut guard = latest_kv_stats
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *guard = refreshed_stats;
-                drop(guard);
 
                 match outcome {
-                    Ok(res) => {
-                        let _ = event_tx.send(StreamTokenEvent::Finished(res));
+                    Ok((res, hit_tokens)) => {
+                        let _ = event_tx.send(StreamTokenEvent::Finished(res, hit_tokens));
                     }
                     Err(err) => {
                         let _ = event_tx.send(StreamTokenEvent::Error(err.to_string()));
@@ -644,15 +971,18 @@ struct ModelMetadata {
     model_id: String,
     architecture: String,
     cpu_isa: CpuIsa,
+    compute_backend: ComputeBackendKind,
     max_context: usize,
     created_ts: u64,
+    prefix_cache_enabled: bool,
 }
 
 #[derive(Clone)]
 struct ServerState {
     meta: Arc<ModelMetadata>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
-    job_tx: mpsc::Sender<InferenceJob>,
+    prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
+    job_tx: std_mpsc::SyncSender<InferenceJob>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -697,8 +1027,10 @@ struct HealthResponse {
     architecture: String,
     model: String,
     cpu_isa: &'static str,
+    compute_backend: &'static str,
     max_context: usize,
     kv_cache: KvCacheStats,
+    prefix_cache: PrefixCacheTelemetry,
 }
 
 #[derive(Debug, Serialize)]
@@ -772,6 +1104,7 @@ struct TimingsResponse {
     predicted_per_second: f64,
     kv_allocated_bytes: usize,
     kv_compression_ratio: f64,
+    prefix_cache_hit_tokens: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -826,7 +1159,7 @@ fn build_usage(res: &NativeStreamResult) -> UsageResponse {
     }
 }
 
-fn build_timings(res: &NativeStreamResult) -> TimingsResponse {
+fn build_timings(res: &NativeStreamResult, prefix_cache_hit_tokens: usize) -> TimingsResponse {
     TimingsResponse {
         prompt_n: res.prompt_tokens,
         prompt_ms: finite_or_zero(res.prefill_ms),
@@ -836,6 +1169,7 @@ fn build_timings(res: &NativeStreamResult) -> TimingsResponse {
         predicted_per_second: finite_or_zero(res.decode_tps),
         kv_allocated_bytes: res.kv_stats.allocated_bytes,
         kv_compression_ratio: finite_or_zero(res.kv_stats.compression_ratio),
+        prefix_cache_hit_tokens,
     }
 }
 
@@ -978,6 +1312,11 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let prefix_cache = state
+        .prefix_telemetry
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
 
     let payload = HealthResponse {
         status: "ok",
@@ -988,8 +1327,10 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         architecture: state.meta.architecture.clone(),
         model: state.meta.model_id.clone(),
         cpu_isa: state.meta.cpu_isa.label(),
+        compute_backend: state.meta.compute_backend.as_str(),
         max_context: state.meta.max_context,
         kv_cache,
+        prefix_cache,
     };
     (StatusCode::OK, Json(payload))
 }
@@ -1080,7 +1421,7 @@ async fn chat_completions_handler(
 
         match state.job_tx.try_send(job) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(std_mpsc::TrySendError::Full(_)) => {
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "native engine queue full",
@@ -1088,7 +1429,7 @@ async fn chat_completions_handler(
                     Some("queue_full"),
                 );
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(std_mpsc::TrySendError::Disconnected(_)) => {
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "native inference worker unavailable",
@@ -1125,7 +1466,7 @@ async fn chat_completions_handler(
 
     match state.job_tx.try_send(job) {
         Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
+        Err(std_mpsc::TrySendError::Full(_)) => {
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "native engine queue full",
@@ -1133,7 +1474,7 @@ async fn chat_completions_handler(
                 Some("queue_full"),
             );
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
+        Err(std_mpsc::TrySendError::Disconnected(_)) => {
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "native inference worker unavailable",
@@ -1144,8 +1485,8 @@ async fn chat_completions_handler(
     }
 
     let _cancel_guard = CancelOnDrop(cancel);
-    let result = match reply_rx.await {
-        Ok(Ok(res)) => res,
+    let (result, prefix_cache_hit_tokens) = match reply_rx.await {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err_msg)) => {
             if err_msg.contains("exceeds engine max_context") {
                 return error_response(
@@ -1197,7 +1538,7 @@ async fn chat_completions_handler(
             finish_reason,
         }],
         usage: build_usage(&result),
-        timings: build_timings(&result),
+        timings: build_timings(&result, prefix_cache_hit_tokens),
     };
 
     (StatusCode::OK, Json(response)).into_response()
@@ -1273,7 +1614,7 @@ fn build_sse_stream(
                 });
                 Some((Ok(Event::default().data(chunk.to_string())), st))
             }
-            Some(StreamTokenEvent::Finished(res)) => {
+            Some(StreamTokenEvent::Finished(res, prefix_cache_hit_tokens)) => {
                 let finish_reason = if res.finish_reason.trim().is_empty() {
                     "stop".to_string()
                 } else {
@@ -1290,7 +1631,7 @@ fn build_sse_stream(
                         "finish_reason": finish_reason,
                     }],
                     "usage": build_usage(&res),
-                    "timings": build_timings(&res),
+                    "timings": build_timings(&res, prefix_cache_hit_tokens),
                 });
                 st.pending_done_marker = true;
                 Some((Ok(Event::default().data(final_chunk.to_string())), st))
@@ -1329,7 +1670,8 @@ fn build_router(state: ServerState) -> Router {
 // ============================================================================
 
 /// Live handle to a running in-process pure-Rust OpenAI-compatible HTTP server
-/// created by [`spawn_native_openai_server`].
+/// created by [`spawn_native_openai_server`] or
+/// [`spawn_native_openai_server_with_config`].
 pub struct NativeServerHandle {
     client_host: String,
     port: u16,
@@ -1337,7 +1679,7 @@ pub struct NativeServerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<TaskJoinHandle<Result<()>>>,
     worker_thread: Option<ThreadJoinHandle<()>>,
-    job_tx: Option<mpsc::Sender<InferenceJob>>,
+    job_tx: Option<std_mpsc::SyncSender<InferenceJob>>,
     worker_shutdown: Arc<AtomicBool>,
 }
 
@@ -1348,6 +1690,7 @@ impl fmt::Debug for NativeServerHandle {
             .field("model_id", &self.meta.model_id)
             .field("architecture", &self.meta.architecture)
             .field("cpu_isa", &self.meta.cpu_isa)
+            .field("prefix_cache_enabled", &self.meta.prefix_cache_enabled)
             .finish()
     }
 }
@@ -1384,6 +1727,18 @@ impl NativeServerHandle {
         self.meta.cpu_isa
     }
 
+    /// Active pure-Rust compute backend (`apple-metal`, `nvidia-cuda`,
+    /// `amd-mlir-hip`, or `cpu-simd`).
+    pub fn compute_backend(&self) -> ComputeBackendKind {
+        self.meta.compute_backend
+    }
+
+    /// Whether multi-turn KV prefix reuse is active on this server instance
+    /// (`config.prefix_cache && model.supports_prefix_cache()`).
+    pub fn prefix_cache_enabled(&self) -> bool {
+        self.meta.prefix_cache_enabled
+    }
+
     /// Gracefully shut down the HTTP listener, abort any in-flight generation,
     /// and join both the Axum server task and the dedicated OS inference worker
     /// thread.
@@ -1402,8 +1757,8 @@ impl NativeServerHandle {
             }
         }
         // Dropping the remaining sender closes the channel after the router has
-        // dropped its clone, causing `blocking_recv()` in the worker to return
-        // `None` and exit cleanly.
+        // dropped its clone, causing `recv()` / `recv_timeout()` in the worker
+        // to return `Disconnected` immediately and exit cleanly.
         self.job_tx = None;
         if let Some(handle) = self.worker_thread.take() {
             let _ = tokio::task::spawn_blocking(move || {
@@ -1445,7 +1800,8 @@ fn format_client_host(host: &str) -> String {
 }
 
 /// Spawn an in-process pure-Rust OpenAI-compatible HTTP server backed by
-/// `model` on `host:port`.
+/// `model` on `host:port` using [`NativeServerConfig::default`] (prefix
+/// caching disabled; `reset_kv()` runs after every request).
 ///
 /// Passing `port = 0` binds an OS-assigned ephemeral port discoverable via
 /// [`NativeServerHandle::port`], [`NativeServerHandle::base_url`], and
@@ -1454,6 +1810,22 @@ pub async fn spawn_native_openai_server(
     model: Box<dyn NativeCausalModel>,
     host: &str,
     port: u16,
+) -> Result<NativeServerHandle> {
+    spawn_native_openai_server_with_config(model, host, port, NativeServerConfig::default()).await
+}
+
+/// Spawn an in-process pure-Rust OpenAI-compatible HTTP server backed by
+/// `model` on `host:port` with an explicit [`NativeServerConfig`] controlling
+/// multi-turn KV prefix reuse and automatic idle eviction.
+///
+/// Passing `port = 0` binds an OS-assigned ephemeral port discoverable via
+/// [`NativeServerHandle::port`], [`NativeServerHandle::base_url`], and
+/// [`NativeServerHandle::health_url`].
+pub async fn spawn_native_openai_server_with_config(
+    model: Box<dyn NativeCausalModel>,
+    host: &str,
+    port: u16,
+    config: NativeServerConfig,
 ) -> Result<NativeServerHandle> {
     let bind_addr = format_bind_address(host, port);
     let listener = TcpListener::bind(&bind_addr)
@@ -1464,29 +1836,42 @@ pub async fn spawn_native_openai_server(
         .context("failed to inspect bound local socket address")?
         .port();
 
+    let prefix_cache_enabled = config.prefix_cache && model.supports_prefix_cache();
     let meta = Arc::new(ModelMetadata {
         model_id: model.model_id().to_string(),
         architecture: model.architecture().to_string(),
         cpu_isa: model.cpu_isa(),
+        compute_backend: model.compute_backend(),
         max_context: model.max_context(),
         created_ts: unix_timestamp_now(),
+        prefix_cache_enabled,
     });
     let latest_kv_stats = Arc::new(RwLock::new(model.kv_stats()));
+    let prefix_telemetry = Arc::new(RwLock::new(PrefixCacheTelemetry {
+        enabled: prefix_cache_enabled,
+        hit_tokens: 0,
+        total_hits: 0,
+        total_misses: 0,
+        saved_prefill_tokens: 0,
+        cached_tokens: model.cached_prefix_len(),
+    }));
     let worker_shutdown = Arc::new(AtomicBool::new(false));
-    let (job_tx, job_rx) = mpsc::channel::<InferenceJob>(NATIVE_QUEUE_CAPACITY);
+    let (job_tx, job_rx) = std_mpsc::sync_channel::<InferenceJob>(NATIVE_QUEUE_CAPACITY);
 
     let worker_kv = Arc::clone(&latest_kv_stats);
+    let worker_prefix = Arc::clone(&prefix_telemetry);
     let worker_flag = Arc::clone(&worker_shutdown);
     let worker_thread = thread::Builder::new()
         .name("selfware-native-infer".to_string())
         .spawn(move || {
-            run_inference_worker(model, job_rx, worker_kv, worker_flag);
+            run_inference_worker(model, job_rx, worker_kv, worker_prefix, worker_flag, config);
         })
         .context("failed to spawn selfware-native-infer worker thread")?;
 
     let state = ServerState {
         meta: Arc::clone(&meta),
         latest_kv_stats,
+        prefix_telemetry,
         job_tx: job_tx.clone(),
     };
     let router = build_router(state);
@@ -1523,7 +1908,6 @@ mod tests {
     use crate::engine::kv_cache::KvPrecision;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Condvar, Mutex};
-    use std::time::Duration;
 
     fn sample_kv_stats(seq_len: usize, allocated_bytes: usize) -> KvCacheStats {
         KvCacheStats {
@@ -1553,6 +1937,9 @@ mod tests {
         last_prompt: Arc<Mutex<Option<String>>>,
         block_gate: Option<(Arc<Mutex<bool>>, Arc<Condvar>, Arc<AtomicBool>)>,
         fail_with: Option<String>,
+        fail_next: Arc<Mutex<Option<String>>>,
+        supports_prefix: bool,
+        cached_prompt: Vec<String>,
     }
 
     impl MockNativeModel {
@@ -1571,6 +1958,9 @@ mod tests {
                 last_prompt: Arc::new(Mutex::new(None)),
                 block_gate: None,
                 fail_with: None,
+                fail_next: Arc::new(Mutex::new(None)),
+                supports_prefix: false,
+                cached_prompt: Vec::new(),
             }
         }
     }
@@ -1627,6 +2017,9 @@ mod tests {
             if let Some(msg) = &self.fail_with {
                 anyhow::bail!("{msg}");
             }
+            if let Some(msg) = self.fail_next.lock().unwrap().clone() {
+                anyhow::bail!("{msg}");
+            }
 
             let mut text = String::new();
             let mut token_ids = Vec::new();
@@ -1663,8 +2056,63 @@ mod tests {
             })
         }
 
+        fn supports_prefix_cache(&self) -> bool {
+            self.supports_prefix
+        }
+
+        fn cached_prefix_len(&self) -> usize {
+            self.cached_prompt.len()
+        }
+
+        fn generate_streaming_with_prefix_reuse(
+            &mut self,
+            prompt: &str,
+            max_tokens: usize,
+            temperature: f32,
+            top_k: usize,
+            top_p: f32,
+            seed: u64,
+            on_piece: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<(NativeStreamResult, usize)> {
+            if !self.supports_prefix {
+                self.reset_kv();
+                let res = self.generate_streaming(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    on_piece,
+                )?;
+                return Ok((res, 0));
+            }
+
+            let new_tokens: Vec<String> = prompt.split_whitespace().map(str::to_string).collect();
+            let common = self
+                .cached_prompt
+                .iter()
+                .zip(new_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let reused = common.min(new_tokens.len().saturating_sub(1));
+
+            let res = self.generate_streaming(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                on_piece,
+            )?;
+            self.cached_prompt = new_tokens;
+            Ok((res, reused))
+        }
+
         fn reset_kv(&mut self) {
             self.resets.fetch_add(1, Ordering::AcqRel);
+            self.cached_prompt.clear();
             self.kv_stats = sample_kv_stats(0, 0);
         }
     }
@@ -2231,5 +2679,462 @@ mod tests {
         assert_eq!(resets.load(Ordering::Acquire), 1);
 
         fail_handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn prefix_cache_reuses_shared_prefix_reports_timings_and_evicts_on_idle() {
+        let mut model = MockNativeModel::new(vec!["Cached ", "reply."]);
+        model.supports_prefix = true;
+        let resets = Arc::clone(&model.resets);
+
+        let handle = spawn_native_openai_server_with_config(
+            Box::new(model),
+            "127.0.0.1",
+            0,
+            NativeServerConfig {
+                prefix_cache: true,
+                prefix_cache_idle_timeout: Duration::from_millis(120),
+            },
+        )
+        .await
+        .expect("spawn native server with prefix cache");
+        assert!(handle.prefix_cache_enabled());
+        let client = test_http_client();
+        let chat_url = format!("{}/chat/completions", handle.base_url());
+
+        // Initial /health reports enabled prefix cache with zero usage.
+        let init_health: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .expect("initial GET /health")
+            .json()
+            .await
+            .expect("parse initial health JSON");
+        assert_eq!(init_health["prefix_cache"]["enabled"], true);
+        assert_eq!(init_health["prefix_cache"]["hit_tokens"], 0);
+        assert_eq!(init_health["prefix_cache"]["total_hits"], 0);
+        assert_eq!(init_health["prefix_cache"]["total_misses"], 0);
+        assert_eq!(init_health["prefix_cache"]["saved_prefill_tokens"], 0);
+        assert_eq!(init_health["prefix_cache"]["cached_tokens"], 0);
+
+        // Turn 1 (unary): cold miss populates KV prefix cache without resetting KV.
+        let turn1_resp = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "You are a concise Rust assistant."},
+                    {"role": "user", "content": "Explain KV prefix caching."}
+                ],
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("Turn 1 request");
+        assert_eq!(turn1_resp.status(), reqwest::StatusCode::OK);
+        let turn1_json: Value = turn1_resp.json().await.expect("Turn 1 JSON");
+        assert_eq!(turn1_json["timings"]["prefix_cache_hit_tokens"], 0);
+        assert_eq!(resets.load(Ordering::Acquire), 0);
+
+        let health_t1: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .expect("Turn 1 GET /health")
+            .json()
+            .await
+            .expect("parse Turn 1 health JSON");
+        let turn1_cached = health_t1["prefix_cache"]["cached_tokens"]
+            .as_u64()
+            .expect("cached_tokens u64");
+        assert!(
+            turn1_cached > 0,
+            "expected non-zero cached_tokens after Turn 1, got {health_t1}"
+        );
+        assert_eq!(health_t1["prefix_cache"]["hit_tokens"], 0);
+        assert_eq!(health_t1["prefix_cache"]["total_hits"], 0);
+        assert_eq!(health_t1["prefix_cache"]["total_misses"], 1);
+        assert_eq!(health_t1["prefix_cache"]["saved_prefill_tokens"], 0);
+        assert!(health_t1["kv_cache"]["allocated_bytes"].as_u64().unwrap() > 0);
+
+        // Turn 2 (unary): shares Turn 1's leading prefix -> cache hit!
+        let turn2_resp = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "You are a concise Rust assistant."},
+                    {"role": "user", "content": "Explain KV prefix caching."},
+                    {"role": "assistant", "content": "Cached reply."},
+                    {"role": "user", "content": "How does idle eviction bound RAM?"}
+                ],
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("Turn 2 request");
+        assert_eq!(turn2_resp.status(), reqwest::StatusCode::OK);
+        let turn2_json: Value = turn2_resp.json().await.expect("Turn 2 JSON");
+        let turn2_hit = turn2_json["timings"]["prefix_cache_hit_tokens"]
+            .as_u64()
+            .expect("Turn 2 prefix_cache_hit_tokens");
+        assert_eq!(
+            turn2_hit, turn1_cached,
+            "Turn 2 must reuse Turn 1's shared prefix tokens"
+        );
+        assert_eq!(resets.load(Ordering::Acquire), 0);
+
+        let health_t2: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .expect("Turn 2 GET /health")
+            .json()
+            .await
+            .expect("parse Turn 2 health JSON");
+        let turn2_cached = health_t2["prefix_cache"]["cached_tokens"]
+            .as_u64()
+            .expect("Turn 2 cached_tokens");
+        assert!(turn2_cached > turn1_cached);
+        assert_eq!(health_t2["prefix_cache"]["hit_tokens"], turn2_hit);
+        assert_eq!(health_t2["prefix_cache"]["total_hits"], 1);
+        assert_eq!(health_t2["prefix_cache"]["total_misses"], 1);
+        assert_eq!(health_t2["prefix_cache"]["saved_prefill_tokens"], turn2_hit);
+
+        // Turn 3 (SSE streaming): terminal SSE chunk also exposes prefix_cache_hit_tokens.
+        let turn3_resp = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "You are a concise Rust assistant."},
+                    {"role": "user", "content": "Explain KV prefix caching."},
+                    {"role": "assistant", "content": "Cached reply."},
+                    {"role": "user", "content": "How does idle eviction bound RAM?"},
+                    {"role": "assistant", "content": "Cached reply."},
+                    {"role": "user", "content": "Summarize in one sentence."}
+                ],
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("Turn 3 SSE request");
+        assert_eq!(turn3_resp.status(), reqwest::StatusCode::OK);
+        let raw_sse = turn3_resp.text().await.expect("read Turn 3 SSE");
+        let mut turn3_hit = None;
+        for line in raw_sse.lines() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                let data = rest.strip_prefix(' ').unwrap_or(rest);
+                if data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                    if chunk["choices"][0]["finish_reason"] == "stop" {
+                        turn3_hit = chunk["timings"]["prefix_cache_hit_tokens"].as_u64();
+                    }
+                }
+            }
+        }
+        let turn3_hit = turn3_hit.expect("terminal SSE chunk must include prefix_cache_hit_tokens");
+        assert_eq!(
+            turn3_hit, turn2_cached,
+            "Turn 3 SSE must reuse Turn 2's shared prefix tokens"
+        );
+        assert_eq!(resets.load(Ordering::Acquire), 0);
+
+        // Wait past the 120ms idle eviction timeout and verify `/health` reflects
+        // automatic eviction back to 0 cached tokens and 0 allocated KV bytes/pages.
+        let mut evicted_health = None;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let h: Value = client
+                .get(handle.health_url())
+                .send()
+                .await
+                .expect("idle poll GET /health")
+                .json()
+                .await
+                .expect("parse idle health JSON");
+            if h["prefix_cache"]["cached_tokens"] == 0 && resets.load(Ordering::Acquire) >= 1 {
+                evicted_health = Some(h);
+                break;
+            }
+        }
+        let evicted = evicted_health
+            .expect("expected idle eviction to reclaim cached KV prefix after 120ms timeout");
+        assert_eq!(evicted["prefix_cache"]["enabled"], true);
+        assert_eq!(evicted["prefix_cache"]["cached_tokens"], 0);
+        assert_eq!(evicted["prefix_cache"]["total_hits"], 2);
+        assert_eq!(evicted["prefix_cache"]["total_misses"], 1);
+        assert_eq!(
+            evicted["prefix_cache"]["saved_prefill_tokens"],
+            turn2_hit + turn3_hit
+        );
+        assert_eq!(evicted["kv_cache"]["allocated_bytes"], 0);
+        assert_eq!(evicted["kv_cache"]["pages_allocated"], 0);
+        assert_eq!(resets.load(Ordering::Acquire), 1);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn prefix_cache_resets_kv_on_error_and_disconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = test_http_client();
+
+        // 1. Error path: Turn 1 populates cache, Turn 2 fails -> MUST reset_kv().
+        let mut err_model = MockNativeModel::new(vec!["ok"]);
+        err_model.supports_prefix = true;
+        let err_resets = Arc::clone(&err_model.resets);
+        let fail_next = Arc::clone(&err_model.fail_next);
+
+        let err_handle = spawn_native_openai_server_with_config(
+            Box::new(err_model),
+            "127.0.0.1",
+            0,
+            NativeServerConfig {
+                prefix_cache: true,
+                prefix_cache_idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .await
+        .expect("spawn server for error reset test");
+        let err_url = format!("{}/chat/completions", err_handle.base_url());
+
+        let t1 = client
+            .post(&err_url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Warm up prefix cache"}]
+            }))
+            .send()
+            .await
+            .expect("warm-up turn");
+        assert_eq!(t1.status(), reqwest::StatusCode::OK);
+        assert_eq!(err_resets.load(Ordering::Acquire), 0);
+
+        *fail_next.lock().unwrap() = Some("synthetic OOM during decode".to_string());
+        let t2 = client
+            .post(&err_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "user", "content": "Warm up prefix cache"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "Trigger failure"}
+                ]
+            }))
+            .send()
+            .await
+            .expect("failing turn");
+        assert_eq!(t2.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            err_resets.load(Ordering::Acquire),
+            1,
+            "generation error MUST invoke reset_kv() even when prefix_cache is enabled"
+        );
+
+        let post_err_health: Value = client
+            .get(err_handle.health_url())
+            .send()
+            .await
+            .expect("post-error GET /health")
+            .json()
+            .await
+            .expect("post-error health JSON");
+        assert_eq!(post_err_health["prefix_cache"]["cached_tokens"], 0);
+        assert_eq!(post_err_health["kv_cache"]["allocated_bytes"], 0);
+
+        // Clearing the error must see a clean post-reset miss (hit == 0).
+        *fail_next.lock().unwrap() = None;
+        let t3: Value = client
+            .post(&err_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "user", "content": "Warm up prefix cache"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "Recover cleanly"}
+                ]
+            }))
+            .send()
+            .await
+            .expect("recovery turn")
+            .json()
+            .await
+            .expect("recovery JSON");
+        assert_eq!(t3["timings"]["prefix_cache_hit_tokens"], 0);
+
+        err_handle.shutdown().await;
+
+        // 2. SSE client disconnect path: Turn 1 caches prefix, Turn 2 disconnects mid-stream
+        //    -> MUST abort early AND invoke reset_kv() even with prefix_cache enabled.
+        let mut disc_model = MockNativeModel::new(vec!["tok "; 200]);
+        disc_model.supports_prefix = true;
+        disc_model.per_token_delay = Duration::from_millis(15);
+        let disc_aborted = Arc::clone(&disc_model.aborted);
+        let disc_resets = Arc::clone(&disc_model.resets);
+
+        let disc_handle = spawn_native_openai_server_with_config(
+            Box::new(disc_model),
+            "127.0.0.1",
+            0,
+            NativeServerConfig {
+                prefix_cache: true,
+                prefix_cache_idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .await
+        .expect("spawn server for disconnect reset test");
+
+        // Warm up with a 1-token unary turn so KV prefix is cached.
+        let warm = client
+            .post(format!("{}/chat/completions", disc_handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Cache this prefix"}],
+                "max_tokens": 1,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("disconnect warm-up turn");
+        assert_eq!(warm.status(), reqwest::StatusCode::OK);
+        assert_eq!(disc_resets.load(Ordering::Acquire), 0);
+
+        // Open a raw TCP SSE request, read the first token, and disconnect immediately.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", disc_handle.port()))
+            .await
+            .expect("connect TCP for SSE disconnect test");
+        let body = serde_json::to_string(&json!({
+            "messages": [
+                {"role": "user", "content": "Cache this prefix"},
+                {"role": "assistant", "content": "tok "},
+                {"role": "user", "content": "Stream long response"}
+            ],
+            "max_tokens": 200,
+            "stream": true
+        }))
+        .expect("serialize SSE body");
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            disc_handle.port(),
+            body.len(),
+            body
+        );
+        stream
+            .write_all(raw_req.as_bytes())
+            .await
+            .expect("write SSE request");
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !String::from_utf8_lossy(&buf).contains("tok ") {
+            let n = stream.read(&mut tmp).await.expect("read initial SSE token");
+            assert!(n > 0, "server closed before emitting first SSE token");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        drop(stream);
+
+        for _ in 0..200 {
+            if disc_aborted.load(Ordering::Acquire) && disc_resets.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            disc_aborted.load(Ordering::Acquire),
+            "expected SSE disconnect to abort generation"
+        );
+        assert_eq!(
+            disc_resets.load(Ordering::Acquire),
+            1,
+            "SSE disconnect MUST invoke reset_kv() even when prefix_cache is enabled"
+        );
+
+        let post_disc_health: Value = client
+            .get(disc_handle.health_url())
+            .send()
+            .await
+            .expect("post-disconnect GET /health")
+            .json()
+            .await
+            .expect("post-disconnect health JSON");
+        assert_eq!(post_disc_health["prefix_cache"]["cached_tokens"], 0);
+        assert_eq!(post_disc_health["kv_cache"]["allocated_bytes"], 0);
+
+        disc_handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_server_config_env_parsing_and_unsupported_model_fallback() {
+        // Env parsing helper covers truthy/falsy flags and idle timeout parsing.
+        let default_cfg = NativeServerConfig::from_env_lookup(|_| None);
+        assert!(!default_cfg.prefix_cache);
+        assert_eq!(
+            default_cfg.prefix_cache_idle_timeout,
+            Duration::from_secs(300)
+        );
+
+        for truthy in ["1", "true", "TRUE", "yes", "On", "  true "] {
+            let cfg = NativeServerConfig::from_env_lookup(|k| match k {
+                "SELFWARE_NATIVE_PREFIX_CACHE" => Some(truthy.to_string()),
+                "SELFWARE_NATIVE_PREFIX_CACHE_IDLE_SECS" => Some("45".to_string()),
+                _ => None,
+            });
+            assert!(
+                cfg.prefix_cache,
+                "expected `{truthy}` to enable prefix_cache"
+            );
+            assert_eq!(cfg.prefix_cache_idle_timeout, Duration::from_secs(45));
+        }
+
+        let falsy = NativeServerConfig::from_env_lookup(|k| match k {
+            "SELFWARE_NATIVE_PREFIX_CACHE" => Some("0".to_string()),
+            "SELFWARE_NATIVE_PREFIX_CACHE_IDLE_SECS" => Some("not-a-number".to_string()),
+            _ => None,
+        });
+        assert!(!falsy.prefix_cache);
+        assert_eq!(falsy.prefix_cache_idle_timeout, Duration::from_secs(300));
+
+        // Requesting prefix_cache=true on a model with supports_prefix_cache()==false
+        // honestly reports enabled=false and keeps resetting KV after every turn.
+        let model = MockNativeModel::new(vec!["fallback"]);
+        let resets = Arc::clone(&model.resets);
+        let handle = spawn_native_openai_server_with_config(
+            Box::new(model),
+            "127.0.0.1",
+            0,
+            NativeServerConfig {
+                prefix_cache: true,
+                prefix_cache_idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .await
+        .expect("spawn server with unsupported model");
+        assert!(!handle.prefix_cache_enabled());
+
+        let client = test_http_client();
+        let resp: Value = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Hello"}]
+            }))
+            .send()
+            .await
+            .expect("POST completion")
+            .json()
+            .await
+            .expect("parse completion JSON");
+        assert_eq!(resp["timings"]["prefix_cache_hit_tokens"], 0);
+        assert_eq!(resets.load(Ordering::Acquire), 1);
+
+        let health: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .expect("GET /health")
+            .json()
+            .await
+            .expect("parse health JSON");
+        assert_eq!(health["prefix_cache"]["enabled"], false);
+        assert_eq!(health["prefix_cache"]["cached_tokens"], 0);
+
+        handle.shutdown().await;
     }
 }

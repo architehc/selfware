@@ -170,6 +170,18 @@ fn test_secret_pattern_invalid_regex() {
         pattern.compiled.is_none(),
         "invalid regex should produce None"
     );
+    assert!(
+        pattern.compile_error.is_some(),
+        "invalid regex should record compile_error"
+    );
+    assert!(
+        SecretPattern::try_new("Bad", r"[invalid", SecuritySeverity::Low).is_err(),
+        "try_new must fail on invalid regex"
+    );
+    assert!(
+        SecretPattern::try_new("Good", r"\d+", SecuritySeverity::Low).is_ok(),
+        "try_new must succeed on valid regex"
+    );
 }
 
 #[test]
@@ -539,10 +551,22 @@ fn test_secret_scanner_cwe_set() {
 fn test_secret_scanner_add_custom_pattern() {
     let mut scanner = SecretScanner::new();
     let custom = SecretPattern::new("Custom Secret", r"MYSECRET\d{6}", SecuritySeverity::High);
-    scanner.add_pattern(custom);
+    scanner.add_pattern(custom).unwrap();
     let content = "key = MYSECRET123456";
     let findings = scanner.scan_content(content, None);
     assert!(findings.iter().any(|f| f.title == "Custom Secret"));
+}
+
+#[test]
+fn test_secret_scanner_rejects_invalid_custom_pattern() {
+    let mut scanner = SecretScanner::new();
+    let invalid = SecretPattern::new("Broken Custom", r"[unclosed", SecuritySeverity::High);
+    let err = scanner
+        .add_pattern(invalid)
+        .expect_err("invalid custom SecretPattern must not silently arm as no-op");
+    assert!(!err.is_empty());
+    assert_eq!(scanner.compile_errors().len(), 1);
+    assert_eq!(scanner.compile_errors()[0].0, "Broken Custom");
 }
 
 #[test]
@@ -807,16 +831,18 @@ fn test_vulnerability_detector_clear() {
 #[test]
 fn test_vulnerability_detector_add_custom_pattern() {
     let mut detector = VulnerabilityDetector::new();
-    detector.add_pattern(VulnerabilityPattern {
-        id: "CUSTOM001".to_string(),
-        name: "Custom Check".to_string(),
-        language: "rust".to_string(),
-        pattern: r"todo!\(\)".to_string(),
-        severity: SecuritySeverity::Info,
-        cwe: "CWE-0".to_string(),
-        description: "Incomplete code marker".to_string(),
-        remediation: "Remove todo!() before production".to_string(),
-    });
+    detector
+        .add_pattern(VulnerabilityPattern {
+            id: "CUSTOM001".to_string(),
+            name: "Custom Check".to_string(),
+            language: "rust".to_string(),
+            pattern: r"todo!\(\)".to_string(),
+            severity: SecuritySeverity::Info,
+            cwe: "CWE-0".to_string(),
+            description: "Incomplete code marker".to_string(),
+            remediation: "Remove todo!() before production".to_string(),
+        })
+        .unwrap();
     let findings = detector.scan_content("todo!()", None, "rust");
     assert!(findings.iter().any(|f| f.title == "Custom Check"));
 }
@@ -834,20 +860,35 @@ fn test_vulnerability_detector_unknown_language_no_matches() {
 fn test_vulnerability_detector_wildcard_language() {
     // A pattern with language "*" should match all languages
     let mut detector = VulnerabilityDetector::new();
-    detector.add_pattern(VulnerabilityPattern {
-        id: "ALL001".to_string(),
-        name: "Universal Check".to_string(),
-        language: "*".to_string(),
-        pattern: r"FORBIDDEN".to_string(),
-        severity: SecuritySeverity::High,
-        cwe: "CWE-999".to_string(),
-        description: "Forbidden token".to_string(),
-        remediation: "Remove it".to_string(),
-    });
+    detector
+        .add_pattern(VulnerabilityPattern {
+            id: "ALL001".to_string(),
+            name: "Universal Check".to_string(),
+            language: "*".to_string(),
+            pattern: r"FORBIDDEN".to_string(),
+            severity: SecuritySeverity::High,
+            cwe: "CWE-999".to_string(),
+            description: "Forbidden token".to_string(),
+            remediation: "Remove it".to_string(),
+        })
+        .unwrap();
     let findings_rust = detector.scan_content("FORBIDDEN", None, "rust");
     assert!(!findings_rust.is_empty());
     let findings_js = detector.scan_content("FORBIDDEN", None, "javascript");
     assert!(!findings_js.is_empty());
+
+    let bad = detector.add_pattern(VulnerabilityPattern {
+        id: "BAD001".to_string(),
+        name: "Broken Vuln".to_string(),
+        language: "*".to_string(),
+        pattern: r"[unclosed".to_string(),
+        severity: SecuritySeverity::High,
+        cwe: "CWE-0".to_string(),
+        description: "Invalid regex".to_string(),
+        remediation: "Fix regex".to_string(),
+    });
+    assert!(bad.is_err());
+    assert_eq!(detector.compile_errors().len(), 1);
 }
 
 // -------------------------------------------------------------------------

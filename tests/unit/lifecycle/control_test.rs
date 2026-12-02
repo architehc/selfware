@@ -89,6 +89,10 @@ fn cancel_latches_the_agent_token_and_is_remembered() {
     assert!(c.cancel_requested());
     c.begin_task();
     assert!(!c.cancel_requested(), "a new task starts clean");
+    assert!(
+        !token.load(Ordering::Relaxed),
+        "begin_task must clear the shared agent cancel token"
+    );
 }
 
 #[test]

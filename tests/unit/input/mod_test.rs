@@ -178,3 +178,41 @@ fn test_toggle_vim_mode_updates_exact_accept() {
     let mode_back = editor.toggle_vim_mode().expect("toggle back to Emacs");
     assert_eq!(mode_back, InputMode::Emacs);
 }
+
+#[test]
+fn test_parse_editor_argv_supports_quoted_paths_and_falls_back_to_vi() {
+    let (bin, args) = parse_editor_argv(
+        r#""/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --wait --reuse-window"#,
+    );
+    assert_eq!(
+        bin,
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+    );
+    assert_eq!(args, vec!["--wait", "--reuse-window"]);
+
+    let (bin_sq, args_sq) = parse_editor_argv("nvim -c 'set filetype=markdown'");
+    assert_eq!(bin_sq, "nvim");
+    assert_eq!(args_sq, vec!["-c", "set filetype=markdown"]);
+
+    // Empty, whitespace-only, empty-binary, or malformed unclosed quotes fall back to `vi`.
+    assert_eq!(parse_editor_argv(""), ("vi".to_string(), Vec::new()));
+    assert_eq!(parse_editor_argv("   "), ("vi".to_string(), Vec::new()));
+    assert_eq!(parse_editor_argv("''"), ("vi".to_string(), Vec::new()));
+    assert_eq!(
+        parse_editor_argv("'' --wait"),
+        ("vi".to_string(), Vec::new())
+    );
+    assert_eq!(
+        parse_editor_argv("\"unclosed quote"),
+        ("vi".to_string(), Vec::new())
+    );
+
+    // Intentional empty-string arguments after the binary name must be preserved.
+    let (bin_empty_arg, args_empty_arg) = parse_editor_argv("nvim -u ''");
+    assert_eq!(bin_empty_arg, "nvim");
+    assert_eq!(args_empty_arg, vec!["-u", ""]);
+
+    let (bin_multi_empty, args_multi_empty) = parse_editor_argv(r#"nvim -u "" -i '' --clean"#);
+    assert_eq!(bin_multi_empty, "nvim");
+    assert_eq!(args_multi_empty, vec!["-u", "", "-i", "", "--clean"]);
+}

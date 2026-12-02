@@ -862,3 +862,360 @@ async fn rust_lsp_spawn_pins_rustup_toolchain_against_repo_override() {
         "Rust LSP spawn must pin a named RUSTUP_TOOLCHAIN, got {seen:?}"
     );
 }
+
+#[test]
+fn test_file_uri_utf8_windows_drive_and_roundtrip_decoding() {
+    // Non-ASCII UTF-8 bytes must be percent-encoded cleanly without u8 truncation,
+    // and uri_to_path must decode %XX back to the original UTF-8 path.
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("café 🦀 dir");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("my file_é.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let canon = std::fs::canonicalize(&file).unwrap();
+    let uri = LspClient::file_uri(file.to_str().unwrap());
+    assert!(uri.contains("%C3%A9"), "expected UTF-8 %C3%A9 in {uri}");
+    assert!(
+        uri.contains("%F0%9F%A6%80"),
+        "expected 4-byte UTF-8 emoji encoding in {uri}"
+    );
+    assert!(uri.contains("my%20file_%C3%A9.rs"), "got {uri}");
+
+    let decoded = LspClient::uri_to_path(&uri);
+    let canon_expected = canon
+        .display()
+        .to_string()
+        .strip_prefix(r"\\?\")
+        .map(str::to_string)
+        .unwrap_or_else(|| canon.display().to_string());
+    assert_eq!(PathBuf::from(&decoded), PathBuf::from(&canon_expected));
+
+    // Passing a `file://` URI with `..` or symlinks re-canonicalizes instead of
+    // returning raw uncanonicalized text.
+    let unnormalized_uri = format!(
+        "{}/../caf%C3%A9%20%F0%9F%A6%80%20dir/my%20file_%C3%A9.rs",
+        LspClient::file_uri(sub.to_str().unwrap())
+    );
+    assert_eq!(LspClient::file_uri(&unnormalized_uri), uri);
+
+    // Windows drive-letter colon must stay unescaped (`C:`, never `C%3A`) and round-trip.
+    let win_uri = LspClient::file_uri(r"C:\Users\dev\my project\main.rs");
+    assert_eq!(win_uri, "file:///C:/Users/dev/my%20project/main.rs");
+    assert_eq!(
+        LspClient::uri_to_path(&win_uri),
+        "C:/Users/dev/my project/main.rs"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn location_queries_reject_out_of_workspace_and_private_tree_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+
+    let allowed = dir.path().join("src/allowed.rs");
+    std::fs::create_dir_all(allowed.parent().unwrap()).unwrap();
+    std::fs::write(&allowed, "pub fn target() {}\n").unwrap();
+
+    let private = dir.path().join(".claude/secret.rs");
+    std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+    std::fs::write(&private, "pub fn target() {}\n").unwrap();
+
+    let denied = dir.path().join(".env");
+    std::fs::write(&denied, "API_KEY=secret\n").unwrap();
+
+    let escaped = outside.path().join("outside.rs");
+    std::fs::write(&escaped, "pub fn target() {}\n").unwrap();
+
+    let client = LspClient::new(dir.path()).with_safety_config(crate::config::SafetyConfig {
+        allowed_paths: vec![format!("{}/**", dir.path().display())],
+        ..crate::config::SafetyConfig::default()
+    });
+
+    let raw_locs = vec![
+        Location {
+            file: std::fs::canonicalize(&allowed)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            line: 0,
+            column: 0,
+        },
+        Location {
+            file: std::fs::canonicalize(&private)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            line: 0,
+            column: 0,
+        },
+        Location {
+            file: std::fs::canonicalize(&denied)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            line: 0,
+            column: 0,
+        },
+        Location {
+            file: std::fs::canonicalize(&escaped)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            line: 0,
+            column: 0,
+        },
+        Location {
+            file: "/etc/passwd".to_string(),
+            line: 0,
+            column: 0,
+        },
+    ];
+
+    let filtered = client.filter_trusted_locations(raw_locs);
+    assert_eq!(filtered.len(), 1, "{filtered:?}");
+    assert!(filtered[0].file.ends_with("src/allowed.rs"));
+}
+
+#[test]
+fn uri_to_path_and_parse_locations_reject_remote_file_authorities() {
+    assert_eq!(
+        LspClient::uri_to_path("file://evil.host/src/main.rs"),
+        "",
+        "remote file:// authority must be rejected"
+    );
+    assert_eq!(
+        LspClient::uri_to_path("FILE://evil.host/src/main.rs"),
+        "",
+        "case-varied remote file:// authority must be rejected"
+    );
+    assert_eq!(
+        LspClient::uri_to_path("file://localhost/src/main.rs"),
+        "/src/main.rs"
+    );
+    assert_eq!(
+        LspClient::uri_to_path("file://LOCALHOST/src/main.rs"),
+        "/src/main.rs"
+    );
+
+    let val = serde_json::json!([
+        {
+            "uri": "file://evil.host/src/main.rs",
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } }
+        },
+        {
+            "uri": "file://localhost/src/local.rs",
+            "range": { "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 6 } }
+        },
+        {
+            "uri": "http://evil.host/src/main.rs",
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } }
+        }
+    ]);
+    let locs = LspClient::parse_locations(&val).unwrap();
+    assert_eq!(locs.len(), 1, "{locs:?}");
+    assert_eq!(locs[0].file, "/src/local.rs");
+}
+
+#[cfg(unix)]
+#[test]
+fn filter_trusted_locations_and_workspace_symbols_enforce_relative_denied_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+
+    let allowed = dir.path().join("src/allowed.rs");
+    let secret = dir.path().join("src/secret.rs");
+    let private = dir.path().join(".claude/private.rs");
+    let escaped = outside.path().join("outside.rs");
+    std::fs::create_dir_all(allowed.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+    std::fs::write(&allowed, "pub fn allowed_fn() {}\n").unwrap();
+    std::fs::write(&secret, "pub fn secret_fn() {}\n").unwrap();
+    std::fs::write(&private, "pub fn private_fn() {}\n").unwrap();
+    std::fs::write(&escaped, "pub fn escaped_fn() {}\n").unwrap();
+
+    let mut safety = crate::config::SafetyConfig {
+        allowed_paths: vec![format!("{}/**", dir.path().display())],
+        ..crate::config::SafetyConfig::default()
+    };
+    safety.denied_paths.push("src/secret.rs".to_string());
+    let client = LspClient::new(dir.path()).with_safety_config(safety);
+
+    // Relative `denied_paths` entry (`src/secret.rs`) must be enforced even though
+    // `dir.path()` is not the process cwd.
+    let raw_locs = vec![
+        Location {
+            file: std::fs::canonicalize(&allowed)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            line: 0,
+            column: 0,
+        },
+        Location {
+            file: std::fs::canonicalize(&secret)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            line: 0,
+            column: 0,
+        },
+    ];
+    let filtered = client.filter_trusted_locations(raw_locs);
+    assert_eq!(filtered.len(), 1, "{filtered:?}");
+    assert!(filtered[0].file.ends_with("src/allowed.rs"));
+
+    // `workspace/symbol` SymbolInformation responses must be filtered through
+    // `filter_trusted_locations`, rejecting denied, private, remote-host, outside,
+    // and location-less entries.
+    let ws_response = serde_json::json!([
+        {
+            "name": "allowed_fn",
+            "kind": 12,
+            "location": {
+                "uri": LspClient::file_uri(allowed.to_str().unwrap()),
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 10 } }
+            }
+        },
+        {
+            "name": "secret_fn",
+            "kind": 12,
+            "location": {
+                "uri": LspClient::file_uri(secret.to_str().unwrap()),
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 9 } }
+            }
+        },
+        {
+            "name": "private_fn",
+            "kind": 12,
+            "location": {
+                "uri": LspClient::file_uri(private.to_str().unwrap()),
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 10 } }
+            }
+        },
+        {
+            "name": "escaped_fn",
+            "kind": 12,
+            "location": {
+                "uri": LspClient::file_uri(escaped.to_str().unwrap()),
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 10 } }
+            }
+        },
+        {
+            "name": "remote_fn",
+            "kind": 12,
+            "location": {
+                "uri": "file://evil.host/src/allowed.rs",
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 9 } }
+            }
+        },
+        {
+            "name": "locationless_fn",
+            "kind": 12
+        }
+    ]);
+    let parsed = LspClient::parse_symbols_with_locations(&ws_response).unwrap();
+    let trusted = client.filter_trusted_symbols(parsed, true);
+    assert_eq!(trusted.len(), 1, "{trusted:?}");
+    assert_eq!(trusted[0].name, "allowed_fn");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lsp_queries_normalize_file_uris_before_language_detection_and_reject_remote_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = LspClient::new(dir.path()).with_server_candidates(
+        Language::Rust,
+        vec![("selfware-no-such-lsp-binary-xyz".to_string(), vec![])],
+    );
+
+    // Remote `file://evil.host/...` authority must fail language detection before spawning.
+    for err in [
+        client
+            .find_references("file://evil.host/src/main.rs", 0, 0)
+            .await
+            .unwrap_err(),
+        client
+            .document_symbols("file://evil.host/src/main.rs")
+            .await
+            .unwrap_err(),
+        client
+            .hover("file://evil.host/src/main.rs", 0, 0)
+            .await
+            .unwrap_err(),
+        client
+            .diagnostics("file://evil.host/src/main.rs")
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            format!("{err:#}").contains("Cannot detect language"),
+            "expected remote URI rejection before spawn, got: {err:#}"
+        );
+    }
+
+    // Percent-encoded local `file://` URI with encoded extension/spaces must decode
+    // before `Language::from_path` so language detection succeeds.
+    let encoded_uri = "file:///tmp/my%20project/lib%2Ers";
+    for err in [
+        client.find_references(encoded_uri, 0, 0).await.unwrap_err(),
+        client.document_symbols(encoded_uri).await.unwrap_err(),
+        client.hover(encoded_uri, 0, 0).await.unwrap_err(),
+        client.diagnostics(encoded_uri).await.unwrap_err(),
+    ] {
+        assert!(
+            format!("{err:#}").contains("No LSP server available for Rust"),
+            "expected Rust language detection after URI decoding, got: {err:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_kills_and_reaps_child_when_resource_registry_persist_fails() {
+    use crate::resources::driver::{probe_pid, process_start_time};
+    use crate::resources::Probe;
+
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, b"blocker").unwrap();
+    let failing_registry =
+        crate::resources::ResourceRegistry::at_path(blocker.join("resources.json"));
+
+    let pid_file = dir.path().join("lsp.pid");
+    let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+    let err = LspServerConnection::spawn_with_registry(
+        "sh",
+        &["-c".to_string(), script],
+        dir.path(),
+        Language::Rust,
+        &failing_registry,
+    )
+    .await
+    .err()
+    .expect("spawn must fail when resource registry persist fails");
+
+    assert!(
+        format!("{err:#}").contains("Failed to persist LSP session resource"),
+        "unexpected error: {err:#}"
+    );
+    assert!(failing_registry.unreleased().is_empty());
+
+    if let Ok(text) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            let start = process_start_time(pid);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if matches!(probe_pid(pid, start), Probe::Gone) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "untracked LSP child {pid} survived registry persist failure"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}

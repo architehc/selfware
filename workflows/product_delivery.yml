@@ -76,7 +76,9 @@ steps:
     name: Maybe Verify
     description: Run repository verification if a command is provided
     type: condition
-    if: "${verification_command}"
+    depends_on:
+      - implementation_sprint
+    if: "non_empty(verification_command)"
     then:
       - verify_repo
   - id: verify_repo
@@ -84,7 +86,7 @@ steps:
     description: Run the configured verification command
     type: shell
     command: "${verification_command}"
-    required: false
+    required: true
     timeout_secs: 600
   - id: review_gate
     name: Review Gate
@@ -92,6 +94,7 @@ steps:
     type: llm
     depends_on:
       - implementation_sprint
+      - maybe_verify
     prompt: |
       Build a release-readiness review packet using:
 

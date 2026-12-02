@@ -38,11 +38,18 @@ use std::time::Instant;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::compute_backend::{
+    ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
+};
 use super::gguf_loader::{GgufArray, GgufModelFile, GgufTokenizer, GgufValue};
 use super::gguf_preflight::GgmlType;
+use super::gpu_metal::{MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
-use super::k_quants::{dequantize_row, matvec_parallel, row_byte_size};
-use super::kv_cache::{resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision};
+use super::k_quants::{dequantize_row, matvec_batch_q8_0, matvec_parallel, row_byte_size};
+use super::kv_cache::{
+    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
+    DEFAULT_KV_PAGE_TOKENS,
+};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{NativeCausalModel, NativeStreamResult};
 use super::quant_kernels::{
@@ -642,6 +649,13 @@ pub fn permute_gdn_v_tiled_to_grouped_into(
 // Zero-copy matrix descriptors & layer weights
 // ============================================================================
 
+/// CPU prompt-prefill micro-batch width for `k_quants::matvec_batch_q8_0`.
+const CPU_PREFILL_BATCH_SIZE: usize = 8;
+
+/// Metal prompt-prefill micro-batch width for `encode_matvec_multi_token`
+/// (matches `matmul_mt_ptq1_0`'s 16-token cooperative SRAM tile).
+const METAL_PREFILL_BATCH_SIZE: usize = 16;
+
 #[derive(Debug, Clone)]
 struct MatrixRef {
     range: Range<usize>,
@@ -650,6 +664,7 @@ struct MatrixRef {
     out_rows: usize,
     row_bytes: usize,
     hadamard: bool,
+    gpu_eligible: bool,
 }
 
 impl MatrixRef {
@@ -689,30 +704,57 @@ impl MatrixRef {
             out_rows: expected_out_rows,
             row_bytes,
             hadamard,
+            gpu_eligible: false,
         })
     }
 }
 
-fn load_f32_vector(gguf: &GgufModelFile, name: &str, expected_len: usize) -> Result<Vec<f32>> {
-    let (info, raw) = gguf.tensor_bytes(name)?;
+/// Zero-copy descriptor for a dense 1D/2D tensor (`F32`, `F16`, or `BF16`) read
+/// directly from a registered [`MetalWeightRegion`] without duplicating weights.
+#[derive(Debug, Clone, Copy)]
+struct DenseTensorRef {
+    byte_offset: usize,
+    byte_len: usize,
+    qtype: GgmlType,
+}
+
+impl DenseTensorRef {
+    #[inline]
+    fn is_metal_dense_eligible(&self) -> bool {
+        matches!(self.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+    }
+}
+
+fn load_f32_vector_with_ref(
+    gguf: &GgufModelFile,
+    name: &str,
+    expected_len: usize,
+) -> Result<(Vec<f32>, DenseTensorRef)> {
+    let (info, range) = gguf.tensor_range(name)?;
     ensure!(
         info.dims.len() == 1 && info.dims[0] == expected_len as u64,
         "1D tensor `{name}` has dims {:?}, expected [{expected_len}]",
         info.dims
     );
+    let raw = &gguf.raw_bytes()[range.clone()];
     let mut out = vec![0.0f32; expected_len];
     dequantize_row(info.qtype, raw, &mut out)
         .with_context(|| format!("dequantizing 1D tensor `{name}`"))?;
-    Ok(out)
+    let tensor_ref = DenseTensorRef {
+        byte_offset: range.start,
+        byte_len: range.len(),
+        qtype: info.qtype,
+    };
+    Ok((out, tensor_ref))
 }
 
-fn load_conv1d_weights(
+fn load_conv1d_weights_with_ref(
     gguf: &GgufModelFile,
     name: &str,
     conv_kernel: usize,
     conv_channels: usize,
-) -> Result<Vec<f32>> {
-    let (info, raw) = gguf.tensor_bytes(name)?;
+) -> Result<(Vec<f32>, DenseTensorRef)> {
+    let (info, range) = gguf.tensor_range(name)?;
     ensure!(
         info.dims.len() == 2
             && info.dims[0] == conv_kernel as u64
@@ -720,6 +762,7 @@ fn load_conv1d_weights(
         "conv1d tensor `{name}` has dims {:?}, expected [{conv_kernel}, {conv_channels}]",
         info.dims
     );
+    let raw = &gguf.raw_bytes()[range.clone()];
     let total = conv_kernel
         .checked_mul(conv_channels)
         .ok_or_else(|| anyhow::anyhow!("conv1d tensor `{name}` size overflow"))?;
@@ -737,22 +780,33 @@ fn load_conv1d_weights(
         dequantize_row(info.qtype, row_raw, row_dst)
             .with_context(|| format!("dequantizing conv1d row {c} of `{name}`"))?;
     }
-    Ok(out)
+    let tensor_ref = DenseTensorRef {
+        byte_offset: range.start,
+        byte_len: range.len(),
+        qtype: info.qtype,
+    };
+    Ok((out, tensor_ref))
 }
 
 struct GdnLayerWeights {
     attn_norm: Vec<f32>,
+    attn_norm_ref: DenseTensorRef,
     attn_qkv: MatrixRef,
     attn_gate: MatrixRef,
     ssm_conv1d: Vec<f32>,
+    ssm_conv1d_ref: DenseTensorRef,
     ssm_dt_bias: Vec<f32>,
+    ssm_dt_bias_ref: DenseTensorRef,
     ssm_a: Vec<f32>,
+    ssm_a_ref: DenseTensorRef,
     ssm_beta: MatrixRef,
     ssm_alpha: MatrixRef,
     ssm_norm: Vec<f32>,
+    ssm_norm_ref: DenseTensorRef,
     ssm_out: MatrixRef,
     ssm_out_gdn_v_grouped: bool,
     post_attention_norm: Vec<f32>,
+    post_attention_norm_ref: DenseTensorRef,
     ffn_gate: MatrixRef,
     ffn_up: MatrixRef,
     ffn_down: MatrixRef,
@@ -760,13 +814,17 @@ struct GdnLayerWeights {
 
 struct FullAttnLayerWeights {
     attn_norm: Vec<f32>,
+    attn_norm_ref: DenseTensorRef,
     attn_q: MatrixRef,
     attn_k: MatrixRef,
     attn_v: MatrixRef,
     attn_q_norm: Vec<f32>,
+    attn_q_norm_ref: DenseTensorRef,
     attn_k_norm: Vec<f32>,
+    attn_k_norm_ref: DenseTensorRef,
     attn_output: MatrixRef,
     post_attention_norm: Vec<f32>,
+    post_attention_norm_ref: DenseTensorRef,
     ffn_gate: MatrixRef,
     ffn_up: MatrixRef,
     ffn_down: MatrixRef,
@@ -851,6 +909,813 @@ impl ScratchBuffers {
 }
 
 // ============================================================================
+// Pure-Rust Multi-GPU Eligibility & Single-CB Metal Decode State
+// ============================================================================
+
+/// Returns `true` when `SELFWARE_BONSAI_METAL_SINGLE_CB` is not explicitly
+/// disabled (`"0"`, `"false"`, `"off"`, `"no"`). Defaults to `true`.
+fn bonsai_metal_single_cb_enabled() -> bool {
+    match std::env::var("SELFWARE_BONSAI_METAL_SINGLE_CB") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Pure arithmetic check matching `MetalWeightRegion::resolve_slice` chunk
+/// partitioning: returns `true` iff `[byte_offset .. byte_offset + byte_len)`
+/// fits entirely inside a single `MTLBuffer` chunk without straddling a
+/// `maxBufferLength` boundary.
+fn range_within_single_chunk(
+    byte_offset: usize,
+    byte_len: usize,
+    region_len: usize,
+    chunk_count: usize,
+    page_size: usize,
+    max_buffer_length: u64,
+) -> bool {
+    let Some(end) = byte_offset.checked_add(byte_len) else {
+        return false;
+    };
+    if end > region_len {
+        return false;
+    }
+    if byte_len == 0 || chunk_count <= 1 {
+        return true;
+    }
+    let page = page_size.max(1);
+    let max_buf = (max_buffer_length as usize).max(page);
+    let chunk_cap = ((max_buf / page) * page).max(page);
+    let start_chunk = byte_offset / chunk_cap;
+    let end_chunk = (end - 1) / chunk_cap;
+    start_chunk == end_chunk
+}
+
+fn metal_range_within_single_chunk(
+    metal: &MetalComputeBackend,
+    region: &MetalWeightRegion,
+    byte_offset: usize,
+    byte_len: usize,
+) -> bool {
+    range_within_single_chunk(
+        byte_offset,
+        byte_len,
+        region.byte_len(),
+        region.chunk_count(),
+        region.page_size(),
+        metal.device_info().max_buffer_length,
+    )
+}
+
+fn is_matrix_gpu_eligible(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
+    if !gpu.supports_qtype(mat.qtype) {
+        return false;
+    }
+    if let Some((metal, region)) = gpu.as_metal() {
+        return metal_range_within_single_chunk(metal, region, mat.range.start, mat.range.len());
+    }
+    gpu.can_resolve_slice(mat.qtype, mat.range.start, mat.range.len())
+}
+
+/// Tag every loaded matrix with its exact GPU dispatch eligibility and return
+/// `true` iff at least one projection is eligible for GPU execution.
+fn mark_gpu_eligible_projections(
+    gpu: Option<&GpuComputeExecutor>,
+    output_weight: &mut MatrixRef,
+    layers: &mut [BonsaiLayerWeights],
+) -> bool {
+    let Some(gpu) = gpu else {
+        return false;
+    };
+    let mut any = false;
+    let mut check = |mat: &mut MatrixRef| {
+        mat.gpu_eligible = is_matrix_gpu_eligible(gpu, mat);
+        any |= mat.gpu_eligible;
+    };
+
+    check(output_weight);
+    for layer in layers.iter_mut() {
+        match layer {
+            BonsaiLayerWeights::GatedDeltaNet(gdn) => {
+                check(&mut gdn.attn_qkv);
+                check(&mut gdn.attn_gate);
+                check(&mut gdn.ssm_beta);
+                check(&mut gdn.ssm_alpha);
+                check(&mut gdn.ssm_out);
+                check(&mut gdn.ffn_gate);
+                check(&mut gdn.ffn_up);
+                check(&mut gdn.ffn_down);
+            }
+            BonsaiLayerWeights::FullAttention(fa) => {
+                check(&mut fa.attn_q);
+                check(&mut fa.attn_k);
+                check(&mut fa.attn_v);
+                check(&mut fa.attn_output);
+                check(&mut fa.ffn_gate);
+                check(&mut fa.ffn_up);
+                check(&mut fa.ffn_down);
+            }
+        }
+    }
+    any
+}
+
+/// Returns `true` iff every rotated pair `i in 0..half_rope` under Qwen3.5
+/// IMROPE selects the 1D text position `pos` (matching the GPU partial NeoX
+/// RoPE kernel `bonsai_qkv_prep_kv_write_f32` exactly).
+fn imrope_uses_uniform_text_pos(half_rope: usize, sections: [i32; 4]) -> bool {
+    let sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    if sect_dims <= 0 {
+        return true;
+    }
+    for i in 0..half_rope {
+        let sector = (i as i32) % sect_dims;
+        let uses_text_pos = (sector % 3 == 1 && sector < 3 * sections[1])
+            || (sector % 3 == 2 && sector < 3 * sections[2])
+            || (sector % 3 == 0 && sector < 3 * sections[0]);
+        if !uses_text_pos {
+            return false;
+        }
+    }
+    true
+}
+
+struct BonsaiMetalGdnLayerState {
+    conv_state: MetalBuffer,
+    ssm_state: MetalBuffer,
+    conv_cursor: u32,
+}
+
+struct BonsaiMetalFullAttnLayerState {
+    k_cache: Option<MetalBuffer>,
+    v_cache: Option<MetalBuffer>,
+}
+
+enum BonsaiMetalLayerState {
+    GatedDeltaNet(BonsaiMetalGdnLayerState),
+    FullAttention(BonsaiMetalFullAttnLayerState),
+}
+
+struct BonsaiMetalPrefillScratch {
+    capacity_tokens: usize,
+    x: MetalBuffer,
+    norm: MetalBuffer,
+    norm_rot: MetalBuffer,
+    qkv: Option<MetalBuffer>,
+    z: Option<MetalBuffer>,
+    alpha: Option<MetalBuffer>,
+    beta: Option<MetalBuffer>,
+    gdn_out: Option<MetalBuffer>,
+    q_full: Option<MetalBuffer>,
+    k: Option<MetalBuffer>,
+    v: Option<MetalBuffer>,
+    attn_out: Option<MetalBuffer>,
+    proj: MetalBuffer,
+    ffn_gate: MetalBuffer,
+    ffn_up: MetalBuffer,
+    ffn_hidden: MetalBuffer,
+}
+
+impl BonsaiMetalPrefillScratch {
+    fn allocate(
+        metal: &MetalComputeBackend,
+        cfg: &BonsaiConfig,
+        capacity_tokens: usize,
+    ) -> Result<Self> {
+        let has_gdn = cfg.num_recurrent_layers() > 0;
+        let has_fa = cfg.num_full_attention_layers() > 0;
+        let q_total = cfg.n_head * cfg.head_dim_k;
+        let kv_total = cfg.n_head_kv * cfg.head_dim_k;
+        let conv_channels = cfg.conv_channels();
+
+        Ok(Self {
+            capacity_tokens,
+            x: metal.alloc_shared_f32(capacity_tokens * cfg.n_embd)?,
+            norm: metal.alloc_shared_f32(capacity_tokens * cfg.n_embd)?,
+            norm_rot: metal.alloc_shared_f32(capacity_tokens * cfg.n_embd)?,
+            qkv: if has_gdn {
+                Some(metal.alloc_shared_f32(capacity_tokens * conv_channels)?)
+            } else {
+                None
+            },
+            z: if has_gdn {
+                Some(metal.alloc_shared_f32(capacity_tokens * cfg.ssm_inner_size)?)
+            } else {
+                None
+            },
+            alpha: if has_gdn {
+                Some(metal.alloc_shared_f32(capacity_tokens * cfg.ssm_time_step_rank)?)
+            } else {
+                None
+            },
+            beta: if has_gdn {
+                Some(metal.alloc_shared_f32(capacity_tokens * cfg.ssm_time_step_rank)?)
+            } else {
+                None
+            },
+            gdn_out: if has_gdn {
+                Some(metal.alloc_shared_f32(capacity_tokens * cfg.ssm_inner_size)?)
+            } else {
+                None
+            },
+            q_full: if has_fa {
+                Some(metal.alloc_shared_f32(capacity_tokens * q_total * 2)?)
+            } else {
+                None
+            },
+            k: if has_fa {
+                Some(metal.alloc_shared_f32(capacity_tokens * kv_total)?)
+            } else {
+                None
+            },
+            v: if has_fa {
+                Some(metal.alloc_shared_f32(capacity_tokens * kv_total)?)
+            } else {
+                None
+            },
+            attn_out: if has_fa {
+                Some(metal.alloc_shared_f32(capacity_tokens * q_total)?)
+            } else {
+                None
+            },
+            proj: metal.alloc_shared_f32(capacity_tokens * cfg.n_embd)?,
+            ffn_gate: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
+            ffn_up: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
+            ffn_hidden: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
+        })
+    }
+}
+
+/// Persistent single-command-buffer Apple Metal GPU decode & batched prefill
+/// state (48-layer GDN conv/SSM states, lazy 16-layer GPU F16 KV buffers, and
+/// reusable UMA scratch buffers).
+///
+/// **CRITICAL DROP ORDER**: `metal_decode: Option<BonsaiMetalDecodeState>`
+/// MUST be declared BEFORE `gpu: Option<GpuComputeExecutor>` AND BEFORE
+/// `gguf: GgufModelFile` on [`NativeBonsaiEngine`] so all owned `MTLBuffer`s
+/// release before the Metal device/command queue and before `mmap` unmaps.
+struct BonsaiMetalDecodeState {
+    layers: Vec<BonsaiMetalLayerState>,
+    hadamard_signs: HashMap<usize, MetalBuffer>,
+    x: MetalBuffer,
+    norm: MetalBuffer,
+    norm_rot: MetalBuffer,
+    qkv: Option<MetalBuffer>,
+    conv_out: Option<MetalBuffer>,
+    z: Option<MetalBuffer>,
+    alpha: Option<MetalBuffer>,
+    beta: Option<MetalBuffer>,
+    gdn_out: Option<MetalBuffer>,
+    q_full: Option<MetalBuffer>,
+    k_cur: Option<MetalBuffer>,
+    v_cur: Option<MetalBuffer>,
+    attn_out: Option<MetalBuffer>,
+    proj: MetalBuffer,
+    ffn_gate: MetalBuffer,
+    ffn_up: MetalBuffer,
+    ffn_hidden: MetalBuffer,
+    logits: MetalBuffer,
+    prefill: Option<BonsaiMetalPrefillScratch>,
+    gpu_seq_len: usize,
+    gdn_state_bytes: usize,
+    kv_buf_elems_per_layer: usize,
+    num_full_attn_layers: usize,
+}
+
+impl BonsaiMetalDecodeState {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        metal: &MetalComputeBackend,
+        weight_region: &MetalWeightRegion,
+        config: &BonsaiConfig,
+        prism: &PrismHadamardRuntime,
+        output_weight: &MatrixRef,
+        output_norm_ref: DenseTensorRef,
+        layers: &[BonsaiLayerWeights],
+    ) -> Result<Option<Self>> {
+        // 1. Validate architectural kernel constraints.
+        if config.head_dim_k == 0 || config.head_dim_k > 512 || !config.head_dim_k.is_multiple_of(2)
+        {
+            tracing::debug!(
+                head_dim = config.head_dim_k,
+                "Bonsai Metal single-CB disabled: head_dim outside GPU kernel bounds"
+            );
+            return Ok(None);
+        }
+        if config.rope_dim > config.head_dim_k || !config.rope_dim.is_multiple_of(2) {
+            tracing::debug!(
+                rope_dim = config.rope_dim,
+                head_dim = config.head_dim_k,
+                "Bonsai Metal single-CB disabled: invalid rope_dim"
+            );
+            return Ok(None);
+        }
+        if !imrope_uses_uniform_text_pos(config.rope_dim / 2, config.rope_sections) {
+            tracing::debug!(
+                rope_sections = ?config.rope_sections,
+                "Bonsai Metal single-CB disabled: non-uniform IMROPE text sections"
+            );
+            return Ok(None);
+        }
+
+        let has_gdn = config.num_recurrent_layers() > 0;
+        let has_fa = config.num_full_attention_layers() > 0;
+        if has_gdn {
+            let tg_bytes = config
+                .ssm_state_size
+                .saturating_mul(3)
+                .saturating_add(16)
+                .saturating_mul(std::mem::size_of::<f32>());
+            if tg_bytes > 32_768 {
+                tracing::debug!(
+                    tg_bytes,
+                    "Bonsai Metal single-CB disabled: GDN threadgroup memory exceeds 32 KiB"
+                );
+                return Ok(None);
+            }
+        }
+        if prism.enabled
+            && (prism.block_size < 2
+                || !prism.block_size.is_power_of_two()
+                || prism.block_size > 8192)
+        {
+            tracing::debug!(
+                block_size = prism.block_size,
+                "Bonsai Metal single-CB disabled: Prism Hadamard block_size exceeds GPU limit"
+            );
+            return Ok(None);
+        }
+
+        // 2. Verify EVERY matrix & dense weight resolves cleanly within a single
+        //    MetalWeightRegion chunk and uses a supported GPU format.
+        let check_mat = |mat: &MatrixRef| -> bool {
+            mat.gpu_eligible
+                && MetalComputeBackend::supports_qtype(mat.qtype)
+                && metal_range_within_single_chunk(
+                    metal,
+                    weight_region,
+                    mat.range.start,
+                    mat.range.len(),
+                )
+                && (!mat.hadamard
+                    || !prism.enabled
+                    || !prism.explicit_signs
+                    || prism.signs_by_width.contains_key(&mat.in_cols))
+        };
+        let check_dense = |dref: DenseTensorRef| -> bool {
+            dref.is_metal_dense_eligible()
+                && metal_range_within_single_chunk(
+                    metal,
+                    weight_region,
+                    dref.byte_offset,
+                    dref.byte_len,
+                )
+        };
+
+        if !check_mat(output_weight) || !check_dense(output_norm_ref) {
+            tracing::debug!(
+                "Bonsai Metal single-CB disabled: output_weight or output_norm not single-chunk GPU eligible"
+            );
+            return Ok(None);
+        }
+        for (l, layer) in layers.iter().enumerate() {
+            let ok = match layer {
+                BonsaiLayerWeights::GatedDeltaNet(gdn) => {
+                    check_dense(gdn.attn_norm_ref)
+                        && check_dense(gdn.ssm_conv1d_ref)
+                        && check_dense(gdn.ssm_dt_bias_ref)
+                        && check_dense(gdn.ssm_a_ref)
+                        && check_dense(gdn.ssm_norm_ref)
+                        && check_dense(gdn.post_attention_norm_ref)
+                        && check_mat(&gdn.attn_qkv)
+                        && check_mat(&gdn.attn_gate)
+                        && check_mat(&gdn.ssm_beta)
+                        && check_mat(&gdn.ssm_alpha)
+                        && check_mat(&gdn.ssm_out)
+                        && check_mat(&gdn.ffn_gate)
+                        && check_mat(&gdn.ffn_up)
+                        && check_mat(&gdn.ffn_down)
+                }
+                BonsaiLayerWeights::FullAttention(fa) => {
+                    check_dense(fa.attn_norm_ref)
+                        && check_dense(fa.attn_q_norm_ref)
+                        && check_dense(fa.attn_k_norm_ref)
+                        && check_dense(fa.post_attention_norm_ref)
+                        && check_mat(&fa.attn_q)
+                        && check_mat(&fa.attn_k)
+                        && check_mat(&fa.attn_v)
+                        && check_mat(&fa.attn_output)
+                        && check_mat(&fa.ffn_gate)
+                        && check_mat(&fa.ffn_up)
+                        && check_mat(&fa.ffn_down)
+                }
+            };
+            if !ok {
+                tracing::debug!(
+                    layer = l,
+                    "Bonsai Metal single-CB disabled: layer tensor not single-chunk GPU eligible"
+                );
+                return Ok(None);
+            }
+        }
+
+        // 3. Measured GPU working-set budget check (AGENTS.md Rule 4).
+        let num_full_attn_layers = config.num_full_attention_layers();
+        let kv_buf_elems_per_layer = config
+            .max_context
+            .checked_mul(config.n_head_kv)
+            .and_then(|n| n.checked_mul(config.head_dim_k))
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU F16 KV buffer element count overflow"))?;
+        let kv_buf_bytes_per_layer = kv_buf_elems_per_layer
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU F16 KV buffer byte size overflow"))?;
+
+        let info = metal.device_info();
+        if num_full_attn_layers > 0
+            && info.max_buffer_length > 0
+            && (kv_buf_bytes_per_layer as u64) > info.max_buffer_length
+        {
+            tracing::debug!(
+                kv_buf_bytes_per_layer,
+                max_buffer_length = info.max_buffer_length,
+                "Bonsai Metal single-CB disabled: per-layer F16 KV cache exceeds maxBufferLength"
+            );
+            return Ok(None);
+        }
+
+        let history_len = config.ssm_conv_kernel.saturating_sub(1);
+        let conv_channels = config.conv_channels();
+        let conv_state_elems = history_len
+            .checked_mul(conv_channels)
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU conv_state length overflow"))?;
+        let ssm_state_elems = config
+            .ssm_time_step_rank
+            .checked_mul(config.ssm_state_size)
+            .and_then(|n| n.checked_mul(config.ssm_state_size))
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU ssm_state length overflow"))?;
+
+        let gdn_bytes_per_layer = (conv_state_elems as u64 + ssm_state_elems as u64)
+            .saturating_mul(std::mem::size_of::<f32>() as u64);
+        let total_gdn_bytes =
+            (config.num_recurrent_layers() as u64).saturating_mul(gdn_bytes_per_layer);
+        let total_kv_bytes = (num_full_attn_layers as u64)
+            .saturating_mul(2)
+            .saturating_mul(kv_buf_bytes_per_layer as u64);
+        let total_decode_state_bytes = total_gdn_bytes.saturating_add(total_kv_bytes);
+
+        let max_state_budget = if info.recommended_max_working_set_bytes > 0 {
+            let remaining = info
+                .recommended_max_working_set_bytes
+                .saturating_sub(weight_region.byte_len() as u64);
+            (remaining.saturating_mul(7) / 10).max(64 * 1024 * 1024)
+        } else {
+            4u64 * 1024 * 1024 * 1024
+        };
+        if total_decode_state_bytes > max_state_budget {
+            tracing::debug!(
+                total_decode_state_bytes,
+                max_state_budget,
+                max_context = config.max_context,
+                "Bonsai Metal single-CB disabled: GPU F16 KV + GDN state exceeds working-set budget"
+            );
+            return Ok(None);
+        }
+
+        // 4. Allocate persistent GDN buffers (explicitly zeroed) and lazy FullAttn slots.
+        let mut gpu_layers = Vec::with_capacity(config.n_layers);
+        let mut gdn_state_bytes = 0usize;
+        for layer in layers {
+            match layer {
+                BonsaiLayerWeights::GatedDeltaNet(_) => {
+                    let mut conv_state = metal.alloc_shared_f32(conv_state_elems)?;
+                    conv_state.as_mut_slice::<f32>()?.fill(0.0);
+                    let mut ssm_state = metal.alloc_shared_f32(ssm_state_elems)?;
+                    ssm_state.as_mut_slice::<f32>()?.fill(0.0);
+                    gdn_state_bytes = gdn_state_bytes
+                        .saturating_add(conv_state.byte_len())
+                        .saturating_add(ssm_state.byte_len());
+                    gpu_layers.push(BonsaiMetalLayerState::GatedDeltaNet(
+                        BonsaiMetalGdnLayerState {
+                            conv_state,
+                            ssm_state,
+                            conv_cursor: 0,
+                        },
+                    ));
+                }
+                BonsaiLayerWeights::FullAttention(_) => {
+                    gpu_layers.push(BonsaiMetalLayerState::FullAttention(
+                        BonsaiMetalFullAttnLayerState {
+                            k_cache: None,
+                            v_cache: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let mut hadamard_signs = HashMap::with_capacity(prism.signs_by_width.len());
+        for (&width, signs) in &prism.signs_by_width {
+            hadamard_signs.insert(width, metal.upload_i32(signs)?);
+        }
+
+        let q_total = config.n_head * config.head_dim_k;
+        let kv_total = config.n_head_kv * config.head_dim_k;
+
+        tracing::info!(
+            gpu = %info.name,
+            zero_copy = weight_region.is_zero_copy(),
+            n_layers = config.n_layers,
+            gdn_state_mib = gdn_state_bytes as f64 / (1024.0 * 1024.0),
+            max_kv_f16_mib = total_kv_bytes as f64 / (1024.0 * 1024.0),
+            "NativeBonsaiEngine activated single-command-buffer Metal GPU decode"
+        );
+
+        Ok(Some(Self {
+            layers: gpu_layers,
+            hadamard_signs,
+            x: metal.alloc_shared_f32(config.n_embd)?,
+            norm: metal.alloc_shared_f32(config.n_embd)?,
+            norm_rot: metal.alloc_shared_f32(config.n_embd)?,
+            qkv: if has_gdn {
+                Some(metal.alloc_shared_f32(conv_channels)?)
+            } else {
+                None
+            },
+            conv_out: if has_gdn {
+                Some(metal.alloc_shared_f32(conv_channels)?)
+            } else {
+                None
+            },
+            z: if has_gdn {
+                Some(metal.alloc_shared_f32(config.ssm_inner_size)?)
+            } else {
+                None
+            },
+            alpha: if has_gdn {
+                Some(metal.alloc_shared_f32(config.ssm_time_step_rank)?)
+            } else {
+                None
+            },
+            beta: if has_gdn {
+                Some(metal.alloc_shared_f32(config.ssm_time_step_rank)?)
+            } else {
+                None
+            },
+            gdn_out: if has_gdn {
+                Some(metal.alloc_shared_f32(config.ssm_inner_size)?)
+            } else {
+                None
+            },
+            q_full: if has_fa {
+                Some(metal.alloc_shared_f32(q_total * 2)?)
+            } else {
+                None
+            },
+            k_cur: if has_fa {
+                Some(metal.alloc_shared_f32(kv_total)?)
+            } else {
+                None
+            },
+            v_cur: if has_fa {
+                Some(metal.alloc_shared_f32(kv_total)?)
+            } else {
+                None
+            },
+            attn_out: if has_fa {
+                Some(metal.alloc_shared_f32(q_total)?)
+            } else {
+                None
+            },
+            proj: metal.alloc_shared_f32(config.n_embd)?,
+            ffn_gate: metal.alloc_shared_f32(config.n_ff)?,
+            ffn_up: metal.alloc_shared_f32(config.n_ff)?,
+            ffn_hidden: metal.alloc_shared_f32(config.n_ff)?,
+            logits: metal.alloc_shared_f32(config.vocab_size)?,
+            prefill: None,
+            gpu_seq_len: 0,
+            gdn_state_bytes,
+            kv_buf_elems_per_layer,
+            num_full_attn_layers,
+        }))
+    }
+
+    fn ensure_kv_allocated(&mut self, metal: &MetalComputeBackend) -> Result<()> {
+        for layer in &mut self.layers {
+            if let BonsaiMetalLayerState::FullAttention(fa) = layer {
+                if fa.k_cache.is_none() {
+                    fa.k_cache = Some(metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?);
+                }
+                if fa.v_cache.is_none() {
+                    fa.v_cache = Some(metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_prefill_scratch(
+        &mut self,
+        metal: &MetalComputeBackend,
+        cfg: &BonsaiConfig,
+        min_tokens: usize,
+    ) -> Result<()> {
+        let need_alloc = match &self.prefill {
+            Some(pf) => pf.capacity_tokens < min_tokens,
+            None => true,
+        };
+        if need_alloc {
+            let cap = min_tokens.max(METAL_PREFILL_BATCH_SIZE);
+            self.prefill = Some(BonsaiMetalPrefillScratch::allocate(metal, cfg, cap)?);
+        }
+        Ok(())
+    }
+
+    fn reset_state(&mut self) {
+        for layer in &mut self.layers {
+            match layer {
+                BonsaiMetalLayerState::GatedDeltaNet(gdn) => {
+                    if let Ok(s) = gdn.conv_state.as_mut_slice::<f32>() {
+                        s.fill(0.0);
+                    }
+                    if let Ok(s) = gdn.ssm_state.as_mut_slice::<f32>() {
+                        s.fill(0.0);
+                    }
+                    gdn.conv_cursor = 0;
+                }
+                BonsaiMetalLayerState::FullAttention(fa) => {
+                    fa.k_cache = None;
+                    fa.v_cache = None;
+                }
+            }
+        }
+        self.gpu_seq_len = 0;
+    }
+
+    fn capture_gdn_checkpoint(&self, token_hash: u64) -> Result<BonsaiMetalGdnCheckpoint> {
+        let mut gdn_layers = Vec::new();
+        for layer in &self.layers {
+            if let BonsaiMetalLayerState::GatedDeltaNet(gdn) = layer {
+                gdn_layers.push((
+                    gdn.conv_cursor,
+                    gdn.conv_state.as_slice::<f32>()?.to_vec(),
+                    gdn.ssm_state.as_slice::<f32>()?.to_vec(),
+                ));
+            }
+        }
+        Ok(BonsaiMetalGdnCheckpoint {
+            seq_len: self.gpu_seq_len,
+            token_hash,
+            gdn_layers,
+        })
+    }
+
+    fn restore_gdn_checkpoint(&mut self, ckpt: &BonsaiMetalGdnCheckpoint) -> Result<()> {
+        ensure!(
+            ckpt.seq_len <= self.gpu_seq_len,
+            "cannot restore Metal GDN checkpoint at seq_len={} past current gpu_seq_len={}",
+            ckpt.seq_len,
+            self.gpu_seq_len
+        );
+        let mut gdn_idx = 0usize;
+        for layer in &self.layers {
+            match layer {
+                BonsaiMetalLayerState::GatedDeltaNet(gdn) => {
+                    let (_, conv_snap, ssm_snap) =
+                        ckpt.gdn_layers.get(gdn_idx).ok_or_else(|| {
+                            anyhow::anyhow!("Metal GDN checkpoint missing layer {gdn_idx}")
+                        })?;
+                    ensure!(
+                        gdn.conv_state.as_slice::<f32>()?.len() == conv_snap.len()
+                            && gdn.ssm_state.as_slice::<f32>()?.len() == ssm_snap.len(),
+                        "Metal GDN checkpoint buffer length mismatch at GDN layer {gdn_idx}"
+                    );
+                    gdn_idx += 1;
+                }
+                BonsaiMetalLayerState::FullAttention(fa) => {
+                    if ckpt.seq_len > 0 {
+                        ensure!(
+                            fa.k_cache.is_some() && fa.v_cache.is_some(),
+                            "cannot restore Metal prefix checkpoint: GPU F16 KV buffers were cleared"
+                        );
+                    }
+                }
+            }
+        }
+        ensure!(
+            gdn_idx == ckpt.gdn_layers.len(),
+            "Metal GDN checkpoint layer count mismatch: {} != {}",
+            gdn_idx,
+            ckpt.gdn_layers.len()
+        );
+
+        let mut gdn_idx = 0usize;
+        for layer in &mut self.layers {
+            if let BonsaiMetalLayerState::GatedDeltaNet(gdn) = layer {
+                let (cursor, conv_snap, ssm_snap) = &ckpt.gdn_layers[gdn_idx];
+                gdn.conv_cursor = *cursor;
+                gdn.conv_state
+                    .as_mut_slice::<f32>()?
+                    .copy_from_slice(conv_snap);
+                gdn.ssm_state
+                    .as_mut_slice::<f32>()?
+                    .copy_from_slice(ssm_snap);
+                gdn_idx += 1;
+            }
+        }
+        self.gpu_seq_len = ckpt.seq_len;
+        Ok(())
+    }
+
+    fn kv_stats(&self, config: &BonsaiConfig) -> KvCacheStats {
+        let mut kv_allocated_bytes = 0usize;
+        for layer in &self.layers {
+            if let BonsaiMetalLayerState::FullAttention(fa) = layer {
+                if let Some(k) = &fa.k_cache {
+                    kv_allocated_bytes = kv_allocated_bytes.saturating_add(k.byte_len());
+                }
+                if let Some(v) = &fa.v_cache {
+                    kv_allocated_bytes = kv_allocated_bytes.saturating_add(v.byte_len());
+                }
+            }
+        }
+        let pages_allocated = if self.gpu_seq_len == 0 || kv_allocated_bytes == 0 {
+            0
+        } else {
+            self.num_full_attn_layers
+                .saturating_mul(self.gpu_seq_len.div_ceil(DEFAULT_KV_PAGE_TOKENS))
+        };
+        let allocated_bytes = kv_allocated_bytes.saturating_add(self.gdn_state_bytes);
+        let logical_kv_f32_bytes = self
+            .num_full_attn_layers
+            .saturating_mul(self.gpu_seq_len)
+            .saturating_mul(2)
+            .saturating_mul(config.n_head_kv)
+            .saturating_mul(config.head_dim_k)
+            .saturating_mul(std::mem::size_of::<f32>());
+        let logical_f32_bytes = logical_kv_f32_bytes.saturating_add(self.gdn_state_bytes);
+        let compression_ratio = if allocated_bytes == 0 {
+            1.0
+        } else {
+            (logical_f32_bytes as f64) / (allocated_bytes as f64)
+        };
+        KvCacheStats {
+            precision: KvPrecision::F16,
+            seq_len: self.gpu_seq_len,
+            max_context: config.max_context,
+            allocated_bytes,
+            logical_f32_bytes,
+            swa_saved_bytes: 0,
+            compression_ratio,
+            pages_allocated,
+            recurrent_state_bytes: self.gdn_state_bytes,
+        }
+    }
+}
+
+// ============================================================================
+// Bounded Multi-Turn KV / GDN Prefix Cache State
+// ============================================================================
+
+struct BonsaiMetalGdnCheckpoint {
+    seq_len: usize,
+    token_hash: u64,
+    /// Per-GDN-layer `(conv_cursor, conv_state_f32, ssm_state_f32)` snapshot.
+    /// FullAttention GPU F16 KV slabs are strictly append-only (0 bytes copied).
+    gdn_layers: Vec<(u32, Vec<f32>, Vec<f32>)>,
+}
+
+enum BonsaiPrefixCheckpoint {
+    Cpu(KvPrefixCheckpoint),
+    Metal(BonsaiMetalGdnCheckpoint),
+}
+
+struct SavedPrefixCheckpoint {
+    tokens: Vec<u32>,
+    logits: Vec<f32>,
+    state: BonsaiPrefixCheckpoint,
+}
+
+#[derive(Default)]
+struct PrefixCacheState {
+    /// Exact token IDs materialized in the live KV/GDN state (`0..seq_len`).
+    cached_tokens: Vec<u32>,
+    /// True when `scratch.logits` holds the exact logits for `cached_tokens.last()`.
+    last_logits_valid: bool,
+    /// Bounded at **1** prompt-end checkpoint (~151 MiB on 27B, freed on `reset_kv()`).
+    checkpoint: Option<SavedPrefixCheckpoint>,
+}
+
+impl PrefixCacheState {
+    fn clear(&mut self) {
+        self.cached_tokens.clear();
+        self.last_logits_valid = false;
+        self.checkpoint = None;
+    }
+}
+
+// ============================================================================
 // Pure-Rust Tier 3 Ternary-Bonsai-2.5-27B (`qwen35`) Neural Inference Engine
 // ============================================================================
 
@@ -858,10 +1723,20 @@ impl ScratchBuffers {
 /// engine (`EngineKind::InProcessRust`).
 ///
 /// Runs 48 fixed-memory Gated DeltaNet recurrent layers interleaved with 16
-/// lazy paged quantized Full Attention layers directly over memory-mapped
+/// lazy paged quantized Full Attention layers (or a single-command-buffer
+/// Apple Metal GPU pipeline with GPU F16 KV cache) directly over memory-mapped
 /// `PTQ1_0` / GGUF weights with zero external processes.
 pub struct NativeBonsaiEngine {
+    /// Optional persistent single-command-buffer Apple Metal decode/prefill GPU
+    /// state. MUST be declared BEFORE `gpu` and `gguf` so all owned `MTLBuffer`s
+    /// release before the Metal device/queue and before `mmap` unmaps.
+    metal_decode: Option<BonsaiMetalDecodeState>,
+    /// Optional unified multi-GPU compute executor (Apple Metal zero-copy UMA,
+    /// NVIDIA CUDA, or AMD MLIR/HIP). MUST be declared BEFORE `gguf` so all
+    /// zero-copy weight mappings drop before `GgufModelFile` unmaps `mmap`.
+    gpu: Option<GpuComputeExecutor>,
     gguf: GgufModelFile,
+    has_gpu_eligible_projection: bool,
     model_id: String,
     config: BonsaiConfig,
     prism: PrismHadamardRuntime,
@@ -871,10 +1746,12 @@ pub struct NativeBonsaiEngine {
     token_embd: MatrixRef,
     output_weight: MatrixRef,
     output_norm: Vec<f32>,
+    output_norm_ref: DenseTensorRef,
     layers: Vec<BonsaiLayerWeights>,
     kv_cache: KvCache,
     inv_freq: Vec<f64>,
     scratch: ScratchBuffers,
+    prefix_cache: PrefixCacheState,
 }
 
 impl NativeBonsaiEngine {
@@ -923,6 +1800,31 @@ impl NativeBonsaiEngine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device(gguf, max_context, kv_precision, None)
+    }
+
+    fn from_gguf_with_kv_and_device(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        device_override: Option<ComputeDevicePreference>,
+    ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_inner(
+            gguf,
+            max_context,
+            kv_precision,
+            device_override,
+            bonsai_metal_single_cb_enabled(),
+        )
+    }
+
+    fn from_gguf_with_kv_and_device_inner(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        device_override: Option<ComputeDevicePreference>,
+        enable_metal_single_cb: bool,
+    ) -> Result<Self> {
         let mut config = BonsaiConfig::from_gguf(&gguf, max_context)?;
         let prism = PrismHadamardRuntime::from_gguf(&gguf)?;
         let tokenizer = gguf.load_tokenizer()?;
@@ -942,7 +1844,7 @@ impl NativeBonsaiEngine {
 
         let has_explicit_output = gguf.has_tensor("output.weight");
         let output_hadamard = prism.is_output_folded(has_explicit_output);
-        let output_weight = if has_explicit_output {
+        let mut output_weight = if has_explicit_output {
             MatrixRef::resolve(
                 &gguf,
                 "output.weight",
@@ -959,7 +1861,8 @@ impl NativeBonsaiEngine {
             tied.hadamard = output_hadamard;
             tied
         };
-        let output_norm = load_f32_vector(&gguf, "output_norm.weight", config.n_embd)?;
+        let (output_norm, output_norm_ref) =
+            load_f32_vector_with_ref(&gguf, "output_norm.weight", config.n_embd)?;
 
         let conv_channels = config.conv_channels();
         let q_full_out = config.n_head * config.head_dim_k * 2;
@@ -970,9 +1873,12 @@ impl NativeBonsaiEngine {
         let mut layer_specs = Vec::with_capacity(config.n_layers);
 
         for l in 0..config.n_layers {
-            let attn_norm =
-                load_f32_vector(&gguf, &format!("blk.{l}.attn_norm.weight"), config.n_embd)?;
-            let post_attention_norm = load_f32_vector(
+            let (attn_norm, attn_norm_ref) = load_f32_vector_with_ref(
+                &gguf,
+                &format!("blk.{l}.attn_norm.weight"),
+                config.n_embd,
+            )?;
+            let (post_attention_norm, post_attention_norm_ref) = load_f32_vector_with_ref(
                 &gguf,
                 &format!("blk.{l}.post_attention_norm.weight"),
                 config.n_embd,
@@ -1029,19 +1935,22 @@ impl NativeBonsaiEngine {
                     prism.is_weight_folded(&gate_name),
                     &prism,
                 )?;
-                let ssm_conv1d = load_conv1d_weights(
+                let (ssm_conv1d, ssm_conv1d_ref) = load_conv1d_weights_with_ref(
                     &gguf,
                     &format!("blk.{l}.ssm_conv1d.weight"),
                     config.ssm_conv_kernel,
                     conv_channels,
                 )?;
-                let ssm_dt_bias = load_f32_vector(
+                let (ssm_dt_bias, ssm_dt_bias_ref) = load_f32_vector_with_ref(
                     &gguf,
                     &format!("blk.{l}.ssm_dt.bias"),
                     config.ssm_time_step_rank,
                 )?;
-                let ssm_a =
-                    load_f32_vector(&gguf, &format!("blk.{l}.ssm_a"), config.ssm_time_step_rank)?;
+                let (ssm_a, ssm_a_ref) = load_f32_vector_with_ref(
+                    &gguf,
+                    &format!("blk.{l}.ssm_a"),
+                    config.ssm_time_step_rank,
+                )?;
                 let ssm_beta = MatrixRef::resolve(
                     &gguf,
                     &beta_name,
@@ -1058,7 +1967,7 @@ impl NativeBonsaiEngine {
                     prism.is_weight_folded(&alpha_name),
                     &prism,
                 )?;
-                let ssm_norm = load_f32_vector(
+                let (ssm_norm, ssm_norm_ref) = load_f32_vector_with_ref(
                     &gguf,
                     &format!("blk.{l}.ssm_norm.weight"),
                     config.ssm_state_size,
@@ -1078,17 +1987,23 @@ impl NativeBonsaiEngine {
 
                 layers.push(BonsaiLayerWeights::GatedDeltaNet(GdnLayerWeights {
                     attn_norm,
+                    attn_norm_ref,
                     attn_qkv,
                     attn_gate,
                     ssm_conv1d,
+                    ssm_conv1d_ref,
                     ssm_dt_bias,
+                    ssm_dt_bias_ref,
                     ssm_a,
+                    ssm_a_ref,
                     ssm_beta,
                     ssm_alpha,
                     ssm_norm,
+                    ssm_norm_ref,
                     ssm_out,
                     ssm_out_gdn_v_grouped,
                     post_attention_norm,
+                    post_attention_norm_ref,
                     ffn_gate,
                     ffn_up,
                     ffn_down,
@@ -1132,12 +2047,12 @@ impl NativeBonsaiEngine {
                     prism.is_weight_folded(&v_name),
                     &prism,
                 )?;
-                let attn_q_norm = load_f32_vector(
+                let (attn_q_norm, attn_q_norm_ref) = load_f32_vector_with_ref(
                     &gguf,
                     &format!("blk.{l}.attn_q_norm.weight"),
                     config.head_dim_k,
                 )?;
-                let attn_k_norm = load_f32_vector(
+                let (attn_k_norm, attn_k_norm_ref) = load_f32_vector_with_ref(
                     &gguf,
                     &format!("blk.{l}.attn_k_norm.weight"),
                     config.head_dim_k,
@@ -1153,13 +2068,17 @@ impl NativeBonsaiEngine {
 
                 layers.push(BonsaiLayerWeights::FullAttention(FullAttnLayerWeights {
                     attn_norm,
+                    attn_norm_ref,
                     attn_q,
                     attn_k,
                     attn_v,
                     attn_q_norm,
+                    attn_q_norm_ref,
                     attn_k_norm,
+                    attn_k_norm_ref,
                     attn_output,
                     post_attention_norm,
+                    post_attention_norm_ref,
                     ffn_gate,
                     ffn_up,
                     ffn_down,
@@ -1218,8 +2137,56 @@ impl NativeBonsaiEngine {
             .unwrap_or("qwen35")
             .to_string();
 
+        let device_pref = ComputeDevicePreference::resolve(device_override);
+        // SAFETY: `metal_decode` and `gpu` are declared strictly BEFORE `gguf` in
+        // `NativeBonsaiEngine`. Rust drops struct fields in declaration order,
+        // guaranteeing all GPU buffers and zero-copy weight mappings are released
+        // before `GgufModelFile` unmaps its backing `mmap`. `UnixMmap`'s base
+        // address is stable across moves of `GgufModelFile`.
+        let gpu = unsafe {
+            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())
+        }
+        .with_context(|| {
+            format!("failed to initialize compute device `{device_pref}` for NativeBonsaiEngine")
+        })?;
+
+        let has_gpu_eligible_projection =
+            mark_gpu_eligible_projections(gpu.as_ref(), &mut output_weight, &mut layers);
+
+        let metal_decode = if enable_metal_single_cb {
+            if let Some((metal, weight_region)) =
+                gpu.as_ref().and_then(GpuComputeExecutor::as_metal)
+            {
+                match BonsaiMetalDecodeState::try_new(
+                    metal,
+                    weight_region,
+                    &config,
+                    &prism,
+                    &output_weight,
+                    output_norm_ref,
+                    &layers,
+                ) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "NativeBonsaiEngine single-CB Metal decode init failed; falling back to per-op GPU/CPU path"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
+            metal_decode,
+            gpu,
             gguf,
+            has_gpu_eligible_projection,
             model_id,
             config,
             prism,
@@ -1229,10 +2196,12 @@ impl NativeBonsaiEngine {
             token_embd,
             output_weight,
             output_norm,
+            output_norm_ref,
             layers,
             kv_cache,
             inv_freq,
             scratch,
+            prefix_cache: PrefixCacheState::default(),
         })
     }
 
@@ -1251,26 +2220,52 @@ impl NativeBonsaiEngine {
         self.cpu_isa
     }
 
+    /// Active pure-Rust compute backend (`AppleMetal`, `NvidiaCuda`, or
+    /// `AmdMlirHip` ONLY when at least one loaded projection passes GPU
+    /// dispatch eligibility; otherwise `CpuSimd`).
+    pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.has_gpu_eligible_projection {
+            if let Some(gpu) = &self.gpu {
+                return gpu.kind();
+            }
+        }
+        ComputeBackendKind::CpuSimd
+    }
+
+    /// Returns `true` when the single-command-buffer full-GPU Metal decode and
+    /// batched prefill pipeline is active.
+    pub fn uses_metal_single_cb(&self) -> bool {
+        self.metal_decode.is_some()
+    }
+
     /// Model display/catalog identifier parsed from `general.name` (or file stem).
     pub fn model_id(&self) -> &str {
         &self.model_id
     }
 
-    /// Measured runtime telemetry for the hybrid Gated DeltaNet + paged KV cache.
+    /// Measured runtime telemetry for the hybrid Gated DeltaNet + KV cache.
     pub fn kv_stats(&self) -> KvCacheStats {
-        self.kv_cache.stats()
+        if let Some(md) = &self.metal_decode {
+            md.kv_stats(&self.config)
+        } else {
+            self.kv_cache.stats()
+        }
     }
 
-    /// Total heap bytes currently allocated across KV pages and GDN recurrent states.
+    /// Total heap/UMA bytes currently allocated across KV buffers and GDN recurrent states.
     pub fn kv_cache_bytes(&self) -> usize {
-        self.kv_cache.stats().allocated_bytes
+        self.kv_stats().allocated_bytes
     }
 
     /// Reset all Gated DeltaNet recurrent states, causal conv1d ring buffers,
-    /// and reclaim all paged attention KV blocks back to the allocator.
+    /// prefix checkpoints, and reclaim all attention KV allocations.
     pub fn reset_kv(&mut self) {
         self.kv_cache.clear();
         self.kv_cache.shrink_to_fit();
+        if let Some(md) = &mut self.metal_decode {
+            md.reset_state();
+        }
+        self.prefix_cache.clear();
     }
 
     /// Alias for [`Self::reset_kv`].
@@ -1281,6 +2276,7 @@ impl NativeBonsaiEngine {
     /// Run one autoregressive forward step for `token_id` at sequence position
     /// `pos` and return the final vocabulary logits slice.
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
+        self.prefix_cache.clear();
         self.forward_step(token_id, pos, true)?;
         Ok(&self.scratch.logits)
     }
@@ -1298,6 +2294,1053 @@ impl NativeBonsaiEngine {
             self.config.max_context
         );
 
+        if self.metal_decode.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .is_some()
+        {
+            return self.forward_step_metal_single_cb(token_id, pos, compute_logits);
+        }
+        self.forward_step_cpu_or_legacy(token_id, pos, compute_logits)
+    }
+
+    /// Full 64-layer single-command-buffer Apple Metal GPU decode step:
+    /// writes the token embedding into shared UMA memory, encodes ALL layers
+    /// (`rmsnorm`, optional Prism Hadamard, GDN `conv1d_silu` + `gdn_recurrent_step`,
+    /// FullAttn Q/K norm + partial RoPE + F16 KV write + FlashDecoding, SwiGLU FFN,
+    /// and optional final RMSNorm + LM head) into ONE concurrent `MTLCommandBuffer`,
+    /// and synchronizes ONCE via `commit_and_wait()`.
+    fn forward_step_metal_single_cb(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        compute_logits: bool,
+    ) -> Result<()> {
+        let (metal, weight_region) = self
+            .gpu
+            .as_ref()
+            .and_then(GpuComputeExecutor::as_metal)
+            .ok_or_else(|| anyhow::anyhow!("Metal executor unavailable for single-CB decode"))?;
+        let md = self
+            .metal_decode
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("BonsaiMetalDecodeState not initialized"))?;
+
+        md.ensure_kv_allocated(metal)?;
+
+        let n_embd = self.config.n_embd;
+        let n_ff = self.config.n_ff;
+        let n_head = self.config.n_head;
+        let n_head_kv = self.config.n_head_kv;
+        let head_dim_k = self.config.head_dim_k;
+        let rope_dim = self.config.rope_dim;
+        let rope_freq_base = self.config.rope_freq_base;
+        let rms_eps = self.config.rms_eps;
+        let conv_kernel = self.config.ssm_conv_kernel;
+        let conv_channels = self.config.conv_channels();
+        let history_len = conv_kernel.saturating_sub(1);
+        let head_k_dim = self.config.ssm_state_size;
+        let head_v_dim = self.config.ssm_state_size;
+        let num_k_heads = self.config.ssm_group_count;
+        let num_v_heads = self.config.ssm_time_step_rank;
+
+        // 1. Dequantize token embedding directly into shared UMA `md.x` buffer.
+        let tok_idx = token_id as usize;
+        let raw_file = self.gguf.raw_bytes();
+        let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+        let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
+        {
+            let x_host = &mut md.x.as_mut_slice::<f32>()?[..n_embd];
+            dequantize_row(self.token_embd.qtype, emb_row, x_host)?;
+            if self.prism.is_token_embd_inverse() {
+                self.prism.inverse_embedding_inplace(x_host)?;
+            }
+        }
+
+        // 2. Encode ALL 64 layers + optional LM head in ONE concurrent Metal command buffer.
+        let mut batch = metal.begin_concurrent_batch()?;
+        for (l, (layer, gpu_layer)) in self.layers.iter().zip(md.layers.iter()).enumerate() {
+            match (layer, gpu_layer) {
+                (
+                    BonsaiLayerWeights::GatedDeltaNet(lw),
+                    BonsaiMetalLayerState::GatedDeltaNet(gdn_gpu),
+                ) => {
+                    let qkv_buf = md.qkv.as_ref().expect("GDN qkv buffer");
+                    let conv_out_buf = md.conv_out.as_ref().expect("GDN conv_out buffer");
+                    let z_buf = md.z.as_ref().expect("GDN z buffer");
+                    let alpha_buf = md.alpha.as_ref().expect("GDN alpha buffer");
+                    let beta_buf = md.beta.as_ref().expect("GDN beta buffer");
+                    let gdn_out_buf = md.gdn_out.as_ref().expect("GDN out buffer");
+
+                    // 2a. Pre-attention RMSNorm + optional Prism Hadamard.
+                    batch.encode_rmsnorm_region(
+                        &md.x,
+                        0,
+                        weight_region,
+                        lw.attn_norm_ref.byte_offset,
+                        lw.attn_norm_ref.qtype,
+                        &md.norm,
+                        0,
+                        n_embd,
+                        rms_eps,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    let any_rot = lw.attn_qkv.hadamard
+                        || lw.attn_gate.hadamard
+                        || lw.ssm_alpha.hadamard
+                        || lw.ssm_beta.hadamard;
+                    let all_rot = lw.attn_qkv.hadamard
+                        && lw.attn_gate.hadamard
+                        && lw.ssm_alpha.hadamard
+                        && lw.ssm_beta.hadamard;
+                    let (unrot_in, rot_in) = encode_metal_optional_hadamard_inputs(
+                        &mut batch,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        &md.norm,
+                        &md.norm_rot,
+                        n_embd,
+                        1,
+                        any_rot,
+                        all_rot,
+                    )?;
+
+                    // 2b. Concurrent GDN input projections (`qkv`, `z`, `alpha`, `beta`).
+                    let qkv_in = if lw.attn_qkv.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+                    let gate_in = if lw.attn_gate.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+                    let alpha_in = if lw.ssm_alpha.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+                    let beta_in = if lw.ssm_beta.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+
+                    batch.encode_matvec_quant(
+                        lw.attn_qkv.qtype,
+                        weight_region,
+                        lw.attn_qkv.range.start,
+                        lw.attn_qkv.out_rows,
+                        lw.attn_qkv.in_cols,
+                        qkv_in,
+                        0,
+                        qkv_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_quant(
+                        lw.attn_gate.qtype,
+                        weight_region,
+                        lw.attn_gate.range.start,
+                        lw.attn_gate.out_rows,
+                        lw.attn_gate.in_cols,
+                        gate_in,
+                        0,
+                        z_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_quant(
+                        lw.ssm_alpha.qtype,
+                        weight_region,
+                        lw.ssm_alpha.range.start,
+                        lw.ssm_alpha.out_rows,
+                        lw.ssm_alpha.in_cols,
+                        alpha_in,
+                        0,
+                        alpha_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_quant(
+                        lw.ssm_beta.qtype,
+                        weight_region,
+                        lw.ssm_beta.range.start,
+                        lw.ssm_beta.out_rows,
+                        lw.ssm_beta.in_cols,
+                        beta_in,
+                        0,
+                        beta_buf,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    // 2c. Causal depthwise conv1d + SiLU + ring-buffer write.
+                    batch.encode_gdn_conv1d_silu(
+                        qkv_buf,
+                        0,
+                        conv_out_buf,
+                        0,
+                        &gdn_gpu.conv_state,
+                        0,
+                        weight_region,
+                        lw.ssm_conv1d_ref.byte_offset,
+                        lw.ssm_conv1d_ref.qtype,
+                        gdn_gpu.conv_cursor,
+                        conv_channels,
+                        conv_kernel,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    // 2d. Fused L2-norm + GDN recurrence + gated RMSNorm + optional gdn_v_grouped.
+                    batch.encode_gdn_recurrent_step(
+                        conv_out_buf,
+                        0,
+                        z_buf,
+                        0,
+                        alpha_buf,
+                        0,
+                        beta_buf,
+                        0,
+                        weight_region,
+                        lw.ssm_a_ref.byte_offset,
+                        lw.ssm_a_ref.qtype,
+                        lw.ssm_dt_bias_ref.byte_offset,
+                        lw.ssm_dt_bias_ref.qtype,
+                        lw.ssm_norm_ref.byte_offset,
+                        lw.ssm_norm_ref.qtype,
+                        &gdn_gpu.ssm_state,
+                        0,
+                        gdn_out_buf,
+                        0,
+                        num_k_heads,
+                        num_v_heads,
+                        head_k_dim,
+                        head_v_dim,
+                        rms_eps,
+                        lw.ssm_out_gdn_v_grouped,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    // 2e. Optional Prism Hadamard + `ssm_out` + residual add.
+                    if lw.ssm_out.hadamard && self.prism.enabled {
+                        encode_metal_hadamard_batch_inplace(
+                            &mut batch,
+                            &self.prism,
+                            &md.hadamard_signs,
+                            gdn_out_buf,
+                            lw.ssm_out.in_cols,
+                            1,
+                        )?;
+                    }
+                    batch.encode_matvec_quant(
+                        lw.ssm_out.qtype,
+                        weight_region,
+                        lw.ssm_out.range.start,
+                        lw.ssm_out.out_rows,
+                        lw.ssm_out.in_cols,
+                        gdn_out_buf,
+                        0,
+                        &md.proj,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+                    batch.encode_vec_add(&md.x, 0, &md.proj, 0, n_embd)?;
+                    batch.memory_barrier()?;
+
+                    // 2f. Post-attention RMSNorm + SwiGLU FFN + residual add.
+                    encode_metal_ffn_single_token(
+                        &mut batch,
+                        weight_region,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        lw.post_attention_norm_ref,
+                        &lw.ffn_gate,
+                        &lw.ffn_up,
+                        &lw.ffn_down,
+                        &md.x,
+                        &md.norm,
+                        &md.norm_rot,
+                        &md.ffn_gate,
+                        &md.ffn_up,
+                        &md.ffn_hidden,
+                        &md.proj,
+                        n_embd,
+                        n_ff,
+                        rms_eps,
+                    )?;
+                }
+                (
+                    BonsaiLayerWeights::FullAttention(lw),
+                    BonsaiMetalLayerState::FullAttention(fa_gpu),
+                ) => {
+                    let q_full_buf = md.q_full.as_ref().expect("FullAttn q_full buffer");
+                    let k_buf = md.k_cur.as_ref().expect("FullAttn k_cur buffer");
+                    let v_buf = md.v_cur.as_ref().expect("FullAttn v_cur buffer");
+                    let attn_out_buf = md.attn_out.as_ref().expect("FullAttn attn_out buffer");
+                    let k_cache = fa_gpu.k_cache.as_ref().expect("FullAttn k_cache allocated");
+                    let v_cache = fa_gpu.v_cache.as_ref().expect("FullAttn v_cache allocated");
+
+                    // 2a. Pre-attention RMSNorm + optional Prism Hadamard.
+                    batch.encode_rmsnorm_region(
+                        &md.x,
+                        0,
+                        weight_region,
+                        lw.attn_norm_ref.byte_offset,
+                        lw.attn_norm_ref.qtype,
+                        &md.norm,
+                        0,
+                        n_embd,
+                        rms_eps,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    let any_rot = lw.attn_q.hadamard || lw.attn_k.hadamard || lw.attn_v.hadamard;
+                    let all_rot = lw.attn_q.hadamard && lw.attn_k.hadamard && lw.attn_v.hadamard;
+                    let (unrot_in, rot_in) = encode_metal_optional_hadamard_inputs(
+                        &mut batch,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        &md.norm,
+                        &md.norm_rot,
+                        n_embd,
+                        1,
+                        any_rot,
+                        all_rot,
+                    )?;
+
+                    // 2b. Concurrent Q/K/V projections.
+                    let q_in = if lw.attn_q.hadamard { rot_in } else { unrot_in };
+                    let k_in = if lw.attn_k.hadamard { rot_in } else { unrot_in };
+                    let v_in = if lw.attn_v.hadamard { rot_in } else { unrot_in };
+
+                    batch.encode_matvec_quant(
+                        lw.attn_q.qtype,
+                        weight_region,
+                        lw.attn_q.range.start,
+                        lw.attn_q.out_rows,
+                        lw.attn_q.in_cols,
+                        q_in,
+                        0,
+                        q_full_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_quant(
+                        lw.attn_k.qtype,
+                        weight_region,
+                        lw.attn_k.range.start,
+                        lw.attn_k.out_rows,
+                        lw.attn_k.in_cols,
+                        k_in,
+                        0,
+                        k_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_quant(
+                        lw.attn_v.qtype,
+                        weight_region,
+                        lw.attn_v.range.start,
+                        lw.attn_v.out_rows,
+                        lw.attn_v.in_cols,
+                        v_in,
+                        0,
+                        v_buf,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    // 2c. Full Attention step: Q/K RMSNorm + partial NeoX RoPE + GPU F16 KV write
+                    //     + barrier + causal GQA FlashDecoding + sigmoid(q_gate).
+                    batch.encode_bonsai_full_attn_step(
+                        q_full_buf,
+                        0,
+                        k_buf,
+                        0,
+                        v_buf,
+                        0,
+                        weight_region,
+                        lw.attn_q_norm_ref.byte_offset,
+                        lw.attn_q_norm_ref.qtype,
+                        lw.attn_k_norm_ref.byte_offset,
+                        lw.attn_k_norm_ref.qtype,
+                        k_cache,
+                        0,
+                        v_cache,
+                        0,
+                        attn_out_buf,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim_k,
+                        rope_dim,
+                        rope_freq_base,
+                        pos,
+                        rms_eps,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    // 2d. Optional Prism Hadamard + `attn_output` + residual add.
+                    if lw.attn_output.hadamard && self.prism.enabled {
+                        encode_metal_hadamard_batch_inplace(
+                            &mut batch,
+                            &self.prism,
+                            &md.hadamard_signs,
+                            attn_out_buf,
+                            lw.attn_output.in_cols,
+                            1,
+                        )?;
+                    }
+                    batch.encode_matvec_quant(
+                        lw.attn_output.qtype,
+                        weight_region,
+                        lw.attn_output.range.start,
+                        lw.attn_output.out_rows,
+                        lw.attn_output.in_cols,
+                        attn_out_buf,
+                        0,
+                        &md.proj,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+                    batch.encode_vec_add(&md.x, 0, &md.proj, 0, n_embd)?;
+                    batch.memory_barrier()?;
+
+                    // 2e. Post-attention RMSNorm + SwiGLU FFN + residual add.
+                    encode_metal_ffn_single_token(
+                        &mut batch,
+                        weight_region,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        lw.post_attention_norm_ref,
+                        &lw.ffn_gate,
+                        &lw.ffn_up,
+                        &lw.ffn_down,
+                        &md.x,
+                        &md.norm,
+                        &md.norm_rot,
+                        &md.ffn_gate,
+                        &md.ffn_up,
+                        &md.ffn_hidden,
+                        &md.proj,
+                        n_embd,
+                        n_ff,
+                        rms_eps,
+                    )?;
+                }
+                _ => bail!("Metal GPU layer topology mismatch at layer {l}"),
+            }
+        }
+
+        // 3. Final RMSNorm + LM head projection (skipped on non-final prompt tokens).
+        if compute_logits {
+            batch.encode_rmsnorm_region(
+                &md.x,
+                0,
+                weight_region,
+                self.output_norm_ref.byte_offset,
+                self.output_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+            if self.output_weight.hadamard && self.prism.enabled {
+                encode_metal_hadamard_batch_inplace(
+                    &mut batch,
+                    &self.prism,
+                    &md.hadamard_signs,
+                    &md.norm,
+                    n_embd,
+                    1,
+                )?;
+            }
+            batch.encode_matvec_quant(
+                self.output_weight.qtype,
+                weight_region,
+                self.output_weight.range.start,
+                self.output_weight.out_rows,
+                self.output_weight.in_cols,
+                &md.norm,
+                0,
+                &md.logits,
+                0,
+            )?;
+        }
+
+        // 4. Commit and wait ONCE for the entire 64-layer token forward pass!
+        batch.commit_and_wait()?;
+
+        // Atomically advance GDN conv ring cursors and sequence length after GPU completion.
+        if history_len > 0 {
+            let hist_u32 = history_len as u32;
+            for gpu_layer in &mut md.layers {
+                if let BonsaiMetalLayerState::GatedDeltaNet(gdn_gpu) = gpu_layer {
+                    gdn_gpu.conv_cursor = (gdn_gpu.conv_cursor + 1) % hist_u32;
+                }
+            }
+        }
+        md.gpu_seq_len = md.gpu_seq_len.max(pos + 1);
+
+        if compute_logits {
+            let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
+            self.scratch.logits.copy_from_slice(gpu_logits);
+        }
+
+        Ok(())
+    }
+
+    /// Batched multi-token (`B = 2..=16`) single-command-buffer Apple Metal
+    /// prompt prefill chunk: batches all heavy quantized linear projections via
+    /// `encode_matvec_multi_token` (reading each quantized weight block ONCE per
+    /// tile across all `B` tokens) and encodes sequential GDN recurrence +
+    /// parallel causal FullAttn inside ONE single `MTLCommandBuffer` per chunk.
+    fn forward_prefill_chunk_metal_single_cb(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        let batch_len = tokens.len();
+        ensure!(batch_len > 0, "empty prefill chunk");
+        if batch_len == 1 {
+            return self.forward_step_metal_single_cb(tokens[0], pos0, compute_last_logits);
+        }
+
+        let (metal, weight_region) = self
+            .gpu
+            .as_ref()
+            .and_then(GpuComputeExecutor::as_metal)
+            .ok_or_else(|| anyhow::anyhow!("Metal executor unavailable for batched prefill"))?;
+        let md = self
+            .metal_decode
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("BonsaiMetalDecodeState not initialized"))?;
+
+        md.ensure_kv_allocated(metal)?;
+        md.ensure_prefill_scratch(metal, &self.config, batch_len)?;
+
+        let n_embd = self.config.n_embd;
+        let n_ff = self.config.n_ff;
+        let n_head = self.config.n_head;
+        let n_head_kv = self.config.n_head_kv;
+        let head_dim_k = self.config.head_dim_k;
+        let rope_dim = self.config.rope_dim;
+        let rope_freq_base = self.config.rope_freq_base;
+        let rms_eps = self.config.rms_eps;
+        let conv_kernel = self.config.ssm_conv_kernel;
+        let conv_channels = self.config.conv_channels();
+        let history_len = conv_kernel.saturating_sub(1);
+        let head_k_dim = self.config.ssm_state_size;
+        let head_v_dim = self.config.ssm_state_size;
+        let num_k_heads = self.config.ssm_group_count;
+        let num_v_heads = self.config.ssm_time_step_rank;
+        let ssm_inner = self.config.ssm_inner_size;
+        let q_total = n_head * head_dim_k;
+        let q_full_out = q_total * 2;
+        let kv_out = n_head_kv * head_dim_k;
+        let f32_bytes = std::mem::size_of::<f32>();
+
+        // 1. Dequantize all `B` token embeddings directly into UMA `pf.x`.
+        let raw_file = self.gguf.raw_bytes();
+        {
+            let pf = md.prefill.as_mut().expect("prefill scratch allocated");
+            let x_host = pf.x.as_mut_slice::<f32>()?;
+            for (t, &tok) in tokens.iter().enumerate() {
+                let tok_idx = tok as usize;
+                let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+                let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
+                let dst = &mut x_host[t * n_embd..(t + 1) * n_embd];
+                dequantize_row(self.token_embd.qtype, emb_row, dst)?;
+                if self.prism.is_token_embd_inverse() {
+                    self.prism.inverse_embedding_inplace(dst)?;
+                }
+            }
+        }
+
+        let pf = md.prefill.as_ref().expect("prefill scratch allocated");
+        let mut new_cursors: Vec<(usize, u32)> = Vec::with_capacity(self.layers.len());
+
+        // 2. Encode ALL 64 layers for the entire B-token chunk in ONE Metal command buffer.
+        let mut batch = metal.begin_concurrent_batch()?;
+        for (l, (layer, gpu_layer)) in self.layers.iter().zip(md.layers.iter()).enumerate() {
+            match (layer, gpu_layer) {
+                (
+                    BonsaiLayerWeights::GatedDeltaNet(lw),
+                    BonsaiMetalLayerState::GatedDeltaNet(gdn_gpu),
+                ) => {
+                    let qkv_buf = pf.qkv.as_ref().expect("prefill GDN qkv");
+                    let conv_out_single = md.conv_out.as_ref().expect("single GDN conv_out");
+                    let z_buf = pf.z.as_ref().expect("prefill GDN z");
+                    let alpha_buf = pf.alpha.as_ref().expect("prefill GDN alpha");
+                    let beta_buf = pf.beta.as_ref().expect("prefill GDN beta");
+                    let gdn_out_buf = pf.gdn_out.as_ref().expect("prefill GDN out");
+
+                    // 2a. Concurrent pre-attention RMSNorm across all B tokens.
+                    for t in 0..batch_len {
+                        let off = t * n_embd * f32_bytes;
+                        batch.encode_rmsnorm_region(
+                            &pf.x,
+                            off,
+                            weight_region,
+                            lw.attn_norm_ref.byte_offset,
+                            lw.attn_norm_ref.qtype,
+                            &pf.norm,
+                            off,
+                            n_embd,
+                            rms_eps,
+                        )?;
+                    }
+                    batch.memory_barrier()?;
+
+                    let any_rot = lw.attn_qkv.hadamard
+                        || lw.attn_gate.hadamard
+                        || lw.ssm_alpha.hadamard
+                        || lw.ssm_beta.hadamard;
+                    let all_rot = lw.attn_qkv.hadamard
+                        && lw.attn_gate.hadamard
+                        && lw.ssm_alpha.hadamard
+                        && lw.ssm_beta.hadamard;
+                    let (unrot_in, rot_in) = encode_metal_optional_hadamard_inputs(
+                        &mut batch,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        &pf.norm,
+                        &pf.norm_rot,
+                        n_embd,
+                        batch_len,
+                        any_rot,
+                        all_rot,
+                    )?;
+
+                    // 2b. Batched multi-token GEMM for all 4 GDN input projections (CONCURRENT!).
+                    let qkv_in = if lw.attn_qkv.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+                    let gate_in = if lw.attn_gate.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+                    let alpha_in = if lw.ssm_alpha.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+                    let beta_in = if lw.ssm_beta.hadamard {
+                        rot_in
+                    } else {
+                        unrot_in
+                    };
+
+                    batch.encode_matvec_multi_token(
+                        lw.attn_qkv.qtype,
+                        weight_region,
+                        lw.attn_qkv.range.start,
+                        lw.attn_qkv.out_rows,
+                        lw.attn_qkv.in_cols,
+                        batch_len,
+                        qkv_in,
+                        0,
+                        qkv_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_multi_token(
+                        lw.attn_gate.qtype,
+                        weight_region,
+                        lw.attn_gate.range.start,
+                        lw.attn_gate.out_rows,
+                        lw.attn_gate.in_cols,
+                        batch_len,
+                        gate_in,
+                        0,
+                        z_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_multi_token(
+                        lw.ssm_alpha.qtype,
+                        weight_region,
+                        lw.ssm_alpha.range.start,
+                        lw.ssm_alpha.out_rows,
+                        lw.ssm_alpha.in_cols,
+                        batch_len,
+                        alpha_in,
+                        0,
+                        alpha_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_multi_token(
+                        lw.ssm_beta.qtype,
+                        weight_region,
+                        lw.ssm_beta.range.start,
+                        lw.ssm_beta.out_rows,
+                        lw.ssm_beta.in_cols,
+                        batch_len,
+                        beta_in,
+                        0,
+                        beta_buf,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    // 2c. Sequential causal conv1d + GDN recurrence across t = 0..B on GPU.
+                    let mut cursor = gdn_gpu.conv_cursor;
+                    for t in 0..batch_len {
+                        batch.encode_gdn_conv1d_silu(
+                            qkv_buf,
+                            t * conv_channels * f32_bytes,
+                            conv_out_single,
+                            0,
+                            &gdn_gpu.conv_state,
+                            0,
+                            weight_region,
+                            lw.ssm_conv1d_ref.byte_offset,
+                            lw.ssm_conv1d_ref.qtype,
+                            cursor,
+                            conv_channels,
+                            conv_kernel,
+                        )?;
+                        if history_len > 0 {
+                            cursor = (cursor + 1) % (history_len as u32);
+                        }
+                        batch.memory_barrier()?;
+
+                        batch.encode_gdn_recurrent_step(
+                            conv_out_single,
+                            0,
+                            z_buf,
+                            t * ssm_inner * f32_bytes,
+                            alpha_buf,
+                            t * num_v_heads * f32_bytes,
+                            beta_buf,
+                            t * num_v_heads * f32_bytes,
+                            weight_region,
+                            lw.ssm_a_ref.byte_offset,
+                            lw.ssm_a_ref.qtype,
+                            lw.ssm_dt_bias_ref.byte_offset,
+                            lw.ssm_dt_bias_ref.qtype,
+                            lw.ssm_norm_ref.byte_offset,
+                            lw.ssm_norm_ref.qtype,
+                            &gdn_gpu.ssm_state,
+                            0,
+                            gdn_out_buf,
+                            t * ssm_inner * f32_bytes,
+                            num_k_heads,
+                            num_v_heads,
+                            head_k_dim,
+                            head_v_dim,
+                            rms_eps,
+                            lw.ssm_out_gdn_v_grouped,
+                        )?;
+                        batch.memory_barrier()?;
+                    }
+                    new_cursors.push((l, cursor));
+
+                    // 2d. Optional Prism Hadamard across B tokens + batched `ssm_out` + residual.
+                    if lw.ssm_out.hadamard && self.prism.enabled {
+                        encode_metal_hadamard_batch_inplace(
+                            &mut batch,
+                            &self.prism,
+                            &md.hadamard_signs,
+                            gdn_out_buf,
+                            lw.ssm_out.in_cols,
+                            batch_len,
+                        )?;
+                    }
+                    batch.encode_matvec_multi_token(
+                        lw.ssm_out.qtype,
+                        weight_region,
+                        lw.ssm_out.range.start,
+                        lw.ssm_out.out_rows,
+                        lw.ssm_out.in_cols,
+                        batch_len,
+                        gdn_out_buf,
+                        0,
+                        &pf.proj,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+                    batch.encode_vec_add(&pf.x, 0, &pf.proj, 0, batch_len * n_embd)?;
+                    batch.memory_barrier()?;
+
+                    // 2e. Batched post-attention RMSNorm + SwiGLU FFN + residual add.
+                    encode_metal_ffn_multi_token(
+                        &mut batch,
+                        weight_region,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        lw.post_attention_norm_ref,
+                        &lw.ffn_gate,
+                        &lw.ffn_up,
+                        &lw.ffn_down,
+                        &pf.x,
+                        &pf.norm,
+                        &pf.norm_rot,
+                        &pf.ffn_gate,
+                        &pf.ffn_up,
+                        &pf.ffn_hidden,
+                        &pf.proj,
+                        n_embd,
+                        n_ff,
+                        batch_len,
+                        rms_eps,
+                    )?;
+                }
+                (
+                    BonsaiLayerWeights::FullAttention(lw),
+                    BonsaiMetalLayerState::FullAttention(fa_gpu),
+                ) => {
+                    let q_full_buf = pf.q_full.as_ref().expect("prefill FullAttn q_full");
+                    let k_buf = pf.k.as_ref().expect("prefill FullAttn k");
+                    let v_buf = pf.v.as_ref().expect("prefill FullAttn v");
+                    let attn_out_buf = pf.attn_out.as_ref().expect("prefill FullAttn out");
+                    let k_cache = fa_gpu.k_cache.as_ref().expect("FullAttn k_cache allocated");
+                    let v_cache = fa_gpu.v_cache.as_ref().expect("FullAttn v_cache allocated");
+
+                    // 2a. Concurrent pre-attention RMSNorm across all B tokens.
+                    for t in 0..batch_len {
+                        let off = t * n_embd * f32_bytes;
+                        batch.encode_rmsnorm_region(
+                            &pf.x,
+                            off,
+                            weight_region,
+                            lw.attn_norm_ref.byte_offset,
+                            lw.attn_norm_ref.qtype,
+                            &pf.norm,
+                            off,
+                            n_embd,
+                            rms_eps,
+                        )?;
+                    }
+                    batch.memory_barrier()?;
+
+                    let any_rot = lw.attn_q.hadamard || lw.attn_k.hadamard || lw.attn_v.hadamard;
+                    let all_rot = lw.attn_q.hadamard && lw.attn_k.hadamard && lw.attn_v.hadamard;
+                    let (unrot_in, rot_in) = encode_metal_optional_hadamard_inputs(
+                        &mut batch,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        &pf.norm,
+                        &pf.norm_rot,
+                        n_embd,
+                        batch_len,
+                        any_rot,
+                        all_rot,
+                    )?;
+
+                    // 2b. Batched multi-token Q/K/V GEMM (CONCURRENT!).
+                    let q_in = if lw.attn_q.hadamard { rot_in } else { unrot_in };
+                    let k_in = if lw.attn_k.hadamard { rot_in } else { unrot_in };
+                    let v_in = if lw.attn_v.hadamard { rot_in } else { unrot_in };
+
+                    batch.encode_matvec_multi_token(
+                        lw.attn_q.qtype,
+                        weight_region,
+                        lw.attn_q.range.start,
+                        lw.attn_q.out_rows,
+                        lw.attn_q.in_cols,
+                        batch_len,
+                        q_in,
+                        0,
+                        q_full_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_multi_token(
+                        lw.attn_k.qtype,
+                        weight_region,
+                        lw.attn_k.range.start,
+                        lw.attn_k.out_rows,
+                        lw.attn_k.in_cols,
+                        batch_len,
+                        k_in,
+                        0,
+                        k_buf,
+                        0,
+                    )?;
+                    batch.encode_matvec_multi_token(
+                        lw.attn_v.qtype,
+                        weight_region,
+                        lw.attn_v.range.start,
+                        lw.attn_v.out_rows,
+                        lw.attn_v.in_cols,
+                        batch_len,
+                        v_in,
+                        0,
+                        v_buf,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+
+                    // 2c. Stage 1: Q/K norm + partial RoPE + F16 KV write for all B tokens
+                    //     CONCURRENTLY (disjoint `pos0 + t` KV slots and disjoint Q/K/V slices).
+                    for t in 0..batch_len {
+                        batch.encode_bonsai_qkv_prep_and_kv_write(
+                            q_full_buf,
+                            t * q_full_out * f32_bytes,
+                            k_buf,
+                            t * kv_out * f32_bytes,
+                            v_buf,
+                            t * kv_out * f32_bytes,
+                            weight_region,
+                            lw.attn_q_norm_ref.byte_offset,
+                            lw.attn_q_norm_ref.qtype,
+                            lw.attn_k_norm_ref.byte_offset,
+                            lw.attn_k_norm_ref.qtype,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            rope_dim,
+                            rope_freq_base,
+                            pos0 + t,
+                            rms_eps,
+                        )?;
+                    }
+                    batch.memory_barrier()?;
+
+                    // 2d. Stage 2: Causal FlashDecoding + sigmoid(q_gate) for all B tokens
+                    //     CONCURRENTLY (each attends strictly over `0..=(pos0 + t)`).
+                    for t in 0..batch_len {
+                        batch.encode_bonsai_full_attn_decode(
+                            q_full_buf,
+                            t * q_full_out * f32_bytes,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            attn_out_buf,
+                            t * q_total * f32_bytes,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            pos0 + t,
+                        )?;
+                    }
+                    batch.memory_barrier()?;
+
+                    // 2e. Optional Prism Hadamard across B tokens + batched `attn_output` + residual.
+                    if lw.attn_output.hadamard && self.prism.enabled {
+                        encode_metal_hadamard_batch_inplace(
+                            &mut batch,
+                            &self.prism,
+                            &md.hadamard_signs,
+                            attn_out_buf,
+                            lw.attn_output.in_cols,
+                            batch_len,
+                        )?;
+                    }
+                    batch.encode_matvec_multi_token(
+                        lw.attn_output.qtype,
+                        weight_region,
+                        lw.attn_output.range.start,
+                        lw.attn_output.out_rows,
+                        lw.attn_output.in_cols,
+                        batch_len,
+                        attn_out_buf,
+                        0,
+                        &pf.proj,
+                        0,
+                    )?;
+                    batch.memory_barrier()?;
+                    batch.encode_vec_add(&pf.x, 0, &pf.proj, 0, batch_len * n_embd)?;
+                    batch.memory_barrier()?;
+
+                    // 2f. Batched post-attention RMSNorm + SwiGLU FFN + residual add.
+                    encode_metal_ffn_multi_token(
+                        &mut batch,
+                        weight_region,
+                        &self.prism,
+                        &md.hadamard_signs,
+                        lw.post_attention_norm_ref,
+                        &lw.ffn_gate,
+                        &lw.ffn_up,
+                        &lw.ffn_down,
+                        &pf.x,
+                        &pf.norm,
+                        &pf.norm_rot,
+                        &pf.ffn_gate,
+                        &pf.ffn_up,
+                        &pf.ffn_hidden,
+                        &pf.proj,
+                        n_embd,
+                        n_ff,
+                        batch_len,
+                        rms_eps,
+                    )?;
+                }
+                _ => bail!("Metal GPU layer topology mismatch at layer {l}"),
+            }
+        }
+
+        // 3. Final RMSNorm + LM head ONLY for the final token `t = batch_len - 1`.
+        if compute_last_logits {
+            let last_x_off = (batch_len - 1) * n_embd * f32_bytes;
+            batch.encode_rmsnorm_region(
+                &pf.x,
+                last_x_off,
+                weight_region,
+                self.output_norm_ref.byte_offset,
+                self.output_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+            if self.output_weight.hadamard && self.prism.enabled {
+                encode_metal_hadamard_batch_inplace(
+                    &mut batch,
+                    &self.prism,
+                    &md.hadamard_signs,
+                    &md.norm,
+                    n_embd,
+                    1,
+                )?;
+            }
+            batch.encode_matvec_quant(
+                self.output_weight.qtype,
+                weight_region,
+                self.output_weight.range.start,
+                self.output_weight.out_rows,
+                self.output_weight.in_cols,
+                &md.norm,
+                0,
+                &md.logits,
+                0,
+            )?;
+        }
+
+        // 4. Commit and wait ONCE for the entire B-token chunk!
+        batch.commit_and_wait()?;
+
+        for (l, cursor) in new_cursors {
+            if let BonsaiMetalLayerState::GatedDeltaNet(gdn_gpu) = &mut md.layers[l] {
+                gdn_gpu.conv_cursor = cursor;
+            }
+        }
+        md.gpu_seq_len = md.gpu_seq_len.max(pos0 + batch_len);
+
+        if compute_last_logits {
+            let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
+            self.scratch.logits.copy_from_slice(gpu_logits);
+        }
+
+        Ok(())
+    }
+
+    fn forward_step_cpu_or_legacy(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        compute_logits: bool,
+    ) -> Result<()> {
+        let tok_idx = token_id as usize;
         let raw_file = self.gguf.raw_bytes();
         let n_head = self.config.n_head;
         let n_head_kv = self.config.n_head_kv;
@@ -1345,7 +3388,7 @@ impl NativeBonsaiEngine {
                         &mut self.scratch.normed,
                     );
 
-                    // Transform `normed` once if either attn_qkv or attn_gate is Hadamard-folded.
+                    // Transform `normed` once if any GDN projection is Hadamard-folded.
                     let need_attn_rot = layer.attn_qkv.hadamard
                         || layer.attn_gate.hadamard
                         || layer.ssm_beta.hadamard
@@ -1362,53 +3405,30 @@ impl NativeBonsaiEngine {
                     } else {
                         &self.scratch.normed[..]
                     };
-                    run_matvec(
-                        raw_file,
-                        &layer.attn_qkv,
-                        qkv_in,
-                        &mut self.scratch.qkv_mixed,
-                        isa,
-                        num_threads,
-                    )?;
-
                     let gate_in = if layer.attn_gate.hadamard {
                         &self.scratch.normed_rot[..]
                     } else {
                         &self.scratch.normed[..]
                     };
-                    run_matvec(
-                        raw_file,
-                        &layer.attn_gate,
-                        gate_in,
-                        &mut self.scratch.z_gate,
-                        isa,
-                        num_threads,
-                    )?;
-
-                    let beta_in = if layer.ssm_beta.hadamard {
-                        &self.scratch.normed_rot[..]
-                    } else {
-                        &self.scratch.normed[..]
-                    };
-                    run_matvec(
-                        raw_file,
-                        &layer.ssm_beta,
-                        beta_in,
-                        &mut self.scratch.beta_raw,
-                        isa,
-                        num_threads,
-                    )?;
-
                     let alpha_in = if layer.ssm_alpha.hadamard {
                         &self.scratch.normed_rot[..]
                     } else {
                         &self.scratch.normed[..]
                     };
-                    run_matvec(
+                    let beta_in = if layer.ssm_beta.hadamard {
+                        &self.scratch.normed_rot[..]
+                    } else {
+                        &self.scratch.normed[..]
+                    };
+                    run_matvec_batch(
+                        self.gpu.as_ref(),
                         raw_file,
-                        &layer.ssm_alpha,
-                        alpha_in,
-                        &mut self.scratch.alpha_raw,
+                        &mut [
+                            (&layer.attn_qkv, qkv_in, &mut self.scratch.qkv_mixed[..]),
+                            (&layer.attn_gate, gate_in, &mut self.scratch.z_gate[..]),
+                            (&layer.ssm_alpha, alpha_in, &mut self.scratch.alpha_raw[..]),
+                            (&layer.ssm_beta, beta_in, &mut self.scratch.beta_raw[..]),
+                        ],
                         isa,
                         num_threads,
                     )?;
@@ -1518,6 +3538,7 @@ impl NativeBonsaiEngine {
                         &self.scratch.gdn_out[..]
                     };
                     run_matvec(
+                        self.gpu.as_ref(),
                         raw_file,
                         &layer.ssm_out,
                         ssm_out_in,
@@ -1529,6 +3550,7 @@ impl NativeBonsaiEngine {
                     // 2g. Residual add + post-attention RMSNorm + SwiGLU FFN + residual add.
                     add_inplace(&mut self.scratch.x, &self.scratch.proj);
                     run_ffn_block(
+                        self.gpu.as_ref(),
                         raw_file,
                         &self.prism,
                         &layer.post_attention_norm,
@@ -1572,27 +3594,14 @@ impl NativeBonsaiEngine {
                         &self.scratch.normed[..]
                     };
 
-                    run_matvec(
+                    run_matvec_batch(
+                        self.gpu.as_ref(),
                         raw_file,
-                        &layer.attn_q,
-                        q_in,
-                        &mut self.scratch.q_full,
-                        isa,
-                        num_threads,
-                    )?;
-                    run_matvec(
-                        raw_file,
-                        &layer.attn_k,
-                        k_in,
-                        &mut self.scratch.k,
-                        isa,
-                        num_threads,
-                    )?;
-                    run_matvec(
-                        raw_file,
-                        &layer.attn_v,
-                        v_in,
-                        &mut self.scratch.v,
+                        &mut [
+                            (&layer.attn_q, q_in, &mut self.scratch.q_full[..]),
+                            (&layer.attn_k, k_in, &mut self.scratch.k[..]),
+                            (&layer.attn_v, v_in, &mut self.scratch.v[..]),
+                        ],
                         isa,
                         num_threads,
                     )?;
@@ -1702,6 +3711,7 @@ impl NativeBonsaiEngine {
                         &self.scratch.attn_ctx[..]
                     };
                     run_matvec(
+                        self.gpu.as_ref(),
                         raw_file,
                         &layer.attn_output,
                         o_in,
@@ -1713,6 +3723,7 @@ impl NativeBonsaiEngine {
                     // 2f. Residual add + post-attention RMSNorm + SwiGLU FFN + residual add.
                     add_inplace(&mut self.scratch.x, &self.scratch.proj);
                     run_ffn_block(
+                        self.gpu.as_ref(),
                         raw_file,
                         &self.prism,
                         &layer.post_attention_norm,
@@ -1746,6 +3757,7 @@ impl NativeBonsaiEngine {
                 &self.scratch.normed[..]
             };
             run_matvec(
+                self.gpu.as_ref(),
                 raw_file,
                 &self.output_weight,
                 lm_in,
@@ -1756,6 +3768,697 @@ impl NativeBonsaiEngine {
         }
 
         Ok(())
+    }
+
+    /// CPU / non-single-CB micro-batched multi-token prompt prefill chunk
+    /// (`B = 2..=8`), reading each quantized weight matrix ONCE per chunk via
+    /// `k_quants::matvec_batch_q8_0` (or `metal.matvec_quant_multi_token` when
+    /// running Metal with single-CB disabled).
+    fn forward_prefill_chunk_cpu(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        let batch_len = tokens.len();
+        ensure!(batch_len > 0, "empty prefill chunk");
+        if batch_len == 1 {
+            return self.forward_step_cpu_or_legacy(tokens[0], pos0, compute_last_logits);
+        }
+
+        let raw_file = self.gguf.raw_bytes();
+        let n_embd = self.config.n_embd;
+        let n_ff = self.config.n_ff;
+        let n_head = self.config.n_head;
+        let n_head_kv = self.config.n_head_kv;
+        let head_dim_k = self.config.head_dim_k;
+        let head_dim_v = self.config.head_dim_v;
+        let gqa_group = n_head / n_head_kv;
+        let rms_eps = self.config.rms_eps;
+        let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
+        let conv_kernel = self.config.ssm_conv_kernel;
+        let conv_channels = self.config.conv_channels();
+        let head_k_dim = self.config.ssm_state_size;
+        let head_v_dim = self.config.ssm_state_size;
+        let num_k_heads = self.config.ssm_group_count;
+        let num_v_heads = self.config.ssm_time_step_rank;
+        let ssm_inner = self.config.ssm_inner_size;
+        let key_dim_total = num_k_heads * head_k_dim;
+        let gdn_q_scale = 1.0f32 / (head_k_dim as f32).sqrt();
+        let q_total = n_head * head_dim_k;
+        let kv_total = n_head_kv * head_dim_k;
+        let has_gdn = self.config.num_recurrent_layers() > 0;
+        let has_fa = self.config.num_full_attention_layers() > 0;
+        let isa = self.cpu_isa;
+        let num_threads = self.num_threads;
+
+        let mut x_batch: Vec<Vec<f32>> = vec![vec![0.0f32; n_embd]; batch_len];
+        let mut normed_batch: Vec<Vec<f32>> = vec![vec![0.0f32; n_embd]; batch_len];
+        let mut normed_rot_batch: Vec<Vec<f32>> = vec![vec![0.0f32; n_embd]; batch_len];
+        let mut proj_batch: Vec<Vec<f32>> = vec![vec![0.0f32; n_embd]; batch_len];
+        let mut ffn_gate_batch: Vec<Vec<f32>> = vec![vec![0.0f32; n_ff]; batch_len];
+        let mut ffn_up_batch: Vec<Vec<f32>> = vec![vec![0.0f32; n_ff]; batch_len];
+
+        let mut qkv_batch: Vec<Vec<f32>> = if has_gdn {
+            vec![vec![0.0f32; conv_channels]; batch_len]
+        } else {
+            Vec::new()
+        };
+        let mut z_batch: Vec<Vec<f32>> = if has_gdn {
+            vec![vec![0.0f32; ssm_inner]; batch_len]
+        } else {
+            Vec::new()
+        };
+        let mut alpha_batch: Vec<Vec<f32>> = if has_gdn {
+            vec![vec![0.0f32; num_v_heads]; batch_len]
+        } else {
+            Vec::new()
+        };
+        let mut beta_batch: Vec<Vec<f32>> = if has_gdn {
+            vec![vec![0.0f32; num_v_heads]; batch_len]
+        } else {
+            Vec::new()
+        };
+        let mut gdn_out_batch: Vec<Vec<f32>> = if has_gdn {
+            vec![vec![0.0f32; ssm_inner]; batch_len]
+        } else {
+            Vec::new()
+        };
+
+        let mut q_full_batch: Vec<Vec<f32>> = if has_fa {
+            vec![vec![0.0f32; q_total * 2]; batch_len]
+        } else {
+            Vec::new()
+        };
+        let mut k_batch: Vec<Vec<f32>> = if has_fa {
+            vec![vec![0.0f32; kv_total]; batch_len]
+        } else {
+            Vec::new()
+        };
+        let mut v_batch: Vec<Vec<f32>> = if has_fa {
+            vec![vec![0.0f32; kv_total]; batch_len]
+        } else {
+            Vec::new()
+        };
+        let mut attn_ctx_batch: Vec<Vec<f32>> = if has_fa {
+            vec![vec![0.0f32; q_total]; batch_len]
+        } else {
+            Vec::new()
+        };
+
+        // 1. Dequantize token embeddings for all B tokens.
+        for (t, &tok) in tokens.iter().enumerate() {
+            let tok_idx = tok as usize;
+            let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+            let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
+            dequantize_row(self.token_embd.qtype, emb_row, &mut x_batch[t])?;
+            if self.prism.is_token_embd_inverse() {
+                self.prism.inverse_embedding_inplace(&mut x_batch[t])?;
+            }
+        }
+
+        // 2. Run all layers with batched linear projections + sequential state updates.
+        for l in 0..self.config.n_layers {
+            match &self.layers[l] {
+                BonsaiLayerWeights::GatedDeltaNet(layer) => {
+                    let need_attn_rot = layer.attn_qkv.hadamard
+                        || layer.attn_gate.hadamard
+                        || layer.ssm_beta.hadamard
+                        || layer.ssm_alpha.hadamard;
+                    for t in 0..batch_len {
+                        rms_norm_into(&x_batch[t], &layer.attn_norm, rms_eps, &mut normed_batch[t]);
+                        if need_attn_rot {
+                            self.prism.transform_activation_into(
+                                &normed_batch[t],
+                                &mut normed_rot_batch[t],
+                            )?;
+                        }
+                    }
+
+                    {
+                        let norm_refs: Vec<&[f32]> =
+                            normed_batch.iter().map(Vec::as_slice).collect();
+                        let rot_refs: Vec<&[f32]> =
+                            normed_rot_batch.iter().map(Vec::as_slice).collect();
+
+                        let qkv_xs = if layer.attn_qkv.hadamard {
+                            &rot_refs
+                        } else {
+                            &norm_refs
+                        };
+                        let gate_xs = if layer.attn_gate.hadamard {
+                            &rot_refs
+                        } else {
+                            &norm_refs
+                        };
+                        let alpha_xs = if layer.ssm_alpha.hadamard {
+                            &rot_refs
+                        } else {
+                            &norm_refs
+                        };
+                        let beta_xs = if layer.ssm_beta.hadamard {
+                            &rot_refs
+                        } else {
+                            &norm_refs
+                        };
+
+                        let mut qkv_outs: Vec<&mut [f32]> =
+                            qkv_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.attn_qkv,
+                            qkv_xs,
+                            &mut qkv_outs,
+                            isa,
+                            num_threads,
+                        )?;
+
+                        let mut z_outs: Vec<&mut [f32]> =
+                            z_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.attn_gate,
+                            gate_xs,
+                            &mut z_outs,
+                            isa,
+                            num_threads,
+                        )?;
+
+                        let mut alpha_outs: Vec<&mut [f32]> =
+                            alpha_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.ssm_alpha,
+                            alpha_xs,
+                            &mut alpha_outs,
+                            isa,
+                            num_threads,
+                        )?;
+
+                        let mut beta_outs: Vec<&mut [f32]> =
+                            beta_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.ssm_beta,
+                            beta_xs,
+                            &mut beta_outs,
+                            isa,
+                            num_threads,
+                        )?;
+                    }
+
+                    // Sequential causal conv1d + GDN recurrence + gated RMSNorm + Hadamard.
+                    let gdn_state = self.kv_cache.gdn_state_mut(l)?;
+                    let head_mat_len = head_k_dim * head_v_dim;
+                    let cur_tap = conv_kernel - 1;
+                    for t in 0..batch_len {
+                        let conv = gdn_state.conv_mut();
+                        let history_len = conv.history_len();
+                        for ((dst, &cur_val), w_row) in self
+                            .scratch
+                            .conv_out
+                            .iter_mut()
+                            .zip(qkv_batch[t].iter())
+                            .zip(layer.ssm_conv1d.chunks_exact(conv_kernel))
+                        {
+                            *dst = cur_val * w_row[cur_tap];
+                        }
+                        for tap in 0..history_len {
+                            let lag = history_len - tap;
+                            let hist = conv.history_lag(lag)?;
+                            for ((dst, &h_val), w_row) in self
+                                .scratch
+                                .conv_out
+                                .iter_mut()
+                                .zip(hist.iter())
+                                .zip(layer.ssm_conv1d.chunks_exact(conv_kernel))
+                            {
+                                *dst += h_val * w_row[tap];
+                            }
+                        }
+                        conv.push(&qkv_batch[t])?;
+
+                        for v in &mut self.scratch.conv_out {
+                            *v = silu(*v);
+                        }
+                        {
+                            let qk = &mut self.scratch.conv_out[..2 * key_dim_total];
+                            for head in qk.chunks_exact_mut(head_k_dim) {
+                                l2_norm_inplace(head, rms_eps);
+                            }
+                        }
+
+                        let q_conv = &self.scratch.conv_out[..key_dim_total];
+                        let k_conv = &self.scratch.conv_out[key_dim_total..2 * key_dim_total];
+                        let v_conv = &self.scratch.conv_out[2 * key_dim_total..];
+                        let state_all = gdn_state.state_slice_mut();
+                        gdn_recurrent_step(
+                            state_all,
+                            q_conv,
+                            k_conv,
+                            v_conv,
+                            &alpha_batch[t],
+                            &beta_batch[t],
+                            &layer.ssm_dt_bias,
+                            &layer.ssm_a,
+                            &mut self.scratch.gdn_out,
+                            num_k_heads,
+                            num_v_heads,
+                            head_k_dim,
+                            head_v_dim,
+                            head_mat_len,
+                            gdn_q_scale,
+                            isa,
+                            num_threads,
+                        );
+
+                        for vh in 0..num_v_heads {
+                            let off = vh * head_v_dim;
+                            let y_head = &mut self.scratch.gdn_out[off..off + head_v_dim];
+                            let z_head = &z_batch[t][off..off + head_v_dim];
+                            rms_norm_inplace(y_head, &layer.ssm_norm, rms_eps);
+                            for (y, &z) in y_head.iter_mut().zip(z_head.iter()) {
+                                *y *= silu(z);
+                            }
+                        }
+
+                        if layer.ssm_out.hadamard {
+                            if layer.ssm_out_gdn_v_grouped {
+                                permute_gdn_v_tiled_to_grouped_into(
+                                    &self.scratch.gdn_out,
+                                    &mut gdn_out_batch[t],
+                                    num_k_heads,
+                                    num_v_heads,
+                                    head_v_dim,
+                                )?;
+                                self.prism
+                                    .transform_activation_inplace(&mut gdn_out_batch[t])?;
+                            } else {
+                                self.prism.transform_activation_into(
+                                    &self.scratch.gdn_out,
+                                    &mut gdn_out_batch[t],
+                                )?;
+                            }
+                        } else {
+                            gdn_out_batch[t].copy_from_slice(&self.scratch.gdn_out);
+                        }
+                    }
+
+                    // Batched `ssm_out` projection + residual add.
+                    {
+                        let gdn_xs: Vec<&[f32]> = gdn_out_batch.iter().map(Vec::as_slice).collect();
+                        let mut proj_outs: Vec<&mut [f32]> =
+                            proj_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.ssm_out,
+                            &gdn_xs,
+                            &mut proj_outs,
+                            isa,
+                            num_threads,
+                        )?;
+                    }
+                    for (x, p) in x_batch.iter_mut().zip(proj_batch.iter()) {
+                        add_inplace(x, p);
+                    }
+
+                    // Batched FFN block.
+                    run_ffn_block_batch(
+                        self.gpu.as_ref(),
+                        raw_file,
+                        &self.prism,
+                        &layer.post_attention_norm,
+                        &layer.ffn_gate,
+                        &layer.ffn_up,
+                        &layer.ffn_down,
+                        rms_eps,
+                        isa,
+                        num_threads,
+                        &mut x_batch,
+                        &mut normed_batch,
+                        &mut normed_rot_batch,
+                        &mut ffn_gate_batch,
+                        &mut ffn_up_batch,
+                        &mut proj_batch,
+                    )?;
+                }
+                BonsaiLayerWeights::FullAttention(layer) => {
+                    let need_attn_rot =
+                        layer.attn_q.hadamard || layer.attn_k.hadamard || layer.attn_v.hadamard;
+                    for t in 0..batch_len {
+                        rms_norm_into(&x_batch[t], &layer.attn_norm, rms_eps, &mut normed_batch[t]);
+                        if need_attn_rot {
+                            self.prism.transform_activation_into(
+                                &normed_batch[t],
+                                &mut normed_rot_batch[t],
+                            )?;
+                        }
+                    }
+
+                    {
+                        let norm_refs: Vec<&[f32]> =
+                            normed_batch.iter().map(Vec::as_slice).collect();
+                        let rot_refs: Vec<&[f32]> =
+                            normed_rot_batch.iter().map(Vec::as_slice).collect();
+                        let q_xs = if layer.attn_q.hadamard {
+                            &rot_refs
+                        } else {
+                            &norm_refs
+                        };
+                        let k_xs = if layer.attn_k.hadamard {
+                            &rot_refs
+                        } else {
+                            &norm_refs
+                        };
+                        let v_xs = if layer.attn_v.hadamard {
+                            &rot_refs
+                        } else {
+                            &norm_refs
+                        };
+
+                        let mut q_outs: Vec<&mut [f32]> =
+                            q_full_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.attn_q,
+                            q_xs,
+                            &mut q_outs,
+                            isa,
+                            num_threads,
+                        )?;
+
+                        let mut k_outs: Vec<&mut [f32]> =
+                            k_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.attn_k,
+                            k_xs,
+                            &mut k_outs,
+                            isa,
+                            num_threads,
+                        )?;
+
+                        let mut v_outs: Vec<&mut [f32]> =
+                            v_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.attn_v,
+                            v_xs,
+                            &mut v_outs,
+                            isa,
+                            num_threads,
+                        )?;
+                    }
+
+                    // Per-token Q/K norm, partial RoPE, KV append, causal GQA, sigmoid gate, Hadamard.
+                    for t in 0..batch_len {
+                        let pos = pos0 + t;
+                        fill_imrope_cos_sin(
+                            pos,
+                            &self.inv_freq,
+                            self.config.rope_sections,
+                            &mut self.scratch.rope_cos,
+                            &mut self.scratch.rope_sin,
+                        );
+                        for h in 0..n_head {
+                            let full_off = h * head_dim_k * 2;
+                            let dst_off = h * head_dim_k;
+                            self.scratch.q[dst_off..dst_off + head_dim_k]
+                                .copy_from_slice(&q_full_batch[t][full_off..full_off + head_dim_k]);
+                            self.scratch.q_gate[dst_off..dst_off + head_dim_k].copy_from_slice(
+                                &q_full_batch[t][full_off + head_dim_k..full_off + head_dim_k * 2],
+                            );
+                            let qh = &mut self.scratch.q[dst_off..dst_off + head_dim_k];
+                            rms_norm_inplace(qh, &layer.attn_q_norm, rms_eps);
+                            apply_rope_partial_neox_inplace(
+                                qh,
+                                &self.scratch.rope_cos,
+                                &self.scratch.rope_sin,
+                            );
+                        }
+                        for kh in 0..n_head_kv {
+                            let k_slice = &mut k_batch[t][kh * head_dim_k..(kh + 1) * head_dim_k];
+                            rms_norm_inplace(k_slice, &layer.attn_k_norm, rms_eps);
+                            apply_rope_partial_neox_inplace(
+                                k_slice,
+                                &self.scratch.rope_cos,
+                                &self.scratch.rope_sin,
+                            );
+                        }
+
+                        self.kv_cache.append_kv(l, pos, &k_batch[t], &v_batch[t])?;
+                        let valid_range = self.kv_cache.valid_range(l, pos + 1);
+                        let kv_len = valid_range.len();
+                        let kv_layer = self.kv_cache.attention_layer(l)?;
+
+                        for h in 0..n_head {
+                            let kv_h = h / gqa_group;
+                            let q_head = &self.scratch.q[h * head_dim_k..(h + 1) * head_dim_k];
+                            let scores = &mut self.scratch.attn_scores[..kv_len];
+                            let mut max_score = f32::NEG_INFINITY;
+                            for (idx, kv_t) in valid_range.clone().enumerate() {
+                                let dot = kv_layer.dot_q_k_head(
+                                    kv_t,
+                                    kv_h,
+                                    q_head,
+                                    &mut self.scratch.kv_head_scratch,
+                                    isa,
+                                )?;
+                                let s = dot * attn_scale;
+                                scores[idx] = s;
+                                if s > max_score {
+                                    max_score = s;
+                                }
+                            }
+                            let mut exp_sum = 0.0f32;
+                            for s in scores.iter_mut() {
+                                let e = (*s - max_score).exp();
+                                *s = e;
+                                exp_sum += e;
+                            }
+                            let inv_sum = 1.0 / exp_sum;
+                            for s in scores.iter_mut() {
+                                *s *= inv_sum;
+                            }
+                            let out_head =
+                                &mut self.scratch.attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
+                            out_head.fill(0.0);
+                            for (idx, kv_t) in valid_range.clone().enumerate() {
+                                kv_layer.axpy_v_head(
+                                    kv_t,
+                                    kv_h,
+                                    scores[idx],
+                                    out_head,
+                                    &mut self.scratch.kv_head_scratch,
+                                )?;
+                            }
+                        }
+
+                        for (dst, &g) in self
+                            .scratch
+                            .attn_ctx
+                            .iter_mut()
+                            .zip(self.scratch.q_gate.iter())
+                        {
+                            *dst *= sigmoid(g);
+                        }
+
+                        if layer.attn_output.hadamard {
+                            self.prism.transform_activation_into(
+                                &self.scratch.attn_ctx,
+                                &mut attn_ctx_batch[t],
+                            )?;
+                        } else {
+                            attn_ctx_batch[t].copy_from_slice(&self.scratch.attn_ctx);
+                        }
+                    }
+
+                    // Batched `attn_output` projection + residual add.
+                    {
+                        let o_xs: Vec<&[f32]> = attn_ctx_batch.iter().map(Vec::as_slice).collect();
+                        let mut proj_outs: Vec<&mut [f32]> =
+                            proj_batch.iter_mut().map(Vec::as_mut_slice).collect();
+                        run_matvec_multi_token(
+                            self.gpu.as_ref(),
+                            raw_file,
+                            &layer.attn_output,
+                            &o_xs,
+                            &mut proj_outs,
+                            isa,
+                            num_threads,
+                        )?;
+                    }
+                    for (x, p) in x_batch.iter_mut().zip(proj_batch.iter()) {
+                        add_inplace(x, p);
+                    }
+
+                    // Batched FFN block.
+                    run_ffn_block_batch(
+                        self.gpu.as_ref(),
+                        raw_file,
+                        &self.prism,
+                        &layer.post_attention_norm,
+                        &layer.ffn_gate,
+                        &layer.ffn_up,
+                        &layer.ffn_down,
+                        rms_eps,
+                        isa,
+                        num_threads,
+                        &mut x_batch,
+                        &mut normed_batch,
+                        &mut normed_rot_batch,
+                        &mut ffn_gate_batch,
+                        &mut ffn_up_batch,
+                        &mut proj_batch,
+                    )?;
+                }
+            }
+        }
+
+        // 3. Final RMSNorm + LM head ONLY for the last token in the chunk.
+        if compute_last_logits {
+            self.scratch.x.copy_from_slice(&x_batch[batch_len - 1]);
+            rms_norm_into(
+                &self.scratch.x,
+                &self.output_norm,
+                rms_eps,
+                &mut self.scratch.normed,
+            );
+            let lm_in = if self.output_weight.hadamard {
+                self.prism.transform_activation_into(
+                    &self.scratch.normed,
+                    &mut self.scratch.normed_rot,
+                )?;
+                &self.scratch.normed_rot[..]
+            } else {
+                &self.scratch.normed[..]
+            };
+            run_matvec(
+                self.gpu.as_ref(),
+                raw_file,
+                &self.output_weight,
+                lm_in,
+                &mut self.scratch.logits,
+                isa,
+                num_threads,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Prefill a slice of prompt tokens starting at `start_pos`, automatically
+    /// micro-batching chunks of up to `16` tokens on Metal single-CB or up to
+    /// `8` tokens on CPU / legacy paths.
+    fn forward_prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let end_pos = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| anyhow::anyhow!("prefill position overflow"))?;
+        ensure!(
+            end_pos <= self.config.max_context,
+            "prefill end position {end_pos} exceeds engine max_context {}",
+            self.config.max_context
+        );
+        for &tok in tokens {
+            ensure!(
+                (tok as usize) < self.config.vocab_size,
+                "token_id {tok} out of range for vocab_size {}",
+                self.config.vocab_size
+            );
+        }
+
+        let use_metal_single_cb = self.metal_decode.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .is_some();
+        let chunk_size = if use_metal_single_cb {
+            METAL_PREFILL_BATCH_SIZE
+        } else {
+            CPU_PREFILL_BATCH_SIZE
+        };
+
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + chunk_size).min(tokens.len());
+            let chunk = &tokens[offset..end];
+            let is_last_chunk = end == tokens.len();
+            let want_logits = compute_last_logits && is_last_chunk;
+            if use_metal_single_cb {
+                self.forward_prefill_chunk_metal_single_cb(chunk, start_pos + offset, want_logits)?;
+            } else {
+                self.forward_prefill_chunk_cpu(chunk, start_pos + offset, want_logits)?;
+            }
+            offset = end;
+        }
+        Ok(())
+    }
+
+    fn capture_prefix_checkpoint_state(
+        &self,
+        prompt_ids: &[u32],
+    ) -> Result<BonsaiPrefixCheckpoint> {
+        let token_hash = KvPrefixCheckpoint::hash_token_ids(prompt_ids);
+        if let Some(md) = &self.metal_decode {
+            Ok(BonsaiPrefixCheckpoint::Metal(
+                md.capture_gdn_checkpoint(token_hash)?,
+            ))
+        } else {
+            Ok(BonsaiPrefixCheckpoint::Cpu(
+                self.kv_cache
+                    .capture_prefix_checkpoint_with_hash(token_hash),
+            ))
+        }
+    }
+
+    fn restore_prefix_checkpoint_state(
+        &mut self,
+        state: &BonsaiPrefixCheckpoint,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let expected_hash = KvPrefixCheckpoint::hash_token_ids(tokens);
+        match (state, &mut self.metal_decode) {
+            (BonsaiPrefixCheckpoint::Metal(mckpt), Some(md)) => {
+                ensure!(
+                    mckpt.token_hash == expected_hash && mckpt.seq_len == tokens.len(),
+                    "Metal prefix checkpoint fingerprint or length mismatch"
+                );
+                md.restore_gdn_checkpoint(mckpt)
+            }
+            (BonsaiPrefixCheckpoint::Cpu(cckpt), None) => {
+                ensure!(
+                    cckpt.token_hash() == expected_hash,
+                    "CPU prefix checkpoint fingerprint mismatch"
+                );
+                if self.config.num_full_attention_layers() > 0 {
+                    ensure!(
+                        cckpt.seq_len() == tokens.len(),
+                        "CPU prefix checkpoint seq_len {} != token count {}",
+                        cckpt.seq_len(),
+                        tokens.len()
+                    );
+                }
+                self.kv_cache.restore_prefix_checkpoint(cckpt)
+            }
+            _ => bail!("prefix checkpoint backend mismatch"),
+        }
     }
 
     /// Encode `prompt`, run prefill + autoregressive decoding up to
@@ -1778,7 +4481,8 @@ impl NativeBonsaiEngine {
     where
         F: FnMut(&str) -> bool,
     {
-        let (stream_res, _) = self.generate_streaming_internal(prompt, opts, &mut on_token)?;
+        let (stream_res, _, _) =
+            self.generate_streaming_internal(prompt, opts, &mut on_token, false)?;
         Ok(NativeGenResult {
             text: stream_res.text,
             token_ids: stream_res.token_ids,
@@ -1798,8 +4502,8 @@ impl NativeBonsaiEngine {
         prompt: &str,
         opts: &NativeGenOptions,
         on_token: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<(NativeStreamResult, bool)> {
-        self.reset_kv();
+        enable_prefix_reuse: bool,
+    ) -> Result<(NativeStreamResult, bool, usize)> {
         let prompt_ids = self.tokenizer.encode(prompt);
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
@@ -1813,20 +4517,89 @@ impl NativeBonsaiEngine {
         let mut rng = SplitMix64::new(opts.seed);
 
         let prefill_start = Instant::now();
-        for (pos, &tok) in prompt_ids.iter().enumerate() {
-            let is_last = pos + 1 == prompt_tokens;
-            self.forward_step(tok, pos, is_last)?;
+        let reuse_len = if !enable_prefix_reuse {
+            self.reset_kv();
+            0
+        } else {
+            let live_len = self.prefix_cache.cached_tokens.len();
+            if live_len > 0
+                && live_len <= prompt_tokens
+                && prompt_ids[..live_len] == self.prefix_cache.cached_tokens[..]
+                && (live_len < prompt_tokens || self.prefix_cache.last_logits_valid)
+            {
+                // Exact-length continuation (0 extra RAM, 0 state copy!).
+                live_len
+            } else if let Some(ckpt) = self.prefix_cache.checkpoint.take() {
+                let ckpt_len = ckpt.tokens.len();
+                let restored = ckpt_len > 0
+                    && ckpt_len <= prompt_tokens
+                    && prompt_ids[..ckpt_len] == ckpt.tokens[..]
+                    && self
+                        .restore_prefix_checkpoint_state(&ckpt.state, &ckpt.tokens)
+                        .is_ok();
+                if restored {
+                    self.prefix_cache.cached_tokens = ckpt.tokens.clone();
+                    if ckpt_len == prompt_tokens {
+                        self.scratch.logits.copy_from_slice(&ckpt.logits);
+                        self.prefix_cache.last_logits_valid = true;
+                    } else {
+                        self.prefix_cache.last_logits_valid = false;
+                    }
+                    self.prefix_cache.checkpoint = Some(ckpt);
+                    ckpt_len
+                } else {
+                    self.reset_kv();
+                    0
+                }
+            } else {
+                self.reset_kv();
+                0
+            }
+        };
+
+        let suffix = &prompt_ids[reuse_len..];
+        if !suffix.is_empty() {
+            if let Err(err) = self.forward_prefill_tokens(suffix, reuse_len, true) {
+                self.reset_kv();
+                return Err(err);
+            }
+            if enable_prefix_reuse {
+                self.prefix_cache.cached_tokens.extend_from_slice(suffix);
+                self.prefix_cache.last_logits_valid = true;
+            }
         }
+
+        if enable_prefix_reuse {
+            // Capture at most 1 bounded prompt-end checkpoint (~151 MiB on 27B),
+            // skipping redundant recapture if the existing checkpoint already
+            // matches `prompt_ids`.
+            let already_checkpointed = self
+                .prefix_cache
+                .checkpoint
+                .as_ref()
+                .is_some_and(|c| c.tokens == prompt_ids);
+            if !already_checkpointed {
+                if let Ok(state) = self.capture_prefix_checkpoint_state(&prompt_ids) {
+                    self.prefix_cache.checkpoint = Some(SavedPrefixCheckpoint {
+                        tokens: prompt_ids.clone(),
+                        logits: self.scratch.logits.clone(),
+                        state,
+                    });
+                }
+            }
+        }
+
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-        let prompt_tps = if prefill_ms > 0.0 {
-            (prompt_tokens as f64) / (prefill_ms / 1000.0)
+        let prefilled_tokens = prompt_tokens.saturating_sub(reuse_len);
+        let prompt_tps = if prefilled_tokens > 0 && prefill_ms > 0.0 {
+            (prefilled_tokens as f64) / (prefill_ms / 1000.0)
         } else {
             0.0
         };
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(opts.max_tokens);
         if opts.max_tokens == 0 {
-            let kv_stats = self.kv_cache.stats();
+            let kv_stats = self.kv_stats();
             return Ok((
                 NativeStreamResult {
                     text: String::new(),
@@ -1840,6 +4613,7 @@ impl NativeBonsaiEngine {
                     kv_stats,
                 },
                 false,
+                reuse_len,
             ));
         }
 
@@ -1875,7 +4649,16 @@ impl NativeBonsaiEngine {
             if generated_ids.len() >= opts.max_tokens || pos >= self.config.max_context {
                 break;
             }
-            self.forward_step(next_tok, pos, true)?;
+            if let Err(err) = self.forward_step(next_tok, pos, true) {
+                if enable_prefix_reuse {
+                    self.reset_kv();
+                }
+                return Err(err);
+            }
+            if enable_prefix_reuse {
+                self.prefix_cache.cached_tokens.push(next_tok);
+                self.prefix_cache.last_logits_valid = true;
+            }
             decode_steps += 1;
             pos += 1;
             next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
@@ -1901,7 +4684,7 @@ impl NativeBonsaiEngine {
         };
 
         let text = String::from_utf8_lossy(&decoded_bytes).into_owned();
-        let kv_stats = self.kv_cache.stats();
+        let kv_stats = self.kv_stats();
 
         Ok((
             NativeStreamResult {
@@ -1916,6 +4699,7 @@ impl NativeBonsaiEngine {
                 kv_stats,
             },
             callback_stopped,
+            reuse_len,
         ))
     }
 }
@@ -1933,12 +4717,16 @@ impl NativeCausalModel for NativeBonsaiEngine {
         self.cpu_isa
     }
 
+    fn compute_backend(&self) -> ComputeBackendKind {
+        NativeBonsaiEngine::compute_backend(self)
+    }
+
     fn max_context(&self) -> usize {
         self.config.max_context
     }
 
     fn kv_stats(&self) -> KvCacheStats {
-        self.kv_cache.stats()
+        NativeBonsaiEngine::kv_stats(self)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1961,8 +4749,40 @@ impl NativeCausalModel for NativeBonsaiEngine {
             include_special_tokens: false,
             stop_token_ids: Vec::new(),
         };
-        let (res, _) = self.generate_streaming_internal(prompt, &opts, on_piece)?;
+        let (res, _, _) = self.generate_streaming_internal(prompt, &opts, on_piece, false)?;
         Ok(res)
+    }
+
+    fn supports_prefix_cache(&self) -> bool {
+        true
+    }
+
+    fn cached_prefix_len(&self) -> usize {
+        self.prefix_cache.cached_tokens.len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_with_prefix_reuse(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let opts = NativeGenOptions {
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let (res, _, reused) = self.generate_streaming_internal(prompt, &opts, on_piece, true)?;
+        Ok((res, reused))
     }
 
     fn reset_kv(&mut self) {
@@ -1971,11 +4791,306 @@ impl NativeCausalModel for NativeBonsaiEngine {
 }
 
 // ============================================================================
+// Single-CB Metal Encoding Helpers (Prism Hadamard + SwiGLU FFN)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_optional_hadamard_inputs<'a>(
+    batch: &mut MetalBatchEncoder<'_>,
+    prism: &PrismHadamardRuntime,
+    hadamard_signs: &HashMap<usize, MetalBuffer>,
+    norm_buf: &'a MetalBuffer,
+    norm_rot_buf: &'a MetalBuffer,
+    dim: usize,
+    batch_size: usize,
+    any_rot: bool,
+    all_rot: bool,
+) -> Result<(&'a MetalBuffer, &'a MetalBuffer)> {
+    if !prism.enabled || !any_rot {
+        return Ok((norm_buf, norm_buf));
+    }
+    let signs = if prism.explicit_signs {
+        let sb = hadamard_signs.get(&dim).ok_or_else(|| {
+            anyhow::anyhow!("missing Metal Prism Hadamard sign buffer for width {dim}")
+        })?;
+        Some((sb, 0usize))
+    } else {
+        None
+    };
+    let stride_bytes = dim * std::mem::size_of::<f32>();
+    if all_rot {
+        for t in 0..batch_size {
+            batch.encode_prism_hadamard_inplace(
+                norm_buf,
+                t * stride_bytes,
+                signs,
+                dim,
+                prism.block_size,
+            )?;
+        }
+        batch.memory_barrier()?;
+        Ok((norm_buf, norm_buf))
+    } else {
+        batch.encode_vec_copy(norm_rot_buf, 0, norm_buf, 0, batch_size * dim)?;
+        batch.memory_barrier()?;
+        for t in 0..batch_size {
+            batch.encode_prism_hadamard_inplace(
+                norm_rot_buf,
+                t * stride_bytes,
+                signs,
+                dim,
+                prism.block_size,
+            )?;
+        }
+        batch.memory_barrier()?;
+        Ok((norm_buf, norm_rot_buf))
+    }
+}
+
+fn encode_metal_hadamard_batch_inplace(
+    batch: &mut MetalBatchEncoder<'_>,
+    prism: &PrismHadamardRuntime,
+    hadamard_signs: &HashMap<usize, MetalBuffer>,
+    buf: &MetalBuffer,
+    dim: usize,
+    batch_size: usize,
+) -> Result<()> {
+    if !prism.enabled {
+        return Ok(());
+    }
+    let signs = if prism.explicit_signs {
+        let sb = hadamard_signs.get(&dim).ok_or_else(|| {
+            anyhow::anyhow!("missing Metal Prism Hadamard sign buffer for width {dim}")
+        })?;
+        Some((sb, 0usize))
+    } else {
+        None
+    };
+    let stride_bytes = dim * std::mem::size_of::<f32>();
+    for t in 0..batch_size {
+        batch.encode_prism_hadamard_inplace(buf, t * stride_bytes, signs, dim, prism.block_size)?;
+    }
+    batch.memory_barrier()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_ffn_single_token(
+    batch: &mut MetalBatchEncoder<'_>,
+    weight_region: &MetalWeightRegion,
+    prism: &PrismHadamardRuntime,
+    hadamard_signs: &HashMap<usize, MetalBuffer>,
+    post_attn_norm_ref: DenseTensorRef,
+    ffn_gate: &MatrixRef,
+    ffn_up: &MatrixRef,
+    ffn_down: &MatrixRef,
+    x: &MetalBuffer,
+    norm: &MetalBuffer,
+    norm_rot: &MetalBuffer,
+    gate_buf: &MetalBuffer,
+    up_buf: &MetalBuffer,
+    hidden_buf: &MetalBuffer,
+    proj_buf: &MetalBuffer,
+    n_embd: usize,
+    n_ff: usize,
+    rms_eps: f32,
+) -> Result<()> {
+    batch.encode_rmsnorm_region(
+        x,
+        0,
+        weight_region,
+        post_attn_norm_ref.byte_offset,
+        post_attn_norm_ref.qtype,
+        norm,
+        0,
+        n_embd,
+        rms_eps,
+    )?;
+    batch.memory_barrier()?;
+
+    let any_rot = ffn_gate.hadamard || ffn_up.hadamard;
+    let all_rot = ffn_gate.hadamard && ffn_up.hadamard;
+    let (unrot_in, rot_in) = encode_metal_optional_hadamard_inputs(
+        batch,
+        prism,
+        hadamard_signs,
+        norm,
+        norm_rot,
+        n_embd,
+        1,
+        any_rot,
+        all_rot,
+    )?;
+
+    let gate_in = if ffn_gate.hadamard { rot_in } else { unrot_in };
+    let up_in = if ffn_up.hadamard { rot_in } else { unrot_in };
+
+    batch.encode_matvec_quant(
+        ffn_gate.qtype,
+        weight_region,
+        ffn_gate.range.start,
+        ffn_gate.out_rows,
+        ffn_gate.in_cols,
+        gate_in,
+        0,
+        gate_buf,
+        0,
+    )?;
+    batch.encode_matvec_quant(
+        ffn_up.qtype,
+        weight_region,
+        ffn_up.range.start,
+        ffn_up.out_rows,
+        ffn_up.in_cols,
+        up_in,
+        0,
+        up_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_silu_mul(gate_buf, 0, up_buf, 0, hidden_buf, 0, n_ff)?;
+    batch.memory_barrier()?;
+    if ffn_down.hadamard && prism.enabled {
+        encode_metal_hadamard_batch_inplace(
+            batch,
+            prism,
+            hadamard_signs,
+            hidden_buf,
+            ffn_down.in_cols,
+            1,
+        )?;
+    }
+    batch.encode_matvec_quant(
+        ffn_down.qtype,
+        weight_region,
+        ffn_down.range.start,
+        ffn_down.out_rows,
+        ffn_down.in_cols,
+        hidden_buf,
+        0,
+        proj_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_vec_add(x, 0, proj_buf, 0, n_embd)?;
+    batch.memory_barrier()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_ffn_multi_token(
+    batch: &mut MetalBatchEncoder<'_>,
+    weight_region: &MetalWeightRegion,
+    prism: &PrismHadamardRuntime,
+    hadamard_signs: &HashMap<usize, MetalBuffer>,
+    post_attn_norm_ref: DenseTensorRef,
+    ffn_gate: &MatrixRef,
+    ffn_up: &MatrixRef,
+    ffn_down: &MatrixRef,
+    x: &MetalBuffer,
+    norm: &MetalBuffer,
+    norm_rot: &MetalBuffer,
+    gate_buf: &MetalBuffer,
+    up_buf: &MetalBuffer,
+    hidden_buf: &MetalBuffer,
+    proj_buf: &MetalBuffer,
+    n_embd: usize,
+    n_ff: usize,
+    batch_len: usize,
+    rms_eps: f32,
+) -> Result<()> {
+    let f32_bytes = std::mem::size_of::<f32>();
+    for t in 0..batch_len {
+        let off = t * n_embd * f32_bytes;
+        batch.encode_rmsnorm_region(
+            x,
+            off,
+            weight_region,
+            post_attn_norm_ref.byte_offset,
+            post_attn_norm_ref.qtype,
+            norm,
+            off,
+            n_embd,
+            rms_eps,
+        )?;
+    }
+    batch.memory_barrier()?;
+
+    let any_rot = ffn_gate.hadamard || ffn_up.hadamard;
+    let all_rot = ffn_gate.hadamard && ffn_up.hadamard;
+    let (unrot_in, rot_in) = encode_metal_optional_hadamard_inputs(
+        batch,
+        prism,
+        hadamard_signs,
+        norm,
+        norm_rot,
+        n_embd,
+        batch_len,
+        any_rot,
+        all_rot,
+    )?;
+
+    let gate_in = if ffn_gate.hadamard { rot_in } else { unrot_in };
+    let up_in = if ffn_up.hadamard { rot_in } else { unrot_in };
+
+    batch.encode_matvec_multi_token(
+        ffn_gate.qtype,
+        weight_region,
+        ffn_gate.range.start,
+        ffn_gate.out_rows,
+        ffn_gate.in_cols,
+        batch_len,
+        gate_in,
+        0,
+        gate_buf,
+        0,
+    )?;
+    batch.encode_matvec_multi_token(
+        ffn_up.qtype,
+        weight_region,
+        ffn_up.range.start,
+        ffn_up.out_rows,
+        ffn_up.in_cols,
+        batch_len,
+        up_in,
+        0,
+        up_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_silu_mul(gate_buf, 0, up_buf, 0, hidden_buf, 0, batch_len * n_ff)?;
+    batch.memory_barrier()?;
+    if ffn_down.hadamard && prism.enabled {
+        encode_metal_hadamard_batch_inplace(
+            batch,
+            prism,
+            hadamard_signs,
+            hidden_buf,
+            ffn_down.in_cols,
+            batch_len,
+        )?;
+    }
+    batch.encode_matvec_multi_token(
+        ffn_down.qtype,
+        weight_region,
+        ffn_down.range.start,
+        ffn_down.out_rows,
+        ffn_down.in_cols,
+        batch_len,
+        hidden_buf,
+        0,
+        proj_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_vec_add(x, 0, proj_buf, 0, batch_len * n_embd)?;
+    batch.memory_barrier()
+}
+
+// ============================================================================
 // Core Math Primitives, Fused GDN Recurrence & Deterministic Sampling
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn run_matvec(
+fn run_matvec_cpu(
     raw_file: &[u8],
     mat: &MatrixRef,
     x: &[f32],
@@ -2003,7 +5118,196 @@ fn run_matvec(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_matvec(
+    gpu: Option<&GpuComputeExecutor>,
+    raw_file: &[u8],
+    mat: &MatrixRef,
+    x: &[f32],
+    out: &mut [f32],
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    if let Some(exec) = gpu {
+        if mat.gpu_eligible {
+            match exec.matvec_quant(
+                mat.qtype,
+                mat.range.start,
+                mat.out_rows,
+                mat.in_cols,
+                x,
+                out,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        qtype = mat.qtype.name(),
+                        byte_offset = mat.range.start,
+                        "NativeBonsaiEngine GPU matvec dispatch failed; falling back cleanly to CPU SIMD"
+                    );
+                }
+            }
+        }
+    }
+    run_matvec_cpu(raw_file, mat, x, out, isa, num_threads)
+}
+
+fn run_matvec_batch<'a>(
+    gpu: Option<&GpuComputeExecutor>,
+    raw_file: &[u8],
+    items: &mut [(&MatrixRef, &'a [f32], &'a mut [f32])],
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    if let Some(exec) = gpu {
+        let mut gpu_indices: Vec<usize> = Vec::with_capacity(items.len());
+        let batch_res = {
+            let mut jobs: Vec<GpuMatvecJob<'_>> = Vec::with_capacity(items.len());
+            for (idx, (mat, x, out)) in items.iter_mut().enumerate() {
+                if mat.gpu_eligible {
+                    gpu_indices.push(idx);
+                    jobs.push(GpuMatvecJob {
+                        qtype: mat.qtype,
+                        byte_offset: mat.range.start,
+                        out_rows: mat.out_rows,
+                        in_cols: mat.in_cols,
+                        x,
+                        out,
+                    });
+                } else {
+                    run_matvec_cpu(raw_file, mat, x, out, isa, num_threads)?;
+                }
+            }
+            if jobs.is_empty() {
+                Ok(())
+            } else {
+                exec.matvec_quant_batch(&mut jobs)
+            }
+        };
+        if let Err(err) = batch_res {
+            tracing::warn!(
+                error = %err,
+                jobs = gpu_indices.len(),
+                "NativeBonsaiEngine GPU batched matvec dispatch failed; falling back cleanly to CPU SIMD"
+            );
+            for idx in gpu_indices {
+                let (mat, x, out) = &mut items[idx];
+                run_matvec_cpu(raw_file, mat, x, out, isa, num_threads)?;
+            }
+        }
+        return Ok(());
+    }
+
+    for (mat, x, out) in items.iter_mut() {
+        run_matvec_cpu(raw_file, mat, x, out, isa, num_threads)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_matvec_multi_token(
+    gpu: Option<&GpuComputeExecutor>,
+    raw_file: &[u8],
+    mat: &MatrixRef,
+    xs: &[&[f32]],
+    outs: &mut [&mut [f32]],
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    let batch_len = xs.len();
+    if batch_len == 0 {
+        return Ok(());
+    }
+    if batch_len == 1 {
+        return run_matvec(gpu, raw_file, mat, xs[0], outs[0], isa, num_threads);
+    }
+
+    if mat.gpu_eligible {
+        if let Some((metal, weight_region)) = gpu.and_then(GpuComputeExecutor::as_metal) {
+            let mut flat_x = Vec::with_capacity(batch_len * mat.in_cols);
+            for &x in xs {
+                flat_x.extend_from_slice(x);
+            }
+            let mut flat_out = vec![0.0f32; batch_len * mat.out_rows];
+            match metal.matvec_quant_multi_token(
+                mat.qtype,
+                weight_region,
+                mat.range.start,
+                mat.out_rows,
+                mat.in_cols,
+                batch_len,
+                &flat_x,
+                &mut flat_out,
+            ) {
+                Ok(()) => {
+                    for (t, out) in outs.iter_mut().enumerate() {
+                        let start = t * mat.out_rows;
+                        out.copy_from_slice(&flat_out[start..start + mat.out_rows]);
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        qtype = mat.qtype.name(),
+                        batch_len,
+                        "NativeBonsaiEngine Metal multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
+                    );
+                }
+            }
+        } else if let Some(exec) = gpu {
+            let mut ok_all = true;
+            for (&x, out) in xs.iter().zip(outs.iter_mut()) {
+                if let Err(err) = exec.matvec_quant(
+                    mat.qtype,
+                    mat.range.start,
+                    mat.out_rows,
+                    mat.in_cols,
+                    x,
+                    out,
+                ) {
+                    tracing::warn!(
+                        backend = %exec.kind(),
+                        error = %err,
+                        qtype = mat.qtype.name(),
+                        batch_len,
+                        "NativeBonsaiEngine GPU multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
+                    );
+                    ok_all = false;
+                    break;
+                }
+            }
+            if ok_all {
+                return Ok(());
+            }
+        }
+    }
+
+    let w = &raw_file[mat.range.clone()];
+    let work_ops = mat
+        .out_rows
+        .saturating_mul(mat.in_cols)
+        .saturating_mul(batch_len);
+    let effective_threads = if num_threads <= 1 || mat.out_rows < 64 || work_ops < 262_144 {
+        1
+    } else {
+        num_threads
+    };
+    matvec_batch_q8_0(
+        mat.qtype,
+        w,
+        mat.out_rows,
+        mat.in_cols,
+        xs,
+        outs,
+        isa,
+        effective_threads,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_ffn_block(
+    gpu: Option<&GpuComputeExecutor>,
     raw_file: &[u8],
     prism: &PrismHadamardRuntime,
     post_attention_norm: &[f32],
@@ -2036,19 +5340,13 @@ fn run_ffn_block(
         &scratch.normed[..]
     };
 
-    run_matvec(
+    run_matvec_batch(
+        gpu,
         raw_file,
-        ffn_gate,
-        gate_in,
-        &mut scratch.ffn_gate,
-        isa,
-        num_threads,
-    )?;
-    run_matvec(
-        raw_file,
-        ffn_up,
-        up_in,
-        &mut scratch.ffn_up,
+        &mut [
+            (ffn_gate, gate_in, &mut scratch.ffn_gate[..]),
+            (ffn_up, up_in, &mut scratch.ffn_up[..]),
+        ],
         isa,
         num_threads,
     )?;
@@ -2061,6 +5359,7 @@ fn run_ffn_block(
         prism.transform_activation_inplace(&mut scratch.ffn_gate)?;
     }
     run_matvec(
+        gpu,
         raw_file,
         ffn_down,
         &scratch.ffn_gate,
@@ -2070,6 +5369,98 @@ fn run_ffn_block(
     )?;
 
     add_inplace(&mut scratch.x, &scratch.proj);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ffn_block_batch(
+    gpu: Option<&GpuComputeExecutor>,
+    raw_file: &[u8],
+    prism: &PrismHadamardRuntime,
+    post_attention_norm: &[f32],
+    ffn_gate: &MatrixRef,
+    ffn_up: &MatrixRef,
+    ffn_down: &MatrixRef,
+    rms_eps: f32,
+    isa: CpuIsa,
+    num_threads: usize,
+    x_batch: &mut [Vec<f32>],
+    normed_batch: &mut [Vec<f32>],
+    normed_rot_batch: &mut [Vec<f32>],
+    ffn_gate_batch: &mut [Vec<f32>],
+    ffn_up_batch: &mut [Vec<f32>],
+    proj_batch: &mut [Vec<f32>],
+) -> Result<()> {
+    let batch_len = x_batch.len();
+    let need_rot = ffn_gate.hadamard || ffn_up.hadamard;
+    for t in 0..batch_len {
+        rms_norm_into(
+            &x_batch[t],
+            post_attention_norm,
+            rms_eps,
+            &mut normed_batch[t],
+        );
+        if need_rot {
+            prism.transform_activation_into(&normed_batch[t], &mut normed_rot_batch[t])?;
+        }
+    }
+
+    {
+        let norm_refs: Vec<&[f32]> = normed_batch.iter().map(Vec::as_slice).collect();
+        let rot_refs: Vec<&[f32]> = normed_rot_batch.iter().map(Vec::as_slice).collect();
+        let gate_xs = if ffn_gate.hadamard {
+            &rot_refs
+        } else {
+            &norm_refs
+        };
+        let up_xs = if ffn_up.hadamard {
+            &rot_refs
+        } else {
+            &norm_refs
+        };
+
+        let mut gate_outs: Vec<&mut [f32]> =
+            ffn_gate_batch.iter_mut().map(Vec::as_mut_slice).collect();
+        run_matvec_multi_token(
+            gpu,
+            raw_file,
+            ffn_gate,
+            gate_xs,
+            &mut gate_outs,
+            isa,
+            num_threads,
+        )?;
+
+        let mut up_outs: Vec<&mut [f32]> = ffn_up_batch.iter_mut().map(Vec::as_mut_slice).collect();
+        run_matvec_multi_token(gpu, raw_file, ffn_up, up_xs, &mut up_outs, isa, num_threads)?;
+    }
+
+    for (gate_tok, up_tok) in ffn_gate_batch.iter_mut().zip(ffn_up_batch.iter()) {
+        for (g, &u) in gate_tok.iter_mut().zip(up_tok.iter()) {
+            *g = silu(*g) * u;
+        }
+        if ffn_down.hadamard {
+            prism.transform_activation_inplace(gate_tok)?;
+        }
+    }
+
+    {
+        let down_xs: Vec<&[f32]> = ffn_gate_batch.iter().map(Vec::as_slice).collect();
+        let mut proj_outs: Vec<&mut [f32]> = proj_batch.iter_mut().map(Vec::as_mut_slice).collect();
+        run_matvec_multi_token(
+            gpu,
+            raw_file,
+            ffn_down,
+            &down_xs,
+            &mut proj_outs,
+            isa,
+            num_threads,
+        )?;
+    }
+
+    for (x, p) in x_batch.iter_mut().zip(proj_batch.iter()) {
+        add_inplace(x, p);
+    }
     Ok(())
 }
 
@@ -2113,15 +5504,38 @@ fn gdn_recurrent_step(
 
         for (j, y_slot) in y_head.iter_mut().enumerate().take(head_v_dim) {
             let row = &mut s_head[j * head_k_dim..(j + 1) * head_k_dim];
-            for elem in row.iter_mut() {
-                *elem *= g_val;
-            }
-            let sk = dot_f32_slice(row, k_d, isa);
+            // Pass 1 (read-only): `dot(g * row, k) == g * dot(row, k)`.
+            let sk = dot_f32_slice(row, k_d, isa) * g_val;
             let delta_j = (v_d[j] - sk) * beta_val;
-            for (elem, &ki) in row.iter_mut().zip(k_d.iter()) {
-                *elem += delta_j * ki;
+            // Pass 2 (fused FMA state update + query readout).
+            let mut y0 = 0.0f32;
+            let mut y1 = 0.0f32;
+            let mut y2 = 0.0f32;
+            let mut y3 = 0.0f32;
+            let mut idx = 0usize;
+            while idx + 4 <= head_k_dim {
+                let u0 = row[idx].mul_add(g_val, delta_j * k_d[idx]);
+                let u1 = row[idx + 1].mul_add(g_val, delta_j * k_d[idx + 1]);
+                let u2 = row[idx + 2].mul_add(g_val, delta_j * k_d[idx + 2]);
+                let u3 = row[idx + 3].mul_add(g_val, delta_j * k_d[idx + 3]);
+                row[idx] = u0;
+                row[idx + 1] = u1;
+                row[idx + 2] = u2;
+                row[idx + 3] = u3;
+                y0 = u0.mul_add(q_d[idx], y0);
+                y1 = u1.mul_add(q_d[idx + 1], y1);
+                y2 = u2.mul_add(q_d[idx + 2], y2);
+                y3 = u3.mul_add(q_d[idx + 3], y3);
+                idx += 4;
             }
-            *y_slot = dot_f32_slice(row, q_d, isa) * q_scale;
+            let mut y_acc = (y0 + y1) + (y2 + y3);
+            while idx < head_k_dim {
+                let u = row[idx].mul_add(g_val, delta_j * k_d[idx]);
+                row[idx] = u;
+                y_acc = u.mul_add(q_d[idx], y_acc);
+                idx += 1;
+            }
+            *y_slot = y_acc * q_scale;
         }
     };
 
@@ -3037,22 +6451,28 @@ mod tests {
             ..NativeGenOptions::default()
         };
 
-        let mut e_f32 = NativeBonsaiEngine::from_gguf_with_kv(
+        // Explicitly select CPU so this test exercises the paged quantized CPU
+        // KV precisions (F32 / Q8_0 / RotatedQ4_0) rather than Metal's single-CB
+        // GPU F16 KV path.
+        let mut e_f32 = NativeBonsaiEngine::from_gguf_with_kv_and_device(
             build_micro_bonsai_gguf(),
             64,
             Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Cpu),
         )
         .expect("f32 kv");
-        let mut e_q8 = NativeBonsaiEngine::from_gguf_with_kv(
+        let mut e_q8 = NativeBonsaiEngine::from_gguf_with_kv_and_device(
             build_micro_bonsai_gguf(),
             64,
             Some(KvPrecision::Q8_0),
+            Some(ComputeDevicePreference::Cpu),
         )
         .expect("q8_0 kv");
-        let mut e_q4 = NativeBonsaiEngine::from_gguf_with_kv(
+        let mut e_q4 = NativeBonsaiEngine::from_gguf_with_kv_and_device(
             build_micro_bonsai_gguf(),
             64,
             Some(KvPrecision::RotatedQ4_0),
+            Some(ComputeDevicePreference::Cpu),
         )
         .expect("rotated_q4_0 kv");
 
@@ -3068,5 +6488,488 @@ mod tests {
         assert!(!r_q4.token_ids.is_empty());
         assert!(r_q4.kv_stats.allocated_bytes <= r_q8.kv_stats.allocated_bytes);
         assert!(r_q8.kv_stats.allocated_bytes <= r_f32.kv_stats.allocated_bytes);
+    }
+
+    #[test]
+    fn micro_bonsai_cpu_vs_metal_parity_and_backend_reporting() {
+        let mut cpu_engine = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+            build_micro_bonsai_gguf(),
+            128,
+            Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .expect("CPU Bonsai load");
+        assert_eq!(cpu_engine.compute_backend(), ComputeBackendKind::CpuSimd);
+        assert_eq!(
+            NativeCausalModel::compute_backend(&cpu_engine),
+            ComputeBackendKind::CpuSimd
+        );
+        assert!(!cpu_engine.uses_metal_single_cb());
+
+        if !MetalComputeBackend::is_available() {
+            // Honest error when Metal is explicitly requested on a non-Metal host.
+            let err = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+                build_micro_bonsai_gguf(),
+                128,
+                Some(KvPrecision::F32),
+                Some(ComputeDevicePreference::Metal),
+            );
+            assert!(err.is_err());
+            return;
+        }
+
+        let mut metal_single_cb = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+            build_micro_bonsai_gguf(),
+            128,
+            Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Metal),
+            true,
+        )
+        .expect("Metal single-CB Bonsai load");
+        assert_eq!(
+            metal_single_cb.compute_backend(),
+            ComputeBackendKind::AppleMetal
+        );
+        assert_eq!(
+            NativeCausalModel::compute_backend(&metal_single_cb),
+            ComputeBackendKind::AppleMetal
+        );
+        assert!(
+            metal_single_cb.uses_metal_single_cb(),
+            "expected single-CB Metal decode to be active on micro-Bonsai"
+        );
+
+        let mut metal_legacy = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+            build_micro_bonsai_gguf(),
+            128,
+            Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Metal),
+            false,
+        )
+        .expect("Metal legacy Bonsai load");
+        assert_eq!(
+            metal_legacy.compute_backend(),
+            ComputeBackendKind::AppleMetal
+        );
+        assert!(!metal_legacy.uses_metal_single_cb());
+
+        let prompt = "<|im_start|>user\n6*7?<|im_end|>\n<|im_start|>assistant\n";
+        let prompt_ids = cpu_engine.tokenizer().encode(prompt);
+        let mut cpu_logits = Vec::new();
+        let mut metal_scb_logits = Vec::new();
+        let mut metal_leg_logits = Vec::new();
+        for (pos, &tok) in prompt_ids.iter().enumerate() {
+            cpu_logits = cpu_engine.forward_logits(tok, pos).unwrap().to_vec();
+            metal_scb_logits = metal_single_cb.forward_logits(tok, pos).unwrap().to_vec();
+            metal_leg_logits = metal_legacy.forward_logits(tok, pos).unwrap().to_vec();
+        }
+        let max_diff_scb = cpu_logits
+            .iter()
+            .zip(metal_scb_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_scb < 1e-3,
+            "CPU vs Metal single-CB logits diverged on micro-Bonsai: max_diff={max_diff_scb:.6e}"
+        );
+        let max_diff_leg = cpu_logits
+            .iter()
+            .zip(metal_leg_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_leg < 1e-3,
+            "CPU vs Metal legacy logits diverged on micro-Bonsai: max_diff={max_diff_leg:.6e}"
+        );
+
+        let opts = NativeGenOptions {
+            max_tokens: 6,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+        let cpu_res = cpu_engine.generate(prompt, &opts).expect("CPU gen");
+        let scb_res = metal_single_cb
+            .generate(prompt, &opts)
+            .expect("Metal single-CB gen");
+        let leg_res = metal_legacy
+            .generate(prompt, &opts)
+            .expect("Metal legacy gen");
+        assert_eq!(
+            cpu_res.token_ids, scb_res.token_ids,
+            "CPU vs Metal single-CB greedy token mismatch on micro-Bonsai"
+        );
+        assert_eq!(
+            cpu_res.token_ids, leg_res.token_ids,
+            "CPU vs Metal legacy greedy token mismatch on micro-Bonsai"
+        );
+        assert_eq!(scb_res.kv_stats.precision, KvPrecision::F16);
+        assert!(scb_res.kv_stats.pages_allocated >= 1);
+        metal_single_cb.reset_kv();
+        assert_eq!(metal_single_cb.kv_stats().seq_len, 0);
+        assert_eq!(metal_single_cb.kv_stats().pages_allocated, 0);
+    }
+
+    #[test]
+    fn micro_bonsai_device_preference_fail_closed_auto_and_chunk_bounds() {
+        use super::super::gpu_amd_mlir::AmdMlirComputeBackend;
+        use super::super::gpu_cuda::CudaComputeBackend;
+
+        // Explicit unavailable GPU preferences MUST fail closed (Slice 2 Bug 1).
+        if !CudaComputeBackend::probe().is_available() {
+            let err = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+                build_micro_bonsai_gguf(),
+                64,
+                Some(KvPrecision::Q8_0),
+                Some(ComputeDevicePreference::Cuda),
+            );
+            assert!(
+                err.is_err(),
+                "explicit Cuda preference must fail closed when CUDA is unavailable"
+            );
+            let err_ord = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+                build_micro_bonsai_gguf(),
+                64,
+                Some(KvPrecision::Q8_0),
+                Some(ComputeDevicePreference::CudaOrdinal(1)),
+            );
+            assert!(
+                err_ord.is_err(),
+                "explicit CudaOrdinal preference must fail closed when CUDA is unavailable"
+            );
+        }
+        if !AmdMlirComputeBackend::probe().is_gpu_available() {
+            let err = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+                build_micro_bonsai_gguf(),
+                64,
+                Some(KvPrecision::Q8_0),
+                Some(ComputeDevicePreference::AmdMlir),
+            );
+            assert!(
+                err.is_err(),
+                "explicit AmdMlir preference must fail closed when AMD GPU is unavailable"
+            );
+        }
+
+        // Auto resolves Metal -> CUDA -> AMD -> CPU when GPU-eligible projections exist.
+        let auto_engine = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+            build_micro_bonsai_gguf(),
+            64,
+            Some(KvPrecision::Q8_0),
+            Some(ComputeDevicePreference::Auto),
+        )
+        .expect("Auto Bonsai load");
+        let expected_auto = if MetalComputeBackend::is_available() {
+            ComputeBackendKind::AppleMetal
+        } else if CudaComputeBackend::probe().is_available() {
+            ComputeBackendKind::NvidiaCuda
+        } else if AmdMlirComputeBackend::probe().is_gpu_available() {
+            ComputeBackendKind::AmdMlirHip
+        } else {
+            ComputeBackendKind::CpuSimd
+        };
+        assert_eq!(auto_engine.compute_backend(), expected_auto);
+
+        // Verify chunk-straddling detection math (Slice 2 Suggestion 3).
+        let page = 16_384usize;
+        let max_buf = 65_536u64; // 4 pages per chunk
+        let region_len = 131_072usize; // 2 chunks: [0..65536) and [65536..131072)
+        assert!(range_within_single_chunk(
+            0, 65_536, region_len, 2, page, max_buf
+        ));
+        assert!(range_within_single_chunk(
+            65_536, 65_536, region_len, 2, page, max_buf
+        ));
+        assert!(
+            !range_within_single_chunk(65_000, 1024, region_len, 2, page, max_buf),
+            "slice crossing chunk boundary at 65536 must be rejected"
+        );
+        assert!(
+            !range_within_single_chunk(130_000, 2048, region_len, 2, page, max_buf),
+            "slice overflowing region_len must be rejected"
+        );
+    }
+
+    #[test]
+    fn micro_bonsai_batched_prefill_matches_single_token_prefill() {
+        // Prompt with >= 22 tokens so CPU (B=8 -> 8+8+tail) and Metal (B=16 -> 16+tail)
+        // both exercise multiple chunks and tail handling.
+        let prompt =
+            "<|im_start|>user\nCompute 6*7+13-5 step by step!<|im_end|>\n<|im_start|>assistant\n";
+        let opts = NativeGenOptions {
+            max_tokens: 6,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+
+        let check_engine = |mut single_eng: NativeBonsaiEngine,
+                            mut batch_eng: NativeBonsaiEngine,
+                            label: &str| {
+            let prompt_ids = single_eng.tokenizer().encode(prompt);
+            assert!(
+                prompt_ids.len() >= 20,
+                "{label}: prompt should have >= 20 tokens to cover multi-chunk batching, got {}",
+                prompt_ids.len()
+            );
+
+            // Reference: strict token-by-token forward_logits.
+            let mut single_logits = Vec::new();
+            for (pos, &tok) in prompt_ids.iter().enumerate() {
+                single_logits = single_eng.forward_logits(tok, pos).unwrap().to_vec();
+            }
+
+            // Batched prefill over the full prompt.
+            batch_eng
+                .forward_prefill_tokens(&prompt_ids, 0, true)
+                .unwrap();
+            let batch_logits = batch_eng.scratch.logits.clone();
+
+            let max_diff = single_logits
+                .iter()
+                .zip(batch_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "{label}: batched prefill vs single-token prefill logits diverged: max_diff={max_diff:.6e}"
+            );
+
+            // Decode greedy continuation from both states and verify 100% identical tokens!
+            let mut rng_s = SplitMix64::new(opts.seed);
+            let mut rng_b = SplitMix64::new(opts.seed);
+            let mut tok_s = sample_logits(&single_logits, &opts, &mut rng_s);
+            let mut tok_b = sample_logits(&batch_logits, &opts, &mut rng_b);
+            let mut ids_s = vec![tok_s];
+            let mut ids_b = vec![tok_b];
+            for step in 0..5 {
+                let pos = prompt_ids.len() + step;
+                let ls = single_eng.forward_logits(tok_s, pos).unwrap().to_vec();
+                let lb = batch_eng.forward_logits(tok_b, pos).unwrap().to_vec();
+                tok_s = sample_logits(&ls, &opts, &mut rng_s);
+                tok_b = sample_logits(&lb, &opts, &mut rng_b);
+                ids_s.push(tok_s);
+                ids_b.push(tok_b);
+            }
+            assert_eq!(
+                ids_s, ids_b,
+                "{label}: batched prefill greedy tokens != single-token prefill greedy tokens"
+            );
+        };
+
+        // 1. CPU B=8 batched prefill vs single-token prefill.
+        let cpu_single = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+            build_micro_bonsai_gguf(),
+            128,
+            Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .expect("CPU single engine");
+        let cpu_batch = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+            build_micro_bonsai_gguf(),
+            128,
+            Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .expect("CPU batch engine");
+        check_engine(cpu_single, cpu_batch, "CPU B=8");
+
+        // 2. Metal single-CB B=16 batched prefill vs single-token prefill (on macOS Metal).
+        if MetalComputeBackend::is_available() {
+            let metal_single = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+                build_micro_bonsai_gguf(),
+                128,
+                Some(KvPrecision::F32),
+                Some(ComputeDevicePreference::Metal),
+                true,
+            )
+            .expect("Metal single engine");
+            let metal_batch = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+                build_micro_bonsai_gguf(),
+                128,
+                Some(KvPrecision::F32),
+                Some(ComputeDevicePreference::Metal),
+                true,
+            )
+            .expect("Metal batch engine");
+            assert!(metal_batch.uses_metal_single_cb());
+            check_engine(metal_single, metal_batch, "Metal single-CB B=16");
+        }
+    }
+
+    #[test]
+    fn micro_bonsai_prefix_reuse_continuation_and_checkpoint_restore_bit_exact() {
+        let run_prefix_suite = |pref: ComputeDevicePreference, label: &str| {
+            let mut cached = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+                build_micro_bonsai_gguf(),
+                256,
+                Some(KvPrecision::F32),
+                Some(pref),
+            )
+            .expect("load cached engine");
+            let mut cold = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+                build_micro_bonsai_gguf(),
+                256,
+                Some(KvPrecision::F32),
+                Some(pref),
+            )
+            .expect("load cold engine");
+
+            assert!(cached.supports_prefix_cache());
+            assert_eq!(cached.cached_prefix_len(), 0);
+
+            // Turn 1: cold prompt prefill + generate 4 greedy tokens.
+            let prompt1 = "<|im_start|>user\n6*7?<|im_end|>\n<|im_start|>assistant\n";
+            let prompt1_ids = cached.tokenizer().encode(prompt1);
+            let (t1_cached, reuse1) = cached
+                .generate_streaming_with_prefix_reuse(prompt1, 4, 0.0, 20, 0.95, 42, &mut |_| true)
+                .expect("turn 1 cached");
+            let t1_cold = cold
+                .generate_streaming(
+                    prompt1,
+                    &NativeGenOptions {
+                        max_tokens: 4,
+                        temperature: 0.0,
+                        top_k: 20,
+                        top_p: 0.95,
+                        seed: 42,
+                        ..NativeGenOptions::default()
+                    },
+                    |_| true,
+                )
+                .expect("turn 1 cold");
+            assert_eq!(reuse1, 0, "{label}: turn 1 must be a cold miss");
+            assert_eq!(t1_cached.token_ids, t1_cold.token_ids);
+            let cached_after_t1 = cached.cached_prefix_len();
+            assert!(
+                cached_after_t1 >= prompt1_ids.len(),
+                "{label}: cached_prefix_len should retain Turn 1 prompt (+ fed decode tokens)"
+            );
+
+            // Turn 2: EXACT-LENGTH CONTINUATION!
+            // Build a follow-up prompt whose exact prefix matches every token resident in
+            // `cached` (all of prompt1 + the decode tokens already fed into KV/GDN).
+            let fed_gen_tokens = cached.prefix_cache.cached_tokens[prompt1_ids.len()..].to_vec();
+            let mut fed_bytes = Vec::new();
+            for &id in &fed_gen_tokens {
+                cached
+                    .tokenizer()
+                    .decode_token_bytes(id, false, &mut fed_bytes);
+            }
+            let fed_str = String::from_utf8(fed_bytes).expect("ASCII test vocab");
+            let prompt2 = format!(
+                "{prompt1}{fed_str}<|im_end|>\n<|im_start|>user\nnext?<|im_end|>\n<|im_start|>assistant\n"
+            );
+            let prompt2_ids = cached.tokenizer().encode(&prompt2);
+            assert!(
+                prompt2_ids.starts_with(&cached.prefix_cache.cached_tokens),
+                "{label}: Turn 2 prompt must start with exact live cached tokens"
+            );
+
+            let (t2_cached, reuse2) = cached
+                .generate_streaming_with_prefix_reuse(&prompt2, 5, 0.0, 20, 0.95, 42, &mut |_| true)
+                .expect("turn 2 cached");
+            let t2_cold = cold
+                .generate_streaming(
+                    &prompt2,
+                    &NativeGenOptions {
+                        max_tokens: 5,
+                        temperature: 0.0,
+                        top_k: 20,
+                        top_p: 0.95,
+                        seed: 42,
+                        ..NativeGenOptions::default()
+                    },
+                    |_| true,
+                )
+                .expect("turn 2 cold");
+            assert_eq!(
+                reuse2, cached_after_t1,
+                "{label}: Turn 2 must reuse ALL {cached_after_t1} live tokens via exact continuation"
+            );
+            assert_eq!(
+                t2_cached.token_ids, t2_cold.token_ids,
+                "{label}: exact-length continuation output must be 100% bit-exact identical to cold prefill"
+            );
+
+            // Turn 3: CHECKPOINT RESTORE (branch right after Turn 2's prompt end!).
+            // Diverges from Turn 2's generated tokens, so live continuation misses,
+            // and the engine MUST restore Turn 2's prompt-end checkpoint (`prompt2_ids.len()`).
+            let prompt3 = format!("{prompt2}alt!");
+            let (t3_cached, reuse3) = cached
+                .generate_streaming_with_prefix_reuse(&prompt3, 5, 0.0, 20, 0.95, 42, &mut |_| true)
+                .expect("turn 3 cached");
+            let t3_cold = cold
+                .generate_streaming(
+                    &prompt3,
+                    &NativeGenOptions {
+                        max_tokens: 5,
+                        temperature: 0.0,
+                        top_k: 20,
+                        top_p: 0.95,
+                        seed: 42,
+                        ..NativeGenOptions::default()
+                    },
+                    |_| true,
+                )
+                .expect("turn 3 cold");
+            assert_eq!(
+                reuse3,
+                prompt2_ids.len(),
+                "{label}: Turn 3 must restore Turn 2's prompt-end checkpoint ({} tokens)",
+                prompt2_ids.len()
+            );
+            assert_eq!(
+                t3_cached.token_ids, t3_cold.token_ids,
+                "{label}: checkpoint-restored branch must be 100% bit-exact identical to cold prefill"
+            );
+
+            // Turn 4: Exact identical prompt retry via checkpoint restore (100% prompt hit!).
+            let prompt3_len = cached.tokenizer().encode(&prompt3).len();
+            let (t4_cached, reuse4) = cached
+                .generate_streaming_with_prefix_reuse(&prompt3, 5, 0.0, 20, 0.95, 42, &mut |_| true)
+                .expect("turn 4 exact prompt retry");
+            assert_eq!(
+                reuse4, prompt3_len,
+                "{label}: exact prompt retry must reuse all {prompt3_len} prompt tokens"
+            );
+            assert_eq!(
+                t4_cached.token_ids, t3_cold.token_ids,
+                "{label}: exact prompt retry must be 100% bit-exact identical to cold prefill"
+            );
+
+            // Turn 5: Completely unrelated prompt (cache miss -> clean reset + cold prefill).
+            let prompt5 = "<|im_start|>user\nunrelated<|im_end|>\n<|im_start|>assistant\n";
+            let (t5_cached, reuse5) = cached
+                .generate_streaming_with_prefix_reuse(prompt5, 4, 0.0, 20, 0.95, 42, &mut |_| true)
+                .expect("turn 5 miss");
+            let t5_cold = cold
+                .generate_streaming(
+                    prompt5,
+                    &NativeGenOptions {
+                        max_tokens: 4,
+                        temperature: 0.0,
+                        top_k: 20,
+                        top_p: 0.95,
+                        seed: 42,
+                        ..NativeGenOptions::default()
+                    },
+                    |_| true,
+                )
+                .expect("turn 5 cold");
+            assert_eq!(
+                reuse5, 0,
+                "{label}: unrelated prompt must report 0 reused tokens"
+            );
+            assert_eq!(t5_cached.token_ids, t5_cold.token_ids);
+
+            // Explicit reset_kv() frees retained prefix tokens and bounded checkpoint.
+            cached.reset_kv();
+            assert_eq!(cached.cached_prefix_len(), 0);
+            assert!(cached.prefix_cache.checkpoint.is_none());
+        };
+
+        run_prefix_suite(ComputeDevicePreference::Cpu, "CPU");
+        if MetalComputeBackend::is_available() {
+            run_prefix_suite(ComputeDevicePreference::Metal, "Metal single-CB");
+        }
     }
 }

@@ -548,7 +548,13 @@ impl ProcessManager {
 
     /// Start a new managed process
     pub async fn start(&self, config: ProcessConfig) -> Result<ProcessSummary> {
-        self.start_inner(config, None, None).await
+        self.start_inner(
+            config,
+            None,
+            None,
+            crate::resources::ResourceRegistry::global(),
+        )
+        .await
     }
 
     /// Start a managed process and register it with the task/session resource
@@ -556,7 +562,23 @@ impl ProcessManager {
     /// cancellation or an early crash could leave an auto-restarted child
     /// outside resource teardown.
     pub async fn start_tracked(&self, config: ProcessConfig, keep: bool) -> Result<ProcessSummary> {
-        self.start_inner(config, Some(keep), None).await
+        self.start_inner(
+            config,
+            Some(keep),
+            None,
+            crate::resources::ResourceRegistry::global(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn start_tracked_with_registry(
+        &self,
+        config: ProcessConfig,
+        keep: bool,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<ProcessSummary> {
+        self.start_inner(config, Some(keep), None, registry).await
     }
 
     async fn start_inner(
@@ -564,6 +586,7 @@ impl ProcessManager {
         config: ProcessConfig,
         track_keep: Option<bool>,
         expected_restart_generation: Option<u64>,
+        registry: &crate::resources::ResourceRegistry,
     ) -> Result<ProcessSummary> {
         let id = config.id.clone();
 
@@ -626,8 +649,9 @@ impl ProcessManager {
                         );
                     }
                     let summary = existing.to_summary(50);
+                    drop(processes);
                     if let (Some(keep), Some(pid)) = (track_keep, summary.pid) {
-                        record_managed_process(&config, pid, keep);
+                        record_managed_process(registry, &config, pid, keep)?;
                     }
                     info!("Reusing existing managed process '{}'", id);
                     return Ok(summary);
@@ -766,12 +790,38 @@ impl ProcessManager {
 
         if let Some(summary) = reused {
             if let (Some(keep), Some(pid)) = (track_keep, summary.pid) {
-                record_managed_process(&config, pid, keep);
+                record_managed_process(registry, &config, pid, keep)?;
             }
             return Ok(summary);
         }
         if let (Some(keep), Some(pid)) = (track_keep, pid) {
-            record_managed_process(&config, pid, keep);
+            if let Err(err) = record_managed_process(registry, &config, pid, keep) {
+                // Never leave a newly spawned process running untracked: kill
+                // its entire process tree and reap it before failing start.
+                {
+                    let mut child_guard = child_handle.write().await;
+                    if let Some(mut child) = child_guard.take() {
+                        let current_pid = child.id().or(Some(pid));
+                        let _ = force_kill_process_tree(&mut child, current_pid).await;
+                    }
+                }
+                let mut processes = self.processes.write().await;
+                if processes
+                    .get(&id)
+                    .is_some_and(|proc| proc.generation == generation)
+                {
+                    if expected_restart_generation.is_some() {
+                        if let Some(proc) = processes.get_mut(&id) {
+                            proc.status = ProcessStatus::Crashed { exit_code: None };
+                            proc.pid = None;
+                            proc.child_handle = None;
+                        }
+                    } else {
+                        processes.remove(&id);
+                    }
+                }
+                return Err(err);
+            }
         }
 
         // Spawn log collection tasks
@@ -1344,7 +1394,14 @@ impl ProcessManager {
         // changes it to Stopped; the expected-generation check in start_inner
         // then refuses to resurrect the process.
         self.stop_for_restart(id, generation).await?;
-        let result = self.start_inner(config, track_keep, Some(generation)).await;
+        let result = self
+            .start_inner(
+                config,
+                track_keep,
+                Some(generation),
+                crate::resources::ResourceRegistry::global(),
+            )
+            .await;
         if result.is_err() {
             let mut processes = self.processes.write().await;
             if let Some(proc) = processes.get_mut(id).filter(|proc| {
@@ -1366,33 +1423,50 @@ impl Default for ProcessManager {
     }
 }
 
-fn record_managed_process(config: &ProcessConfig, pid: u32, keep: bool) {
-    use crate::resources::{NewResource, ResourceHandle, ResourceKind, ResourceRegistry};
+fn record_managed_process(
+    registry: &crate::resources::ResourceRegistry,
+    config: &ProcessConfig,
+    pid: u32,
+    keep: bool,
+) -> Result<()> {
+    use crate::resources::{NewResource, ResourceHandle, ResourceKind};
 
-    let registry = ResourceRegistry::global();
     let start_time = crate::resources::driver::process_start_time(pid);
     if crate::resources::managed_process_entry(registry, &config.id).is_some() {
-        crate::resources::refresh_managed_process(registry, &config.id, pid, start_time);
-        return;
+        if !crate::resources::refresh_managed_process(registry, &config.id, pid, start_time) {
+            anyhow::bail!(
+                "Failed to persist refreshed managed process resource for '{}'",
+                config.id
+            );
+        }
+        return Ok(());
     }
 
     let label = std::iter::once(config.command.as_str())
         .chain(config.args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
-    registry.register(
-        NewResource::new(
-            ResourceKind::Process,
-            ResourceHandle::Process {
-                pid,
-                pgid: cfg!(unix).then_some(pid),
-                start_time,
-                managed_id: Some(config.id.clone()),
-            },
-            format!("{}: {label}", config.id),
+    registry
+        .register(
+            NewResource::new(
+                ResourceKind::Process,
+                ResourceHandle::Process {
+                    pid,
+                    pgid: cfg!(unix).then_some(pid),
+                    start_time,
+                    managed_id: Some(config.id.clone()),
+                },
+                format!("{}: {label}", config.id),
+            )
+            .keep(keep),
         )
-        .keep(keep),
-    );
+        .with_context(|| {
+            format!(
+                "Failed to persist managed process resource for '{}'",
+                config.id
+            )
+        })?;
+    Ok(())
 }
 
 /// Spawn a child process from config (used by start and restart)
@@ -1505,8 +1579,8 @@ fn try_wait_managed(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
 }
 
 /// Kill the complete managed process tree and reap its direct child.
-async fn force_kill_process_tree(child: &mut Child, _pid: Option<u32>) -> Option<i32> {
-    force_kill_process_group(child.id());
+async fn force_kill_process_tree(child: &mut Child, pid: Option<u32>) -> Option<i32> {
+    force_kill_process_group(child.id().or(pid));
     let _ = child.start_kill();
     child.wait().await.ok().and_then(|status| status.code())
 }
@@ -1984,3 +2058,56 @@ pub async fn port_info(_port: u16) -> Option<String> {
 #[cfg(test)]
 #[path = "../../tests/unit/devops/process_manager/process_manager_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod persist_failure_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_tracked_kills_child_and_removes_entry_when_registry_persist_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"blocker").expect("write blocker file");
+        let failing_registry =
+            crate::resources::ResourceRegistry::at_path(blocker.join("resources.json"));
+
+        let manager = ProcessManager::new();
+        let config = ProcessConfig {
+            id: "persist-fail-proc".to_string(),
+            command: "sleep".to_string(),
+            args: vec!["300".to_string()],
+            cwd: Some(dir.path().to_path_buf()),
+            env: HashMap::new(),
+            health_check_pattern: None,
+            health_check_timeout_secs: None,
+            expected_port: None,
+            auto_restart: false,
+            max_restart_attempts: 0,
+        };
+
+        // `sleep 300` would hang `force_kill_process_tree`'s `wait().await`
+        // unless the child was killed before returning `Err`.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.start_tracked_with_registry(config, false, &failing_registry),
+        )
+        .await
+        .expect("persist failure must kill and reap newly spawned child promptly");
+
+        let err = result.expect_err("persist failure must return an error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed to persist managed process resource"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            manager.list().await.is_empty(),
+            "failed start_tracked must not leave a stale managed process entry"
+        );
+        assert!(
+            failing_registry.unreleased().is_empty(),
+            "failed persist must leave no registry entry behind"
+        );
+    }
+}

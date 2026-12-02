@@ -675,7 +675,13 @@ impl Agent {
             return None;
         }
         Box::pin(self.attribute_blocking_failures()).await;
+        if self.is_cancelled() {
+            return None;
+        }
         if self.check_completion_gate().await.is_some() {
+            return None;
+        }
+        if self.is_cancelled() {
             return None;
         }
         Some(clean)

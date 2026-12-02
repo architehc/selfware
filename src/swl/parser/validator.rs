@@ -2,6 +2,7 @@ use super::ast::{
     GuardCondition, Guardrail, ReduceStage, SwlDocument, WorkflowDefinition, WorkflowStep,
     WorkflowType,
 };
+use crate::swl::guardrails::{GuardrailType, ViolationAction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -86,11 +87,7 @@ pub fn validate_document(doc: &SwlDocument) -> Vec<ValidationIssue> {
             ));
         }
 
-        if guardrail
-            .guardrail_type
-            .as_ref()
-            .is_none_or(|guardrail_type| guardrail_type.trim().is_empty())
-        {
+        if guardrail.guardrail_type.is_none() {
             issues.push(ValidationIssue::new(
                 format!("{path}.type"),
                 "guardrail type must not be empty",
@@ -307,6 +304,23 @@ fn validate_step(
 }
 
 fn validate_guardrail(guardrail: &Guardrail, path: &str, issues: &mut Vec<ValidationIssue>) {
+    if let Some(guardrail_type) = &guardrail.guardrail_type {
+        let trimmed = guardrail_type.trim();
+        if trimmed.is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{path}.type"),
+                "guardrail type must not be empty",
+            ));
+        } else if GuardrailType::parse_str(trimmed).is_none() {
+            issues.push(ValidationIssue::new(
+                format!("{path}.type"),
+                format!(
+                    "unknown guardrail type '{trimmed}' (expected pre_agent, post_agent, pre_tool, post_tool, pre_workflow, or post_workflow)"
+                ),
+            ));
+        }
+    }
+
     match &guardrail.condition {
         GuardCondition::Inline(condition) => {
             if condition.trim().is_empty() {
@@ -326,10 +340,16 @@ fn validate_guardrail(guardrail: &Guardrail, path: &str, issues: &mut Vec<Valida
         }
     }
 
-    if guardrail.on_violation.trim().is_empty() {
+    let action = guardrail.on_violation.trim();
+    if action.is_empty() {
         issues.push(ValidationIssue::new(
             format!("{path}.on_violation"),
             "on_violation must not be empty",
+        ));
+    } else if ViolationAction::parse_str(action).is_none() {
+        issues.push(ValidationIssue::new(
+            format!("{path}.on_violation"),
+            format!("unknown on_violation action '{action}' (expected block, warn, log, or alert)"),
         ));
     }
 }

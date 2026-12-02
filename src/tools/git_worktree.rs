@@ -330,14 +330,8 @@ pub(crate) fn validate_branch_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a path for security: the `enter_worktree` path becomes a NEW
-/// directory (`git worktree add` creates it) and the agent's workspace root
-/// moves into it, so the path obeys the same workspace path policy as every
-/// other tool path — workspace containment or allowed list, `..` escapes,
-/// symlink escapes, protected system paths, null bytes, and denied
-/// patterns (2026-09-21 review: this was a stub that ignored the safety
-/// config and only rejected literal null bytes, so a worktree could be
-/// created and entered outside the workspace).
+/// Worktree paths become new directories and shift the agent's workspace root,
+/// so they must pass the same workspace containment and safety policy as any other tool path.
 fn validate_path(path: &str, safety_config: Option<&SafetyConfig>) -> Result<()> {
     let safety = resolve_safety_config(safety_config);
     validate_tool_path(path, &safety)

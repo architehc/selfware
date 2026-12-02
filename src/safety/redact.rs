@@ -168,6 +168,15 @@ pub fn redact_secrets_with_context(input: &str, context: RedactionContext) -> Co
         }
     }
 
+    // Also redact any-scheme URL userinfo passwords (`https://user:pass@host`,
+    // `ftp://...`, etc.), CLI basic-auth flags (`-u`, `-U`, `--user`,
+    // `--proxy-user`, `--auth`, `http -a`), and sibling CLI/HTTP credential
+    // shapes (`--oauth2-bearer`, `Authorization: Basic ...`, spaced
+    // `--*password`, `mysql -p`, `sshpass -p`, `docker login -p`).
+    if let Some(updated) = redact_log_credential_spans(&result) {
+        result = Cow::Owned(updated);
+    }
+
     result
 }
 
@@ -182,6 +191,119 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     redact_secrets_with_context(input, RedactionContext::Generic)
 }
 
+/// Shared split-argv array redaction for [`redact_json`], [`redact_json_for_model`],
+/// and JSON-shaped [`redact_for_model`] inputs. Catches flag+credential pairs split
+/// across adjacent array elements (`["-u", "admin:secret"]`, `["--oauth2-bearer", "tok"]`,
+/// `["--password", "secret"]`, `["--passwd", ...]`, `["--http_password", ...]`,
+/// `["http", "-a", "user:pass"]`, `["sshpass", "-p", "secret"]`,
+/// `["docker", "login", "-p", "secret"]`), case-insensitively on long flags.
+/// Returns the number of array elements redacted.
+fn redact_json_argv_array(arr: &mut [serde_json::Value], for_model: bool) -> usize {
+    let mut redacted_count = 0usize;
+    let is_already_redacted =
+        |s: &str| s.contains(REDACTED) || s.contains(MODEL_REDACTION_MARKER_PREFIX);
+    let is_env_template = |s: &str| s.starts_with('$') || s.contains("{{") || s.contains("${");
+    let is_port_or_url = |user: &str, pass: &str| {
+        pass.starts_with("//")
+            || (user.is_empty() && pass.len() <= 5 && pass.bytes().all(|b| b.is_ascii_digit()))
+    };
+    fn elem_basename(s: &str) -> &str {
+        s.rsplit(['/', '\\']).next().unwrap_or(s)
+    }
+
+    for idx in 0..arr.len().saturating_sub(1) {
+        let Some(flag) = arr[idx].as_str() else {
+            continue;
+        };
+        let flag_lower = flag.to_ascii_lowercase();
+        let flag_norm = flag_lower.replace('_', "-");
+
+        let is_httpie_ctx = arr[..idx].iter().filter_map(|v| v.as_str()).any(|s| {
+            matches!(
+                elem_basename(s).to_ascii_lowercase().as_str(),
+                "http" | "https" | "httpie"
+            )
+        });
+
+        let is_basic_auth_flag = matches!(flag, "-u" | "-U")
+            || matches!(flag_norm.as_str(), "--user" | "--proxy-user" | "--auth")
+            || (flag == "-a" && is_httpie_ctx);
+
+        if is_basic_auth_flag {
+            if let Some(next_val) = arr[idx + 1].as_str() {
+                if let Some((user, pass)) = next_val.split_once(':') {
+                    if !(pass.is_empty()
+                        || is_uid_gid_pair(user, pass)
+                        || is_port_or_url(user, pass)
+                        || is_already_redacted(pass)
+                        || (for_model && is_env_template(pass)))
+                    {
+                        let repl = if for_model {
+                            marker("password")
+                        } else {
+                            REDACTED.to_string()
+                        };
+                        arr[idx + 1] = serde_json::Value::String(format!("{user}:{repl}"));
+                        redacted_count += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let is_sshpass_ctx = arr[..idx]
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|s| elem_basename(s).eq_ignore_ascii_case("sshpass"));
+        let is_container_login_ctx = arr[..idx].iter().filter_map(|v| v.as_str()).any(|s| {
+            matches!(
+                elem_basename(s).to_ascii_lowercase().as_str(),
+                "docker" | "podman" | "nerdctl" | "helm" | "skopeo" | "crane"
+            )
+        }) && arr[..idx]
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|s| s.eq_ignore_ascii_case("login"));
+
+        let secret_kind: Option<&'static str> = if flag_norm == "--oauth2-bearer" {
+            Some("bearer_token")
+        } else if matches!(
+            flag_norm.as_str(),
+            "--password"
+                | "--passwd"
+                | "--http-password"
+                | "--http-passwd"
+                | "--proxy-password"
+                | "--proxy-passwd"
+                | "--ftp-password"
+                | "--ftp-passwd"
+        ) || (flag == "-p" && (is_sshpass_ctx || is_container_login_ctx))
+        {
+            Some("password")
+        } else {
+            None
+        };
+
+        if let Some(kind) = secret_kind {
+            if let Some(next_val) = arr[idx + 1].as_str() {
+                if !(next_val.is_empty()
+                    || is_already_redacted(next_val)
+                    || (for_model && is_env_template(next_val)))
+                {
+                    let repl = if for_model {
+                        marker(kind)
+                    } else {
+                        REDACTED.to_string()
+                    };
+                    arr[idx + 1] = serde_json::Value::String(repl);
+                    redacted_count += 1;
+                }
+            }
+        }
+    }
+    redacted_count
+}
+
 /// Redact secrets from a JSON value (recursively)
 pub fn redact_json(value: &mut serde_json::Value) {
     match value {
@@ -192,6 +314,7 @@ pub fn redact_json(value: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Array(arr) => {
+            redact_json_argv_array(arr, false);
             for item in arr {
                 redact_json(item);
             }
@@ -235,6 +358,7 @@ pub fn redact_json_for_model(value: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Array(arr) => {
+            redact_json_argv_array(arr, true);
             for item in arr {
                 redact_json_for_model(item);
             }
@@ -372,6 +496,10 @@ static BOUND_WORD: OnceLock<Option<Regex>> = OnceLock::new();
 static BOUND_FLAG: OnceLock<Option<Regex>> = OnceLock::new();
 static PENDING_NAME: OnceLock<Option<Regex>> = OnceLock::new();
 static PENDING_VALUE: OnceLock<Option<Regex>> = OnceLock::new();
+static CLI_BASIC_AUTH_SPACED: OnceLock<Option<Regex>> = OnceLock::new();
+static CLI_BASIC_AUTH_GLUED: OnceLock<Option<Regex>> = OnceLock::new();
+static HTTPIE_BASIC_AUTH_SHORT: OnceLock<Option<Regex>> = OnceLock::new();
+static LOG_CLI_SECRET_PATTERNS: OnceLock<Vec<(Regex, Option<ValueCheck>)>> = OnceLock::new();
 
 fn build(pattern: &str) -> Option<Regex> {
     RegexBuilder::new(pattern)
@@ -477,7 +605,7 @@ fn model_format_patterns() -> &'static Vec<FormatPattern> {
             // `mysql -pSECRET` (the password glued to -p).
             (
                 "password",
-                r#"(?:^|[\s;&|(])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlshow|mysqlcheck|mariadb)\b[^|;&\r\n]*?[ \t]-p(?:'([^'\s]+)'|"([^"\s]+)"|([^\s'"-][^\s'"]*))"#,
+                r#"(?:^|[\s;&|(])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlshow|mysqlcheck|mariadb)\b[^|;&\r\n]*?[ \t]-p(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"-][^\s'"]*))"#,
                 Literal,
             ),
             // `aws configure set aws_secret_access_key SECRET`.
@@ -486,22 +614,22 @@ fn model_format_patterns() -> &'static Vec<FormatPattern> {
                 r"(?i)\baws[ \t]+configure[ \t]+set[ \t]+(?:[\w.-]+\.)?(?:aws_secret_access_key|aws_session_token)[ \t]+([^\s'\x22]+)",
                 Literal,
             ),
-            // `curl -u user:SECRET`.
+            // `curl --oauth2-bearer TOKEN`.
             (
-                "password",
-                r#"\bcurl\b[^\r\n]*?[ \t](?:-u|--user)[ \t=]*["']?[^\s:'"]+:([^\s'"]+)"#,
+                "bearer_token",
+                r#"(?i)(?:^|[\s;&|(])--oauth2[-_]bearer(?:[ \t]+|=)(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"`]+))"#,
                 Literal,
             ),
             // `sshpass -p SECRET`.
             (
                 "password",
-                r#"(?:^|[\s;&|(])sshpass[ \t]+-p[ \t]*(?:'([^'\s]+)'|"([^"\s]+)"|([^\s'"-][^\s'"]*))"#,
+                r#"(?:^|[\s;&|(])sshpass[ \t]+-p[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"-][^\s'"]*))"#,
                 Literal,
             ),
             // `docker login -u user -p SECRET registry` (and its relatives).
             (
                 "password",
-                r#"(?:^|[\s;&|(])(?:docker|podman|nerdctl|helm|skopeo|crane)\b[^|;&\r\n]*?\blogin\b[^|;&\r\n]*?[ \t]-p[ \t]*(?:'([^'\s]+)'|"([^"\s]+)"|([^\s'"-][^\s'"]*))"#,
+                r#"(?:^|[\s;&|(])(?:docker|podman|nerdctl|helm|skopeo|crane)\b[^|;&\r\n]*?\blogin\b[^|;&\r\n]*?[ \t]-p[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"-][^\s'"]*))"#,
                 Literal,
             ),
             // SQL: `WITH PASSWORD '…'`, `IDENTIFIED BY '…'`.
@@ -909,6 +1037,7 @@ fn is_placeholder(value: &str) -> bool {
         || value.contains("...")
         || value.contains('…')
         || lower.contains("xxxx")
+        || value.contains(REDACTED)
         || value.contains(MODEL_REDACTION_MARKER_PREFIX)
         || value.chars().all(|c| c == first)
         // Documentation stand-ins (`scheme://user:pass@host`).
@@ -1616,10 +1745,21 @@ fn binding_spans(
     }
 }
 
+/// Whether `user:pass` looks like a numeric Unix `UID:GID` pair (`1000:1000`,
+/// `0:0`) as passed to `docker run -u 1000:1000` rather than a credential.
+fn is_uid_gid_pair(user: &str, pass: &str) -> bool {
+    !user.is_empty()
+        && !pass.is_empty()
+        && user.len() <= 5
+        && pass.len() <= 5
+        && user.bytes().all(|b| b.is_ascii_digit())
+        && pass.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// `scheme://user:PASSWORD@host` in any scheme. The userinfo runs to the
 /// LAST `@` before whitespace/quotes, so a password containing `/` or `@`
 /// is redacted whole.
-fn url_userinfo_spans(line: &str, spans: &mut Vec<Span>) {
+fn collect_url_userinfo_spans(line: &str, allow_placeholders: bool, spans: &mut Vec<Span>) {
     let mut from = 0;
     while let Some(rel) = line[from..].find("://") {
         let sep = from + rel;
@@ -1657,12 +1797,174 @@ fn url_userinfo_spans(line: &str, spans: &mut Vec<Span>) {
             (1..=5).contains(&digits)
                 && (password.len() == digits || password[digits..].starts_with('/'))
         };
-        if password.is_empty() || !host_ok || port_like || !accepts(ValueCheck::Literal, password) {
+        if password.is_empty()
+            || !host_ok
+            || port_like
+            || password.contains(REDACTED)
+            || password.contains(MODEL_REDACTION_MARKER_PREFIX)
+        {
+            continue;
+        }
+        if !allow_placeholders && !accepts(ValueCheck::Literal, password) {
             continue;
         }
         let start = rest_start + colon + 1;
         spans.push((start, start + password.len(), "connection_password"));
     }
+}
+
+fn url_userinfo_spans(line: &str, spans: &mut Vec<Span>) {
+    collect_url_userinfo_spans(line, false, spans);
+}
+
+/// CLI basic-auth flags carrying `user:password`: `-u`, `-U`, `--user`,
+/// `--proxy-user`, `--auth` (spaced, `=`, quoted, or glued `-uuser:pass` /
+/// `-Uuser:pass`), plus HTTPie `http -a user:pass`. Supports email usernames
+/// (`alice@example.com:secret`) and empty usernames (`:sk_live_secret`, guarded
+/// against `:port` and URLs). Matches every occurrence on the line so combined
+/// `-U proxy:pw -u user:pw` redacts both credentials.
+fn collect_cli_basic_auth_spans(line: &str, allow_placeholders: bool, spans: &mut Vec<Span>) {
+    let patterns = [
+        (
+            &CLI_BASIC_AUTH_SPACED,
+            r#"(?:^|[\s;&|(,\[]['"]?)(?:-[uU]|(?i:--(?:proxy[-_])?user|--auth))(?:[ \t]+|=)(?:'([^\s:'"]*):([^'\r\n]+)'|"([^\s:'"]*):([^"\r\n]+)"|([^\s:'"/\\]*):([^\s'"`]+))"#,
+        ),
+        (
+            &CLI_BASIC_AUTH_GLUED,
+            r#"(?:^|[\s;&|(,\[]['"]?)-[uU](?:'([^\s:'"]*):([^'\r\n]+)'|"([^\s:'"]*):([^"\r\n]+)"|([A-Za-z0-9._@+-]*):([^\s'"`]+))"#,
+        ),
+        (
+            &HTTPIE_BASIC_AUTH_SHORT,
+            r#"(?:^|[\s;&|(])https?\b[^|;&\r\n]*?[ \t]-a(?:[ \t]+|=)(?:'([^\s:'"]*):([^'\r\n]+)'|"([^\s:'"]*):([^"\r\n]+)"|([^\s:'"/\\]*):([^\s'"`]+))"#,
+        ),
+    ];
+    for (cell, pat) in patterns {
+        let Some(re) = cached(cell, pat) else {
+            continue;
+        };
+        for caps in re.captures_iter(line) {
+            let pair = [(1, 2), (3, 4), (5, 6)]
+                .into_iter()
+                .find_map(|(u, p)| Some((caps.get(u)?, caps.get(p)?)));
+            let Some((user_m, pass_m)) = pair else {
+                continue;
+            };
+            let user = user_m.as_str();
+            let pass = pass_m.as_str();
+            let is_port_or_url = pass.starts_with("//")
+                || (user.is_empty() && pass.len() <= 5 && pass.bytes().all(|b| b.is_ascii_digit()));
+            if pass.is_empty()
+                || is_uid_gid_pair(user, pass)
+                || is_port_or_url
+                || pass.contains(REDACTED)
+                || pass.contains(MODEL_REDACTION_MARKER_PREFIX)
+            {
+                continue;
+            }
+            if !allow_placeholders && !accepts(ValueCheck::Literal, pass) {
+                continue;
+            }
+            spans.push((pass_m.start(), pass_m.end(), "password"));
+        }
+    }
+}
+
+fn log_cli_secret_patterns() -> &'static Vec<(Regex, Option<ValueCheck>)> {
+    LOG_CLI_SECRET_PATTERNS.get_or_init(|| {
+        let specs: &[(&str, Option<ValueCheck>)] = &[
+            // `curl --oauth2-bearer TOKEN` / `--oauth2-bearer=TOKEN`.
+            (
+                r#"(?i)(?:^|[\s;&|(])--oauth2[-_]bearer(?:[ \t]+|=)(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"`]+))"#,
+                None,
+            ),
+            // Spaced/equals CLI password flags (`wget --http-password ...`,
+            // `--http_password ...`, `--proxy-password ...`, `--ftp-password ...`,
+            // `--password ...`, `--passwd ...`).
+            (
+                r#"(?i)(?:^|[\s;&|(])--(?:(?:http|proxy|ftp)[_-])?(?:password|passwd)(?:[ \t]+|=)(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"`-][^\s'"`]*))"#,
+                None,
+            ),
+            // `mysql -pSECRET` (glued to -p, including quoted passphrases with spaces).
+            (
+                r#"(?:^|[\s;&|(])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlshow|mysqlcheck|mariadb)\b[^|;&\r\n]*?[ \t]-p(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"-][^\s'"]*))"#,
+                None,
+            ),
+            // `sshpass -p SECRET` (including quoted passphrases with spaces).
+            (
+                r#"(?:^|[\s;&|(])sshpass[ \t]+-p[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"-][^\s'"]*))"#,
+                None,
+            ),
+            // `docker login -u user -p SECRET registry` (and relatives, including spaces).
+            (
+                r#"(?:^|[\s;&|(])(?:docker|podman|nerdctl|helm|skopeo|crane)\b[^|;&\r\n]*?\blogin\b[^|;&\r\n]*?[ \t]-p[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s'"-][^\s'"]*))"#,
+                None,
+            ),
+            // `Basic <base64>` (verified to decode to `user:pass`).
+            (
+                r"(?i)\bbasic[ \t]+([A-Za-z0-9+/]{8,}={0,2})",
+                Some(ValueCheck::BasicCredential),
+            ),
+            // `Authorization:` / `Proxy-Authorization:` header credential values.
+            (
+                r#"(?i)\b(?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?(?:(?:basic|token|digest|negotiate|ntlm|apikey|sso-key)[ \t]+)?([A-Za-z0-9_\-\.=+/~]{8,})"#,
+                Some(ValueCheck::TokenLike),
+            ),
+        ];
+        specs
+            .iter()
+            .filter_map(|(pat, check)| build(pat).map(|re| (re, *check)))
+            .collect()
+    })
+}
+
+/// Apply span-level credential redaction for logs and JSONL audit records
+/// (any-scheme URL userinfo, CLI basic-auth flags, and sibling CLI/header
+/// credential flags). Replaces only the secret span with `[REDACTED]` and
+/// skips already-redacted markers so repeated passes are strictly idempotent.
+fn redact_log_credential_spans(text: &str) -> Option<String> {
+    let mut spans: Vec<Span> = Vec::new();
+    collect_url_userinfo_spans(text, true, &mut spans);
+    collect_cli_basic_auth_spans(text, true, &mut spans);
+    for (re, check) in log_cli_secret_patterns() {
+        for caps in re.captures_iter(text) {
+            let Some(m) = caps.iter().skip(1).flatten().next() else {
+                continue;
+            };
+            let val = m.as_str();
+            if val.is_empty()
+                || val.contains(REDACTED)
+                || val.contains(MODEL_REDACTION_MARKER_PREFIX)
+            {
+                continue;
+            }
+            if let Some(vc) = check {
+                if !accepts(*vc, val) {
+                    continue;
+                }
+            }
+            spans.push((m.start(), m.end(), "credential"));
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
+    let mut merged: Vec<Span> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.0 < last.1 => last.1 = last.1.max(span.1),
+            _ => merged.push(span),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for (start, end, _) in merged {
+        out.push_str(&text[pos..start]);
+        out.push_str(REDACTED);
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    Some(out)
 }
 
 /// `spans` minus every `[REDACTED:<kind>]` marker already on the line: a
@@ -1722,6 +2024,7 @@ fn redact_line(
         }
     }
     url_userinfo_spans(line, &mut spans);
+    collect_cli_basic_auth_spans(line, false, &mut spans);
     for pattern in inherited_patterns() {
         for m in pattern.regex.find_iter(line) {
             let Some((s, e)) = inherited_value_span(m) else {
@@ -1835,6 +2138,7 @@ fn redact_json_leaves_for_model(
             }
         }
         serde_json::Value::Array(items) => {
+            *count += redact_json_argv_array(items, true);
             for item in items {
                 redact_json_leaves_for_model(item, parent_key, context, states, count);
             }

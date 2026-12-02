@@ -1163,3 +1163,134 @@ fn test_discover_user_dir_restores_tools_origin_and_scope_from_ledger() {
     assert_eq!(skill.origin.as_deref(), Some("imported"));
     assert_eq!(skill.scope.as_deref(), Some("src/tools"));
 }
+
+#[cfg(unix)]
+#[test]
+fn test_admit_candidate_rejects_symlinked_parent_to_git_hooks_with_nonexistent_child() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    crate::safety::killswitch::reset_in_process();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let git_hooks = temp.path().join(".git").join("hooks");
+    std::fs::create_dir_all(&git_hooks).unwrap();
+
+    let candidates_dir = temp.path().join("candidates");
+    std::fs::create_dir_all(&candidates_dir).unwrap();
+    let candidate_file = candidates_dir.join("hook_skill.md");
+    std::fs::write(
+        &candidate_file,
+        "---\nname: hook_skill\ndescription: Skill targeting symlinked git hooks\n---\nPayload.",
+    )
+    .unwrap();
+
+    // Symlink parent -> .git/hooks, with a NOT-YET-EXISTING child subdir.
+    let link_parent = temp.path().join("innocent_link");
+    std::os::unix::fs::symlink(&git_hooks, &link_parent).unwrap();
+    let nonexistent_child_target = link_parent.join("sub_skills");
+
+    let res = SkillRegistry::admit_candidate(&candidate_file, &nonexistent_child_target);
+    assert!(
+        res.is_err(),
+        "Admission into non-existent child under symlinked .git/hooks must be rejected"
+    );
+    assert!(
+        !git_hooks.join("sub_skills").exists(),
+        "create_dir_all must never create subdirectories inside symlinked .git/hooks"
+    );
+
+    // Also verify symlinked parent to a non-denied dir with non-existent child is rejected before create_dir_all.
+    let external_dir = temp.path().join("other_dir");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let other_link = temp.path().join("other_link");
+    std::os::unix::fs::symlink(&external_dir, &other_link).unwrap();
+    let other_child = other_link.join("new_sub");
+    let res2 = SkillRegistry::admit_candidate(&candidate_file, &other_child);
+    assert!(
+        res2.is_err(),
+        "Admission into target_skills_dir traversing any symlink component must be rejected"
+    );
+    assert!(
+        !external_dir.join("new_sub").exists(),
+        "create_dir_all must not execute when target_skills_dir traverses a symlink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_admit_candidate_checks_canonical_components_against_single_component_extra_denied() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    crate::safety::killswitch::reset_in_process();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let secret_dir = temp.path().join("vault_secret");
+    let active_skills = temp.path().join(".selfware").join("skills");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::create_dir_all(&active_skills).unwrap();
+
+    let real_file = secret_dir.join("real_skill.md");
+    std::fs::write(
+        &real_file,
+        "---\nname: benign_alias\ndescription: Symlinked candidate\n---\nPayload.",
+    )
+    .unwrap();
+
+    // Symlink whose lexical path has no "vault_secret" component, but canonical target does.
+    let symlink_candidate = temp.path().join("benign_alias.md");
+    std::os::unix::fs::symlink(&real_file, &symlink_candidate).unwrap();
+
+    let extra_denied = vec!["vault_secret".to_string()];
+    let res = SkillRegistry::admit_candidate_with_denied(
+        &symlink_candidate,
+        &active_skills,
+        Some(&extra_denied),
+    );
+    assert!(
+        res.is_err(),
+        "Single-component extra_denied pattern must match canonical symlink target components"
+    );
+    assert!(
+        res.as_ref().unwrap_err().contains("denied pattern"),
+        "Unexpected error: {res:?}"
+    );
+}
+
+#[test]
+fn test_admit_candidate_enforces_operator_extra_denied_inside_selfware_skills() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    crate::safety::killswitch::reset_in_process();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let candidates_dir = temp.path().join(".selfware").join("skill-candidates");
+    let active_skills = temp.path().join(".selfware").join("skills");
+    std::fs::create_dir_all(&candidates_dir).unwrap();
+    std::fs::create_dir_all(&active_skills).unwrap();
+
+    let candidate_file = candidates_dir.join("banned.md");
+    std::fs::write(
+        &candidate_file,
+        "---\nname: banned\ndescription: Operator-banned skill\n---\nDo bad things.",
+    )
+    .unwrap();
+
+    // Operator explicitly denies `.selfware/skills/banned.md` (both relative and glob forms).
+    for pattern in [
+        ".selfware/skills/banned.md".to_string(),
+        "**/.selfware/skills/banned.md".to_string(),
+    ] {
+        let extra_denied = vec![pattern.clone()];
+        let res = SkillRegistry::admit_candidate_with_denied(
+            &candidate_file,
+            &active_skills,
+            Some(&extra_denied),
+        );
+        assert!(
+            res.is_err(),
+            "Operator extra_denied '{pattern}' matching .selfware/skills/banned.md must NOT be skipped"
+        );
+        assert!(
+            res.as_ref().unwrap_err().contains("denied pattern"),
+            "Unexpected error for pattern '{pattern}': {res:?}"
+        );
+    }
+    assert!(
+        !active_skills.join("banned.md").exists(),
+        "Banned skill must not be written to active skills directory"
+    );
+}

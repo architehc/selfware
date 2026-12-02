@@ -193,6 +193,7 @@ impl ChatStore {
             return Err(error).context("Failed to atomically replace chat file");
         }
         set_owner_only_file_permissions(&path)?;
+        sync_chat_dir(&self.chats_dir)?;
 
         Ok(status)
     }
@@ -305,6 +306,7 @@ impl ChatStore {
             )
         })?;
         std::fs::remove_file(&path).context("Failed to delete chat file")?;
+        sync_chat_dir(&self.chats_dir)?;
         Ok(())
     }
 
@@ -473,6 +475,24 @@ fn set_owner_only_file_permissions(path: &Path) -> Result<()> {
                 )
             },
         )?;
+    }
+    Ok(())
+}
+
+fn sync_chat_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("Failed to fsync chat directory {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
     }
     Ok(())
 }

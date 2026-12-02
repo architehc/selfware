@@ -913,7 +913,7 @@ impl VerificationGate {
                 timestamp: chrono::Utc::now(),
                 total_duration_ms: 0,
                 checks: vec![],
-                overall_passed: true,
+                overall_passed: false,
                 affected_files: changed_files.to_vec(),
                 side_effects: vec![],
                 suggested_next_steps: vec![
@@ -1182,7 +1182,9 @@ impl VerificationGate {
             }
         }
 
-        overall_passed = overall_passed && checks.iter().all(|c| c.passed);
+        let any_failed = !overall_passed || checks.iter().any(|c| !c.passed);
+        overall_passed =
+            overall_passed && !checks.is_empty() && checks.iter().all(|c| c.passed && !c.not_run);
         let total_duration = start.elapsed().as_millis() as u64;
 
         // Detect side effects
@@ -1191,6 +1193,21 @@ impl VerificationGate {
         // Add suggestions based on results
         if overall_passed && suggested_next_steps.is_empty() {
             suggested_next_steps.push("All checks passed - safe to proceed".to_string());
+        } else if !any_failed && suggested_next_steps.is_empty() {
+            if checks.is_empty() {
+                suggested_next_steps
+                    .push("No verification checks ran — change is not verified".to_string());
+            } else {
+                let skipped: Vec<&str> = checks
+                    .iter()
+                    .filter(|c| c.not_run)
+                    .map(|c| c.check_type.as_str())
+                    .collect();
+                suggested_next_steps.push(format!(
+                    "Verification incomplete — skipped check(s): {}",
+                    skipped.join(", ")
+                ));
+            }
         }
 
         let report = VerificationReport {
@@ -1216,15 +1233,13 @@ impl VerificationGate {
     /// Quick verification - just type check
     pub async fn quick_verify(&mut self, _changed_files: &[String]) -> Result<bool> {
         let result = self.run_cargo_check().await?;
-        Ok(result.passed)
+        Ok(result.passed && !result.not_run)
     }
 
     /// Full verification - all checks
     pub async fn full_verify(&mut self) -> Result<VerificationReport> {
-        // Do NOT delegate with an empty file list: verify_change early-returns
-        // overall_passed=true with zero checks for empty input, so a "full
-        // verification" would pass vacuously without running anything. Run the
-        // crate-wide checks the config enables.
+        // Do NOT delegate with an empty file list: run the crate-wide checks
+        // the config enables, and require every check to run and pass.
         let start = Instant::now();
         let mut checks = Vec::new();
         if self.config.check_on_edit {
@@ -1236,9 +1251,19 @@ impl VerificationGate {
         if self.config.test_on_edit {
             checks.push(self.run_cargo_test().await?);
         }
-        let overall_passed = checks.iter().all(|c| c.passed);
+        let overall_passed = !checks.is_empty() && checks.iter().all(|c| c.passed && !c.not_run);
         let suggested_next_steps = if checks.is_empty() {
             vec!["No verification checks enabled in config".to_string()]
+        } else if !overall_passed && checks.iter().all(|c| c.passed) {
+            let skipped: Vec<&str> = checks
+                .iter()
+                .filter(|c| c.not_run)
+                .map(|c| c.check_type.as_str())
+                .collect();
+            vec![format!(
+                "Verification incomplete — skipped check(s): {}",
+                skipped.join(", ")
+            )]
         } else {
             vec![]
         };
@@ -3100,7 +3125,8 @@ impl SyntaxTally {
             };
         }
         let mut output = format!("{} syntax check passed{}", lang, notes);
-        if !self.not_run.is_empty() {
+        let partial_not_run = !self.not_run.is_empty();
+        if partial_not_run {
             output.push_str(&format!(
                 "; NOT RUN for {} part(s): {}",
                 self.not_run.len(),
@@ -3110,7 +3136,7 @@ impl SyntaxTally {
         CheckResult {
             check_type: CheckType::TypeCheck,
             passed: true,
-            not_run: false,
+            not_run: partial_not_run,
             duration_ms,
             output,
             errors: vec![],
@@ -3160,15 +3186,17 @@ impl std::fmt::Display for VerificationReport {
         )?;
         // Never render green over checks that did not run (AGENTS.md Rule 3):
         // a report whose every check is not-run verified nothing.
-        let status = if !self.overall_passed {
+        let has_real_failure = self.checks.iter().any(|c| !c.not_run && !c.passed);
+        let status = if has_real_failure
+            || (!self.overall_passed && self.not_run_count() == 0 && !self.checks.is_empty())
+        {
             "✗ FAILED".to_string()
-        } else if self.all_checks_not_run() {
+        } else if self.all_checks_not_run() || (!self.overall_passed && self.checks.is_empty()) {
             "○ NOT VERIFIED (no check ran)".to_string()
+        } else if !self.overall_passed || self.not_run_count() > 0 {
+            format!("○ INCOMPLETE ({} not run)", self.not_run_count())
         } else {
-            match self.not_run_count() {
-                0 => "✓ PASSED".to_string(),
-                n => format!("✓ PASSED ({n} not run)"),
-            }
+            "✓ PASSED".to_string()
         };
         writeln!(f, "║ Status: {:<31} ║", status)?;
         writeln!(
@@ -3256,13 +3284,14 @@ const REPORT_NOTE_CHARS: usize = 200;
 const REPORT_MAX_WARNINGS: usize = 3;
 
 impl VerificationReport {
-    /// Checks that did not run (non-blocking, no credit).
+    /// Checks that did not run (incomplete; never counted as a pass).
     pub fn not_run_count(&self) -> usize {
         self.checks.iter().filter(|c| c.not_run).count()
     }
 
-    /// True when the report has checks and NONE of them ran: it verified
-    /// nothing, although it is non-blocking (`overall_passed`).
+    /// Informational predicate: true when the report has checks and NONE of
+    /// them ran. Does NOT set `overall_passed` (aggregation requires every
+    /// check to have actually run and passed).
     pub fn all_checks_not_run(&self) -> bool {
         !self.checks.is_empty() && self.checks.iter().all(|c| c.not_run)
     }

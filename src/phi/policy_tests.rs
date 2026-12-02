@@ -3212,7 +3212,7 @@ mod arena_and_trust_bounds_tests {
                     }
                     (
                         "enforcer_action_parse_fallback_and_alert_outcome",
-                        "alert_and_unknown_action_fallback_to_log",
+                        "alert_and_unknown_action_fallback_to_block",
                     ) => {
                         let rt = tokio::runtime::Runtime::new().unwrap();
                         let mut enforcer = GuardrailEnforcer::new();
@@ -9509,7 +9509,7 @@ fn f2() -> i32 { 0 }
 
                         let mk_guard = |act: &str| Guardrail {
                             name: Some(format!("g_{act}")),
-                            guardrail_type: Some("post".to_string()),
+                            guardrail_type: Some("post_workflow".to_string()),
                             condition: GuardCondition::Inline("state.ok == true".to_string()),
                             on_violation: act.to_string(),
                         };
@@ -10225,8 +10225,8 @@ cc = "1.0"
                             ..rep_all_nr.clone()
                         };
                         let banner_part_nr =
-                            if rep_part_nr.to_string().contains("PASSED (1 not run)") {
-                                "PASSED_1_NOT_RUN"
+                            if rep_part_nr.to_string().contains("INCOMPLETE (1 not run)") {
+                                "INCOMPLETE_1_NOT_RUN"
                             } else {
                                 "OTHER"
                             };
@@ -10400,17 +10400,19 @@ cc = "1.0"
                         alive.insert(live_sess.clone());
 
                         let mk_res = |state: ResourceState, sess: &str, owner: &str, keep: bool| {
-                            let id = reg.register_owned(
-                                NewResource {
-                                    kind: ResourceKind::Port,
-                                    handle: ResourceHandle::Port { port: 8080 },
-                                    label: "p".to_string(),
-                                    keep,
-                                    state,
-                                },
-                                owner.to_string(),
-                                None,
-                            );
+                            let id = reg
+                                .register_owned(
+                                    NewResource {
+                                        kind: ResourceKind::Port,
+                                        handle: ResourceHandle::Port { port: 8080 },
+                                        label: "p".to_string(),
+                                        keep,
+                                        state,
+                                    },
+                                    owner.to_string(),
+                                    None,
+                                )
+                                .unwrap();
                             let mut r = reg.get(&id).unwrap();
                             r.session = sess.to_string();
                             r
@@ -10442,15 +10444,17 @@ cc = "1.0"
                     }
                     "registry_lifecycle_transitions_and_drain_report" => {
                         let reg = ResourceRegistry::in_memory();
-                        let id_leak = reg.register_owned(
-                            NewResource::new(
-                                ResourceKind::Port,
-                                ResourceHandle::Port { port: 9001 },
-                                "leak-port",
-                            ),
-                            "task-1".to_string(),
-                            None,
-                        );
+                        let id_leak = reg
+                            .register_owned(
+                                NewResource::new(
+                                    ResourceKind::Port,
+                                    ResourceHandle::Port { port: 9001 },
+                                    "leak-port",
+                                ),
+                                "task-1".to_string(),
+                                None,
+                            )
+                            .unwrap();
                         let eff_drain = reg
                             .transition(&id_leak, ResourceEvent::Drain, "teardown", None)
                             .unwrap();
@@ -10468,15 +10472,17 @@ cc = "1.0"
                         let st_leak = reg.get(&id_leak).unwrap().state;
                         let alarm_leak = eff_dl.contains(&Effect::LeakAlarm);
 
-                        let id_rel = reg.register_owned(
-                            NewResource::new(
-                                ResourceKind::Port,
-                                ResourceHandle::Port { port: 9002 },
-                                "ok-port",
-                            ),
-                            "task-1".to_string(),
-                            None,
-                        );
+                        let id_rel = reg
+                            .register_owned(
+                                NewResource::new(
+                                    ResourceKind::Port,
+                                    ResourceHandle::Port { port: 9002 },
+                                    "ok-port",
+                                ),
+                                "task-1".to_string(),
+                                None,
+                            )
+                            .unwrap();
                         reg.transition(&id_rel, ResourceEvent::Drain, "teardown", None)
                             .unwrap();
                         reg.transition(&id_rel, ResourceEvent::Stopped, "closed", None)
@@ -12254,7 +12260,8 @@ cc = "1.0"
                                 let exec = RecoveryExecutor::new(SelfHealingConfig {
                                     max_healing_attempts: 2,
                                     ..SelfHealingConfig::default()
-                                });
+                                })
+                                .with_fallback_handler(|_| Ok(()));
                                 let mk_strat = |actions: Vec<RecoveryAction>| RecoveryStrategy {
                                     name: "test".into(),
                                     description: "test".into(),
@@ -15136,6 +15143,7 @@ cc = "1.0"
                             ram_available_mb: 24_576,
                             ram_available_measured: true,
                             gpus: vec![],
+                            cuda_driver_version: None,
                             vulkan_available: false,
                             metal_tensor_disable_quirk: false,
                             metal_working_set_mb: None,
@@ -15162,7 +15170,7 @@ cc = "1.0"
                             if let Ok((mut s, _)) = live_listener.accept() {
                                 let mut buf = [0u8; 512];
                                 let _ = s.read(&mut buf);
-                                let body = r#"{"status":"ok"}"#;
+                                let body = r#"{"status":"ok","model":"boot-assistant"}"#;
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                     body.len(),
@@ -15320,6 +15328,7 @@ cc = "1.0"
                                     arch_tag: Some("sm_89".into()),
                                 })
                                 .collect(),
+                            cuda_driver_version: None,
                             vulkan_available: true,
                             metal_tensor_disable_quirk: false,
                             metal_working_set_mb: None,
@@ -17227,7 +17236,7 @@ cc = "1.0"
             workflows,
             guardrails: vec![Guardrail {
                 name: Some("g".to_string()),
-                guardrail_type: Some("post".to_string()),
+                guardrail_type: Some("post_workflow".to_string()),
                 condition: GuardCondition::Inline("true".to_string()),
                 on_violation: "block".to_string(),
             }],
@@ -17380,11 +17389,13 @@ cc = "1.0"
         assert_eq!(tracker.usage().gpu_memory, 0);
 
         let reg = ResourceRegistry::in_memory();
-        let id = reg.register_owned(
-            NewResource::new(ResourceKind::Port, ResourceHandle::Port { port: 7070 }, "p"),
-            "t-9".to_string(),
-            None,
-        );
+        let id = reg
+            .register_owned(
+                NewResource::new(ResourceKind::Port, ResourceHandle::Port { port: 7070 }, "p"),
+                "t-9".to_string(),
+                None,
+            )
+            .unwrap();
         reg.transition(&id, ResourceEvent::Drain, "drain", None)
             .unwrap();
         let eff = reg

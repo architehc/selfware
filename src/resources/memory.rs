@@ -179,34 +179,215 @@ impl MemoryManager {
             .await;
     }
 
-    /// Allocate memory
-    pub fn allocate(&self, bytes: u64) -> Result<(), ResourceError> {
-        let current = self.allocated.fetch_add(bytes, Ordering::SeqCst);
-        debug!(
-            allocated_bytes = bytes,
-            total_allocated = current + bytes,
-            "Memory allocated"
-        );
-        Ok(())
+    /// Compute the maximum allocatable RAM ceiling in bytes using `cache` and a
+    /// `probe_total_bytes` callback.
+    ///
+    /// Caches ONLY positive (`> 0`) readings so a transient `0` measurement
+    /// from `sysinfo` is never frozen for the lifetime of the process and never
+    /// replaced with a fabricated fallback ceiling; when detection returns `0`,
+    /// returns `0` (failing closed) and retries on the next call.
+    fn allocation_ceiling_bytes_with_probe(
+        &self,
+        cache: &AtomicU64,
+        probe_total_bytes: impl FnOnce() -> u64,
+    ) -> u64 {
+        let mut total = cache.load(Ordering::Acquire);
+        if total == 0 {
+            let detected = probe_total_bytes();
+            if detected > 0 {
+                match cache.compare_exchange(0, detected, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => total = detected,
+                    Err(existing) => total = existing,
+                }
+            } else {
+                return 0;
+            }
+        }
+        if !self.config.emergency_threshold.is_finite() || self.config.emergency_threshold <= 0.0 {
+            return 0;
+        }
+        let ratio = f64::from(self.config.emergency_threshold.min(1.0));
+        ((total as f64) * ratio) as u64
     }
 
-    /// Free allocated memory
+    /// Compute the maximum allocatable RAM ceiling in bytes from installed RAM
+    /// and `self.config.emergency_threshold`.
+    ///
+    /// Caches only positive readings in an [`AtomicU64`]: if `sysinfo` reports
+    /// `0`, returns `0` (failing closed rather than fabricating a ceiling) and
+    /// retries on the next call.
+    pub fn allocation_ceiling_bytes(&self) -> u64 {
+        static INSTALLED_RAM_BYTES: AtomicU64 = AtomicU64::new(0);
+        self.allocation_ceiling_bytes_with_probe(&INSTALLED_RAM_BYTES, || {
+            use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+            let system = System::new_with_specifics(
+                RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+            );
+            system.total_memory()
+        })
+    }
+
+    /// Allocate memory against `ceiling_bytes` using an overflow-checked CAS loop.
+    pub fn allocate_with_ceiling(
+        &self,
+        bytes: u64,
+        ceiling_bytes: u64,
+    ) -> Result<(), ResourceError> {
+        let mut current = self.allocated.load(Ordering::Acquire);
+        loop {
+            let Some(new_total) = current.checked_add(bytes) else {
+                return Err(ResourceError::QuotaExceeded {
+                    resource: "system_memory".to_string(),
+                    used: u64::MAX,
+                    limit: ceiling_bytes,
+                });
+            };
+            if new_total > ceiling_bytes {
+                return Err(ResourceError::QuotaExceeded {
+                    resource: "system_memory".to_string(),
+                    used: new_total,
+                    limit: ceiling_bytes,
+                });
+            }
+            match self.allocated.compare_exchange_weak(
+                current,
+                new_total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    debug!(
+                        allocated_bytes = bytes,
+                        total_allocated = new_total,
+                        "Memory allocated"
+                    );
+                    return Ok(());
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Allocate memory up to the configured RAM ceiling.
+    ///
+    /// Fails closed with [`ResourceError::QuotaExceeded`] when no positive RAM
+    /// ceiling is available (e.g. `sysinfo` returned `0` or threshold is `<= 0`).
+    pub fn allocate(&self, bytes: u64) -> Result<(), ResourceError> {
+        let ceiling = self.allocation_ceiling_bytes();
+        if ceiling == 0 {
+            return Err(ResourceError::QuotaExceeded {
+                resource: "system_memory".to_string(),
+                used: self.allocated.load(Ordering::Acquire).saturating_add(bytes),
+                limit: 0,
+            });
+        }
+        self.allocate_with_ceiling(bytes, ceiling)
+    }
+
+    /// Free allocated memory using saturating CAS subtraction so the counter
+    /// never wraps below zero.
     pub fn free(&self, bytes: u64) {
-        let _ = self.allocated.fetch_sub(bytes, Ordering::SeqCst);
+        let mut current = self.allocated.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.allocated.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
         debug!(freed_bytes = bytes, "Memory freed");
     }
 
     /// Get allocated memory
     pub fn get_allocated(&self) -> u64 {
-        self.allocated.load(Ordering::Relaxed)
+        self.allocated.load(Ordering::Acquire)
     }
 
     /// Estimate memory for operation
     pub fn estimate_for_tokens(&self, tokens: usize, bytes_per_token: usize) -> u64 {
-        (tokens * bytes_per_token) as u64
+        (tokens as u64).saturating_mul(bytes_per_token as u64)
     }
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/resource/memory/memory_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod slice6_tests {
+    use super::*;
+
+    #[test]
+    fn allocate_enforces_ceiling_rejects_overflow_and_free_saturates() {
+        let (action_tx, _action_rx) = mpsc::channel(8);
+        let mm = MemoryManager {
+            config: MemoryConfig::default(),
+            action_tx,
+            allocated: AtomicU64::new(0),
+        };
+
+        mm.allocate_with_ceiling(600, 1_000).unwrap();
+        assert_eq!(mm.get_allocated(), 600);
+
+        let over = mm
+            .allocate_with_ceiling(401, 1_000)
+            .expect_err("exceeding configured ceiling must return QuotaExceeded");
+        assert!(matches!(over, ResourceError::QuotaExceeded { .. }));
+        assert_eq!(mm.get_allocated(), 600);
+
+        let overflow = mm
+            .allocate(u64::MAX)
+            .expect_err("u64::MAX allocation must reject overflow instead of wrapping");
+        assert!(matches!(overflow, ResourceError::QuotaExceeded { .. }));
+        assert_eq!(mm.get_allocated(), 600);
+
+        // Over-freeing must saturate at zero instead of wrapping around u64::MAX.
+        mm.free(999_999);
+        assert_eq!(mm.get_allocated(), 0);
+    }
+
+    #[test]
+    fn allocation_ceiling_never_caches_zero_reading_or_fabricates_8gib() {
+        let (action_tx, _action_rx) = mpsc::channel(8);
+        let mm = MemoryManager {
+            config: MemoryConfig::default(),
+            action_tx,
+            allocated: AtomicU64::new(0),
+        };
+        let cache = AtomicU64::new(0);
+
+        // Zero sysinfo reading must fail closed (0 ceiling) and NOT populate cache.
+        let ceiling_zero = mm.allocation_ceiling_bytes_with_probe(&cache, || 0);
+        assert_eq!(
+            ceiling_zero, 0,
+            "zero sysinfo reading must fail closed instead of fabricating an 8 GiB ceiling"
+        );
+        assert_eq!(
+            cache.load(Ordering::Acquire),
+            0,
+            "zero reading must not be cached"
+        );
+        let err = mm
+            .allocate_with_ceiling(1, ceiling_zero)
+            .expect_err("non-zero allocation against zero ceiling must return QuotaExceeded");
+        assert!(matches!(err, ResourceError::QuotaExceeded { limit: 0, .. }));
+
+        // Subsequent call retries detection and caches the first positive reading.
+        let total = 16 * 1024 * 1024 * 1024u64;
+        let ceiling_positive = mm.allocation_ceiling_bytes_with_probe(&cache, || total);
+        let expected = ((total as f64) * f64::from(mm.config.emergency_threshold.min(1.0))) as u64;
+        assert_eq!(ceiling_positive, expected);
+        assert_eq!(cache.load(Ordering::Acquire), total);
+
+        // Once a positive reading is cached, subsequent calls reuse it without re-probing.
+        let ceiling_cached = mm.allocation_ceiling_bytes_with_probe(&cache, || {
+            panic!("positive cached RAM reading should be reused without re-probing")
+        });
+        assert_eq!(ceiling_cached, expected);
+    }
+}

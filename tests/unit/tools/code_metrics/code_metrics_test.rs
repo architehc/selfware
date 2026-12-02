@@ -118,3 +118,53 @@ async fn test_code_metrics_refuses_oversized_file() {
         "oversized file must be refused, got: {err:#}"
     );
 }
+
+#[tokio::test]
+async fn test_code_metrics_uses_exact_function_span_not_fixed_30_line_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spans.rs");
+
+    // 1. Short 3-line function immediately followed by a branch-heavy neighbor:
+    //    `short_fn` must NOT inherit complexity from `neighbor_fn` within 30 lines.
+    // 2. Long >40-line function with branches after line 35:
+    //    `long_fn` MUST include branches beyond the old 30-line cutoff.
+    let mut source = String::from("pub fn short_fn(x: i32) -> i32 {\n    x + 1\n}\n\n");
+    source.push_str("pub fn neighbor_fn(x: i32) -> i32 {\n");
+    source.push_str("    if x > 0 {\n        return 1;\n    } else if x < 0 {\n        return -1;\n    }\n    0\n}\n\n");
+    source.push_str("pub fn long_fn(mut x: i32) -> i32 {\n");
+    for i in 0..35 {
+        source.push_str(&format!("    x += {i};\n"));
+    }
+    source.push_str(
+        "    if x > 100 {\n        return x;\n    } else {\n        return 0;\n    }\n}\n",
+    );
+
+    std::fs::write(&path, source).unwrap();
+
+    let tool = CodeMetricsTool::with_safety_config(SafetyConfig {
+        allowed_paths: vec!["/**".to_string()],
+        ..SafetyConfig::default()
+    });
+    let out = tool
+        .execute(serde_json::json!({"file_path": path.to_str().unwrap()}))
+        .await
+        .unwrap();
+
+    let funcs = out["functions"].as_array().unwrap();
+    let by_name = |name: &str| {
+        funcs
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {funcs:?}"))
+    };
+
+    assert_eq!(
+        by_name("short_fn")["complexity"],
+        1,
+        "short_fn must not absorb neighbor_fn's branches: {out}"
+    );
+    assert!(
+        by_name("long_fn")["complexity"].as_u64().unwrap() >= 4,
+        "long_fn must count branches past line +30: {out}"
+    );
+}

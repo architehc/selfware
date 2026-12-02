@@ -113,11 +113,12 @@ fn test_parse_malformed_xml_uses_fallback() {
 
     let result = parse_tool_calls(content);
 
-    // Should still parse, with arguments as a fallback
-    assert_eq!(result.tool_calls.len(), 1);
-    assert_eq!(result.tool_calls[0].tool_name, "file_read");
-    // The fallback wraps it in {"input": "..."}
-    assert!(result.tool_calls[0].arguments.get("input").is_some());
+    // Non-JSON, non-XML `<arguments>` bodies must be rejected rather than
+    // inventing a synthetic `{"input": "..."}` payload that parameterless tools
+    // would execute.
+    assert!(result.tool_calls.is_empty(), "{result:?}");
+    assert_eq!(result.rejections.len(), 1, "{result:?}");
+    assert!(!result.parse_errors.is_empty(), "{result:?}");
 }
 
 #[test]
@@ -468,10 +469,28 @@ fn test_parse_xml_mismatched_tags() {
 
     let result = parse_tool_calls(content);
 
-    // Mismatched tags won't be parsed as XML elements
-    // Falls back to input wrapper
-    assert_eq!(result.tool_calls.len(), 1);
-    assert!(result.tool_calls[0].arguments.get("input").is_some());
+    // Mismatched tags are neither valid JSON nor valid XML elements and must
+    // be rejected rather than wrapped in a synthetic `{"input": ...}` object.
+    assert!(result.tool_calls.is_empty(), "{result:?}");
+    assert_eq!(result.rejections.len(), 1, "{result:?}");
+    assert!(!result.parse_errors.is_empty(), "{result:?}");
+}
+
+#[test]
+fn test_parse_xml_rejects_plain_text_for_parameterless_tool_but_allows_empty_arguments() {
+    let malformed = "<tool>\n<name>knowledge_stats</name>\n<arguments>not json and not tags</arguments>\n</tool>";
+    let rejected = parse_tool_calls(malformed);
+    assert!(
+        rejected.tool_calls.is_empty(),
+        "parameterless tool must not run on non-JSON/non-XML <arguments>: {rejected:?}"
+    );
+    assert_eq!(rejected.rejections.len(), 1, "{rejected:?}");
+
+    let empty_ok = "<tool>\n<name>knowledge_stats</name>\n<arguments></arguments>\n</tool>";
+    let parsed = parse_tool_calls(empty_ok);
+    assert_eq!(parsed.tool_calls.len(), 1, "{parsed:?}");
+    assert_eq!(parsed.tool_calls[0].tool_name, "knowledge_stats");
+    assert_eq!(parsed.tool_calls[0].arguments, serde_json::json!({}));
 }
 
 #[test]

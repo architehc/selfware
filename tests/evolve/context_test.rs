@@ -86,6 +86,7 @@ fn test_context_modes_and_layer_summaries_distinguish_test_nodes() {
             nodes: 1,
             tokens: 420,
             files: 3,
+            used_fallback: false,
         }]
     );
 

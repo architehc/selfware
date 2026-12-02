@@ -323,7 +323,7 @@ impl EndpointPreflight {
         Some(format!(
             "endpoint `{}` does not list the configured model `{}` (it serves: {}{}) — \
              check the `model` key, or run `selfware llm-doctor` for the full diagnostic",
-            config.endpoint,
+            redact_url_for_display(&config.endpoint),
             config.model,
             served.join(", "),
             suffix
@@ -376,16 +376,22 @@ pub async fn preflight_endpoint(config: &Config) -> Result<EndpointPreflight> {
                 let status = resp.status();
                 // An unparseable body just means there is no listing to advise
                 // on; reachability was already established by the response.
-                let models = resp
-                    .json::<Value>()
-                    .await
+                let parsed_body = resp.json::<Value>().await.ok();
+                if let Some(ref body) = parsed_body {
+                    if crate::boot::model::is_stub_json_value(body) {
+                        let safe_endpoint = redact_url_for_display(&config.endpoint);
+                        anyhow::bail!(
+                            "LLM endpoint `{}` answered with non-neural StubHarness metadata (`is_stub: true` / `neural_inference: false`).\n\
+                             Start a real neural LLM backend (llama-server / vLLM / SGLang / Ollama / LM Studio), or set {}=1 to skip this probe.",
+                            safe_endpoint,
+                            PREFLIGHT_SKIP_ENV
+                        );
+                    }
+                }
+                let models = parsed_body
                     .map(|body| parse_models(&body))
                     .unwrap_or_default();
-                let configured_model_listed = models.iter().any(|m| {
-                    m.id == config.model
-                        || m.id.contains(&config.model)
-                        || config.model.contains(&m.id)
-                });
+                let configured_model_listed = find_matching_model(&models, &config.model).is_some();
                 return Ok(EndpointPreflight {
                     status: Some(status),
                     models,
@@ -400,15 +406,17 @@ pub async fn preflight_endpoint(config: &Config) -> Result<EndpointPreflight> {
     let last_error = last_error.ok_or_else(|| {
         anyhow::anyhow!("endpoint preflight exhausted its attempts without an error")
     })?;
+    let safe_endpoint = redact_url_for_display(&config.endpoint);
+    let safe_err = redact_reqwest_error(&last_error, &[&url, &config.endpoint]);
     anyhow::bail!(
         "LLM endpoint `{}` is unreachable after {} attempts: {}\n\
          No task can run without a model backend. Start the server that should answer \
          there (vLLM / SGLang / Ollama / llama.cpp / LM Studio), or point `endpoint` at \
          one that is listening. `selfware llm-doctor` prints the full diagnostic; \
          {}=1 skips this probe.",
-        config.endpoint,
+        safe_endpoint,
         PREFLIGHT_ATTEMPTS,
-        last_error,
+        safe_err,
         PREFLIGHT_SKIP_ENV
     )
 }
@@ -477,16 +485,17 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
 
     match &detection {
         Ok(det) => {
+            let safe_det_endpoint = redact_url_for_display(&det.endpoint);
             print_unified_check(
                 "endpoint reachable",
                 DoctorCheckStatus::Ok,
-                &format!("{} (backend: {})", det.endpoint, det.backend),
+                &format!("{} (backend: {})", safe_det_endpoint, det.backend),
                 None,
             );
             report.endpoint_reachable = Some(DoctorCheckResult {
                 name: "endpoint reachable".to_string(),
                 status: CheckOutcome::Pass,
-                detail: format!("{} (backend: {})", det.endpoint, det.backend),
+                detail: format!("{} (backend: {})", safe_det_endpoint, det.backend),
                 fix_hint: None,
             });
             report.backend = Some(det.backend.to_string());
@@ -504,9 +513,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
                 println!("     - {}{}", m.id.bright_white(), ctx.dimmed());
             }
             // Configured model is in the list?
-            let configured_in_list = det.models.iter().any(|m| {
-                m.id == model_name || m.id.contains(&model_name) || model_name.contains(&m.id)
-            });
+            let configured_in_list = find_matching_model(&det.models, &model_name).is_some();
             if configured_in_list {
                 print_unified_check(
                     "configured model available",
@@ -538,8 +545,9 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             }
         }
         Err(e) => {
-            let safe_endpoint = crate::config::redact_endpoint(&endpoint);
-            let err_str = e.to_string();
+            let safe_endpoint = redact_url_for_display(&endpoint);
+            let raw_err = e.to_string().replace(&endpoint, &safe_endpoint);
+            let err_str = crate::safety::redact::redact_secrets(&raw_err).into_owned();
             let fix_hint = if err_str.contains("401")
                 || err_str.contains("403")
                 || err_str.to_lowercase().contains("unauthorized")
@@ -552,13 +560,13 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             print_unified_check(
                 "endpoint reachable",
                 DoctorCheckStatus::Missing,
-                &format!("could not reach `{}`: {}", safe_endpoint, e),
+                &format!("could not reach `{}`: {}", safe_endpoint, err_str),
                 Some(fix_hint),
             );
             report.endpoint_reachable = Some(DoctorCheckResult {
                 name: "endpoint reachable".to_string(),
                 status: CheckOutcome::Fail,
-                detail: format!("could not reach `{}`: {}", safe_endpoint, e),
+                detail: format!("could not reach `{}`: {}", safe_endpoint, err_str),
                 fix_hint: Some(fix_hint.to_string()),
             });
             report.had_failures = true;
@@ -1099,9 +1107,38 @@ pub(crate) fn resolve_vision_target<'a>(
     None
 }
 
+/// Strip userinfo, query parameters, and URL fragments before displaying an
+/// endpoint or probe URL in diagnostics or errors.
+pub(crate) fn redact_url_for_display(raw: &str) -> String {
+    let redacted = crate::config::redact_endpoint(raw);
+    match redacted.split_once('#') {
+        Some((without_fragment, _)) => without_fragment.to_string(),
+        None => redacted,
+    }
+}
+
+/// Format a `reqwest::Error` without leaking userinfo, query-string API keys,
+/// or URL fragments attached by `reqwest`'s `Display` implementation.
+pub(crate) fn redact_reqwest_error(err: &reqwest::Error, raw_urls: &[&str]) -> String {
+    let mut text = err.to_string();
+    if let Some(url) = err.url() {
+        let raw = url.as_str();
+        let redacted = redact_url_for_display(raw);
+        text = text.replace(raw, &redacted);
+    }
+    for raw in raw_urls {
+        if !raw.is_empty() {
+            let redacted = redact_url_for_display(raw);
+            text = text.replace(raw, &redacted);
+        }
+    }
+    crate::safety::redact::redact_secrets(&text).into_owned()
+}
+
 /// Build an HTTP client for probing `endpoint`: never follow redirects (so a
-/// 302 cannot carry a Bearer token off-host) and bypass system `HTTP_PROXY` /
-/// `ALL_PROXY` variables when probing a loopback/local endpoint, matching
+/// 302 cannot carry a Bearer token off-host), enforce `https_only` when the
+/// configured URL is `https://`, and bypass system `HTTP_PROXY` / `ALL_PROXY`
+/// variables when probing a loopback/local endpoint, matching
 /// [`crate::api::ApiClient::new`].
 pub(crate) fn build_probe_client(
     endpoint: &str,
@@ -1110,6 +1147,13 @@ pub(crate) fn build_probe_client(
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
+    if endpoint
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        builder = builder.https_only(true);
+    }
     if crate::config::api_key::is_local_endpoint(endpoint) {
         builder = builder.no_proxy();
     }
@@ -1370,9 +1414,10 @@ async fn probe_streaming_tool_call(
     let client = match build_probe_client(endpoint, probe_timeout) {
         Ok(c) => c,
         Err(e) => {
+            let safe_err = redact_reqwest_error(&e, &[endpoint]);
             return StreamingToolCallProbe {
                 verdict: StreamToolCallVerdict::Broken,
-                detail: format!("probe client could not be built: {e}"),
+                detail: format!("probe client could not be built: {safe_err}"),
             };
         }
     };
@@ -1447,9 +1492,10 @@ async fn probe_streaming_tool_call(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
+            let safe_err = redact_reqwest_error(&e, &[&url, endpoint]);
             return StreamingToolCallProbe {
                 verdict: StreamToolCallVerdict::Broken,
-                detail: format!("stream request failed: {e}"),
+                detail: format!("stream request failed: {safe_err}"),
             };
         }
     };
@@ -1470,9 +1516,10 @@ async fn probe_streaming_tool_call(
     let text = match resp.text().await {
         Ok(t) => t,
         Err(e) => {
+            let safe_err = redact_reqwest_error(&e, &[&url, endpoint]);
             return StreamingToolCallProbe {
                 verdict: StreamToolCallVerdict::Broken,
-                detail: format!("could not read stream body: {e}"),
+                detail: format!("could not read stream body: {safe_err}"),
             };
         }
     };
@@ -1893,25 +1940,30 @@ async fn detect_backend(endpoint: &str, api_key: Option<&str>) -> Result<Detecti
 
     // Try /v1/models (OpenAI-compatible)
     let models_url = format!("{}/models", base);
+    let safe_models_url = redact_url_for_display(&models_url);
     let mut req = client.get(&models_url);
     if let Some(key) = api_key {
         if crate::config::api_key::assert_credential_endpoint_safe(&models_url, true).is_ok() {
             req = req.bearer_auth(key);
         } else {
-            eprintln!(
-                "  ⚠ not sending API key to unsafe endpoint {}",
-                crate::config::redact_endpoint(&models_url)
-            );
+            eprintln!("  ⚠ not sending API key to unsafe endpoint {safe_models_url}");
         }
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to connect to {}: {}", models_url, e))?;
+    let resp = req.send().await.map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to connect to {}: {}",
+            safe_models_url,
+            redact_reqwest_error(&e, &[&models_url, endpoint])
+        )
+    })?;
 
     let status = resp.status();
     if !status.is_success() {
-        anyhow::bail!("Endpoint returned HTTP {} for GET {}", status, models_url);
+        anyhow::bail!(
+            "Endpoint returned HTTP {} for GET {}",
+            status,
+            safe_models_url
+        );
     }
 
     // Snapshot interesting response headers BEFORE consuming the body. Backends
@@ -1924,7 +1976,19 @@ async fn detect_backend(endpoint: &str, api_key: Option<&str>) -> Result<Detecti
         }
     }
 
-    let body: Value = resp.json().await?;
+    let body: Value = resp.json().await.map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to parse /models response from {}: {}",
+            safe_models_url,
+            redact_reqwest_error(&e, &[&models_url, endpoint])
+        )
+    })?;
+    if crate::boot::model::is_stub_json_value(&body) {
+        anyhow::bail!(
+            "Endpoint {} answered with non-neural StubHarness metadata (`is_stub: true` / `neural_inference: false`)",
+            safe_models_url
+        );
+    }
 
     // Parse model list
     let mut models = parse_models(&body);
@@ -2026,9 +2090,15 @@ fn detect_backend_from_headers(header_blob: &str, models_body: &Value) -> Option
 
 fn parse_models(body: &Value) -> Vec<ModelInfo> {
     let mut models = Vec::new();
+    if crate::boot::model::is_stub_json_value(body) {
+        return models;
+    }
 
     if let Some(data) = body.get("data").and_then(|d| d.as_array()) {
         for item in data {
+            if crate::boot::model::is_stub_json_value(item) {
+                continue;
+            }
             let id = item
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -2114,7 +2184,11 @@ async fn identify_backend(
         .await
     {
         if resp.status().is_success() {
-            return Backend::Ollama;
+            if let Ok(tags_json) = resp.json::<Value>().await {
+                if !crate::boot::model::is_stub_json_value(&tags_json) {
+                    return Backend::Ollama;
+                }
+            }
         }
     }
 
@@ -2137,9 +2211,11 @@ async fn identify_backend(
     {
         if resp.status().is_success() {
             if let Ok(body) = resp.text().await {
-                let lower = body.to_lowercase();
-                if lower.contains("slots") || lower.contains("llama") {
-                    return Backend::LlamaCpp;
+                if !crate::boot::model::is_stub_health_json(&body) {
+                    let lower = body.to_lowercase();
+                    if lower.contains("slots") || lower.contains("llama") {
+                        return Backend::LlamaCpp;
+                    }
                 }
             }
         }
@@ -2165,22 +2241,38 @@ async fn identify_backend(
 
 // ── Step 2 implementation ────────────────────────────────────────────────────
 
+fn strip_model_namespace(id: &str) -> Option<&str> {
+    let (_, tail) = id.trim().rsplit_once('/')?;
+    (!tail.is_empty()).then_some(tail)
+}
+
 pub(crate) fn find_matching_model<'a>(
     models: &'a [ModelInfo],
     configured_model: &str,
 ) -> Option<&'a ModelInfo> {
+    let configured = configured_model.trim();
+    if configured.is_empty() {
+        return None;
+    }
     models
         .iter()
-        .find(|m| m.id == configured_model)
+        .find(|m| m.id.trim() == configured)
         .or_else(|| {
             models
                 .iter()
-                .find(|m| m.id.eq_ignore_ascii_case(configured_model))
+                .find(|m| m.id.trim().eq_ignore_ascii_case(configured))
         })
         .or_else(|| {
-            models
-                .iter()
-                .find(|m| m.id.contains(configured_model) || configured_model.contains(&m.id))
+            models.iter().find(|m| {
+                match (
+                    strip_model_namespace(m.id.trim()),
+                    strip_model_namespace(configured),
+                ) {
+                    (Some(served_base), None) => served_base.eq_ignore_ascii_case(configured),
+                    (None, Some(cfg_base)) => m.id.trim().eq_ignore_ascii_case(cfg_base),
+                    _ => false,
+                }
+            })
         })
 }
 
@@ -2724,10 +2816,12 @@ async fn connection_test(
         }
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Connection test failed: {}", e))?;
+    let resp = req.send().await.map_err(|e| {
+        anyhow::anyhow!(
+            "Connection test failed: {}",
+            redact_reqwest_error(&e, &[&completions_url, endpoint])
+        )
+    })?;
 
     let latency = start.elapsed();
 
@@ -2745,7 +2839,13 @@ async fn connection_test(
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&q| q > 0);
 
-    let body: Value = resp.json().await?;
+    let body: Value = resp.json().await.map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to parse completion response from {}: {}",
+            redact_url_for_display(&completions_url),
+            redact_reqwest_error(&e, &[&completions_url, endpoint])
+        )
+    })?;
     let infer_duration = match queue_wait_ms {
         Some(q) => latency
             .saturating_sub(Duration::from_millis(q))
@@ -3142,3 +3242,91 @@ fn thinking_disable_advice(
 #[cfg(test)]
 #[path = "../tests/unit/llm_doctor/llm_doctor_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod slice8_tests {
+    use super::*;
+
+    fn spawn_truncated_body_server() -> std::net::SocketAddr {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                // Advertise 1024 bytes and close early so reqwest body-read fails with URL attached.
+                let resp = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 1024\r\nconnection: close\r\n\r\ndata: {\"partial\":";
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn probe_streaming_tool_call_redacts_query_secret_on_body_read_error() {
+        let addr = spawn_truncated_body_server();
+        let endpoint = format!("http://user:pwsecret@{}/v1?api_key=secret", addr);
+        let config = Config {
+            endpoint: endpoint.clone(),
+            model: "test-model".to_string(),
+            ..Default::default()
+        };
+
+        let probe = probe_streaming_tool_call(&endpoint, "test-model", &config).await;
+        assert_eq!(probe.verdict, StreamToolCallVerdict::Broken);
+        assert!(
+            probe.detail.contains("could not read stream body"),
+            "expected body-read failure detail, got: {}",
+            probe.detail
+        );
+        assert!(
+            !probe.detail.contains("api_key=secret"),
+            "leaked query api_key in detail: {}",
+            probe.detail
+        );
+        assert!(
+            !probe.detail.contains("pwsecret"),
+            "leaked userinfo password in detail: {}",
+            probe.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_and_connection_test_redact_query_secret_on_body_read_error() {
+        let addr = spawn_truncated_body_server();
+        let endpoint = format!("http://user:detectpw@{}/v1?api_key=secret", addr);
+        let err = detect_backend(&endpoint, None)
+            .await
+            .expect_err("truncated /models body must error");
+        let full = format!("{err:#}");
+        assert!(
+            !full.contains("api_key=secret") && !full.contains("detectpw"),
+            "detect_backend leaked secret: {full}"
+        );
+
+        let addr2 = spawn_truncated_body_server();
+        let endpoint2 = format!("http://user:connpw@{}/v1?api_key=secret", addr2);
+        let cfg = Config {
+            endpoint: endpoint2.clone(),
+            model: "test-model".to_string(),
+            ..Default::default()
+        };
+        let err2 = connection_test(&endpoint2, "test-model", &cfg)
+            .await
+            .expect_err("truncated completion body must error");
+        let full2 = format!("{err2:#}");
+        assert!(
+            !full2.contains("api_key=secret") && !full2.contains("connpw"),
+            "connection_test leaked secret: {full2}"
+        );
+    }
+}

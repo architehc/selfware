@@ -544,3 +544,86 @@ fn ripgrep_ignore_files_and_overrides_disable_gitignore_pruning() {
         ".rgignore negation must disable .gitignore directory pruning"
     );
 }
+
+#[test]
+fn sensitive_component_covers_case_varied_git_and_policy_files() {
+    assert_eq!(
+        sensitive_component(".GIT/config", false),
+        Some(".git/config")
+    );
+    assert_eq!(
+        sensitive_component("sub/.GIT/hooks/pre-commit", false),
+        Some(".git/hooks")
+    );
+    assert_eq!(
+        sensitive_component(".Selfware/active_policy.json", false),
+        Some(".selfware")
+    );
+    assert_eq!(
+        sensitive_component("active_policy.json", false),
+        Some("active_policy.json")
+    );
+}
+
+#[test]
+fn sensitive_component_normalizes_dot_and_double_slash_and_covers_git_worktrees_modules_trusted_repos(
+) {
+    assert_eq!(
+        sensitive_component(".aws/./credentials", false),
+        Some(".aws/credentials")
+    );
+    assert_eq!(
+        sensitive_component("/home/user/.aws//credentials", false),
+        Some(".aws/credentials")
+    );
+    assert_eq!(
+        sensitive_component(".selfware/./killswitch", false),
+        Some(".selfware")
+    );
+    assert_eq!(
+        sensitive_component(".selfware//skills/evil.md", false),
+        Some(".selfware")
+    );
+    assert_eq!(
+        sensitive_component(".selfware/trusted_repos", false),
+        Some(".selfware")
+    );
+    assert_eq!(
+        sensitive_component(".selfware/./trusted_repos", false),
+        Some(".selfware")
+    );
+    assert_eq!(
+        sensitive_component(".git/modules/sub/config", false),
+        Some(".git/modules")
+    );
+    assert_eq!(
+        sensitive_component(".git/worktrees/wt/config", false),
+        Some(".git/worktrees")
+    );
+    assert_eq!(
+        sensitive_component(".git/refs/../hooks/pre-commit", false),
+        Some(".git/hooks")
+    );
+}
+
+#[test]
+fn lenient_commands_decodes_dollar_quotes_and_fails_closed_on_malformed() {
+    let tmp = fixture();
+    let d = tmp.path();
+
+    for cmd in [
+        r"$'\x67\x72\x65\x70' -r KEY .",
+        r"grep $'\x2d\x72' KEY .",
+        "gr\\\nep -r KEY .",
+        "grep $'unterminated",
+        r#"echo $"$(grep -r KEY .)""#,
+    ] {
+        assert!(
+            violation(cmd, d).is_some(),
+            "obfuscated or malformed recursive read `{cmd}` must be refused"
+        );
+    }
+
+    // Properly decoded recursive read scoped to a clean subdirectory still passes.
+    assert_eq!(violation(r"grep $'\x2d\x72' fn src", d), None);
+}

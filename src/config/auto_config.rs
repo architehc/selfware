@@ -6,7 +6,7 @@
 //!   selfware auto-config --endpoint <https://example.com/v1> --save
 //!   selfware auto-config --endpoint \<url\> --api-key \<key\> --save
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use tracing::debug;
 
@@ -66,8 +66,16 @@ pub struct AutoConfigurator {
 impl AutoConfigurator {
     pub fn new(endpoint: &str, api_key: Option<&str>) -> Self {
         let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(10));
+        if endpoint
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("https://")
+        {
+            builder = builder.https_only(true);
+        }
         if crate::config::api_key::is_local_endpoint(endpoint) {
             builder = builder.no_proxy();
         }
@@ -97,7 +105,7 @@ impl AutoConfigurator {
     pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>> {
         self.assert_credential_safe()?;
         let url = format!("{}/models", self.endpoint);
-        let redacted_url = crate::config::redact_endpoint(&url);
+        let redacted_url = crate::llm_doctor::redact_url_for_display(&url);
         debug!("Fetching models from {redacted_url}");
 
         let mut req = self.client.get(&url);
@@ -105,42 +113,80 @@ impl AutoConfigurator {
             req = req.header(k, v);
         }
 
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("Failed to connect to {redacted_url}"))?;
+        let resp = req.send().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to connect to {}: {}",
+                redacted_url,
+                crate::llm_doctor::redact_reqwest_error(&e, &[&url, &self.endpoint])
+            )
+        })?;
 
         if !resp.status().is_success() {
             anyhow::bail!("GET {} returned HTTP {}", redacted_url, resp.status());
         }
 
-        let body: Value = resp
-            .json()
-            .await
-            .context("Failed to parse /models response")?;
+        let body: Value = resp.json().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to parse /models response from {}: {}",
+                redacted_url,
+                crate::llm_doctor::redact_reqwest_error(&e, &[&url, &self.endpoint])
+            )
+        })?;
 
-        let models = body["data"]
-            .as_array()
-            .unwrap_or(&vec![])
-            .iter()
-            .map(|m| ModelInfo {
-                id: m["id"].as_str().unwrap_or("unknown").to_string(),
-                root: m["root"]
-                    .as_str()
-                    .unwrap_or(m["id"].as_str().unwrap_or("unknown"))
-                    .to_string(),
-                owned_by: m["owned_by"].as_str().unwrap_or("unknown").to_string(),
-                max_model_len: m["max_model_len"]
-                    .as_u64()
-                    .or_else(|| m.get("context_length").and_then(|v| v.as_u64()))
-                    .or_else(|| {
-                        m.get("meta")
-                            .and_then(|meta| meta.get("n_ctx").or_else(|| meta.get("n_ctx_train")))
+        if crate::boot::model::is_stub_json_value(&body) {
+            anyhow::bail!(
+                "Endpoint {} answered with non-neural StubHarness metadata (`is_stub: true` / `neural_inference: false`)",
+                redacted_url
+            );
+        }
+
+        let models = body
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|m| !crate::boot::model::is_stub_json_value(m))
+                    .filter_map(|m| {
+                        let id = m
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let root = m
+                            .get("root")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(id.as_str())
+                            .to_string();
+                        let owned_by = m
+                            .get("owned_by")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let max_model_len = m
+                            .get("max_model_len")
                             .and_then(|v| v.as_u64())
+                            .or_else(|| m.get("context_length").and_then(|v| v.as_u64()))
+                            .or_else(|| {
+                                m.get("meta")
+                                    .and_then(|meta| {
+                                        meta.get("n_ctx").or_else(|| meta.get("n_ctx_train"))
+                                    })
+                                    .and_then(|v| v.as_u64())
+                            })
+                            .unwrap_or(0) as usize;
+                        Some(ModelInfo {
+                            id,
+                            root,
+                            owned_by,
+                            max_model_len,
+                        })
                     })
-                    .unwrap_or(0) as usize,
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         Ok(models)
     }
@@ -462,11 +508,26 @@ impl AutoConfigurator {
             req = req.header(k, v);
         }
 
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(|e| {
+            anyhow::anyhow!(
+                "chat completion request failed for {}: {}",
+                crate::llm_doctor::redact_url_for_display(&url),
+                crate::llm_doctor::redact_reqwest_error(&e, &[&url, &self.endpoint])
+            )
+        })?;
         if !resp.status().is_success() {
             anyhow::bail!("chat completion returned HTTP {}", resp.status());
         }
-        let result: Value = resp.json().await?;
+        let result: Value = resp.json().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to parse chat completion response from {}: {}",
+                crate::llm_doctor::redact_url_for_display(&url),
+                crate::llm_doctor::redact_reqwest_error(&e, &[&url, &self.endpoint])
+            )
+        })?;
+        if crate::boot::model::is_stub_json_value(&result) {
+            anyhow::bail!("chat completion response advertised non-neural StubHarness metadata");
+        }
         if result
             .get("choices")
             .and_then(|c| c.as_array())
@@ -562,6 +623,9 @@ impl AutoConfigurator {
                     Ok(v) => v,
                     Err(_) => return false,
                 };
+                if crate::boot::model::is_stub_json_value(&result) {
+                    return false;
+                }
                 result["choices"][0]["message"]["tool_calls"]
                     .as_array()
                     .map(|a| !a.is_empty())

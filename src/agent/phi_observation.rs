@@ -387,6 +387,12 @@ impl Agent {
     /// The ledger summary written into turn artifacts.
     pub(crate) fn evidence_snapshot(&self) -> super::turn_artifacts::EvidenceSnapshot {
         use crate::phi::ledger::ObligationKind;
+        let removal_obligations = self
+            .evidence_ledger
+            .outstanding()
+            .iter()
+            .filter(|o| o.kind == ObligationKind::BrokenByRemoval)
+            .count();
         super::turn_artifacts::EvidenceSnapshot {
             outstanding: self.evidence_ledger.outstanding().len(),
             unreviewed_lines: self
@@ -398,6 +404,7 @@ impl Agent {
             unknown_size_obligations: self
                 .evidence_ledger
                 .outstanding_unknown_size(ObligationKind::UnreviewedChange),
+            removal_obligations,
             unattributed: self.ledger_unattributed.clone(),
             observations: self.ledger_journal.clone(),
             possible_unrecorded_mutations: self
@@ -588,5 +595,63 @@ mod phi_observation_tests {
         assert!(injected.contains("RequireEvidence"));
         assert!(injected.contains("NarrowScope"));
         assert!(injected.contains("Gate gate:debt"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_phi_activity_preserves_removal_obligations_after_clearing_citations() {
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = activity_agent(root.path()).await;
+
+        // Record 4 deletions, then satisfy their UnreviewedChange obligations so ONLY
+        // the 4 BrokenByRemoval obligations remain (0 unreviewed/untested/unknown-size lines).
+        let paths = ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"];
+        for p in paths {
+            agent
+                .evidence_ledger
+                .record_deletion(std::path::PathBuf::from(p), None, 1, 1000);
+        }
+        let snap = agent.evidence_ledger.snapshot();
+        agent.evidence_ledger.record_human_review(
+            snap,
+            paths.iter().map(std::path::PathBuf::from).collect(),
+            crate::phi::ledger::Outcome::Passed,
+            None,
+            1001,
+        );
+
+        let snapshot = agent.evidence_snapshot();
+        assert_eq!(snapshot.removal_obligations, 4);
+        assert_eq!(snapshot.unreviewed_lines, 0);
+        assert_eq!(snapshot.untested_lines, 0);
+        assert_eq!(snapshot.unknown_size_obligations, 0);
+        assert!(
+            !snapshot.citations.is_empty(),
+            "raw snapshot has citations before publish strips them"
+        );
+
+        agent.publish_phi_activity(crate::phi::activity::ActivityPhase::Completed);
+
+        // Verify the on-disk receipt actually cleared citations AND serialized removal_obligations.
+        let receipt_json = std::fs::read_dir(root.path().join(".selfware/phi/activity"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .map(|e| {
+                serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).unwrap())
+                    .unwrap()
+            })
+            .expect("published activity receipt must exist");
+        assert_eq!(receipt_json["evidence"]["citations"], serde_json::json!([]));
+        assert_eq!(receipt_json["evidence"]["removal_obligations"], 4);
+
+        // Read back through the server's read_activity projection and confirm elevated posture.
+        let activity = crate::evolve::server::read_workspace_activity(root.path());
+        assert_eq!(activity["status"], "available");
+        assert_eq!(activity["agents"][0]["evidence"]["removal_obligations"], 4);
+        assert_eq!(
+            activity["agents"][0]["fox_posture"]["emotion"],
+            "unimpressed"
+        );
     }
 }

@@ -566,7 +566,7 @@ async fn cancelled_container_run_outside_a_task_is_drained_at_session_end() {
     // Session teardown on a registry holding just this entry (the global
     // one is shared with concurrent tests); same session id.
     let reg = ResourceRegistry::in_memory();
-    reg.adopt(entry.clone());
+    reg.adopt(entry.clone()).unwrap();
     let driver = FakeDriver::new();
     driver
         .run_labels
@@ -643,4 +643,158 @@ async fn container_exec_and_build_reject_invalid_env_and_build_arg_keys() {
         .unwrap_err()
         .to_string()
         .contains("Invalid build arg name"));
+}
+
+#[test]
+fn container_volume_validation_blocks_macos_homes_and_case_varied_credentials() {
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("data")).unwrap();
+    std::fs::create_dir_all(ws.join(".SSH")).unwrap();
+    std::fs::create_dir_all(ws.join(".Claude")).unwrap();
+    std::fs::create_dir_all(ws.join(".Selfware")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws.join(".SSH"), ws.join("keys_link")).unwrap();
+
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    crate::tools::workspace_root::sync_scope(root, || {
+        for blocked in [
+            "/Users:/data",
+            "/Users/ivo:/data",
+            "/users/ivo:/data",
+            "/Users/ivo/.ssh:/data",
+            "/Users/ivo/.SSH:/data",
+            "/Users/ivo/.claude:/data",
+            "/Users/ivo/.Claude:/data",
+            "/Users/ivo/.codex:/data",
+            "/Users/ivo/.agents:/data",
+            "/Users/ivo/.qwen:/data",
+            "/Users/ivo/.superpowers:/data",
+            "/Users/ivo/.Selfware:/data",
+            "/Users/ivo/Library/Keychains:/data",
+            "~/Library/Keychains:/data",
+            "./.SSH:/data",
+            "./.Claude:/data",
+            "./.Selfware:/data",
+            "./.GIT/config:/data",
+            &format!("{}/.SSH:/data", ws.display()),
+            &format!("{}/.Claude:/data", ws.display()),
+            &format!("{}/.Selfware:/data", ws.display()),
+        ] {
+            assert!(
+                !crate::tools::container::validate_volume_spec(blocked),
+                "expected volume spec `{blocked}` to be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link_spec = format!("{}/keys_link:/data", ws.display());
+            assert!(
+                !crate::tools::container::validate_volume_spec(&link_spec),
+                "symlink to .SSH inside workspace must be rejected: {link_spec}"
+            );
+        }
+
+        for allowed in [
+            "./data:/data:ro",
+            &format!("{}/data:/data:rw", ws.display()),
+        ] {
+            assert!(
+                crate::tools::container::validate_volume_spec(allowed),
+                "expected clean workspace volume `{allowed}` to be allowed"
+            );
+        }
+    });
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn container_run_and_compose_up_fail_before_spawn_when_registry_persist_fails() {
+    let stub = stub_docker(Some("deadbeef01234567"));
+    let blocker_dir = tempfile::tempdir().unwrap();
+    let blocker = blocker_dir.path().join("not-a-directory");
+    std::fs::write(&blocker, b"blocker").unwrap();
+    let failing_registry =
+        crate::resources::ResourceRegistry::at_path(blocker.join("resources.json"));
+
+    let run_err = ContainerRun
+        .execute_with_registry(
+            serde_json::json!({"image": "alpine", "runtime": "docker"}),
+            &failing_registry,
+        )
+        .await
+        .expect_err("container_run must fail when resource registry persist fails");
+    assert!(
+        format!("{run_err:#}").contains("Failed to persist container_run resource entry"),
+        "unexpected error: {run_err:#}"
+    );
+    assert!(
+        !stub.args_file.exists(),
+        "docker run must not be spawned when resource registration fails"
+    );
+
+    let compose_err = ComposeUp
+        .execute_with_registry(
+            serde_json::json!({"path": ".", "runtime": "docker"}),
+            &failing_registry,
+        )
+        .await
+        .expect_err("compose_up must fail when resource registry persist fails");
+    assert!(
+        format!("{compose_err:#}").contains("Failed to persist compose_up resource entry"),
+        "unexpected error: {compose_err:#}"
+    );
+    assert!(
+        !stub.args_file.exists(),
+        "docker compose up must not be spawned when resource registration fails"
+    );
+    assert!(failing_registry.unreleased().is_empty());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn container_run_removes_started_container_when_post_spawn_set_handle_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+    let dir = tempfile::tempdir().unwrap();
+    let reg_file = dir.path().join("resources.json");
+    let calls_log = dir.path().join("docker_calls.log");
+    let cid = "deadbeef01234567";
+
+    // Stub `docker`: on `run`, writes cidfile AND replaces `resources.json` with a
+    // directory so the post-spawn `registry.set_handle` persist fails; logs every
+    // invocation so we can verify `docker rm -f deadbeef01234567` ran.
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = \"run\" ]; then\n  prev=\"\"\n  for a in \"$@\"; do\n    if [ \"$prev\" = \"--cidfile\" ]; then echo {cid} > \"$a\"; fi\n    prev=\"$a\"\n  done\n  rm -f '{}' && mkdir '{}'\n  echo {cid}\nfi\n",
+        calls_log.display(),
+        reg_file.display(),
+        reg_file.display()
+    );
+    let stub = dir.path().join("docker");
+    std::fs::write(&stub, script).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{old_path}", dir.path().display()));
+
+    let registry = crate::resources::ResourceRegistry::at_path(&reg_file);
+    let err = ContainerRun
+        .execute_with_registry(
+            serde_json::json!({"image": "alpine", "runtime": "docker"}),
+            &registry,
+        )
+        .await
+        .expect_err("post-spawn set_handle failure must return Err after removing container");
+
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("Failed to persist started container") && msg.contains(cid),
+        "unexpected error: {msg}"
+    );
+    let calls = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(
+        calls.lines().any(|line| line == format!("rm -f {cid}")),
+        "expected `docker rm -f {cid}` cleanup invocation, got:\n{calls}"
+    );
 }

@@ -298,11 +298,7 @@ pub fn verify_staged_diff(
             if !(path.starts_with("src/") || path.starts_with("docs/")) {
                 return Ok(Err(RejectReason::OutOfScope(path)));
             }
-            if crate::evolution::is_protected(Path::new(&path))
-                || crate::evolution::PROTECTED_PATHS
-                    .iter()
-                    .any(|protected| path.starts_with(protected))
-            {
+            if crate::evolution::is_protected(Path::new(&path)) {
                 return Ok(Err(RejectReason::OutOfScope(format!(
                     "{path} (protected path)"
                 ))));
@@ -1089,9 +1085,12 @@ fn merge_shadow(
         .take(72)
         .collect();
     let message = format!("evolve apply {run_id}: {summary}");
+    // Create the commit object in the shared ODB WITHOUT moving shadow HEAD yet:
+    // if live checkout_tree or live ref update fails, shadow HEAD remains at
+    // `base_revision` so retries are never wedged on `BaseMoved`.
     let new_oid = shadow_repo
         .commit(
-            Some("HEAD"),
+            None,
             &signature,
             &signature,
             &message,
@@ -1101,16 +1100,106 @@ fn merge_shadow(
         .map_err(git_err)?;
 
     let live = git2::Repository::open(project_root).map_err(git_err)?;
+    let prev_live_commit = live
+        .head()
+        .and_then(|h| h.peel_to_commit())
+        .map_err(git_err)?;
+    if prev_live_commit.id().to_string() != base_revision {
+        return Err(CommitError::BaseMoved {
+            base: base_revision.to_string(),
+            head: prev_live_commit.id().to_string(),
+        });
+    }
+    let prev_live_tree = prev_live_commit.tree().map_err(git_err)?;
     let new_commit = live.find_commit(new_oid).map_err(git_err)?;
+    let new_tree = new_commit.tree().map_err(git_err)?;
+
+    // Compute the exact diff BEFORE checkout so a failed ref update can roll
+    // back ONLY the paths touched by this merge, never clobbering unrelated
+    // dirty user files or unrelated staged entries in the live index.
+    let diff = live
+        .diff_tree_to_tree(Some(&prev_live_tree), Some(&new_tree), None)
+        .map_err(git_err)?;
+    let mut restore_paths: Vec<PathBuf> = Vec::new();
+    let mut added_paths: Vec<PathBuf> = Vec::new();
+    for delta in diff.deltas() {
+        match delta.status() {
+            git2::Delta::Added => {
+                if let Some(rel) = delta.new_file().path() {
+                    added_paths.push(rel.to_path_buf());
+                }
+            }
+            git2::Delta::Deleted | git2::Delta::Modified | git2::Delta::Typechange => {
+                if let Some(rel) = delta.old_file().path().or_else(|| delta.new_file().path()) {
+                    restore_paths.push(rel.to_path_buf());
+                }
+            }
+            git2::Delta::Renamed | git2::Delta::Copied => {
+                if let Some(old_rel) = delta.old_file().path() {
+                    restore_paths.push(old_rel.to_path_buf());
+                }
+                if let Some(new_rel) = delta.new_file().path() {
+                    added_paths.push(new_rel.to_path_buf());
+                }
+            }
+            _ => {
+                if let Some(old_rel) = delta.old_file().path() {
+                    restore_paths.push(old_rel.to_path_buf());
+                }
+                if let Some(new_rel) = delta.new_file().path() {
+                    if !restore_paths.iter().any(|p| p == new_rel) {
+                        restore_paths.push(new_rel.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
     live.checkout_tree(
         new_commit.as_object(),
         Some(git2::build::CheckoutBuilder::new().safe()),
     )
     .map_err(git_err)?;
-    live.head()
-        .map_err(git_err)?
-        .set_target(new_oid, "evolve apply: fast-forward staged run")
-        .map_err(git_err)?;
+
+    let set_ref_result = live.head().and_then(|mut head_ref| {
+        head_ref.set_target(new_oid, "evolve apply: fast-forward staged run")
+    });
+    if let Err(ref_err) = set_ref_result {
+        // Restore ONLY the paths modified/deleted/added by this merge in both
+        // the live worktree and live index so unrelated dirty files and staged
+        // index entries are never clobbered.
+        if !restore_paths.is_empty() {
+            let mut cb = git2::build::CheckoutBuilder::new();
+            cb.force().disable_pathspec_match(true);
+            for rel in &restore_paths {
+                cb.path(rel);
+            }
+            let _ = live.checkout_tree(prev_live_commit.as_object(), Some(&mut cb));
+        }
+        for rel in &added_paths {
+            let _ = std::fs::remove_file(project_root.join(rel));
+        }
+        if let Ok(mut live_idx) = live.index() {
+            let _ = live_idx.read(true);
+            for rel in &added_paths {
+                if prev_live_tree.get_path(rel).is_err() {
+                    let _ = live_idx.remove_path(rel);
+                }
+            }
+            for rel in &restore_paths {
+                if prev_live_tree.get_path(rel).is_ok() {
+                    let _ = live_idx.add_path(rel);
+                }
+            }
+            let _ = live_idx.write();
+        }
+        return Err(git_err(ref_err));
+    }
+
+    // Both live tree and live ref succeeded: now advance shadow HEAD to match.
+    if let Ok(mut shadow_head_ref) = shadow_repo.head() {
+        let _ = shadow_head_ref.set_target(new_oid, "evolve apply: advance shadow head");
+    }
 
     Ok(new_oid.to_string())
 }
@@ -1393,5 +1482,254 @@ mod tests {
         }
 
         crate::safety::killswitch::reset_in_process();
+    }
+
+    #[test]
+    fn verify_staged_diff_rejects_case_variant_protected_dir_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), b"pub fn a() {}\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("src/lib.rs")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let base_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        std::fs::create_dir_all(dir.path().join("src/Safety")).unwrap();
+        std::fs::write(
+            dir.path().join("src/Safety/new.rs"),
+            b"pub fn bypass() {}\n",
+        )
+        .unwrap();
+        let res = verify_staged_diff(dir.path(), &base_oid.to_string()).unwrap();
+        assert!(
+            matches!(res, Err(RejectReason::OutOfScope(ref msg)) if msg.contains("protected path")),
+            "case-variant protected directory must be rejected: {res:?}"
+        );
+    }
+
+    #[test]
+    fn merge_shadow_rolls_back_live_tree_on_ref_failure_and_allows_clean_retry() {
+        let live_dir = tempfile::tempdir().unwrap();
+        let shadow_parent = tempfile::tempdir().unwrap();
+        let shadow_path = shadow_parent.path().join("shadow_wt");
+
+        let live_repo = git2::Repository::init(live_dir.path()).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+        std::fs::create_dir_all(live_dir.path().join("src")).unwrap();
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let mut index = live_repo.index().unwrap();
+        index.add_path(Path::new("src/lib.rs")).unwrap();
+        index.write().unwrap();
+        let base_tree_id = index.write_tree().unwrap();
+        let base_tree = live_repo.find_tree(base_tree_id).unwrap();
+        let base_oid = live_repo
+            .commit(Some("HEAD"), &sig, &sig, "base", &base_tree, &[])
+            .unwrap();
+        let base_str = base_oid.to_string();
+
+        // Create a git worktree sharing the live repo's object database.
+        live_repo.worktree("shadow_wt", &shadow_path, None).unwrap();
+
+        // Stage a modification AND a brand-new file in the shadow worktree.
+        std::fs::write(shadow_path.join("src/lib.rs"), b"pub fn v() -> i32 { 2 }\n").unwrap();
+        std::fs::write(shadow_path.join("src/added.rs"), b"pub fn extra() {}\n").unwrap();
+        let staged = verify_staged_diff(&shadow_path, &base_str)
+            .unwrap()
+            .unwrap();
+        let tree_oid = staged.tree_oid.clone().unwrap();
+
+        // 1. Simulate `checkout_tree` conflict (dirty uncommitted edit in live worktree):
+        // shadow HEAD must remain at `base_str` so retry is NOT stuck on BaseMoved!
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn v() -> i32 { 999 }\n",
+        )
+        .unwrap();
+        let conflict_err = merge_shadow(
+            &shadow_path,
+            live_dir.path(),
+            &base_str,
+            "run-1",
+            "upgrade v",
+            &tree_oid,
+        );
+        assert!(
+            conflict_err.is_err(),
+            "conflicting live file must fail safe checkout"
+        );
+        let shadow_repo = git2::Repository::open(&shadow_path).unwrap();
+        assert_eq!(
+            shadow_repo
+                .head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id()
+                .to_string(),
+            base_str,
+            "shadow HEAD must stay at base_revision after checkout_tree failure"
+        );
+        // Restore clean live file before testing ref-lock failure.
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        // 2. Simulate `set_target` failure by holding the branch `.lock` file in live `.git`:
+        // `checkout_tree` succeeds, `set_target` fails -> live worktree (including `src/added.rs`)
+        // MUST be rolled back to v1 and shadow HEAD MUST stay at `base_str`!
+        let head_ref_name = live_repo.head().unwrap().name().unwrap().to_string();
+        let lock_file = live_repo.path().join(format!("{head_ref_name}.lock"));
+        std::fs::create_dir_all(lock_file.parent().unwrap()).unwrap();
+        std::fs::write(&lock_file, b"locked").unwrap();
+
+        let ref_err = merge_shadow(
+            &shadow_path,
+            live_dir.path(),
+            &base_str,
+            "run-1",
+            "upgrade v",
+            &tree_oid,
+        );
+        assert!(ref_err.is_err(), "locked branch ref must fail set_target");
+        assert_eq!(
+            std::fs::read_to_string(live_dir.path().join("src/lib.rs")).unwrap(),
+            "pub fn v() -> i32 { 1 }\n",
+            "live worktree modified file must be rolled back to base on set_target failure"
+        );
+        assert!(
+            !live_dir.path().join("src/added.rs").exists(),
+            "newly added file from failed merge must be removed on rollback"
+        );
+        assert_eq!(
+            live_repo
+                .head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id()
+                .to_string(),
+            base_str
+        );
+
+        // 3. Remove ref lock and retry the exact same staged run -> succeeds cleanly (no BaseMoved)!
+        std::fs::remove_file(&lock_file).unwrap();
+        let new_head = merge_shadow(
+            &shadow_path,
+            live_dir.path(),
+            &base_str,
+            "run-1",
+            "upgrade v",
+            &tree_oid,
+        )
+        .expect("retry after clearing ref lock must succeed without BaseMoved");
+        assert_ne!(new_head, base_str);
+        assert_eq!(
+            std::fs::read_to_string(live_dir.path().join("src/lib.rs")).unwrap(),
+            "pub fn v() -> i32 { 2 }\n"
+        );
+        assert!(live_dir.path().join("src/added.rs").exists());
+    }
+
+    #[test]
+    fn merge_shadow_rollback_preserves_unrelated_dirty_files_and_staged_index() {
+        let live_dir = tempfile::tempdir().unwrap();
+        let shadow_parent = tempfile::tempdir().unwrap();
+        let shadow_path = shadow_parent.path().join("shadow_wt");
+
+        let live_repo = git2::Repository::init(live_dir.path()).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+        std::fs::create_dir_all(live_dir.path().join("src")).unwrap();
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(live_dir.path().join("notes.txt"), b"committed notes\n").unwrap();
+
+        let mut index = live_repo.index().unwrap();
+        index.add_path(Path::new("src/lib.rs")).unwrap();
+        index.add_path(Path::new("notes.txt")).unwrap();
+        index.write().unwrap();
+        let base_tree_id = index.write_tree().unwrap();
+        let base_tree = live_repo.find_tree(base_tree_id).unwrap();
+        let base_oid = live_repo
+            .commit(Some("HEAD"), &sig, &sig, "base", &base_tree, &[])
+            .unwrap();
+        let base_str = base_oid.to_string();
+
+        live_repo.worktree("shadow_wt", &shadow_path, None).unwrap();
+
+        // Shadow modifies src/lib.rs and adds src/added.rs.
+        std::fs::write(shadow_path.join("src/lib.rs"), b"pub fn v() -> i32 { 2 }\n").unwrap();
+        std::fs::write(shadow_path.join("src/added.rs"), b"pub fn extra() {}\n").unwrap();
+        let staged = verify_staged_diff(&shadow_path, &base_str)
+            .unwrap()
+            .unwrap();
+        let tree_oid = staged.tree_oid.clone().unwrap();
+
+        // In live repo: user has an unrelated dirty edit in `notes.txt` AND an
+        // unrelated staged file `user_staged.txt` in the index!
+        std::fs::write(live_dir.path().join("notes.txt"), b"user wip edit\n").unwrap();
+        std::fs::write(live_dir.path().join("user_staged.txt"), b"staged by user\n").unwrap();
+        let mut live_idx = live_repo.index().unwrap();
+        live_idx.add_path(Path::new("user_staged.txt")).unwrap();
+        live_idx.write().unwrap();
+
+        // Force `set_target` failure via branch `.lock` file.
+        let head_ref_name = live_repo.head().unwrap().name().unwrap().to_string();
+        let lock_file = live_repo.path().join(format!("{head_ref_name}.lock"));
+        std::fs::create_dir_all(lock_file.parent().unwrap()).unwrap();
+        std::fs::write(&lock_file, b"locked").unwrap();
+
+        let err = merge_shadow(
+            &shadow_path,
+            live_dir.path(),
+            &base_str,
+            "run-preserve",
+            "upgrade v",
+            &tree_oid,
+        );
+        assert!(err.is_err(), "locked branch ref must fail set_target");
+        let _ = std::fs::remove_file(&lock_file);
+
+        // Merged paths must be rolled back cleanly.
+        assert_eq!(
+            std::fs::read_to_string(live_dir.path().join("src/lib.rs")).unwrap(),
+            "pub fn v() -> i32 { 1 }\n"
+        );
+        assert!(!live_dir.path().join("src/added.rs").exists());
+
+        // Unrelated dirty user file MUST remain intact!
+        assert_eq!(
+            std::fs::read_to_string(live_dir.path().join("notes.txt")).unwrap(),
+            "user wip edit\n",
+            "rollback must not clobber unrelated dirty user files"
+        );
+        // Unrelated staged index entry MUST remain staged!
+        let idx_after = live_repo.index().unwrap();
+        assert!(
+            idx_after
+                .get_path(Path::new("user_staged.txt"), 0)
+                .is_some(),
+            "rollback must not wipe unrelated staged entries from live index"
+        );
+        assert!(
+            idx_after.get_path(Path::new("src/added.rs"), 0).is_none(),
+            "rolled-back added file must not remain in live index"
+        );
     }
 }

@@ -3623,3 +3623,234 @@ async fn compact_tool_results_logged_compacts_seen_results_in_batch_checkpoints(
     );
     server.stop().await;
 }
+
+#[test]
+fn trim_and_hard_clamp_shrink_tool_results_as_valid_json_via_truncate_result() {
+    let file_lines: String = (1..=800)
+        .map(|i| format!("pub fn helper_fn_{i:04}(x: usize) -> usize {{ x + {i} }}\n"))
+        .collect();
+    let payload = serde_json::json!({
+        "content": file_lines,
+        "total_lines": 800,
+    })
+    .to_string();
+
+    // 1. Native `role = "tool"` message shrunk by `trim_messages` per-message cap
+    //    and `hard_clamp_to_budget_protecting`.
+    let mut native_msgs = vec![
+        Message::system("system instructions"),
+        Message::user("Inspect src/lib.rs"),
+        assistant_call_with_args("call_read", "file_read", r#"{"path":"src/lib.rs"}"#.into()),
+        Message::tool(payload.clone(), "call_read"),
+    ];
+    let budget = 1_200;
+    assert!(crate::token_count::estimate_messages_tokens(&native_msgs) > budget);
+    Agent::trim_messages(
+        &mut native_msgs,
+        budget,
+        Some(1),
+        &crate::agent::context::PathKeys::default(),
+    );
+    let total = crate::token_count::estimate_messages_tokens(&native_msgs);
+    assert!(total <= budget, "must fit budget, got {total}");
+    let tool_body = native_msgs[3].content.text();
+    let parsed: serde_json::Value = serde_json::from_str(tool_body)
+        .expect("shrunk native tool result must remain valid JSON, not raw-sliced mid-token");
+    assert_eq!(parsed["compacted_tool_result"], "truncated");
+    assert_eq!(parsed["path"], "src/lib.rs");
+
+    // 2. XML `<tool_result>` user message shrunk by `hard_clamp_to_budget_protecting`.
+    let xml_wrapped = crate::agent::result_envelope::wrap(&payload, true);
+    let mut xml_msgs = vec![
+        Message::system("system instructions"),
+        Message::user("Inspect src/lib.rs"),
+        Message::assistant(
+            "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"src/lib.rs\"}</arguments>\n</tool>",
+        ),
+        Message::user(xml_wrapped),
+    ];
+    Agent::hard_clamp_to_budget_protecting(&mut xml_msgs, budget, Some(1));
+    let xml_total = crate::token_count::estimate_messages_tokens(&xml_msgs);
+    assert!(
+        xml_total <= budget,
+        "xml clamp must fit budget, got {xml_total}"
+    );
+    let xml_text = xml_msgs[3].content.text();
+    assert!(xml_text.contains("<tool_result>") && xml_text.contains("</tool_result>"));
+    let inner = xml_text
+        .split_once("<tool_result>")
+        .and_then(|(_, rest)| rest.rsplit_once("</tool_result>"))
+        .map(|(body, _)| crate::agent::result_envelope::decode(body))
+        .expect("envelope intact");
+    let xml_parsed: serde_json::Value =
+        serde_json::from_str(&inner).expect("shrunk XML tool payload must remain valid JSON");
+    assert_eq!(xml_parsed["compacted_tool_result"], "truncated");
+}
+
+#[test]
+fn hard_clamp_and_trim_never_char_slice_xml_or_native_tool_results_below_stub_floor() {
+    let file_lines: String = (1..=800)
+        .map(|i| format!("pub fn helper_fn_{i:04}(x: usize) -> usize {{ x + {i} }}\n"))
+        .collect();
+    let payload = serde_json::json!({
+        "content": file_lines,
+        "total_lines": 800,
+    })
+    .to_string();
+    let xml_wrapped = crate::agent::result_envelope::wrap(&payload, true);
+
+    let assert_valid_xml_tool_result = |text: &str| {
+        assert!(
+            !text.contains("...[truncated to fit context budget]"),
+            "XML tool result must never be char-sliced: {text}"
+        );
+        assert!(
+            text.starts_with("<tool_result>") && text.ends_with("</tool_result>"),
+            "XML <tool_result> envelope must remain intact: {text}"
+        );
+        let inner = text
+            .strip_prefix("<tool_result>")
+            .and_then(|s| s.strip_suffix("</tool_result>"))
+            .map(crate::agent::result_envelope::decode)
+            .expect("envelope tags intact");
+        let parsed: serde_json::Value = serde_json::from_str(&inner)
+            .expect("XML tool result body must remain valid JSON even under tight budgets");
+        assert_eq!(parsed["compacted_tool_result"], "truncated");
+    };
+
+    // 1. Direct `hard_clamp_to_budget_protecting` where target_tokens hits the
+    //    20-token floor — strictly below the 25-token wrapped minimal stub.
+    //    Also include a later oversized assistant prose turn to confirm that an
+    //    already-minimal XML tool stub does not starve shrinking of other turns.
+    let minimal_xml_stub = crate::agent::result_envelope::wrap(
+        &serde_json::json!({
+            "compacted_tool_result": "truncated",
+            "note": "truncated to fit context budget",
+        })
+        .to_string(),
+        true,
+    );
+    let wrapped_stub_tokens = crate::token_count::estimate_content_tokens(&minimal_xml_stub);
+    assert!(
+        wrapped_stub_tokens > 20,
+        "fixture assumes wrapped minimal stub ({wrapped_stub_tokens} tokens) exceeds the 20-token floor"
+    );
+
+    let big_prose: String = (0..120).map(|i| format!("analysis_word_{i:03} ")).collect();
+    let mut xml_msgs = vec![
+        Message::system("sys"),
+        Message::user("task"),
+        Message::assistant(
+            "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"src/lib.rs\"}</arguments>\n</tool>",
+        ),
+        Message::user(xml_wrapped.clone()),
+        Message::assistant(big_prose.clone()),
+    ];
+    let remaining_before = crate::token_count::estimate_messages_tokens(&xml_msgs);
+    let tool_tokens_before =
+        crate::token_count::estimate_content_tokens(xml_msgs[3].content.text());
+    let tight_budget = 40;
+    let excess = remaining_before.saturating_sub(tight_budget);
+    let computed_target = tool_tokens_before.saturating_sub(excess + 20).max(20);
+    assert!(
+        computed_target <= 20 && computed_target < wrapped_stub_tokens,
+        "target ({computed_target}) must sit strictly below wrapped stub ({wrapped_stub_tokens})"
+    );
+
+    Agent::hard_clamp_to_budget_protecting(&mut xml_msgs, tight_budget, Some(1));
+    assert_valid_xml_tool_result(xml_msgs[3].content.text());
+    assert!(
+        crate::token_count::estimate_content_tokens(xml_msgs[4].content.text())
+            < crate::token_count::estimate_content_tokens(&big_prose),
+        "non-tool prose turn must still shrink after XML tool result hits minimal stub"
+    );
+
+    // 2. `trim_messages` on an XML `<tool_result>` fixture whose budget puts
+    //    BOTH `per_message_cap` and `hard_clamp` strictly below the 25-token
+    //    wrapped stub (`budget = 25`, `per_message_cap(25) = 18`).
+    let mut xml_trim_msgs = vec![
+        Message::system("sys"),
+        Message::user("task"),
+        Message::assistant(
+            "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"src/lib.rs\"}</arguments>\n</tool>",
+        ),
+        Message::user(xml_wrapped.clone()),
+    ];
+    let ultra_tight_budget = 25;
+    assert!(Agent::per_message_cap(ultra_tight_budget) < wrapped_stub_tokens);
+    Agent::trim_messages(
+        &mut xml_trim_msgs,
+        ultra_tight_budget,
+        Some(1),
+        &crate::agent::context::PathKeys::default(),
+    );
+    assert!(
+        crate::token_count::estimate_messages_tokens(&xml_trim_msgs) <= ultra_tight_budget,
+        "trimmed XML history must fit ultra-tight budget"
+    );
+    for msg in &xml_trim_msgs {
+        if msg.role == "user" && msg.content.text().contains("<tool_result") {
+            assert_valid_xml_tool_result(msg.content.text());
+        }
+        assert!(
+            !msg.content.text().contains("<tool_result>")
+                || msg.content.text().contains("</tool_result>"),
+            "must never leave a half-sliced <tool_result> tag: {}",
+            msg.content.text()
+        );
+    }
+
+    // 3. Native `role = "tool"` under an ultra-tight budget (below the 18-token
+    //    native minimal stub) must either remain valid JSON or be dropped
+    //    cleanly together with its paired assistant tool call.
+    let mut native_trim_msgs = vec![
+        Message::system("sys"),
+        Message::user("task"),
+        assistant_call_with_args("call_read", "file_read", r#"{"path":"src/lib.rs"}"#.into()),
+        Message::tool(payload.clone(), "call_read"),
+    ];
+    Agent::trim_messages(
+        &mut native_trim_msgs,
+        20,
+        Some(1),
+        &crate::agent::context::PathKeys::default(),
+    );
+    assert!(
+        crate::token_count::estimate_messages_tokens(&native_trim_msgs) <= 20,
+        "trimmed native history must fit ultra-tight budget"
+    );
+    assert_valid_tool_pairing(&native_trim_msgs);
+    for msg in &native_trim_msgs {
+        if msg.role == "tool" {
+            let _: serde_json::Value = serde_json::from_str(msg.content.text())
+                .expect("any surviving native tool result must be valid JSON");
+        }
+    }
+
+    // 4. Multimodal (image-bearing) tool-result messages (both native and XML)
+    //    must also shrink to intact structured JSON/XML instead of char-slicing.
+    let mut img_xml_msgs = vec![
+        Message::system("sys"),
+        Message::user("Inspect screenshot"),
+        Message::assistant("<tool>\n<name>screenshot</name>\n<arguments>{}</arguments>\n</tool>"),
+        Message {
+            role: "user".to_string(),
+            content: crate::api::types::MessageContent::Blocks(vec![
+                crate::api::types::ContentBlock::Text { text: xml_wrapped },
+                crate::api::types::ContentBlock::ImageUrl {
+                    image_url: crate::api::types::ImageUrl {
+                        url: "data:image/png;base64,AAAA".to_string(),
+                        detail: None,
+                    },
+                },
+            ]),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+    ];
+    Agent::hard_clamp_to_budget_protecting(&mut img_xml_msgs, 50, Some(1));
+    assert_eq!(img_xml_msgs[3].content.image_count(), 0);
+    assert_valid_xml_tool_result(img_xml_msgs[3].content.text());
+}

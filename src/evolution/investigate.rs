@@ -248,13 +248,25 @@ pub fn extract_touched_files(patch: &str) -> Vec<String> {
         if without_ts.is_empty() || without_ts == "/dev/null" {
             return;
         }
-        let p = if without_ts.starts_with('"') {
-            without_ts
-        } else {
-            without_ts.strip_prefix(prefix).unwrap_or(without_ts).trim()
-        };
-        if !p.is_empty() && p != "/dev/null" {
-            files.push(p.to_string());
+        if without_ts.starts_with('"') {
+            files.push(without_ts.to_string());
+            return;
+        }
+        if let Some(stripped) = without_ts.strip_prefix(prefix) {
+            let cleaned = stripped.trim().trim_start_matches('/');
+            if !cleaned.is_empty() && cleaned != "/dev/null" {
+                files.push(cleaned.to_string());
+            }
+            return;
+        }
+        files.push(without_ts.to_string());
+        if !prefix.is_empty() {
+            if let Some((_, rest)) = without_ts.split_once('/') {
+                let stripped = rest.trim().trim_start_matches('/');
+                if !stripped.is_empty() && stripped != "/dev/null" {
+                    files.push(stripped.to_string());
+                }
+            }
         }
     };
     for line in patch.lines() {

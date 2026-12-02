@@ -27,6 +27,8 @@ use anyhow::{bail, ensure, Result};
 
 use super::gguf_preflight::GgmlType;
 use super::quant_kernels::{f16_to_f32, CpuIsa};
+#[cfg(target_arch = "x86_64")]
+use super::quant_kernels::{f16_to_f32_avx512, host_has_avx512_vnni};
 
 // ============================================================================
 // Block geometry constants & compile-time unpacked GGML codebooks
@@ -428,6 +430,93 @@ unsafe fn acc8_i8_delta_avx2(
     _mm256_fmadd_ps(vw, _mm256_loadu_ps(x_ptr), acc)
 }
 
+/// Multiply 16 unsigned codebook bytes (two 8-byte grid entries) with per-lane
+/// sign bits by 16 contiguous `f32` activations in one 512-bit ZMM using
+/// zero-table opmask `vpxord` sign flipping.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn mul16_u8_signed_avx512(
+    grid_lo: u64,
+    grid_hi: u64,
+    signs_lo: u8,
+    signs_hi: u8,
+    x_ptr: *const f32,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let g128 = _mm_set_epi64x(grid_hi.to_le() as i64, grid_lo.to_le() as i64);
+    let vf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g128));
+    let mask16: __mmask16 = u16::from(signs_lo) | (u16::from(signs_hi) << 8);
+    let vi = _mm512_castps_si512(vf);
+    let vw = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+        vi,
+        mask16,
+        vi,
+        _mm512_set1_epi32(i32::MIN),
+    ));
+    _mm512_mul_ps(vw, _mm512_loadu_ps(x_ptr))
+}
+
+/// FMA-accumulate 16 unsigned codebook bytes with per-lane sign bits into `acc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn acc16_u8_signed_avx512(
+    acc: std::arch::x86_64::__m512,
+    grid_lo: u64,
+    grid_hi: u64,
+    signs_lo: u8,
+    signs_hi: u8,
+    x_ptr: *const f32,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let g128 = _mm_set_epi64x(grid_hi.to_le() as i64, grid_lo.to_le() as i64);
+    let vf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g128));
+    let mask16: __mmask16 = u16::from(signs_lo) | (u16::from(signs_hi) << 8);
+    let vi = _mm512_castps_si512(vf);
+    let vw = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+        vi,
+        mask16,
+        vi,
+        _mm512_set1_epi32(i32::MIN),
+    ));
+    _mm512_fmadd_ps(vw, _mm512_loadu_ps(x_ptr), acc)
+}
+
+/// Multiply 16 signed `i8` trits plus `vdelta` by 16 contiguous `f32`
+/// activations in one 512-bit ZMM.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn mul16_i8_delta_avx512(
+    grid_lo: u64,
+    grid_hi: u64,
+    vdelta: std::arch::x86_64::__m512,
+    x_ptr: *const f32,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let g128 = _mm_set_epi64x(grid_hi.to_le() as i64, grid_lo.to_le() as i64);
+    let vw = _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(g128)), vdelta);
+    _mm512_mul_ps(vw, _mm512_loadu_ps(x_ptr))
+}
+
+/// FMA-accumulate 16 signed `i8` trits plus `vdelta` into `acc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn acc16_i8_delta_avx512(
+    acc: std::arch::x86_64::__m512,
+    grid_lo: u64,
+    grid_hi: u64,
+    vdelta: std::arch::x86_64::__m512,
+    x_ptr: *const f32,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let g128 = _mm_set_epi64x(grid_hi.to_le() as i64, grid_lo.to_le() as i64);
+    let vw = _mm512_add_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(g128)), vdelta);
+    _mm512_fmadd_ps(vw, _mm512_loadu_ps(x_ptr), acc)
+}
+
 #[inline]
 fn dot8_u8_signed_scalar(grid_u64: u64, signs: u8, x: &[f32]) -> f32 {
     let g = grid_u64.to_le_bytes();
@@ -503,6 +592,10 @@ pub fn vec_dot_iq2_xxs_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> 
 
     #[cfg(target_arch = "x86_64")]
     {
+        if isa == CpuIsa::X86Avx512Vnni && host_has_avx512_vnni() {
+            // SAFETY: AVX-512F/BW/VL/VNNI verified above; buffer lengths validated above.
+            return Ok(unsafe { vec_dot_iq2_xxs_f32_avx512(w_raw, x, n_blocks) });
+        }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
@@ -578,6 +671,42 @@ unsafe fn vec_dot_iq2_xxs_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> 
         }
     }
     total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_iq2_xxs_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut vtotal = _mm512_setzero_ps();
+    for b in 0..n_blocks {
+        if b + 2 < n_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_raw.as_ptr().add((b + 2) * BYTES_IQ2_XXS) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(x.as_ptr().add((b + 2) * QK_IQ2_XXS) as *const i8);
+        }
+        let blk = w_raw.get_unchecked(b * BYTES_IQ2_XXS..(b + 1) * BYTES_IQ2_XXS);
+        let d = f16_to_f32_avx512(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..66];
+        let x_base = x.as_ptr().add(b * QK_IQ2_XXS);
+
+        for ib32 in 0..8 {
+            let q = &qs[ib32 * 8..ib32 * 8 + 8];
+            let aux32_1 = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
+            let db = d * (0.5f32 + ((aux32_1 >> 28) as f32)) * 0.25f32;
+            let g0 = *IQ2XXS_GRID.get_unchecked(usize::from(q[0]));
+            let g1 = *IQ2XXS_GRID.get_unchecked(usize::from(q[1]));
+            let g2 = *IQ2XXS_GRID.get_unchecked(usize::from(q[2]));
+            let g3 = *IQ2XXS_GRID.get_unchecked(usize::from(q[3]));
+            let s0 = *KSIGNS_IQ2XS.get_unchecked((aux32_1 & 127) as usize);
+            let s1 = *KSIGNS_IQ2XS.get_unchecked(((aux32_1 >> 7) & 127) as usize);
+            let s2 = *KSIGNS_IQ2XS.get_unchecked(((aux32_1 >> 14) & 127) as usize);
+            let s3 = *KSIGNS_IQ2XS.get_unchecked(((aux32_1 >> 21) & 127) as usize);
+            let xp = x_base.add(ib32 * 32);
+            let acc = mul16_u8_signed_avx512(g0, g1, s0, s1, xp);
+            let acc = acc16_u8_signed_avx512(acc, g2, g3, s2, s3, xp.add(16));
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(db), acc, vtotal);
+        }
+    }
+    _mm512_reduce_add_ps(vtotal)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -662,6 +791,10 @@ pub fn vec_dot_iq2_xs_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if isa == CpuIsa::X86Avx512Vnni && host_has_avx512_vnni() {
+            // SAFETY: AVX-512F/BW/VL/VNNI verified above; buffer lengths validated above.
+            return Ok(unsafe { vec_dot_iq2_xs_f32_avx512(w_raw, x, n_blocks) });
+        }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
@@ -767,6 +900,54 @@ unsafe fn vec_dot_iq2_xs_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_iq2_xs_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut vtotal = _mm512_setzero_ps();
+    for b in 0..n_blocks {
+        if b + 2 < n_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_raw.as_ptr().add((b + 2) * BYTES_IQ2_XS) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(x.as_ptr().add((b + 2) * QK_IQ2_XS) as *const i8);
+        }
+        let blk = w_raw.get_unchecked(b * BYTES_IQ2_XS..(b + 1) * BYTES_IQ2_XS);
+        let d = f16_to_f32_avx512(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..66];
+        let scales = &blk[66..74];
+        let x_base = x.as_ptr().add(b * QK_IQ2_XS);
+
+        for (ib32, &sc) in scales.iter().enumerate() {
+            let db0 = d * (0.5f32 + f32::from(sc & 0x0f)) * 0.25f32;
+            let db1 = d * (0.5f32 + f32::from(sc >> 4)) * 0.25f32;
+            let qbase = 8 * ib32;
+            let q0 = u16::from_le_bytes([qs[qbase], qs[qbase + 1]]);
+            let q1 = u16::from_le_bytes([qs[qbase + 2], qs[qbase + 3]]);
+            let q2 = u16::from_le_bytes([qs[qbase + 4], qs[qbase + 5]]);
+            let q3 = u16::from_le_bytes([qs[qbase + 6], qs[qbase + 7]]);
+            let xp = x_base.add(ib32 * 32);
+
+            let p0 = mul16_u8_signed_avx512(
+                *IQ2XS_GRID.get_unchecked(usize::from(q0 & 511)),
+                *IQ2XS_GRID.get_unchecked(usize::from(q1 & 511)),
+                *KSIGNS_IQ2XS.get_unchecked(usize::from(q0 >> 9)),
+                *KSIGNS_IQ2XS.get_unchecked(usize::from(q1 >> 9)),
+                xp,
+            );
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(db0), p0, vtotal);
+
+            let p1 = mul16_u8_signed_avx512(
+                *IQ2XS_GRID.get_unchecked(usize::from(q2 & 511)),
+                *IQ2XS_GRID.get_unchecked(usize::from(q3 & 511)),
+                *KSIGNS_IQ2XS.get_unchecked(usize::from(q2 >> 9)),
+                *KSIGNS_IQ2XS.get_unchecked(usize::from(q3 >> 9)),
+                xp.add(16),
+            );
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(db1), p1, vtotal);
+        }
+    }
+    _mm512_reduce_add_ps(vtotal)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn vec_dot_iq2_xs_f32_avx2(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
@@ -863,6 +1044,10 @@ pub fn vec_dot_iq2_s_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if isa == CpuIsa::X86Avx512Vnni && host_has_avx512_vnni() {
+            // SAFETY: AVX-512F/BW/VL/VNNI verified above; buffer lengths validated above.
+            return Ok(unsafe { vec_dot_iq2_s_f32_avx512(w_raw, x, n_blocks) });
+        }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
@@ -969,6 +1154,59 @@ unsafe fn vec_dot_iq2_s_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f3
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_iq2_s_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut vtotal = _mm512_setzero_ps();
+    for b in 0..n_blocks {
+        if b + 2 < n_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_raw.as_ptr().add((b + 2) * BYTES_IQ2_S) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(x.as_ptr().add((b + 2) * QK_IQ2_S) as *const i8);
+        }
+        let blk = w_raw.get_unchecked(b * BYTES_IQ2_S..(b + 1) * BYTES_IQ2_S);
+        let d = f16_to_f32_avx512(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_all = &blk[2..34];
+        let signs_all = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        let x_base = x.as_ptr().add(b * QK_IQ2_S);
+
+        for (ib32, &sc) in scales.iter().enumerate() {
+            let db0 = d * (0.5f32 + f32::from(sc & 0x0f)) * 0.25f32;
+            let db1 = d * (0.5f32 + f32::from(sc >> 4)) * 0.25f32;
+            let qs = &qs_all[ib32 * 4..ib32 * 4 + 4];
+            let signs = &signs_all[ib32 * 4..ib32 * 4 + 4];
+            let h = usize::from(qh[ib32]);
+            let xp = x_base.add(ib32 * 32);
+
+            let idx0 = usize::from(qs[0]) | ((h << 8) & 0x300);
+            let idx1 = usize::from(qs[1]) | ((h << 6) & 0x300);
+            let idx2 = usize::from(qs[2]) | ((h << 4) & 0x300);
+            let idx3 = usize::from(qs[3]) | ((h << 2) & 0x300);
+
+            let p0 = mul16_u8_signed_avx512(
+                *IQ2S_GRID.get_unchecked(idx0),
+                *IQ2S_GRID.get_unchecked(idx1),
+                signs[0],
+                signs[1],
+                xp,
+            );
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(db0), p0, vtotal);
+
+            let p1 = mul16_u8_signed_avx512(
+                *IQ2S_GRID.get_unchecked(idx2),
+                *IQ2S_GRID.get_unchecked(idx3),
+                signs[2],
+                signs[3],
+                xp.add(16),
+            );
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(db1), p1, vtotal);
+        }
+    }
+    _mm512_reduce_add_ps(vtotal)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn vec_dot_iq2_s_f32_avx2(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
@@ -1070,6 +1308,10 @@ pub fn vec_dot_iq3_xxs_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> 
 
     #[cfg(target_arch = "x86_64")]
     {
+        if isa == CpuIsa::X86Avx512Vnni && host_has_avx512_vnni() {
+            // SAFETY: AVX-512F/BW/VL/VNNI verified above; buffer lengths validated above.
+            return Ok(unsafe { vec_dot_iq3_xxs_f32_avx512(w_raw, x, n_blocks) });
+        }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
@@ -1164,6 +1406,52 @@ unsafe fn vec_dot_iq3_xxs_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> 
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_iq3_xxs_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut vtotal = _mm512_setzero_ps();
+    for b in 0..n_blocks {
+        if b + 2 < n_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_raw.as_ptr().add((b + 2) * BYTES_IQ3_XXS) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(x.as_ptr().add((b + 2) * QK_IQ3_XXS) as *const i8);
+        }
+        let blk = w_raw.get_unchecked(b * BYTES_IQ3_XXS..(b + 1) * BYTES_IQ3_XXS);
+        let d = f16_to_f32_avx512(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_all = &blk[2..66];
+        let scales_and_signs = &blk[66..98];
+        let x_base = x.as_ptr().add(b * QK_IQ3_XXS);
+
+        for ib32 in 0..8 {
+            let aux32 = u32::from_le_bytes([
+                scales_and_signs[4 * ib32],
+                scales_and_signs[4 * ib32 + 1],
+                scales_and_signs[4 * ib32 + 2],
+                scales_and_signs[4 * ib32 + 3],
+            ]);
+            let db = d * (0.5f32 + ((aux32 >> 28) as f32)) * 0.5f32;
+            let qs = &qs_all[ib32 * 8..ib32 * 8 + 8];
+            let g0 = u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[0])))
+                | (u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[1]))) << 32);
+            let g1 = u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[2])))
+                | (u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[3]))) << 32);
+            let g2 = u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[4])))
+                | (u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[5]))) << 32);
+            let g3 = u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[6])))
+                | (u64::from(*IQ3XXS_GRID.get_unchecked(usize::from(qs[7]))) << 32);
+            let s0 = *KSIGNS_IQ2XS.get_unchecked((aux32 & 127) as usize);
+            let s1 = *KSIGNS_IQ2XS.get_unchecked(((aux32 >> 7) & 127) as usize);
+            let s2 = *KSIGNS_IQ2XS.get_unchecked(((aux32 >> 14) & 127) as usize);
+            let s3 = *KSIGNS_IQ2XS.get_unchecked(((aux32 >> 21) & 127) as usize);
+            let xp = x_base.add(ib32 * 32);
+            let acc = mul16_u8_signed_avx512(g0, g1, s0, s1, xp);
+            let acc = acc16_u8_signed_avx512(acc, g2, g3, s2, s3, xp.add(16));
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(db), acc, vtotal);
+        }
+    }
+    _mm512_reduce_add_ps(vtotal)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn vec_dot_iq3_xxs_f32_avx2(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
@@ -1249,6 +1537,10 @@ pub fn vec_dot_iq1_s_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if isa == CpuIsa::X86Avx512Vnni && host_has_avx512_vnni() {
+            // SAFETY: AVX-512F/BW/VL/VNNI verified above; buffer lengths validated above.
+            return Ok(unsafe { vec_dot_iq1_s_f32_avx512(w_raw, x, n_blocks) });
+        }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
@@ -1336,6 +1628,55 @@ unsafe fn vec_dot_iq1_s_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f3
         }
     }
     total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_iq1_s_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut vtotal = _mm512_setzero_ps();
+    let vpos = _mm512_set1_ps(IQ1S_DELTA);
+    let vneg = _mm512_set1_ps(-IQ1S_DELTA);
+
+    for b in 0..n_blocks {
+        if b + 2 < n_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_raw.as_ptr().add((b + 2) * BYTES_IQ1_S) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(x.as_ptr().add((b + 2) * QK_IQ1_S) as *const i8);
+        }
+        let blk = w_raw.get_unchecked(b * BYTES_IQ1_S..(b + 1) * BYTES_IQ1_S);
+        let d = f16_to_f32_avx512(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_all = &blk[2..34];
+        let qh_bytes = &blk[34..50];
+        let x_base = x.as_ptr().add(b * QK_IQ1_S);
+
+        for ib in 0..8 {
+            let qh = u16::from_le_bytes([qh_bytes[2 * ib], qh_bytes[2 * ib + 1]]);
+            let dl = d * f32::from(2 * ((qh >> 12) & 7) + 1);
+            let vdelta = if (qh & 0x8000) != 0 { vneg } else { vpos };
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            let idx0 = usize::from(qs[0]) | (usize::from(qh & 7) << 8);
+            let idx1 = usize::from(qs[1]) | (usize::from((qh >> 3) & 7) << 8);
+            let idx2 = usize::from(qs[2]) | (usize::from((qh >> 6) & 7) << 8);
+            let idx3 = usize::from(qs[3]) | (usize::from((qh >> 9) & 7) << 8);
+            let xp = x_base.add(ib * 32);
+
+            let acc = mul16_i8_delta_avx512(
+                *IQ1S_GRID.get_unchecked(idx0),
+                *IQ1S_GRID.get_unchecked(idx1),
+                vdelta,
+                xp,
+            );
+            let acc = acc16_i8_delta_avx512(
+                acc,
+                *IQ1S_GRID.get_unchecked(idx2),
+                *IQ1S_GRID.get_unchecked(idx3),
+                vdelta,
+                xp.add(16),
+            );
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(dl), acc, vtotal);
+        }
+    }
+    _mm512_reduce_add_ps(vtotal)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1476,6 +1817,10 @@ pub fn vec_dot_iq1_m_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
 
     #[cfg(target_arch = "x86_64")]
     {
+        if isa == CpuIsa::X86Avx512Vnni && host_has_avx512_vnni() {
+            // SAFETY: AVX-512F/BW/VL/VNNI verified above; buffer lengths validated above.
+            return Ok(unsafe { vec_dot_iq1_m_f32_avx512(w_raw, x, n_blocks) });
+        }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
@@ -1621,6 +1966,74 @@ unsafe fn vec_dot_iq1_m_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f3
         }
     }
     total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_iq1_m_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut vtotal = _mm512_setzero_ps();
+    let vpos = _mm512_set1_ps(IQ1M_DELTA);
+    let vneg = _mm512_set1_ps(-IQ1M_DELTA);
+
+    for b in 0..n_blocks {
+        if b + 2 < n_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_raw.as_ptr().add((b + 2) * BYTES_IQ1_M) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(x.as_ptr().add((b + 2) * QK_IQ1_M) as *const i8);
+        }
+        let blk = w_raw.get_unchecked(b * BYTES_IQ1_M..(b + 1) * BYTES_IQ1_M);
+        let qs_all = &blk[0..32];
+        let qh_all = &blk[32..48];
+        let sc = [
+            u16::from_le_bytes([blk[48], blk[49]]),
+            u16::from_le_bytes([blk[50], blk[51]]),
+            u16::from_le_bytes([blk[52], blk[53]]),
+            u16::from_le_bytes([blk[54], blk[55]]),
+        ];
+        let d_bits =
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        let d = f16_to_f32_avx512(d_bits);
+        let x_base = x.as_ptr().add(b * QK_IQ1_M);
+
+        for ib in 0..8 {
+            let s_word = sc[ib / 2];
+            let shift = 6 * (ib % 2);
+            let dl1 = d * f32::from(2 * ((s_word >> shift) & 0x7) + 1);
+            let dl2 = d * f32::from(2 * ((s_word >> (shift + 3)) & 0x7) + 1);
+
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            let h0 = qh_all[ib * 2];
+            let h1 = qh_all[ib * 2 + 1];
+
+            let idx0 = usize::from(qs[0]) | ((usize::from(h0) << 8) & 0x700);
+            let idx1 = usize::from(qs[1]) | ((usize::from(h0) << 4) & 0x700);
+            let idx2 = usize::from(qs[2]) | ((usize::from(h1) << 8) & 0x700);
+            let idx3 = usize::from(qs[3]) | ((usize::from(h1) << 4) & 0x700);
+
+            let m01: __mmask16 = (if (h0 & 0x08) != 0 { 0x00ff } else { 0 })
+                | (if (h0 & 0x80) != 0 { 0xff00 } else { 0 });
+            let m23: __mmask16 = (if (h1 & 0x08) != 0 { 0x00ff } else { 0 })
+                | (if (h1 & 0x80) != 0 { 0xff00 } else { 0 });
+
+            let x_ib = x_base.add(ib * 32);
+            let p1 = mul16_i8_delta_avx512(
+                *IQ1S_GRID.get_unchecked(idx0),
+                *IQ1S_GRID.get_unchecked(idx1),
+                _mm512_mask_blend_ps(m01, vpos, vneg),
+                x_ib,
+            );
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(dl1), p1, vtotal);
+
+            let p2 = mul16_i8_delta_avx512(
+                *IQ1S_GRID.get_unchecked(idx2),
+                *IQ1S_GRID.get_unchecked(idx3),
+                _mm512_mask_blend_ps(m23, vpos, vneg),
+                x_ib.add(16),
+            );
+            vtotal = _mm512_fmadd_ps(_mm512_set1_ps(dl2), p2, vtotal);
+        }
+    }
+    _mm512_reduce_add_ps(vtotal)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1912,6 +2325,9 @@ mod tests {
                 && std::arch::is_x86_feature_detected!("fma")
             {
                 isas.push(CpuIsa::X86Avx2Fma);
+            }
+            if host_has_avx512_vnni() {
+                isas.push(CpuIsa::X86Avx512Vnni);
             }
         }
         if !isas.contains(&host) {

@@ -601,7 +601,7 @@ async fn forced_cancel_continuation_drains_current_task_resources() {
     );
     requested.state = ResourceState::Requested;
     let registry = crate::resources::ResourceRegistry::global();
-    let resource_id = registry.register_owned(requested, task_id, None);
+    let resource_id = registry.register_owned(requested, task_id, None).unwrap();
 
     let result: anyhow::Result<()> = Err(anyhow::anyhow!("forced cancellation"));
     agent.finish_forced_cancel(&result).await;

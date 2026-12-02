@@ -266,18 +266,90 @@ impl ResourceManager {
         quotas.check(required).await
     }
 
-    /// Reserve resources for an operation
+    /// Reserve resources for an operation, atomically accounting the reserved
+    /// amounts until [`ResourceReservation::release`] or drop.
     pub async fn reserve(
         &self,
         request: ResourceRequest,
     ) -> Result<ResourceReservation, ResourceError> {
-        self.check_quotas(&request).await?;
+        let ledger = {
+            let quotas = self.quotas.read().await;
+            quotas.try_acquire(&request).await?
+        };
+        let reserved_at = register_active_reservation(ledger, request.clone());
 
         Ok(ResourceReservation {
             request,
-            reserved_at: std::time::Instant::now(),
+            reserved_at,
         })
     }
+
+    /// Inspect currently reserved totals on this manager's [`AdaptiveQuotas`].
+    pub async fn reserved_quotas(&self) -> quotas::ReservedQuotaUsage {
+        self.quotas.read().await.reserved_usage()
+    }
+}
+
+struct ActiveReservationEntry {
+    ledger: Arc<quotas::QuotaLedger>,
+    request: ResourceRequest,
+    refs: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl ActiveReservationEntry {
+    fn release_once(&self) {
+        if self
+            .released
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.ledger.release(&self.request);
+        }
+    }
+}
+
+fn reservation_table() -> &'static std::sync::Mutex<(
+    Option<std::time::Instant>,
+    std::collections::HashMap<std::time::Instant, Arc<ActiveReservationEntry>>,
+)> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<(
+            Option<std::time::Instant>,
+            std::collections::HashMap<std::time::Instant, Arc<ActiveReservationEntry>>,
+        )>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new((None, std::collections::HashMap::new())))
+}
+
+fn register_active_reservation(
+    ledger: Arc<quotas::QuotaLedger>,
+    request: ResourceRequest,
+) -> std::time::Instant {
+    let mut guard = reservation_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let stamp = match guard.0 {
+        Some(prev) if now <= prev => prev + Duration::from_nanos(1),
+        _ => now,
+    };
+    guard.0 = Some(stamp);
+    guard.1.insert(
+        stamp,
+        Arc::new(ActiveReservationEntry {
+            ledger,
+            request,
+            refs: std::sync::atomic::AtomicUsize::new(1),
+            released: std::sync::atomic::AtomicBool::new(false),
+        }),
+    );
+    stamp
 }
 
 /// Resource request
@@ -290,16 +362,62 @@ pub struct ResourceRequest {
 }
 
 /// Resource reservation
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ResourceReservation {
     pub request: ResourceRequest,
-    pub reserved_at: std::time::Instant,
+    reserved_at: std::time::Instant,
+}
+
+impl Clone for ResourceReservation {
+    fn clone(&self) -> Self {
+        if let Some(entry) = reservation_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .get(&self.reserved_at)
+        {
+            entry.refs.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Self {
+            request: self.request.clone(),
+            reserved_at: self.reserved_at,
+        }
+    }
+}
+
+impl Drop for ResourceReservation {
+    fn drop(&mut self) {
+        let to_release = {
+            let mut guard = reservation_table()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let should_remove = guard.1.get(&self.reserved_at).is_some_and(|entry| {
+                entry.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) <= 1
+            });
+            if should_remove {
+                guard.1.remove(&self.reserved_at)
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = to_release {
+            entry.release_once();
+        }
+    }
 }
 
 impl ResourceReservation {
-    /// Release the reservation
+    /// Timestamp when this reservation was registered (read-only so callers
+    /// cannot mutate the ledger map key).
+    pub fn reserved_at(&self) -> std::time::Instant {
+        self.reserved_at
+    }
+
+    /// Release this reservation handle. Decrements the handle reference count
+    /// and rolls back reserved quota accounting only when the final live copy
+    /// of the reservation is released or dropped.
     pub fn release(self) {
-        // In a real implementation, this would update resource tracking
+        drop(self);
         debug!("Resource reservation released");
     }
 }
@@ -307,3 +425,148 @@ impl ResourceReservation {
 #[cfg(test)]
 #[path = "../../tests/unit/resource/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod slice6_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reserve_accounts_cumulative_usage_and_release_or_drop_rolls_back() {
+        let mut config = ResourcesConfig::default();
+        config.quotas.max_gpu_memory_per_model = 1_000;
+        config.quotas.max_concurrent_requests = 2;
+        config.quotas.max_queued_tasks = 2;
+        config.quotas.max_context_tokens = 100; // 10_000 system_memory_bytes
+        config.quotas.max_checkpoint_size = 500;
+
+        let manager = ResourceManager::new(&config).await.unwrap();
+        let req = ResourceRequest {
+            gpu_memory_bytes: 500,
+            system_memory_bytes: 4_000,
+            disk_bytes: 200,
+            duration_estimate: Duration::from_secs(1),
+        };
+
+        let r1 = manager.reserve(req.clone()).await.unwrap();
+        let r2 = manager.reserve(req.clone()).await.unwrap();
+        let reserved = manager.reserved_quotas().await;
+        assert_eq!(reserved.gpu_memory_bytes, 1_000);
+        assert_eq!(reserved.system_memory_bytes, 8_000);
+        assert_eq!(reserved.disk_bytes, 400);
+        assert_eq!(reserved.concurrent_requests, 2);
+        assert_eq!(reserved.queued_tasks, 2);
+
+        // Third reservation must fail because both GPU memory and concurrency are saturated.
+        assert!(manager.reserve(req.clone()).await.is_err());
+
+        // Explicit release decrements once; dropping r2 decrements the second slot.
+        r1.release();
+        assert_eq!(manager.reserved_quotas().await.concurrent_requests, 1);
+        assert_eq!(manager.reserved_quotas().await.gpu_memory_bytes, 500);
+
+        drop(r2);
+        assert_eq!(
+            manager.reserved_quotas().await,
+            quotas::ReservedQuotaUsage::default()
+        );
+
+        // Capacity is restored after release/drop.
+        let r3 = manager.reserve(req).await.unwrap();
+        r3.release();
+        assert_eq!(
+            manager.reserved_quotas().await,
+            quotas::ReservedQuotaUsage::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn cloned_reservation_stays_reserved_until_final_handle_releases_or_drops() {
+        let mut config = ResourcesConfig::default();
+        config.quotas.max_gpu_memory_per_model = 1_000;
+        config.quotas.max_concurrent_requests = 1;
+        config.quotas.max_queued_tasks = 1;
+        config.quotas.max_context_tokens = 100;
+        config.quotas.max_checkpoint_size = 500;
+
+        let manager = ResourceManager::new(&config).await.unwrap();
+        let req = ResourceRequest {
+            gpu_memory_bytes: 800,
+            system_memory_bytes: 4_000,
+            disk_bytes: 200,
+            duration_estimate: Duration::from_secs(1),
+        };
+
+        let r1 = manager.reserve(req.clone()).await.unwrap();
+        let r2 = r1.clone();
+        let r3 = r2.clone();
+        assert_eq!(r1.reserved_at(), r2.reserved_at());
+
+        // Releasing one clone must NOT free the ledger while other copies remain live.
+        r1.release();
+        assert_eq!(manager.reserved_quotas().await.gpu_memory_bytes, 800);
+        assert_eq!(manager.reserved_quotas().await.concurrent_requests, 1);
+        assert!(
+            manager.reserve(req.clone()).await.is_err(),
+            "capacity must remain exhausted while cloned handles exist"
+        );
+
+        // Dropping a second clone must ALSO keep the ledger reserved until r3 goes away.
+        drop(r2);
+        assert_eq!(manager.reserved_quotas().await.gpu_memory_bytes, 800);
+        assert_eq!(manager.reserved_quotas().await.concurrent_requests, 1);
+        assert!(manager.reserve(req.clone()).await.is_err());
+
+        // Releasing the final clone frees the ledger and restores capacity.
+        r3.release();
+        assert_eq!(
+            manager.reserved_quotas().await,
+            quotas::ReservedQuotaUsage::default()
+        );
+        let r4 = manager.reserve(req.clone()).await.unwrap();
+        drop(r4);
+        assert_eq!(
+            manager.reserved_quotas().await,
+            quotas::ReservedQuotaUsage::default()
+        );
+
+        // Verify double release / clone release + drop NEVER decrements a sibling's ledger bytes
+        // (proving single-credit release without relying on saturation at zero).
+        let mut multi_cfg = ResourcesConfig::default();
+        multi_cfg.quotas.max_gpu_memory_per_model = 2_000;
+        multi_cfg.quotas.max_concurrent_requests = 4;
+        multi_cfg.quotas.max_queued_tasks = 4;
+        multi_cfg.quotas.max_context_tokens = 200;
+        multi_cfg.quotas.max_checkpoint_size = 2_000;
+        let multi_mgr = ResourceManager::new(&multi_cfg).await.unwrap();
+        let baseline = multi_mgr
+            .reserve(ResourceRequest {
+                gpu_memory_bytes: 500,
+                system_memory_bytes: 1_000,
+                disk_bytes: 100,
+                duration_estimate: Duration::from_secs(1),
+            })
+            .await
+            .unwrap();
+        let shared = multi_mgr.reserve(req).await.unwrap();
+        let shared_clone = shared.clone();
+        assert_eq!(multi_mgr.reserved_quotas().await.gpu_memory_bytes, 1_300);
+
+        shared.release();
+        assert_eq!(
+            multi_mgr.reserved_quotas().await.gpu_memory_bytes,
+            1_300,
+            "releasing first clone must not credit ledger while second clone lives"
+        );
+        shared_clone.release();
+        assert_eq!(
+            multi_mgr.reserved_quotas().await.gpu_memory_bytes,
+            500,
+            "releasing final clone must credit ledger once and leave baseline intact"
+        );
+        baseline.release();
+        assert_eq!(
+            multi_mgr.reserved_quotas().await,
+            quotas::ReservedQuotaUsage::default()
+        );
+    }
+}

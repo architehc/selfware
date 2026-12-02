@@ -1950,12 +1950,16 @@ impl Agent {
         let error_analyzer = ErrorAnalyzer::new();
 
         #[cfg(feature = "resilience")]
-        let self_healing = SelfHealingEngine::new(SelfHealingConfig {
-            enabled: config.continuous_work.auto_recovery,
-            max_healing_attempts: config.continuous_work.max_recovery_attempts,
-            checkpoint_interval_secs: config.continuous_work.checkpoint_interval_secs,
-            ..Default::default()
-        });
+        let self_healing = {
+            let engine = SelfHealingEngine::new(SelfHealingConfig {
+                enabled: config.continuous_work.auto_recovery,
+                max_healing_attempts: config.continuous_work.max_recovery_attempts,
+                checkpoint_interval_secs: config.continuous_work.checkpoint_interval_secs,
+                ..Default::default()
+            });
+            Self::install_self_healing_fallback_handler(&engine, &config);
+            engine
+        };
 
         let edit_history = EditHistory::new();
         let chat_store = ChatStore::new().unwrap_or_else(|_| ChatStore::fallback());
@@ -2123,6 +2127,7 @@ impl Agent {
             .current_worktree()
             .unwrap_or_else(|| path_key_base.clone());
         compressor.set_key_root(path_key_root.clone());
+        compressor.set_cancel_token(Arc::clone(&cancelled));
         let governor = ConcurrencyGovernor::shared_from_config(&config.concurrency);
 
         let tool_schema_in_prompt = !initial_native_fc;
@@ -2478,6 +2483,110 @@ impl Agent {
     ///   OS keyring, sets `self.config.model_api_key`, rebuilds the client,
     ///   and returns `Ok(true)`.  If no key is found, returns `Ok(false)`.
     #[cfg(feature = "resilience")]
+    fn profile_differs_from_active(config: &Config, profile: &crate::config::ModelProfile) -> bool {
+        profile.endpoint.trim_end_matches('/') != config.endpoint.trim_end_matches('/')
+            || profile.model != config.model
+            || profile.api_key != config.api_key
+    }
+
+    /// Resolve a `RecoveryAction::Fallback { target }` to a configured
+    /// [`crate::config::ModelProfile`] that actually differs from the active
+    /// configuration.
+    ///
+    /// Accepts either a profile key in `config.models` (including the generic
+    /// `"backup"` target emitted by `SelfHealingEngine`'s `AuthError` strategy,
+    /// which checks `"backup"`, `"fallback"`, or a single unambiguous
+    /// non-`"default"` profile with a different endpoint/model/key) or an
+    /// endpoint URL matching a unique profile in `config.models`.
+    #[cfg(feature = "resilience")]
+    pub(super) fn resolve_fallback_profile_from_config(
+        config: &Config,
+        target: &str,
+    ) -> anyhow::Result<Option<crate::config::ModelProfile>> {
+        let trimmed = target.trim();
+        if trimmed.is_empty()
+            || trimmed.trim_end_matches('/') == config.endpoint.trim_end_matches('/')
+        {
+            return Ok(None);
+        }
+
+        if let Some(profile) = config.models.get(trimmed) {
+            if Self::profile_differs_from_active(config, profile) {
+                return Ok(Some(profile.clone()));
+            }
+            if !trimmed.eq_ignore_ascii_case("backup") {
+                return Ok(None);
+            }
+        }
+
+        if trimmed.eq_ignore_ascii_case("backup") {
+            if let Some(profile) = config.models.get("fallback") {
+                if Self::profile_differs_from_active(config, profile) {
+                    return Ok(Some(profile.clone()));
+                }
+            }
+            let candidates: Vec<_> = config
+                .models
+                .iter()
+                .filter(|(name, profile)| {
+                    *name != "default" && Self::profile_differs_from_active(config, profile)
+                })
+                .map(|(_, profile)| profile.clone())
+                .collect();
+            if let [only] = candidates.as_slice() {
+                return Ok(Some(only.clone()));
+            }
+            return Ok(None);
+        }
+
+        let profiles: Vec<_> = config
+            .models
+            .values()
+            .filter(|profile| {
+                profile.endpoint.trim_end_matches('/') == trimmed.trim_end_matches('/')
+            })
+            .cloned()
+            .collect();
+        match profiles.as_slice() {
+            [profile] => Ok(Some(profile.clone())),
+            [] => Ok(None),
+            _ => anyhow::bail!(
+                "Endpoint fallback is ambiguous: multiple model profiles use '{}'; select a single fallback profile",
+                crate::config::redact_endpoint(trimmed)
+            ),
+        }
+    }
+
+    /// Register a real fallback validation handler on `self_healing` so
+    /// [`RecoveryAction::Fallback`] succeeds only when a configured backup
+    /// profile or local fallback endpoint is actually available.
+    #[cfg(feature = "resilience")]
+    pub(super) fn install_self_healing_fallback_handler(
+        self_healing: &SelfHealingEngine,
+        config: &Config,
+    ) {
+        let snapshot = config.clone();
+        self_healing.set_fallback_handler(move |target: &str| {
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return Err("fallback target cannot be empty".to_string());
+            }
+            if trimmed.trim_end_matches('/') == snapshot.endpoint.trim_end_matches('/') {
+                return Err("fallback target matches active endpoint".to_string());
+            }
+            match Self::resolve_fallback_profile_from_config(&snapshot, trimmed) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) if crate::config::is_local_endpoint(trimmed) => Ok(()),
+                Ok(None) => Err(format!(
+                    "no configured fallback profile or endpoint available for '{}'",
+                    crate::config::redact_endpoint(trimmed)
+                )),
+                Err(e) => Err(e.to_string()),
+            }
+        });
+    }
+
+    #[cfg(feature = "resilience")]
     pub(crate) async fn apply_recovery_action(
         &mut self,
         directive: &crate::self_healing::RecoveryDirective,
@@ -2486,23 +2595,21 @@ impl Agent {
         match directive {
             RecoveryDirective::Action(action) => match action {
                 RecoveryAction::Fallback { target } => {
-                    if target.is_empty() || *target == self.config.endpoint {
+                    let target = target.trim();
+                    if target.is_empty()
+                        || target.trim_end_matches('/')
+                            == self.config.endpoint.trim_end_matches('/')
+                    {
                         return Ok(false);
                     }
                     let old_endpoint = self.config.endpoint.clone();
                     let redacted_target = crate::config::redact_endpoint(target);
-                    let profiles: Vec<_> = self
-                        .config
-                        .models
-                        .values()
-                        .filter(|profile| {
-                            profile.endpoint.trim_end_matches('/') == target.trim_end_matches('/')
-                        })
-                        .cloned()
-                        .collect();
-                    let profile = match profiles.as_slice() {
-                        [profile] => profile.clone(),
-                        [] if crate::config::is_local_endpoint(target) => {
+                    let profile = match Self::resolve_fallback_profile_from_config(
+                        &self.config,
+                        target,
+                    )? {
+                        Some(profile) => profile,
+                        None if crate::config::is_local_endpoint(target) => {
                             let model = match std::env::var("SELFWARE_LOCAL_MODEL")
                                 .ok()
                                 .filter(|value| !value.trim().is_empty())
@@ -2538,7 +2645,7 @@ impl Agent {
                             let native_function_calling =
                                 matched.and_then(|p| p.native_function_calling);
                             crate::config::ModelProfile {
-                                endpoint: target.clone(),
+                                endpoint: target.to_string(),
                                 model,
                                 api_key: std::env::var("SELFWARE_LOCAL_API_KEY")
                                     .ok()
@@ -2554,9 +2661,11 @@ impl Agent {
                                 response_timeout_floor_secs: None,
                             }
                         }
-                        [] => anyhow::bail!("Endpoint fallback needs a complete [models.fallback] profile for '{redacted_target}'"),
-                        _ => anyhow::bail!("Endpoint fallback is ambiguous: multiple model profiles use '{redacted_target}'; select a single fallback profile"),
+                        None => anyhow::bail!(
+                            "Endpoint fallback needs a complete [models.fallback] profile for '{redacted_target}'"
+                        ),
                     };
+                    let switched_endpoint = crate::config::redact_endpoint(&profile.endpoint);
                     let mut config = self.config.clone();
                     config.endpoint = profile.endpoint.clone();
                     config.model = profile.model.clone();
@@ -2572,7 +2681,7 @@ impl Agent {
                     warn!(
                         "Recovery tree switched endpoint from '{}' to '{}'",
                         crate::config::redact_endpoint(&old_endpoint),
-                        redacted_target
+                        switched_endpoint
                     );
                     info!("Endpoint fallback applied — caller should retry");
                     Ok(true)
@@ -2928,7 +3037,18 @@ impl Agent {
         });
     }
 
+    pub(super) async fn cancelable_side_chat(
+        &self,
+        messages: Vec<crate::api::types::Message>,
+        spec: crate::api::client::SideCall,
+    ) -> Result<crate::api::types::ChatResponse> {
+        side_chat_cancelable(&self.client, Some(self.cancelled.as_ref()), messages, spec).await
+    }
+
     pub(super) async fn synthesize_answer(&mut self, task: &str) -> Result<Option<String>> {
+        if self.is_cancelled() {
+            return Err(crate::errors::AgentError::for_current_shutdown().into());
+        }
         if self.synthesis_failures >= MAX_SIDE_CALL_FAILURES_PER_TASK {
             anyhow::bail!(
                 "synthesis disabled for the rest of this task after {} failed synthesis calls; \
@@ -2996,8 +3116,7 @@ impl Agent {
         // gateway's 300 s cut-off. The budget stays large enough for the
         // full-file replacements the mutation prompt asks for.
         let response = self
-            .client
-            .side_chat(
+            .cancelable_side_chat(
                 messages,
                 crate::api::client::SideCall::new("synthesis")
                     .max_tokens(SYNTHESIS_SIDE_CALL_MAX_TOKENS)
@@ -3012,13 +3131,15 @@ impl Agent {
             Err(e) => {
                 // A failed/timed-out side call may still have been billed.
                 self.sync_api_usage();
-                self.synthesis_failures += 1;
-                if self.synthesis_failures == MAX_SIDE_CALL_FAILURES_PER_TASK {
-                    self.note_side_call_disabled(
-                        "synthesis",
-                        self.synthesis_failures,
-                        "the normal agent loop continues without it",
-                    );
+                if !self.is_cancelled() && !is_cancellation_or_hard_budget_error(&e) {
+                    self.synthesis_failures += 1;
+                    if self.synthesis_failures == MAX_SIDE_CALL_FAILURES_PER_TASK {
+                        self.note_side_call_disabled(
+                            "synthesis",
+                            self.synthesis_failures,
+                            "the normal agent loop continues without it",
+                        );
+                    }
                 }
                 return Err(e);
             }
@@ -3769,7 +3890,11 @@ impl Agent {
         self.compressor.observe_work(&self.messages);
         let metrics = self
             .compression_orchestrator
-            .run_auto(&self.client, &mut self.messages)
+            .run_auto_cancelable(
+                &self.client,
+                Some(self.cancelled.as_ref()),
+                &mut self.messages,
+            )
             .await?;
         self.ensure_task_anchor_present();
         self.account_compression_tokens(&metrics);
@@ -3786,7 +3911,12 @@ impl Agent {
         self.compressor.observe_work(&self.messages);
         let metrics = self
             .compression_orchestrator
-            .run_full_with_safety(&self.client, &mut self.messages, &self.config.safety)
+            .run_full_with_safety_cancelable(
+                &self.client,
+                Some(self.cancelled.as_ref()),
+                &mut self.messages,
+                &self.config.safety,
+            )
             .await?;
         self.ensure_task_anchor_present();
         self.account_compression_tokens(&metrics);
@@ -4311,6 +4441,8 @@ impl Agent {
             config.agent.context_thinking_ratio,
         );
         self.config = config;
+        #[cfg(feature = "resilience")]
+        Self::install_self_healing_fallback_handler(&self.self_healing, &self.config);
         self.install_api_client(client);
         crate::token_count::set_configured_model(&self.config.model);
         self.client
@@ -4674,6 +4806,84 @@ impl PendingMessage {
             content: content.into(),
             queued_at,
             origin,
+        }
+    }
+}
+
+/// True when `e` (anywhere in its cause chain) is a task cancellation/shutdown
+/// or a hard token/cost/wall/call-time budget stop.
+pub(crate) fn is_cancellation_or_hard_budget_error(e: &anyhow::Error) -> bool {
+    for cause in e.chain() {
+        if matches!(
+            crate::errors::as_agent_error(cause),
+            Some(
+                crate::errors::AgentError::Cancelled
+                    | crate::errors::AgentError::Terminated(_)
+                    | crate::errors::AgentError::CancelledWithReason(_)
+            )
+        ) {
+            return true;
+        }
+        if matches!(
+            cause.downcast_ref::<crate::errors::SelfwareError>(),
+            Some(crate::errors::SelfwareError::Interrupted)
+        ) {
+            return true;
+        }
+        if matches!(
+            crate::errors::as_api_error(cause),
+            Some(crate::errors::ApiError::ShutdownRequested(_))
+        ) {
+            return true;
+        }
+        if cause.is::<crate::api::client::WallClockBudgetExceeded>()
+            || cause.is::<crate::api::client::CallTimeBudgetExceeded>()
+            || cause.is::<crate::api::client::UsageBudgetExceeded>()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Run a bounded auxiliary `ApiClient::side_chat` call raced against the
+/// agent's cancellation token (when provided) and the process-wide shutdown
+/// latch, returning `AgentError::for_current_shutdown()` immediately on cancel.
+pub(crate) async fn side_chat_cancelable(
+    client: &crate::api::ApiClient,
+    cancel: Option<&AtomicBool>,
+    messages: Vec<crate::api::types::Message>,
+    spec: crate::api::client::SideCall,
+) -> Result<crate::api::types::ChatResponse> {
+    let cancelled_now = || {
+        if crate::is_shutdown_requested() {
+            if let Some(token) = cancel {
+                token.store(true, Ordering::Relaxed);
+            }
+            true
+        } else {
+            cancel.is_some_and(|token| token.load(Ordering::Relaxed))
+        }
+    };
+    if cancelled_now() {
+        return Err(crate::errors::AgentError::for_current_shutdown().into());
+    }
+    let mut call_fut = Box::pin(client.side_chat(messages, spec));
+    tokio::select! {
+        biased;
+        _ = async {
+            loop {
+                if cancelled_now() {
+                    return;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+            }
+        } => Err(crate::errors::AgentError::for_current_shutdown().into()),
+        res = &mut call_fut => {
+            if cancelled_now() {
+                return Err(crate::errors::AgentError::for_current_shutdown().into());
+            }
+            res
         }
     }
 }

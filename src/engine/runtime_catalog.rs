@@ -510,7 +510,8 @@ pub fn select_runtime_pack_with_vulkan(
 /// Find the best matching [`RuntimePackSpec`] for `(family, os, arch, preferred)`.
 /// Without a [`HardwareProfile`], Vulkan is only selected when `preferred` is
 /// already [`AcceleratorBackend::Vulkan`]; use [`select_runtime_pack_with_vulkan`]
-/// when `hw.vulkan_available` is known.
+/// when `hw.vulkan_available` is known, or [`select_runtime_pack_for_hardware`]
+/// when `hw.cuda_driver_version` is also available.
 pub fn select_runtime_pack(
     family: RuntimeFamily,
     os: &str,
@@ -524,6 +525,448 @@ pub fn select_runtime_pack(
         preferred,
         preferred == AcceleratorBackend::Vulkan,
     )
+}
+
+fn parse_cuda_minor_after_major(lower: &str, major: u32) -> Option<(u32, u32)> {
+    for prefix in [format!("cuda-{major}."), format!("cuda{major}.")] {
+        if let Some((_, rest)) = lower.split_once(&prefix) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(min) = digits.parse::<u32>() {
+                return Some((major, min));
+            }
+        }
+    }
+    None
+}
+
+/// Parse the minimum required NVIDIA CUDA driver version `(major, minor)` for a
+/// prebuilt [`AcceleratorBackend::NvidiaCuda`] runtime pack (`None` for non-CUDA packs).
+pub fn min_cuda_version_for_pack(pack: &RuntimePackSpec) -> Option<(u32, u32)> {
+    if pack.backend != AcceleratorBackend::NvidiaCuda {
+        return None;
+    }
+    let lower = pack.archive_name.to_ascii_lowercase();
+    if lower.contains("cuda-13.5") || lower.contains("cuda13.5") {
+        Some((13, 5))
+    } else if let Some(ver) = parse_cuda_minor_after_major(&lower, 13) {
+        Some(ver)
+    } else if lower.contains("cuda-13") || lower.contains("cuda13") {
+        Some((13, 0))
+    } else if lower.contains("cuda-12.8") || lower.contains("cuda12.8") {
+        Some((12, 8))
+    } else if lower.contains("cuda-12.4") || lower.contains("cuda12.4") {
+        Some((12, 4))
+    } else if let Some(ver) = parse_cuda_minor_after_major(&lower, 12) {
+        Some(ver)
+    } else {
+        Some((12, 0))
+    }
+}
+
+/// Select the best [`RuntimePackSpec`] for `(family, hw, preferred)`, guarding
+/// against CUDA driver version mismatches (`CUDA driver version is insufficient`).
+///
+/// When `preferred == AcceleratorBackend::NvidiaCuda` and `hw.cuda_driver_version`
+/// is older than `min_cuda_version_for_pack(pack)`, refuses the incompatible CUDA
+/// archive and routes cleanly to `Vulkan` (when `hw.vulkan_available`) or the host
+/// CPU pack, returning an honest diagnostic note alongside the selected pack.
+pub fn select_runtime_pack_for_hardware(
+    family: RuntimeFamily,
+    hw: &HardwareProfile,
+    preferred: AcceleratorBackend,
+) -> (Option<&'static RuntimePackSpec>, Option<String>) {
+    if preferred == AcceleratorBackend::NvidiaCuda {
+        let cuda_candidates: Vec<&'static RuntimePackSpec> = RUNTIME_PACKS
+            .iter()
+            .filter(|p| {
+                p.family == family
+                    && p.os.eq_ignore_ascii_case(&hw.os)
+                    && p.arch.eq_ignore_ascii_case(&hw.arch)
+                    && p.backend == AcceleratorBackend::NvidiaCuda
+            })
+            .collect();
+
+        if !cuda_candidates.is_empty() {
+            if let Some(driver_ver) = hw.cuda_driver_version {
+                if let Some(&compat) = cuda_candidates
+                    .iter()
+                    .find(|p| min_cuda_version_for_pack(p).is_none_or(|req| driver_ver >= req))
+                {
+                    return (Some(compat), None);
+                }
+
+                let incompat = cuda_candidates[0];
+                let (req_maj, req_min) = min_cuda_version_for_pack(incompat).unwrap_or((12, 0));
+                if hw.vulkan_available {
+                    if let Some(vk) = RUNTIME_PACKS.iter().find(|p| {
+                        p.family == family
+                            && p.os.eq_ignore_ascii_case(&hw.os)
+                            && p.arch.eq_ignore_ascii_case(&hw.arch)
+                            && p.backend == AcceleratorBackend::Vulkan
+                    }) {
+                        let note = format!(
+                            "CUDA driver {}.{} is older than prebuilt pack requirement CUDA {}.{}; routing to {} ({})",
+                            driver_ver.0,
+                            driver_ver.1,
+                            req_maj,
+                            req_min,
+                            vk.backend.as_str(),
+                            incompat.archive_name,
+                        );
+                        return (Some(vk), Some(note));
+                    }
+                }
+
+                let cpu_pack = RUNTIME_PACKS.iter().find(|p| {
+                    p.family == family
+                        && p.os.eq_ignore_ascii_case(&hw.os)
+                        && p.arch.eq_ignore_ascii_case(&hw.arch)
+                        && !p.backend.is_gpu()
+                });
+                let fallback_label = cpu_pack
+                    .map(|p| p.backend.as_str())
+                    .unwrap_or(match family {
+                        RuntimeFamily::StrataInkling => "llama-upstream",
+                        _ => hw.cpu_backend().as_str(),
+                    });
+                let note = format!(
+                    "CUDA driver {}.{} is older than prebuilt pack requirement CUDA {}.{}; routing to {} ({})",
+                    driver_ver.0,
+                    driver_ver.1,
+                    req_maj,
+                    req_min,
+                    fallback_label,
+                    incompat.archive_name,
+                );
+                return (cpu_pack, Some(note));
+            }
+            return (Some(cuda_candidates[0]), None);
+        }
+    }
+
+    (
+        select_runtime_pack_with_vulkan(family, &hw.os, &hw.arch, preferred, hw.vulkan_available),
+        None,
+    )
+}
+
+/// Parse a `(major, minor)` CUDA Toolkit version from an env var name such as
+/// `CUDA_PATH_V12_8` or a toolkit directory path (`v12.4`, `cuda-12.8`, `cuda12`).
+pub(crate) fn parse_cuda_toolkit_version_hint(
+    var_name: Option<&str>,
+    toolkit_root: &Path,
+) -> Option<(u32, u32)> {
+    if let Some(name) = var_name {
+        let upper = name.trim().to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("CUDA_PATH_V") {
+            let mut parts = rest.split('_');
+            if let Some(maj) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                let min = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                return Some((maj, min));
+            }
+        }
+    }
+
+    for candidate_path in [
+        Some(toolkit_root.to_path_buf()),
+        std::fs::canonicalize(toolkit_root).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for comp in candidate_path.components().rev() {
+            let raw = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+            let ver_tail = raw
+                .strip_prefix("cuda-")
+                .or_else(|| raw.strip_prefix("cuda"))
+                .or_else(|| raw.strip_prefix('v'));
+            if let Some(tail) = ver_tail.filter(|t| t.starts_with(|c: char| c.is_ascii_digit())) {
+                let mut parts = tail.split(['.', '_', '-']);
+                if let Some(maj) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                    if (8..=30).contains(&maj) {
+                        let min = parts
+                            .next()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        return Some((maj, min));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn dir_contains_cudart_for_major(dir: &Path, req_major: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let win_prefix = format!("cudart64_{req_major}");
+    let unix_exact = format!("libcudart.so.{req_major}");
+    let unix_prefix = format!("libcudart.so.{req_major}.");
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if (fname.starts_with(&win_prefix) && fname.ends_with(".dll"))
+            || fname == unix_exact
+            || fname.starts_with(&unix_prefix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn toolkit_runtime_subdirs(target_os: &str, root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if target_os.eq_ignore_ascii_case("windows") {
+        if root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && root.is_dir()
+        {
+            out.push(root.to_path_buf());
+            let x64 = root.join("x64");
+            if x64.is_dir() {
+                out.push(x64);
+            }
+        } else {
+            let bin = root.join("bin");
+            if bin.is_dir() {
+                out.push(bin.clone());
+                let x64 = bin.join("x64");
+                if x64.is_dir() {
+                    out.push(x64);
+                }
+            }
+        }
+    } else {
+        for rel in [
+            "lib64",
+            "targets/x86_64-linux/lib",
+            "targets/sbsa-linux/lib",
+            "targets/aarch64-linux/lib",
+            "lib",
+        ] {
+            let sub = root.join(rel);
+            if sub.is_dir() {
+                out.push(sub);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn discover_cuda_toolkit_lib_dirs_from_sources(
+    target_os: &str,
+    min_major: Option<u32>,
+    env_roots: &[(String, PathBuf)],
+    standard_parent_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidate_roots: Vec<(Option<String>, PathBuf)> = env_roots
+        .iter()
+        .map(|(k, p)| (Some(k.clone()), p.clone()))
+        .collect();
+
+    let is_win = target_os.eq_ignore_ascii_case("windows");
+    for parent in standard_parent_dirs {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let looks_like_cuda = if is_win {
+                lower.starts_with('v') || lower.starts_with("cuda")
+            } else {
+                lower == "cuda" || lower.starts_with("cuda-") || lower.starts_with("cuda1")
+            };
+            if looks_like_cuda {
+                candidate_roots.push((None, path));
+            }
+        }
+    }
+
+    // Score each existing runtime lib/bin dir as `((major, minor, from_env_priority), PathBuf)`.
+    let mut scored: Vec<((u32, u32, u8), PathBuf)> = Vec::new();
+    for (idx, (var_name, root)) in candidate_roots.into_iter().enumerate() {
+        let ver_hint = parse_cuda_toolkit_version_hint(var_name.as_deref(), &root);
+        let env_prio = u8::from(var_name.is_some());
+        let subdirs = toolkit_runtime_subdirs(target_os, &root);
+        for lib_dir in subdirs {
+            if !lib_dir.is_absolute() {
+                continue;
+            }
+            match (min_major, ver_hint) {
+                (Some(req_maj), Some((maj, min))) => {
+                    if maj == req_maj {
+                        scored.push(((maj, min, env_prio), lib_dir));
+                    }
+                }
+                (Some(req_maj), None) => {
+                    if dir_contains_cudart_for_major(&lib_dir, req_maj) {
+                        scored.push(((req_maj, 0, env_prio), lib_dir));
+                    }
+                }
+                (None, Some((maj, min))) => {
+                    scored.push(((maj, min, env_prio), lib_dir));
+                }
+                (None, None) => {
+                    let _ = idx;
+                    scored.push(((0, 0, env_prio), lib_dir));
+                }
+            }
+        }
+    }
+
+    scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+
+    let mut deduped = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, path) in scored {
+        let key = if is_win {
+            path.to_string_lossy().to_ascii_lowercase()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if seen.insert(key) {
+            deduped.push(path);
+        }
+    }
+    deduped
+}
+
+/// Discover installed NVIDIA CUDA Toolkit runtime library directories (`bin` on
+/// Windows, `lib64`/`targets/*/lib` on Linux) matching `min_major` (e.g. `Some(12)`
+/// for `cuda-12.*` packs) across `CUDA_PATH`, `CUDA_HOME`, `CUDA_PATH_V*`,
+/// `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*`, and `/usr/local/cuda*`.
+pub fn discover_cuda_toolkit_lib_dirs(min_major: Option<u32>) -> Vec<PathBuf> {
+    let mut env_roots: Vec<(String, PathBuf)> = Vec::new();
+    for key in ["CUDA_PATH", "CUDA_HOME"] {
+        if let Some(val) = std::env::var_os(key) {
+            let trimmed = val.to_string_lossy().trim().to_string();
+            if !trimmed.is_empty() {
+                env_roots.push((key.to_string(), PathBuf::from(trimmed)));
+            }
+        }
+    }
+    let mut versioned_vars: Vec<(String, PathBuf)> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let ks = k.to_string_lossy().into_owned();
+            if ks.to_ascii_uppercase().starts_with("CUDA_PATH_V") {
+                let vs = v.to_string_lossy().trim().to_string();
+                if !vs.is_empty() {
+                    return Some((ks, PathBuf::from(vs)));
+                }
+            }
+            None
+        })
+        .collect();
+    versioned_vars.sort_by(|a, b| a.0.cmp(&b.0));
+    env_roots.extend(versioned_vars);
+
+    let mut standard_parents: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            standard_parents.push(
+                PathBuf::from(pf)
+                    .join("NVIDIA GPU Computing Toolkit")
+                    .join("CUDA"),
+            );
+        }
+        let default_win = PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+        if !standard_parents.contains(&default_win) {
+            standard_parents.push(default_win);
+        }
+    } else if cfg!(target_os = "linux") {
+        standard_parents.push(PathBuf::from("/usr/local"));
+    }
+
+    discover_cuda_toolkit_lib_dirs_from_sources(
+        std::env::consts::OS,
+        min_major,
+        &env_roots,
+        &standard_parents,
+    )
+}
+
+fn is_abs_path_for_sep(path: &Path, sep: char) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    if sep == ';' {
+        let b = path.to_string_lossy();
+        let bytes = b.as_bytes();
+        return bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+    }
+    false
+}
+
+/// Safely append discovered absolute library/bin directories to an existing
+/// `PATH` (`;`) or `LD_LIBRARY_PATH` (`:`) value, stripping empty segments so
+/// Linux `ld.so` never interprets a leading/trailing `:` as `.` (CWD).
+pub(crate) fn append_env_search_paths(
+    existing: Option<&str>,
+    extra_dirs: &[PathBuf],
+    sep: char,
+) -> Option<String> {
+    if extra_dirs.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(raw) = existing {
+        for seg in raw.split(sep) {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = if sep == ';' {
+                trimmed.to_ascii_lowercase()
+            } else {
+                trimmed.to_string()
+            };
+            if seen.insert(key) {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let before_len = parts.len();
+    for dir in extra_dirs {
+        if !is_abs_path_for_sep(dir, sep) {
+            continue;
+        }
+        let s = dir.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.contains(sep) {
+            continue;
+        }
+        let key = if sep == ';' {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        };
+        if seen.insert(key) {
+            parts.push(trimmed.to_string());
+        }
+    }
+
+    if parts.len() == before_len {
+        return None;
+    }
+    let mut sep_buf = [0u8; 4];
+    Some(parts.join(sep.encode_utf8(&mut sep_buf)))
 }
 
 /// Complete execution plan produced by Selfware's engine router before spawning
@@ -617,37 +1060,45 @@ pub fn plan_cohort_execution(
 
     let preferred_backend = hw.preferred_backend();
     let gpu_offload_fits = hw.can_offload_gpu_memory(required_accel_mb);
+    let mut notes = Vec::new();
 
     let family = if is_bonsai {
         RuntimeFamily::LlamaPrism
-    } else if is_inkling
-        && prefer_strata_ipc
-        && gpu_offload_fits
-        && select_runtime_pack_with_vulkan(
-            RuntimeFamily::StrataInkling,
-            &hw.os,
-            &hw.arch,
-            preferred_backend,
-            hw.vulkan_available,
-        )
-        .is_some()
-    {
-        RuntimeFamily::StrataInkling
+    } else if is_inkling && prefer_strata_ipc && gpu_offload_fits {
+        let (strata_pack, strata_note) =
+            select_runtime_pack_for_hardware(RuntimeFamily::StrataInkling, hw, preferred_backend);
+        if strata_pack.is_some() {
+            if let Some(note) = strata_note {
+                notes.push(note);
+            }
+            RuntimeFamily::StrataInkling
+        } else {
+            if let Some(note) = strata_note {
+                notes.push(note);
+            }
+            RuntimeFamily::LlamaUpstream
+        }
     } else {
         RuntimeFamily::LlamaUpstream
     };
 
-    let mut notes = Vec::new();
     let (pack, effective_backend, gpu_layers) = if gpu_offload_fits {
-        let selected = select_runtime_pack_with_vulkan(
-            family,
-            &hw.os,
-            &hw.arch,
-            preferred_backend,
-            hw.vulkan_available,
-        )
-        .copied();
-        let backend = selected.map(|p| p.backend).unwrap_or(preferred_backend);
+        let (selected_ref, pack_note) =
+            select_runtime_pack_for_hardware(family, hw, preferred_backend);
+        let cuda_rejected = pack_note.is_some();
+        if family != RuntimeFamily::StrataInkling {
+            if let Some(note) = pack_note {
+                notes.push(note);
+            }
+        }
+        let selected = selected_ref.copied();
+        let backend = selected.map(|p| p.backend).unwrap_or_else(|| {
+            if cuda_rejected {
+                hw.cpu_backend()
+            } else {
+                preferred_backend
+            }
+        });
         let layers = if backend.is_gpu() { 99 } else { 0 };
         (selected, backend, layers)
     } else {
@@ -655,14 +1106,9 @@ pub fn plan_cohort_execution(
         let cpu_pack =
             select_runtime_pack_with_vulkan(family, &hw.os, &hw.arch, cpu_backend, false).copied();
         let selected = cpu_pack.or_else(|| {
-            select_runtime_pack_with_vulkan(
-                family,
-                &hw.os,
-                &hw.arch,
-                preferred_backend,
-                hw.vulkan_available,
-            )
-            .copied()
+            select_runtime_pack_for_hardware(family, hw, preferred_backend)
+                .0
+                .copied()
         });
         let backend = cpu_pack.map(|p| p.backend).unwrap_or(cpu_backend);
         if preferred_backend.is_gpu() {
@@ -676,6 +1122,41 @@ pub fn plan_cohort_execution(
 
     let mut extra_env = Vec::new();
     let mut args = Vec::new();
+
+    if effective_backend == AcceleratorBackend::NvidiaCuda
+        && hw.os.eq_ignore_ascii_case(std::env::consts::OS)
+    {
+        let req_major = pack
+            .as_ref()
+            .and_then(min_cuda_version_for_pack)
+            .map(|(maj, _)| maj);
+        let toolkit_dirs = discover_cuda_toolkit_lib_dirs(req_major);
+        if !toolkit_dirs.is_empty() {
+            if hw.os.eq_ignore_ascii_case("windows") {
+                let existing = std::env::var("PATH").ok();
+                if let Some(merged) =
+                    append_env_search_paths(existing.as_deref(), &toolkit_dirs, ';')
+                {
+                    extra_env.push(("PATH".into(), merged));
+                    notes.push(format!(
+                        "Appended {} CUDA Toolkit runtime bin dir(s) to PATH for side-by-side CUDA compatibility",
+                        toolkit_dirs.len()
+                    ));
+                }
+            } else if hw.os.eq_ignore_ascii_case("linux") {
+                let existing = std::env::var("LD_LIBRARY_PATH").ok();
+                if let Some(merged) =
+                    append_env_search_paths(existing.as_deref(), &toolkit_dirs, ':')
+                {
+                    extra_env.push(("LD_LIBRARY_PATH".into(), merged));
+                    notes.push(format!(
+                        "Appended {} CUDA Toolkit runtime lib dir(s) to LD_LIBRARY_PATH for side-by-side CUDA compatibility",
+                        toolkit_dirs.len()
+                    ));
+                }
+            }
+        }
+    }
 
     if family == RuntimeFamily::StrataInkling {
         let kv_mode = if effective_backend == AcceleratorBackend::AppleMetal {
@@ -701,6 +1182,18 @@ pub fn plan_cohort_execution(
             "--kv".into(),
             kv_mode.into(),
         ]);
+        if effective_backend == AcceleratorBackend::NvidiaCuda
+            && hw.nvidia_gpus_indexed().len() >= 2
+        {
+            if let Some(best_ord) = hw.best_single_nvidia_gpu_for(required_accel_mb) {
+                if best_ord > 0 {
+                    extra_env.push(("CUDA_VISIBLE_DEVICES".into(), best_ord.to_string()));
+                    notes.push(format!(
+                        "Multi-GPU CUDA host: pinning Strata IPC onto CUDA device #{best_ord} via CUDA_VISIBLE_DEVICES={best_ord}"
+                    ));
+                }
+            }
+        }
         notes.push(
             "Using MIT Strata `strata-inkling --serve` stdin/stdout IPC (3-tier MoE cache)".into(),
         );
@@ -730,6 +1223,74 @@ pub fn plan_cohort_execution(
         if gpu_layers > 0 {
             args.push("-ngl".into());
             args.push(gpu_layers.to_string());
+
+            let nvidia_gpus = hw.nvidia_gpus_indexed();
+            let can_use_nvidia_ordinals = effective_backend == AcceleratorBackend::NvidiaCuda
+                || (preferred_backend == AcceleratorBackend::NvidiaCuda
+                    && effective_backend == AcceleratorBackend::Vulkan
+                    && hw.gpus.len() == nvidia_gpus.len());
+            if can_use_nvidia_ordinals && nvidia_gpus.len() >= 2 {
+                if let Some(best_ord) = hw.best_single_nvidia_gpu_for(required_accel_mb) {
+                    let best_name = nvidia_gpus
+                        .iter()
+                        .find(|&&(ord, _)| ord == best_ord)
+                        .map(|(_, g)| g.name.as_str())
+                        .unwrap_or("NVIDIA GPU");
+                    args.extend([
+                        "--main-gpu".into(),
+                        best_ord.to_string(),
+                        "--split-mode".into(),
+                        "none".into(),
+                    ]);
+                    notes.push(format!(
+                        "Multi-GPU host ({} NVIDIA GPUs): single GPU #{best_ord} (`{best_name}`) fits {required_accel_mb} MiB; pinning `--main-gpu {best_ord} --split-mode none`",
+                        nvidia_gpus.len()
+                    ));
+                } else {
+                    let (main_ord, main_gpu) = nvidia_gpus
+                        .iter()
+                        .copied()
+                        .max_by_key(|&(ord, g)| {
+                            (
+                                g.usable_discrete_vram_mb(),
+                                g.vram_total_mb,
+                                std::cmp::Reverse(ord),
+                            )
+                        })
+                        .expect("nvidia_gpus has >= 2 entries");
+                    let mut weights: Vec<u64> = nvidia_gpus
+                        .iter()
+                        .map(|(_, g)| {
+                            if g.vram_total_mb < 2_048 {
+                                0
+                            } else {
+                                g.usable_discrete_vram_mb()
+                            }
+                        })
+                        .collect();
+                    if weights.iter().all(|&w| w == 0) {
+                        weights = nvidia_gpus.iter().map(|(_, g)| g.vram_total_mb).collect();
+                    }
+                    let split_csv = weights
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    args.extend([
+                        "--main-gpu".into(),
+                        main_ord.to_string(),
+                        "--split-mode".into(),
+                        "layer".into(),
+                        "--tensor-split".into(),
+                        split_csv.clone(),
+                    ]);
+                    notes.push(format!(
+                        "Multi-GPU pooled split across {} NVIDIA GPUs (`--main-gpu {main_ord} --split-mode layer --tensor-split {split_csv}`, main GPU `{}`)",
+                        nvidia_gpus.len(),
+                        main_gpu.name
+                    ));
+                }
+            }
         } else {
             args.push("--no-repack".into());
         }
@@ -981,7 +1542,15 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
 
     let mut client_builder =
         reqwest::Client::builder().timeout(std::time::Duration::from_secs(900));
-    if pack.url.starts_with("http://127.0.0.1:") || pack.url.starts_with("http://localhost:") {
+    if pack
+        .url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        client_builder = client_builder.https_only(true);
+    } else if pack.url.starts_with("http://127.0.0.1:") || pack.url.starts_with("http://localhost:")
+    {
         client_builder = client_builder.no_proxy();
     }
     let client = client_builder.build()?;
@@ -1265,13 +1834,44 @@ pub struct LivePortHealth {
     pub engine_label: Option<String>,
 }
 
-fn http_get_loopback(port: u16, path: &str, timeout: Duration) -> Option<String> {
+enum LoopbackHttpResponse {
+    Ok(String),
+    NonOkStatus,
+    InvalidHttp,
+    Unreachable,
+}
+
+fn decode_chunked_bytes(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = raw.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[..crlf]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        raw = &raw[crlf + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        let next_offset = size.checked_add(2)?;
+        if raw.len() < next_offset || &raw[size..next_offset] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[next_offset..];
+    }
+}
+
+fn http_get_loopback(port: u16, path: &str, timeout: Duration) -> LoopbackHttpResponse {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return LoopbackHttpResponse::Unreachable;
+    };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
+    if stream.write_all(req.as_bytes()).is_err() {
+        return LoopbackHttpResponse::Unreachable;
+    }
 
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
@@ -1288,16 +1888,90 @@ fn http_get_loopback(port: u16, path: &str, timeout: Duration) -> Option<String>
         }
     }
     if buf.is_empty() {
-        return None;
+        return LoopbackHttpResponse::Unreachable;
     }
-    let raw = String::from_utf8_lossy(&buf);
-    let status_line = raw.lines().next()?;
-    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
-        return None;
+
+    let (header_bytes, body_bytes) =
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            (&buf[..pos], &buf[pos + 4..])
+        } else if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            (&buf[..pos], &buf[pos + 2..])
+        } else {
+            return LoopbackHttpResponse::InvalidHttp;
+        };
+
+    let headers = String::from_utf8_lossy(header_bytes);
+    let Some(status_line) = headers.lines().next() else {
+        return LoopbackHttpResponse::InvalidHttp;
+    };
+    let mut status_parts = status_line.split_whitespace();
+    let is_http = status_parts
+        .next()
+        .is_some_and(|proto| proto.starts_with("HTTP/"));
+    let Some(status_code) = status_parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+    else {
+        return LoopbackHttpResponse::InvalidHttp;
+    };
+    if !is_http {
+        return LoopbackHttpResponse::InvalidHttp;
     }
-    raw.split_once("\r\n\r\n")
-        .or_else(|| raw.split_once("\n\n"))
-        .map(|(_, body)| body.trim().to_string())
+    if status_code != 200 {
+        return LoopbackHttpResponse::NonOkStatus;
+    }
+
+    let is_chunked = headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    let body = if is_chunked {
+        let Some(decoded) = decode_chunked_bytes(body_bytes) else {
+            return LoopbackHttpResponse::InvalidHttp;
+        };
+        String::from_utf8_lossy(&decoded).trim().to_string()
+    } else {
+        String::from_utf8_lossy(body_bytes).trim().to_string()
+    };
+    LoopbackHttpResponse::Ok(body)
+}
+
+fn label_indicates_stub(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    lower.contains("harness") || lower.contains("stub")
+}
+
+fn json_object_indicates_stub(v: &serde_json::Value) -> bool {
+    crate::boot::model::is_stub_json_value(v)
+        || ["engine", "engine_kind", "owned_by"].iter().any(|key| {
+            v.get(*key)
+                .and_then(|s| s.as_str())
+                .is_some_and(label_indicates_stub)
+        })
+}
+
+fn json_indicates_stub(v: &serde_json::Value) -> bool {
+    json_object_indicates_stub(v)
+        || v.get("data")
+            .and_then(|d| d.as_array())
+            .is_some_and(|arr| arr.iter().any(json_object_indicates_stub))
+}
+
+fn health_model_matches_listed_id(health_model: &str, listed_id: &str) -> bool {
+    if health_model.eq_ignore_ascii_case(listed_id) {
+        return true;
+    }
+    matches!(
+        (
+            crate::boot::model::find_boot_model_spec(health_model),
+            crate::boot::model::find_boot_model_spec(listed_id),
+        ),
+        (Some(a), Some(b)) if a.id == b.id
+    )
 }
 
 /// Synchronously probe `127.0.0.1:<port>/health` (and `/v1/models` if healthy)
@@ -1305,7 +1979,9 @@ fn http_get_loopback(port: u16, path: &str, timeout: Duration) -> Option<String>
 /// neural engine (`EngineKind::InProcessRust`), or a non-neural `StubHarness`
 /// is actively listening.
 pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortHealth> {
-    let body = http_get_loopback(port, "/health", timeout)?;
+    let LoopbackHttpResponse::Ok(body) = http_get_loopback(port, "/health", timeout) else {
+        return None;
+    };
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
     let status_ok = val
         .get("status")
@@ -1320,19 +1996,7 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         .and_then(|s| s.as_str())
         .map(ToString::to_string);
     let engine_kind_str = val.get("engine_kind").and_then(|s| s.as_str());
-    let is_stub = val
-        .get("is_stub")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false)
-        || val.get("neural_inference").and_then(|b| b.as_bool()) == Some(false)
-        || engine_label.as_deref().is_some_and(|e| {
-            let l = e.to_ascii_lowercase();
-            l.contains("harness") || l.contains("stub")
-        })
-        || engine_kind_str.is_some_and(|k| {
-            let l = k.to_ascii_lowercase();
-            l.contains("harness") || l.contains("stub")
-        });
+    let mut is_stub = json_indicates_stub(&val);
 
     let neural_true = val.get("neural_inference").and_then(|b| b.as_bool()) == Some(true);
     let claims_native_rust = engine_label
@@ -1340,7 +2004,84 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         .is_some_and(|e| e.eq_ignore_ascii_case(super::native_server::NATIVE_ENGINE_LABEL))
         || engine_kind_str
             .is_some_and(|k| k.eq_ignore_ascii_case(EngineKind::InProcessRust.as_str()));
-    let is_in_process_rust = !is_stub && neural_true && claims_native_rust;
+
+    let mut model_id = val
+        .get("model")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    match http_get_loopback(port, "/v1/models", timeout) {
+        LoopbackHttpResponse::Ok(models_body) => {
+            match serde_json::from_str::<serde_json::Value>(&models_body) {
+                Ok(mval) => {
+                    if json_indicates_stub(&mval) {
+                        is_stub = true;
+                    }
+                    let listed_ids: Vec<String> = mval
+                        .get("data")
+                        .and_then(|d| d.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|item| is_stub || !json_object_indicates_stub(item))
+                                .filter_map(|item| {
+                                    item.get("id")
+                                        .and_then(|id| id.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if is_stub {
+                        if model_id.is_none() {
+                            model_id = listed_ids.into_iter().next();
+                        }
+                    } else if listed_ids.is_empty() {
+                        // The server actively answered `/v1/models` with no loaded
+                        // non-stub models (or without a `data` array), so any
+                        // `/health` `"model"` field is unverified.
+                        model_id = None;
+                    } else if let Some(ref health_model) = model_id {
+                        if !listed_ids
+                            .iter()
+                            .any(|listed| health_model_matches_listed_id(health_model, listed))
+                        {
+                            // `/health` and `/v1/models` disagree on the loaded model.
+                            model_id = None;
+                        }
+                    } else {
+                        model_id = listed_ids.into_iter().next();
+                    }
+                }
+                Err(_) => {
+                    if !is_stub {
+                        // A non-JSON 200 `/v1/models` response (e.g. SPA HTML fallback)
+                        // disqualifies a live neural engine claim.
+                        model_id = None;
+                    }
+                }
+            }
+        }
+        LoopbackHttpResponse::NonOkStatus | LoopbackHttpResponse::InvalidHttp => {
+            if !is_stub {
+                // Server is actively listening but rejected `/v1/models` (e.g. 404/503)
+                // or returned malformed HTTP — do not treat `/health` alone as a verified
+                // live OpenAI-compatible neural engine.
+                model_id = None;
+            }
+        }
+        LoopbackHttpResponse::Unreachable => {
+            // Single-shot listeners or transient close after `/health`: preserve any
+            // non-stub `model` reported on `/health` (bare `{"status":"ok"}` still
+            // leaves `model_id = None` and is rejected by `probe_local_engine_status`).
+        }
+    }
+
+    let is_in_process_rust = !is_stub && neural_true && claims_native_rust && model_id.is_some();
     let engine_kind = if is_stub {
         Some(EngineKind::StubHarness)
     } else if is_in_process_rust {
@@ -1348,26 +2089,6 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
     } else {
         None
     };
-
-    let mut model_id = val
-        .get("model")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string);
-
-    if model_id.is_none() {
-        if let Some(models_body) = http_get_loopback(port, "/v1/models", timeout) {
-            if let Ok(mval) = serde_json::from_str::<serde_json::Value>(&models_body) {
-                model_id = mval
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|first| first.get("id"))
-                    .and_then(|id| id.as_str())
-                    .map(ToString::to_string);
-            }
-        }
-    }
 
     Some(LivePortHealth {
         port,
@@ -1455,6 +2176,7 @@ pub fn probe_local_engine_status(
     timeout: Duration,
 ) -> EngineStatusReport {
     let backend = hw.preferred_backend();
+    let mut unverified_port: Option<u16> = None;
     for port in ports {
         if let Some(live) = probe_local_engine_port(port, timeout) {
             let endpoint = Some(format!("http://127.0.0.1:{}/v1", live.port));
@@ -1471,17 +2193,18 @@ pub fn probe_local_engine_status(
                     ),
                 };
             }
+            let Some(confirmed_model_id) = live.model_id else {
+                unverified_port.get_or_insert(live.port);
+                continue;
+            };
             let kind = if live.is_in_process_rust {
                 EngineKind::InProcessRust
             } else {
                 match active_kind_hint {
                     Some(k) if k.is_neural() => k,
                     _ => {
-                        let is_prism_model = live.model_id.as_deref().is_some_and(|m| {
-                            let l = m.to_ascii_lowercase();
-                            l.contains("bonsai") || l.contains("ptq1")
-                        });
-                        if is_prism_model {
+                        let l = confirmed_model_id.to_ascii_lowercase();
+                        if l.contains("bonsai") || l.contains("ptq1") {
                             EngineKind::ManagedLlamaPrism
                         } else {
                             EngineKind::ManagedLlamaUpstream
@@ -1492,14 +2215,12 @@ pub fn probe_local_engine_status(
             let detail = if kind == EngineKind::InProcessRust {
                 format!(
                     "Verified live in-process pure-Rust neural inference server on 127.0.0.1:{} serving `{}`",
-                    live.port,
-                    live.model_id.as_deref().unwrap_or("unknown")
+                    live.port, confirmed_model_id
                 )
             } else {
                 format!(
                     "Verified live neural inference server on 127.0.0.1:{} serving `{}`",
-                    live.port,
-                    live.model_id.as_deref().unwrap_or("unknown")
+                    live.port, confirmed_model_id
                 )
             };
             return EngineStatusReport {
@@ -1507,13 +2228,13 @@ pub fn probe_local_engine_status(
                 neural_inference: true,
                 backend,
                 endpoint,
-                model_id: live.model_id,
+                model_id: Some(confirmed_model_id),
                 detail,
             };
         }
     }
 
-    let detail = match discovered_bin {
+    let mut detail = match discovered_bin {
         Some(bin) => match inspect_llama_binary_build(bin) {
             Some(build) if build < MIN_RECOMMENDED_LLAMA_BUILD => format!(
                 "No local inference server listening on 127.0.0.1:8787..=8797. On-disk binary at {} reports build b{build} — WARNING: older than required b{MIN_RECOMMENDED_LLAMA_BUILD} (upgrade via `selfware boot` for inkling2_loop/lfm3/Q2_0 support).",
@@ -1532,6 +2253,12 @@ pub fn probe_local_engine_status(
             "No local inference server listening on 127.0.0.1:8787..=8797 and no on-disk llama-server binary installed yet (run `selfware boot` or `SELFWARE_BOOT_MODEL=lfm3-1.7b-gsq-1gb selfware`).".to_string()
         }
     };
+
+    if let Some(port) = unverified_port {
+        detail = format!(
+            "Unverified HTTP listener on 127.0.0.1:{port} answered `/health` without a non-stub loaded model id. {detail}"
+        );
+    }
 
     EngineStatusReport {
         kind: EngineKind::StandbyNoServer,
@@ -1721,4 +2448,272 @@ pub fn parse_strata_ipc_line(line: &str) -> StrataIpcEvent {
         };
     }
     StrataIpcEvent::Unknown(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot::model::{BONSAI_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID};
+
+    #[test]
+    fn cuda_driver_gate_multi_gpu_split_and_side_by_side_toolkit_discovery() {
+        // 1. CUDA 11.8 + Vulkan -> Vulkan (`gpu_layers = 99`) with honest diagnostic note.
+        let hw_118_vk = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"cuda_driver_version":[11,8],"vulkan_available":true,"gpus":[{"vendor":"Nvidia","name":"RTX 3090","vram_total_mb":24576,"vram_free_mb":22500,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        let p_vk = plan_cohort_execution(
+            INKLING_2_MINI_MODEL_ID,
+            Path::new("/tmp/m.gguf"),
+            8787,
+            32_768,
+            &hw_118_vk,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(p_vk.backend, AcceleratorBackend::Vulkan);
+        assert_eq!(p_vk.gpu_layers, 99);
+        assert!(p_vk.notes.iter().any(|n| n.contains(
+            "CUDA driver 11.8 is older than prebuilt pack requirement CUDA 12.8; routing to vulkan"
+        )));
+
+        // 2. CUDA 11.8 + NO Vulkan -> CPU (`gpu_layers = 0`).
+        let mut hw_118_cpu = hw_118_vk.clone();
+        hw_118_cpu.vulkan_available = false;
+        let p_cpu = plan_cohort_execution(
+            INKLING_2_MINI_MODEL_ID,
+            Path::new("/tmp/m.gguf"),
+            8787,
+            32_768,
+            &hw_118_cpu,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(p_cpu.backend, AcceleratorBackend::CpuX86Avx2);
+        assert_eq!(p_cpu.gpu_layers, 0);
+
+        // 3. CUDA 12.8 -> NvidiaCuda (`gpu_layers = 99`).
+        let mut hw_128 = hw_118_vk.clone();
+        hw_128.cuda_driver_version = Some((12, 8));
+        let p_128 = plan_cohort_execution(
+            INKLING_2_MINI_MODEL_ID,
+            Path::new("/tmp/m.gguf"),
+            8787,
+            32_768,
+            &hw_128,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(p_128.backend, AcceleratorBackend::NvidiaCuda);
+        assert_eq!(p_128.gpu_layers, 99);
+
+        // 4. Heterogeneous dual-GPU (GTX 1060 6 GiB + RTX 4090 24 GiB) running Bonsai-27B -> `--main-gpu 1 --split-mode none`.
+        let hw_hetero = HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"CPU","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"cuda_driver_version":[12,4],"vulkan_available":true,"gpus":[{"vendor":"Nvidia","name":"GTX 1060","vram_total_mb":6144,"vram_free_mb":5500,"vram_free_measured":true,"unified_memory":false},{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22500,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        let p_hetero = plan_cohort_execution(
+            BONSAI_27B_MODEL_ID,
+            Path::new("C:/m.gguf"),
+            8787,
+            32_768,
+            &hw_hetero,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(p_hetero
+            .server_args
+            .windows(4)
+            .any(|w| w == ["--main-gpu", "1", "--split-mode", "none"]));
+
+        // 5. Dual 12 GiB RTX 3060 (`2x 11 GiB` free = 22 GiB pooled) running Inkling-2-Mini @ 64k -> `--main-gpu 0 --split-mode layer --tensor-split 11000,11000`.
+        let hw_pooled = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"cuda_driver_version":[12,8],"vulkan_available":true,"gpus":[{"vendor":"Nvidia","name":"RTX 3060 #0","vram_total_mb":12288,"vram_free_mb":11000,"vram_free_measured":true,"unified_memory":false},{"vendor":"Nvidia","name":"RTX 3060 #1","vram_total_mb":12288,"vram_free_mb":11000,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        let p_pooled = plan_cohort_execution(
+            INKLING_2_MINI_MODEL_ID,
+            Path::new("/tmp/m.gguf"),
+            8787,
+            65_536,
+            &hw_pooled,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(p_pooled.server_args.windows(6).any(|w| {
+            w == [
+                "--main-gpu",
+                "0",
+                "--split-mode",
+                "layer",
+                "--tensor-split",
+                "11000,11000",
+            ]
+        }));
+    }
+
+    #[test]
+    fn probe_local_engine_port_hardens_models_consistency_and_stub_detection() {
+        use std::net::TcpListener;
+
+        let hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+        )
+        .unwrap();
+
+        let spawn_two_request_mock =
+            |health_resp: String, models_resp: String| -> (u16, std::thread::JoinHandle<()>) {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let handle = std::thread::spawn(move || {
+                    for _ in 0..2 {
+                        if let Ok((mut stream, _)) = listener.accept() {
+                            let mut buf = [0u8; 512];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let resp = if req.starts_with("GET /v1/models") {
+                                &models_resp
+                            } else {
+                                &health_resp
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                });
+                (port, handle)
+            };
+
+        let json_200 = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+
+        // 1. `/health` sets `model`, but `/v1/models` actively replies 404, non-JSON HTML,
+        // empty `data: []`, or a conflicting model ID -> MUST NOT report live neural inference.
+        for bad_models in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\nConnection: close\r\n\r\n<!doctype html><html/>".to_string(),
+            json_200(r#"{"object":"list","data":[]}"#),
+            json_200(r#"{"object":"list","data":[{"id":"different-model"}]}"#),
+        ] {
+            let (port, srv) = spawn_two_request_mock(
+                json_200(r#"{"status":"ok","model":"boot-assistant"}"#),
+                bad_models.clone(),
+            );
+            let rep = probe_local_engine_status(&hw, [port], None, None, Duration::from_millis(250));
+            srv.join().unwrap();
+            assert_eq!(
+                rep.kind,
+                EngineKind::StandbyNoServer,
+                "bad /v1/models must reject neural claim: {bad_models}"
+            );
+            assert!(!rep.neural_inference);
+            assert!(rep.endpoint.is_none());
+            assert!(rep.model_id.is_none());
+        }
+
+        // 2. Stub metadata on `/v1/models` (including `owned_by` / `engine` / `engine_kind`
+        // without `is_stub` boolean) MUST classify as StubHarness with neural_inference=false.
+        for stub_models in [
+            json_200(
+                r#"{"object":"list","engine":"stub-harness","data":[{"id":"boot-assistant"}]}"#,
+            ),
+            json_200(
+                r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"functiongemma-270m-harness"}]}"#,
+            ),
+            json_200(
+                r#"{"object":"list","data":[{"id":"boot-assistant","neural_inference":false}]}"#,
+            ),
+        ] {
+            let (port, srv) = spawn_two_request_mock(
+                json_200(r#"{"status":"ok","model":"boot-assistant"}"#),
+                stub_models.clone(),
+            );
+            let rep =
+                probe_local_engine_status(&hw, [port], None, None, Duration::from_millis(250));
+            srv.join().unwrap();
+            assert_eq!(
+                rep.kind,
+                EngineKind::StubHarness,
+                "stub /v1/models must classify as StubHarness: {stub_models}"
+            );
+            assert!(!rep.neural_inference);
+        }
+
+        // 3. Native-Rust `/health` claim without a verified model ID MUST NOT report
+        // `is_in_process_rust == true` or `engine_kind == Some(InProcessRust)`.
+        let (port, srv) = spawn_two_request_mock(
+            json_200(
+                r#"{"status":"ok","engine":"selfware-rust-native","engine_kind":"in-process-rust","neural_inference":true,"is_stub":false}"#,
+            ),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        );
+        let live = probe_local_engine_port(port, Duration::from_millis(250))
+            .expect("live listener answered /health");
+        srv.join().unwrap();
+        assert!(!live.is_stub);
+        assert!(!live.is_in_process_rust);
+        assert_eq!(live.engine_kind, None);
+        assert_eq!(live.model_id, None);
+
+        // 4. Non-200 HTTP status line containing `" 200 "` in the reason phrase is rejected.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bad_status_port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"status":"ok","model":"boot-assistant"}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 Error 200\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        assert!(probe_local_engine_port(bad_status_port, Duration::from_millis(250)).is_none());
+        srv.join().unwrap();
+
+        // 5. 1-request mock server (`policy_tests.rs` shape) still verifies cleanly.
+        let one_shot_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let one_shot_port = one_shot_listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = one_shot_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let resp = json_200(r#"{"status":"ok","model":"boot-assistant"}"#);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let one_shot_rep =
+            probe_local_engine_status(&hw, [one_shot_port], None, None, Duration::from_millis(250));
+        srv.join().unwrap();
+        assert!(one_shot_rep.neural_inference);
+        assert!(one_shot_rep.endpoint.is_some());
+        assert_eq!(one_shot_rep.model_id.as_deref(), Some("boot-assistant"));
+
+        // 6. Chunked `/v1/models` response is decoded and accepted.
+        let chunk_payload = r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#;
+        let chunked_models = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            chunk_payload.len(),
+            chunk_payload
+        );
+        let (chunk_port, srv) =
+            spawn_two_request_mock(json_200(r#"{"status":"ok"}"#), chunked_models);
+        let chunk_rep =
+            probe_local_engine_status(&hw, [chunk_port], None, None, Duration::from_millis(250));
+        srv.join().unwrap();
+        assert!(chunk_rep.neural_inference);
+        assert_eq!(chunk_rep.model_id.as_deref(), Some("boot-assistant"));
+    }
 }

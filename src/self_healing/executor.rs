@@ -2,10 +2,14 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
-use super::{RecoveryAction, RecoveryStrategy, SelfHealingConfig, StateManager};
+use super::{RecoveryAction, RecoveryStrategy, SelfHealingConfig, StateCheckpoint, StateManager};
+
+/// Callback invoked when [`RecoveryAction::Fallback`] executes.
+pub type FallbackHandler = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Recovery execution result
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +26,12 @@ pub struct RecoveryExecution {
     pub actions_executed: Vec<String>,
     /// Error if failed
     pub error: Option<String>,
+    /// Checkpoint payload recovered by `Restart` or `RestoreCheckpoint`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_checkpoint: Option<StateCheckpoint>,
+    /// Fallback target applied by a registered fallback handler, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_target: Option<String>,
 }
 
 /// Tracks retry state for a given error pattern to support exponential backoff.
@@ -35,6 +45,12 @@ struct RetryState {
     first_attempt_at: u64,
 }
 
+enum ActionOutcome {
+    Applied,
+    Restored(StateCheckpoint),
+    SwitchedFallback(String),
+}
+
 /// Recovery executor — runs recovery actions with real retry delays,
 /// exponential backoff, checkpoint restore, cache clearing, and more.
 pub struct RecoveryExecutor {
@@ -43,6 +59,8 @@ pub struct RecoveryExecutor {
     history: RwLock<VecDeque<RecoveryExecution>>,
     /// Per-pattern retry state for exponential backoff
     retry_states: RwLock<HashMap<String, RetryState>>,
+    /// Optional handler performing actual endpoint/profile fallback switches
+    fallback_handler: RwLock<Option<FallbackHandler>>,
     /// Statistics
     stats: ExecutorStats,
 }
@@ -62,9 +80,27 @@ impl RecoveryExecutor {
         Self {
             history: RwLock::new(VecDeque::with_capacity(100)),
             retry_states: RwLock::new(HashMap::new()),
+            fallback_handler: RwLock::new(None),
             config,
             stats: ExecutorStats::default(),
         }
+    }
+
+    /// Builder: attach a handler that performs [`RecoveryAction::Fallback`] switches.
+    pub fn with_fallback_handler<F>(self, handler: F) -> Self
+    where
+        F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.set_fallback_handler(handler);
+        self
+    }
+
+    /// Register or replace the handler that performs [`RecoveryAction::Fallback`] switches.
+    pub fn set_fallback_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        *self.fallback_handler.write() = Some(Arc::new(handler));
     }
 
     /// Execute a recovery strategy without external state access.
@@ -114,6 +150,8 @@ impl RecoveryExecutor {
                 success: false,
                 actions_executed: vec![],
                 error: Some("Self-healing is disabled".to_string()),
+                restored_checkpoint: None,
+                fallback_target: None,
             };
         }
 
@@ -126,6 +164,8 @@ impl RecoveryExecutor {
         } else {
             None
         };
+        let mut restored_checkpoint: Option<StateCheckpoint> = None;
+        let mut fallback_target: Option<String> = None;
 
         let max_actions = self.config.max_healing_attempts.max(1) as usize;
 
@@ -144,20 +184,34 @@ impl RecoveryExecutor {
 
             info!("Executing recovery action: {}", name);
 
-            if let Err(e) = self
+            match self
                 .execute_action(action, state_manager, pattern_key)
                 .await
             {
-                success = false;
-                error = Some(format!("Action '{}' failed: {}", name, e));
-                warn!("Recovery action '{}' failed: {}", name, e);
-                break;
+                Ok(ActionOutcome::Applied) => {}
+                Ok(ActionOutcome::Restored(checkpoint)) => {
+                    restored_checkpoint = Some(checkpoint);
+                }
+                Ok(ActionOutcome::SwitchedFallback(target)) => {
+                    fallback_target = Some(target);
+                }
+                Err(e) => {
+                    success = false;
+                    error = Some(format!("Action '{}' failed: {}", name, e));
+                    warn!("Recovery action '{}' failed: {}", name, e);
+                    break;
+                }
             }
 
             debug!("Recovery action '{}' completed successfully", name);
         }
 
         if success {
+            if restored_checkpoint.is_some() {
+                if let Some(mgr) = state_manager {
+                    mgr.record_restore();
+                }
+            }
             self.stats.successes.fetch_add(1, Ordering::Relaxed);
             info!(
                 "Recovery strategy '{}' completed successfully ({} actions)",
@@ -165,6 +219,8 @@ impl RecoveryExecutor {
                 actions_executed.len()
             );
         } else {
+            restored_checkpoint = None;
+            fallback_target = None;
             self.stats.failures.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -180,6 +236,8 @@ impl RecoveryExecutor {
             success,
             actions_executed,
             error,
+            restored_checkpoint,
+            fallback_target,
         };
 
         {
@@ -198,14 +256,15 @@ impl RecoveryExecutor {
         action: &RecoveryAction,
         state_manager: Option<&StateManager>,
         pattern_key: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         match action {
             RecoveryAction::Retry {
                 delay_ms,
                 max_attempts,
             } => {
                 self.execute_retry(*delay_ms, *max_attempts, pattern_key)
-                    .await
+                    .await?;
+                Ok(ActionOutcome::Applied)
             }
 
             RecoveryAction::Restart { component } => {
@@ -213,25 +272,26 @@ impl RecoveryExecutor {
                     return Err("component cannot be empty".to_string());
                 }
 
+                let manager = state_manager
+                    .ok_or_else(|| "state manager unavailable for restart action".to_string())?;
+
                 info!(
                     "Recovery: restarting component '{}' (restoring last checkpoint)",
                     component
                 );
 
-                // A "restart" in the agent context means restore from the last
-                // known-good checkpoint so the agent loop re-executes from a
-                // clean state.
-                if let Some(mgr) = state_manager {
-                    if mgr.restore(None).is_some() {
-                        info!("Component '{}' state restored from checkpoint", component);
-                    } else {
-                        debug!(
-                            "No checkpoint available for '{}', proceeding with restart signal",
-                            component
-                        );
-                    }
+                if let Some(checkpoint) = manager.peek(None) {
+                    info!(
+                        "Component '{}' state restored from checkpoint '{}'",
+                        component, checkpoint.id
+                    );
+                    Ok(ActionOutcome::Restored(checkpoint))
+                } else {
+                    Err(format!(
+                        "no checkpoint available to restart component '{}'",
+                        component
+                    ))
                 }
-                Ok(())
             }
 
             RecoveryAction::Fallback { target } => {
@@ -239,24 +299,25 @@ impl RecoveryExecutor {
                     return Err("fallback target cannot be empty".to_string());
                 }
 
-                info!("Recovery: activating fallback '{}'", target);
+                let handler = self.fallback_handler.read().clone().ok_or_else(|| {
+                    format!("no fallback handler registered to switch to '{}'", target)
+                })?;
 
-                // Fallback signals the caller to switch strategy. The executor
-                // returns success so the agent loop can interpret the action and
-                // adjust (e.g. inject error guidance, switch parsing mode).
-                Ok(())
+                info!("Recovery: activating fallback '{}'", target);
+                handler(target)?;
+                Ok(ActionOutcome::SwitchedFallback(target.clone()))
             }
 
             RecoveryAction::RestoreCheckpoint { checkpoint_id } => {
                 let manager = state_manager
                     .ok_or_else(|| "state manager unavailable for restore action".to_string())?;
 
-                if let Some(checkpoint) = manager.restore(checkpoint_id.as_deref()) {
+                if let Some(checkpoint) = manager.peek(checkpoint_id.as_deref()) {
                     info!(
                         "Restored checkpoint '{}' ({})",
                         checkpoint.id, checkpoint.description
                     );
-                    Ok(())
+                    Ok(ActionOutcome::Restored(checkpoint))
                 } else {
                     Err("no checkpoint available to restore".to_string())
                 }
@@ -276,7 +337,7 @@ impl RecoveryExecutor {
                     debug!("Retry states cleared");
                 }
 
-                Ok(())
+                Ok(ActionOutcome::Applied)
             }
 
             RecoveryAction::ResetState { scope } => {
@@ -290,7 +351,7 @@ impl RecoveryExecutor {
                 // Reset retry tracking
                 self.retry_states.write().clear();
 
-                Ok(())
+                Ok(ActionOutcome::Applied)
             }
 
             RecoveryAction::Custom { name, params } => {
@@ -300,32 +361,18 @@ impl RecoveryExecutor {
 
                 info!("Recovery: executing custom action '{}'", name);
 
-                // Handle well-known custom actions
+                // Reserve Ok for custom actions the agent loop genuinely applies.
                 match name.as_str() {
                     "compress_context" => {
-                        // Signal caller to compress the agent's context window
                         info!("Custom action: context compression requested");
-                        Ok(())
-                    }
-                    "reduce_tool_set" => {
-                        // Signal caller to reduce available tools
-                        info!("Custom action: tool set reduction requested");
-                        Ok(())
+                        Ok(ActionOutcome::Applied)
                     }
                     "switch_parsing_mode" => {
-                        // Signal caller to switch between native/XML tool parsing
                         let mode = params.get("mode").map(|s| s.as_str()).unwrap_or("xml");
                         info!("Custom action: switch parsing mode to '{}'", mode);
-                        Ok(())
+                        Ok(ActionOutcome::Applied)
                     }
-                    _ => {
-                        debug!(
-                            "Unknown custom action '{}' with {} params — treating as no-op signal",
-                            name,
-                            params.len()
-                        );
-                        Ok(())
-                    }
+                    _ => Err(format!("unsupported custom recovery action '{}'", name)),
                 }
             }
         }

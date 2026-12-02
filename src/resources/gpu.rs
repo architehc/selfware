@@ -224,18 +224,32 @@ impl GpuManager {
         bytes: u64,
     ) -> Result<(), ResourceError> {
         if let Some(device) = self.devices.get(device_index as usize) {
-            let current = device.memory_allocated.load(Ordering::Relaxed);
-            let new_total = current + bytes;
-
-            if new_total > device.memory_total {
-                return Err(ResourceError::Gpu(format!(
-                    "Cannot allocate {} bytes, only {} available",
-                    bytes,
-                    device.memory_total - current
-                )));
+            let mut current = device.memory_allocated.load(Ordering::Acquire);
+            loop {
+                let available = device.memory_total.saturating_sub(current);
+                let Some(new_total) = current.checked_add(bytes) else {
+                    return Err(ResourceError::Gpu(format!(
+                        "Cannot allocate {} bytes (overflow), only {} available",
+                        bytes, available
+                    )));
+                };
+                if new_total > device.memory_total {
+                    return Err(ResourceError::Gpu(format!(
+                        "Cannot allocate {} bytes, only {} available",
+                        bytes, available
+                    )));
+                }
+                match device.memory_allocated.compare_exchange_weak(
+                    current,
+                    new_total,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
             }
 
-            device.memory_allocated.store(new_total, Ordering::Relaxed);
             debug!(
                 device = device_index,
                 allocated_bytes = bytes,
@@ -254,9 +268,19 @@ impl GpuManager {
     /// Free GPU memory
     pub async fn free_memory(&self, device_index: u32, bytes: u64) {
         if let Some(device) = self.devices.get(device_index as usize) {
-            let current = device.memory_allocated.load(Ordering::Relaxed);
-            let new_total = current.saturating_sub(bytes);
-            device.memory_allocated.store(new_total, Ordering::Relaxed);
+            let mut current = device.memory_allocated.load(Ordering::Acquire);
+            loop {
+                let new_total = current.saturating_sub(bytes);
+                match device.memory_allocated.compare_exchange_weak(
+                    current,
+                    new_total,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
 
             debug!(
                 device = device_index,
@@ -275,3 +299,55 @@ impl GpuManager {
 #[cfg(test)]
 #[path = "../../tests/unit/resource/gpu/gpu_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod slice6_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gpu_allocate_memory_cas_rejects_overflow_and_concurrent_oversubscription() {
+        let gm = Arc::new(GpuManager {
+            config: GpuConfig::default(),
+            nvml: None,
+            devices: vec![GpuDevice {
+                index: 0,
+                uuid: "GPU-CAS-0".to_string(),
+                name: "Test GPU".to_string(),
+                memory_total: 1_000,
+                memory_allocated: Arc::new(AtomicU64::new(0)),
+            }],
+            throttled: AtomicU32::new(100),
+        });
+
+        gm.allocate_memory(0, 600).await.unwrap();
+        let wrap_err = gm
+            .allocate_memory(0, u64::MAX)
+            .await
+            .expect_err("u64::MAX must reject overflow instead of wrapping below memory_total");
+        assert!(matches!(wrap_err, ResourceError::Gpu(_)));
+        assert_eq!(
+            gm.devices()[0].memory_allocated.load(Ordering::Acquire),
+            600
+        );
+        gm.free_memory(0, 600).await;
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let gm_clone = Arc::clone(&gm);
+            handles.push(tokio::spawn(async move {
+                gm_clone.allocate_memory(0, 400).await.is_ok()
+            }));
+        }
+        let mut successes = 0usize;
+        for h in handles {
+            if h.await.unwrap() {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 2, "at most 2 x 400B fit in 1_000B total VRAM");
+        assert_eq!(
+            gm.devices()[0].memory_allocated.load(Ordering::Acquire),
+            800
+        );
+    }
+}

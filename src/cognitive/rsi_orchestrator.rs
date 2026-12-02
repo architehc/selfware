@@ -406,52 +406,149 @@ impl RSIOrchestrator {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // Pick highest priority target that has a concrete mutation strategy.
-        let Some(target) = self.edit_orchestrator.select_target(&targets).cloned() else {
+        // Pick highest priority targets that have a concrete mutation strategy.
+        if crate::safety::killswitch::is_killswitch_active() {
+            warn!("Killswitch active; blocking target selection");
+            return Err(SelfwareError::Safety(
+                crate::errors::SafetyError::KillswitchActive {
+                    reason: "Killswitch active during target selection".to_string(),
+                },
+            ));
+        }
+        let eligible_targets: Vec<ImprovementTarget> = targets
+            .iter()
+            .filter(|t| self.edit_orchestrator.supports_target(t))
+            .cloned()
+            .collect();
+        if eligible_targets.is_empty() {
             info!(
                 "No supported improvement targets found in this cycle ({} candidate(s), none \
                  with a mutation that can reach evaluation).",
                 targets.len()
             );
             return Ok(CycleOutcome::NoEligibleMutation);
-        };
-        info!("Selected improvement target: {:?}", target);
-
-        // 3. Create Sandbox
-        let sandbox = self.edit_orchestrator.create_sandbox()?;
-
-        // 4. Apply Mutation
-        info!("Applying mutation to sandbox...");
-        let applied = self
-            .edit_orchestrator
-            .apply_target_in_sandbox(&target, &sandbox)?;
-        info!("Applied mutation: {}", applied.summary);
-
-        // 4b. Trivial-mutation gate (free): if the diff only rewrites comment
-        // or documentation lines, the mutation cannot change benchmark
-        // behaviour — skip the paid evaluation entirely instead of burning
-        // two e2e suites to confirm a no-op.
-        if mutation_is_trivial(
-            &self.project_root,
-            sandbox.work_dir(),
-            &applied.edited_files,
-        ) {
-            info!(
-                "Mutation for '{}' only touches comment/doc lines — skipping paid e2e evaluation.",
-                target.description
-            );
-            self.record_improvement(
-                &target,
-                None,
-                0.0,
-                false,
-                true,
-                crate::cognitive::self_edit::ProposalStatus::SkippedTrivial,
-            )
-            .await?;
-            sandbox.cleanup()?;
-            return Ok(CycleOutcome::NoEligibleMutation);
         }
+
+        let mut selected: Option<(
+            ImprovementTarget,
+            crate::cognitive::compilation_manager::CompilationSandbox,
+            crate::cognitive::self_edit::AppliedMutation,
+        )> = None;
+        let mut saw_read_failure = false;
+        let mut last_apply_err: Option<anyhow::Error> = None;
+
+        for candidate in eligible_targets {
+            // Re-check killswitch on every candidate iteration so a mid-loop
+            // trip halts immediately rather than continuing through the list.
+            if let Err(err) = crate::safety::killswitch::check_killswitch(Some(&self.project_root))
+            {
+                warn!("Killswitch active in RSI orchestrator loop: {err}; halting cycle");
+                return Err(SelfwareError::Safety(
+                    crate::errors::SafetyError::KillswitchActive {
+                        reason: err.to_string(),
+                    },
+                ));
+            }
+
+            info!("Selected improvement target: {:?}", candidate);
+
+            // 3. Create Sandbox
+            let sandbox = self.edit_orchestrator.create_sandbox()?;
+
+            // 4. Apply Mutation
+            info!("Applying mutation to sandbox...");
+            let applied = match self
+                .edit_orchestrator
+                .apply_target_in_sandbox(&candidate, &sandbox)
+            {
+                Ok(applied) => applied,
+                Err(e) => {
+                    let _ = sandbox.cleanup();
+                    let msg = e.to_string();
+                    let msg_lower = msg.to_ascii_lowercase();
+                    if crate::safety::killswitch::is_killswitch_active()
+                        || msg_lower.contains("killswitch")
+                    {
+                        return Err(SelfwareError::Safety(
+                            crate::errors::SafetyError::KillswitchActive { reason: msg },
+                        ));
+                    }
+                    if msg_lower.contains("deny list")
+                        || msg_lower.contains("path traversal")
+                        || msg_lower.contains("escapes sandbox")
+                    {
+                        return Err(e.into());
+                    }
+                    warn!(
+                        "Failed to apply mutation for '{}': {} — continuing to next candidate",
+                        candidate.description, e
+                    );
+                    last_apply_err = Some(e);
+                    continue;
+                }
+            };
+            info!("Applied mutation: {}", applied.summary);
+
+            // 4b. Trivial-mutation gate (free): if the diff only rewrites comment
+            // or documentation lines, the mutation cannot change benchmark
+            // behaviour — skip the paid evaluation entirely instead of burning
+            // two e2e suites to confirm a no-op. An unreadable diff is NEVER
+            // labeled SkippedTrivial: record it as a failed check and keep
+            // scanning remaining candidates.
+            match try_mutation_is_trivial(
+                &self.project_root,
+                sandbox.work_dir(),
+                &applied.edited_files,
+            ) {
+                Ok(true) => {
+                    info!(
+                        "Mutation for '{}' only touches comment/doc lines — skipping paid e2e evaluation.",
+                        candidate.description
+                    );
+                    self.record_improvement(
+                        &candidate,
+                        None,
+                        0.0,
+                        false,
+                        true,
+                        crate::cognitive::self_edit::ProposalStatus::SkippedTrivial,
+                    )
+                    .await?;
+                    sandbox.cleanup()?;
+                }
+                Ok(false) => {
+                    selected = Some((candidate, sandbox, applied));
+                    break;
+                }
+                Err(read_err) => {
+                    warn!(
+                        "Failed to read mutation diff for '{}': {} — recording failure and scanning remaining candidates.",
+                        candidate.description, read_err
+                    );
+                    self.record_improvement(
+                        &candidate,
+                        None,
+                        0.0,
+                        false,
+                        true,
+                        crate::cognitive::self_edit::ProposalStatus::VerificationFailed,
+                    )
+                    .await?;
+                    sandbox.cleanup()?;
+                    saw_read_failure = true;
+                }
+            }
+        }
+
+        let Some((target, sandbox, applied)) = selected else {
+            if saw_read_failure {
+                return Ok(CycleOutcome::NotImproved);
+            }
+            if let Some(apply_err) = last_apply_err {
+                return Err(apply_err.into());
+            }
+            return Ok(CycleOutcome::NoEligibleMutation);
+        };
 
         // 5. Verify compilation and tests in sandbox (local, no paid suites)
         info!("Verifying compilation in sandbox...");
@@ -689,6 +786,33 @@ impl RSIOrchestrator {
                 )));
             }
 
+            // Verify every component of `rel` inside `sandbox.work_dir()` via
+            // `symlink_metadata` so an in-sandbox symlink (e.g. `src/foo.rs ->
+            // .git/config`) can never pass containment and be read through its
+            // canonical target.
+            let mut source_probe = sandbox.work_dir().to_path_buf();
+            for comp in rel.components() {
+                let std::path::Component::Normal(seg) = comp else {
+                    return Err(SelfwareError::Internal(format!(
+                        "Invalid sandbox source path component in {}",
+                        rel_path
+                    )));
+                };
+                source_probe.push(seg);
+                let meta = std::fs::symlink_metadata(&source_probe).map_err(|e| {
+                    SelfwareError::Internal(format!(
+                        "Failed to inspect sandbox source component {}: {}",
+                        rel_path, e
+                    ))
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(SelfwareError::Internal(format!(
+                        "Refusing to merge symlinked sandbox source component: {}",
+                        rel_path
+                    )));
+                }
+            }
+
             let source = sandbox.work_dir().join(rel);
             let canonical_source = source.canonicalize().map_err(|e| {
                 SelfwareError::Internal(format!(
@@ -704,44 +828,102 @@ impl RSIOrchestrator {
             }
 
             let destination = self.project_root.join(rel);
+            let mut ancestor = self.project_root.clone();
+            if let Some(rel_parent) = rel.parent() {
+                for comp in rel_parent.components() {
+                    let std::path::Component::Normal(seg) = comp else {
+                        return Err(SelfwareError::Internal(format!(
+                            "Invalid merge path component in {}",
+                            rel_path
+                        )));
+                    };
+                    ancestor.push(seg);
+                    match std::fs::symlink_metadata(&ancestor) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(SelfwareError::Internal(format!(
+                                    "Merge destination ancestor {} is a symlink",
+                                    rel_path
+                                )));
+                            }
+                            if !meta.is_dir() {
+                                return Err(SelfwareError::Internal(format!(
+                                    "Merge destination ancestor {} is not a directory",
+                                    rel_path
+                                )));
+                            }
+                            let canon_anc = ancestor.canonicalize().map_err(|e| {
+                                SelfwareError::Internal(format!(
+                                    "Failed to canonicalize destination ancestor {}: {}",
+                                    rel_path, e
+                                ))
+                            })?;
+                            if !canon_anc.starts_with(&canonical_project_root) {
+                                return Err(SelfwareError::Internal(format!(
+                                    "Merge destination {} escapes project root",
+                                    rel_path
+                                )));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            std::fs::create_dir(&ancestor).map_err(|e| {
+                                SelfwareError::Internal(format!(
+                                    "Failed to create merge dir {}: {}",
+                                    ancestor.display(),
+                                    e
+                                ))
+                            })?;
+                            let canon_anc = ancestor.canonicalize().map_err(|e| {
+                                SelfwareError::Internal(format!(
+                                    "Failed to canonicalize created destination dir {}: {}",
+                                    rel_path, e
+                                ))
+                            })?;
+                            if !canon_anc.starts_with(&canonical_project_root) {
+                                return Err(SelfwareError::Internal(format!(
+                                    "Merge destination {} escapes project root",
+                                    rel_path
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            return Err(SelfwareError::Internal(format!(
+                                "Failed to inspect merge destination ancestor {}: {}",
+                                rel_path, e
+                            )));
+                        }
+                    }
+                }
+            }
+
             if let Ok(meta) = destination.symlink_metadata() {
-                if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(SelfwareError::Internal(format!(
-                        "Merge destination {} is a symlink",
+                        "Merge destination {} is not a regular file",
                         rel_path
                     )));
                 }
             }
-            if let Some(parent) = destination.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                    SelfwareError::Internal(format!("Failed to create merge dir: {}", e))
-                })?;
-            }
-            let canonical_dest_parent = destination
-                .parent()
-                .unwrap_or(&self.project_root)
-                .canonicalize()
-                .map_err(|e| {
-                    SelfwareError::Internal(format!(
-                        "Failed to canonicalize destination parent {}: {}",
-                        rel_path, e
-                    ))
-                })?;
-            if !canonical_dest_parent.starts_with(&canonical_project_root) {
-                return Err(SelfwareError::Internal(format!(
-                    "Merge destination {} escapes project root",
-                    rel_path
-                )));
-            }
 
-            tokio::fs::copy(&canonical_source, &destination)
-                .await
-                .map_err(|e| {
-                    SelfwareError::Internal(format!(
-                        "Failed to merge sandbox file {}: {}",
-                        rel_path, e
-                    ))
-                })?;
+            let source_bytes = read_regular_file_nofollow(&source).map_err(|e| {
+                SelfwareError::Internal(format!(
+                    "Failed to read sandbox source {}: {}",
+                    rel_path, e
+                ))
+            })?;
+            #[cfg(unix)]
+            let unix_mode = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::symlink_metadata(&source)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0o644)
+            };
+            #[cfg(not(unix))]
+            let unix_mode = 0o644;
+
+            write_file_nofollow_atomic(&destination, &source_bytes, unix_mode).map_err(|e| {
+                SelfwareError::Internal(format!("Failed to merge sandbox file {}: {}", rel_path, e))
+            })?;
         }
 
         sandbox.cleanup()?;
@@ -1005,21 +1187,89 @@ pub fn parse_benchmark_report(tsv_content: &str) -> std::result::Result<Benchmar
 /// evaluate: a false "trivial" would silently skip a real change, and the
 /// stripper's corners (lifetimes, raw strings) are arranged to err towards
 /// NOT stripping.
-fn mutation_is_trivial(project_root: &Path, sandbox_dir: &Path, edited_files: &[String]) -> bool {
-    if edited_files.is_empty() {
-        return true;
+fn read_regular_file_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular file: {}", path.display()),
+        ));
     }
-    edited_files.iter().all(|rel| {
-        let old = crate::tools::file::read_to_string_capped(
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(path)?;
+    let mut out = Vec::with_capacity(meta.len().min(16 * 1024 * 1024) as usize);
+    file.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn write_file_nofollow_atomic(
+    destination: &Path,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(destination) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to overwrite non-regular destination: {}",
+                    destination.display()
+                ),
+            ));
+        }
+    }
+    crate::session::checkpoint::write_bytes_atomically(destination, bytes, unix_mode)
+}
+
+fn is_io_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn try_mutation_is_trivial(
+    project_root: &Path,
+    sandbox_dir: &Path,
+    edited_files: &[String],
+) -> std::result::Result<bool, String> {
+    if edited_files.is_empty() {
+        return Ok(true);
+    }
+    for rel in edited_files {
+        let old_res = crate::tools::file::read_to_string_capped(
             &project_root.join(rel),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .unwrap_or_default();
-        let new = crate::tools::file::read_to_string_capped(
+        );
+        let new_res = crate::tools::file::read_to_string_capped(
             &sandbox_dir.join(rel),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .unwrap_or_default();
+        );
+
+        let (old, new) = match (old_res, new_res) {
+            (Ok(old), Ok(new)) => (old, new),
+            (Err(e_old), Ok(new)) if is_io_not_found(&e_old) => (String::new(), new),
+            (Ok(old), Err(e_new)) if is_io_not_found(&e_new) => (old, String::new()),
+            (Err(e_old), Err(e_new)) => {
+                return Err(format!(
+                    "could not read '{rel}' in project ({e_old}) or sandbox ({e_new})"
+                ));
+            }
+            (Err(e_old), Ok(_)) => {
+                return Err(format!("could not read original '{rel}': {e_old}"));
+            }
+            (Ok(_), Err(e_new)) => {
+                return Err(format!("could not read sandbox '{rel}': {e_new}"));
+            }
+        };
+
         let ext = Path::new(rel)
             .extension()
             .and_then(|e| e.to_str())
@@ -1031,13 +1281,23 @@ fn mutation_is_trivial(project_root: &Path, sandbox_dir: &Path, edited_files: &[
         // In Rust, `*` can be a dereference operation (`*ptr = ...`) at the
         // start of a line — only strip leading asterisk in non-Rust files.
         let strip_asterisk = ext != "rs";
-        code_lines(&old, strip_hash, strip_asterisk) == code_lines(&new, strip_hash, strip_asterisk)
-    })
+        if code_lines(&old, strip_hash, strip_asterisk)
+            != code_lines(&new, strip_hash, strip_asterisk)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+fn mutation_is_trivial(project_root: &Path, sandbox_dir: &Path, edited_files: &[String]) -> bool {
+    try_mutation_is_trivial(project_root, sandbox_dir, edited_files).unwrap_or(false)
 }
 
 /// The content lines of `content` with blank lines and whole-line comments
 /// removed, then an inline `//` comment stripped from every remaining line —
-/// see [`mutation_is_trivial`] for the exact stripping rules.
+/// see [`try_mutation_is_trivial`] for the exact stripping rules.
 fn code_lines(content: &str, strip_hash: bool, strip_asterisk: bool) -> Vec<&str> {
     // Delegates to the shared predicate (plus the shared inline stripper) so
     // this gate and the target scanner in `self_edit::scan_code_quality`

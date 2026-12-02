@@ -902,6 +902,16 @@ pub(crate) async fn handle_workflow_command(
                                     Glyphs::fallen_leaf(),
                                     result.duration_ms
                                 );
+                                for failed in result.failed_steps() {
+                                    if let Some(err) = &failed.error {
+                                        println!(
+                                            "   {} Step '{}' failed: {}",
+                                            Glyphs::fallen_leaf(),
+                                            failed.step_id,
+                                            err
+                                        );
+                                    }
+                                }
                                 if let Some(reason) = &result.stop_reason {
                                     println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
                                 }
@@ -925,12 +935,13 @@ pub(crate) async fn handle_workflow_command(
                         }
                         println!();
 
-                        // A workflow whose required steps failed must
-                        // not exit zero (honest status, AGENTS.md §3).
-                        if matches!(result.status, crate::workflows::WorkflowStatus::Failed) {
+                        // Any non-Completed workflow (Failed, Cancelled, Paused, etc.)
+                        // must not exit zero (honest status, AGENTS.md §3).
+                        if result.status != crate::workflows::WorkflowStatus::Completed {
                             anyhow::bail!(
-                                "workflow '{}' failed after {}ms{}",
+                                "workflow '{}' ended with status {:?} after {}ms{}",
                                 workflow_name,
+                                result.status,
                                 result.duration_ms,
                                 result
                                     .stop_reason
@@ -1029,6 +1040,16 @@ pub(crate) async fn handle_workflow_command(
                                 Glyphs::fallen_leaf(),
                                 result.duration_ms
                             );
+                            for failed in result.failed_steps() {
+                                if let Some(err) = &failed.error {
+                                    println!(
+                                        "   {} Step '{}' failed: {}",
+                                        Glyphs::fallen_leaf(),
+                                        failed.step_id,
+                                        err
+                                    );
+                                }
+                            }
                             if let Some(reason) = &result.stop_reason {
                                 println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
                             }
@@ -1052,12 +1073,13 @@ pub(crate) async fn handle_workflow_command(
                     }
                     println!();
 
-                    // Same contract as the SWL path: a failed
+                    // Same contract as the SWL path: any non-Completed
                     // workflow must not exit zero (AGENTS.md §3).
-                    if result.status == crate::workflows::WorkflowStatus::Failed {
+                    if result.status != crate::workflows::WorkflowStatus::Completed {
                         anyhow::bail!(
-                            "workflow '{}' failed after {}ms{}",
+                            "workflow '{}' ended with status {:?} after {}ms{}",
                             workflow_name,
+                            result.status,
                             result.duration_ms,
                             result
                                 .stop_reason

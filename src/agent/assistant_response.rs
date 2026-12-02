@@ -338,6 +338,11 @@ impl Agent {
                             // A failed/timed-out summary side call may still have
                             // been billed: account what the client recorded.
                             self.sync_api_usage();
+                            if self.is_cancelled()
+                                || super::is_cancellation_or_hard_budget_error(&e)
+                            {
+                                return Err(e);
+                            }
                             // Back off until the history has grown, like a
                             // rejected summary: no paid retry on every step.
                             // After MAX_SUMMARY_FAILURES_PER_TASK failures

@@ -735,8 +735,12 @@ fn test_guardrail_violation_action_parsing() {
     );
     assert_eq!(
         ViolationAction::parse_str("BLOCK"),
-        None,
-        "Parsing is case-sensitive"
+        Some(ViolationAction::Block),
+        "Parsing is case-insensitive"
+    );
+    assert_eq!(
+        ViolationAction::parse_str("Warn"),
+        Some(ViolationAction::Warn)
     );
     assert_eq!(
         ViolationAction::parse_str("warn"),
@@ -781,6 +785,16 @@ fn test_guardrail_type_parsing() {
         GuardrailType::parse_str("post_workflow"),
         Some(GuardrailType::PostWorkflow)
     );
+    assert_eq!(
+        GuardrailType::parse_str("PreTool"),
+        Some(GuardrailType::PreTool)
+    );
+    assert_eq!(
+        GuardrailType::parse_str("PRE_TOOL"),
+        Some(GuardrailType::PreTool)
+    );
+    assert_eq!(GuardrailType::parse_str("pre"), None);
+    assert_eq!(GuardrailType::parse_str("post"), None);
     assert_eq!(GuardrailType::parse_str("unknown"), None);
 }
 
@@ -959,4 +973,95 @@ fn test_shipped_swl_workflows_guardrails_and_tools() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn test_shipped_test_execution_swl_state_defaults_duration_and_unhosted_tool_telemetry() {
+    use selfware::swl::runtime::GuardedSwlRuntime;
+
+    let full_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/test_execution.swl");
+    let source = std::fs::read_to_string(&full_path).unwrap();
+    let doc = parse_document(&source).unwrap();
+
+    // Verify declared state schema includes `safe_mode` (default true) and `duration`.
+    let schema = doc
+        .state
+        .as_ref()
+        .expect("test_execution.swl must declare state");
+    assert!(schema.has_field("safe_mode"));
+    assert!(schema.has_field("duration"));
+
+    // Default run: `safe_mode` defaults to true (0 warnings) and `duration` is recorded before post_workflow.
+    let guarded = GuardedSwlRuntime::new_dry_run();
+    let res = guarded
+        .execute_workflow(&doc, "main_flow", HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(res.status, ExecutionStatus::Completed);
+    let events = guarded.get_guardrail_telemetry().await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.guardrail_name == "safe_execution" && e.result == "pass"),
+        "safe_execution must pass with default safe_mode=true, got: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.guardrail_name == "execution_timeout" && e.result == "pass"),
+        "execution_timeout must pass against recorded state.duration, got: {events:?}"
+    );
+
+    // Overriding safe_mode=false triggers the warn guardrail honestly.
+    let guarded_unsafe = GuardedSwlRuntime::new_dry_run();
+    let mut unsafe_inputs = HashMap::new();
+    unsafe_inputs.insert("safe_mode".to_string(), VarValue::Boolean(false));
+    let res_unsafe = guarded_unsafe
+        .execute_workflow(&doc, "main_flow", unsafe_inputs)
+        .await
+        .unwrap();
+    assert_eq!(res_unsafe.status, ExecutionStatus::Completed);
+    let unsafe_events = guarded_unsafe.get_guardrail_telemetry().await;
+    assert!(
+        unsafe_events
+            .iter()
+            .any(|e| e.guardrail_name == "safe_execution"
+                && e.result == "fail"
+                && e.action == "warn"),
+        "safe_execution must record a warn failure when safe_mode=false, got: {unsafe_events:?}"
+    );
+
+    // Unhosted blocking pre_tool step guard (0 tool calls) fails closed AND retains telemetry.
+    let unhosted_swl = r#"
+version: "1.0"
+name: unhosted_telemetry_check
+agents:
+  no_tool_agent:
+    model: test-model
+workflows:
+  flow:
+    type: sequential
+    steps:
+      - delegate: no_tool_agent
+        guard:
+          name: must_not_skip_pre_tool
+          type: pre_tool
+          condition: "false"
+          on_violation: block
+"#;
+    let unhosted_doc: SwlDocument = serde_yaml::from_str(unhosted_swl).unwrap();
+    let guarded_unhosted = GuardedSwlRuntime::new_dry_run();
+    let err = guarded_unhosted
+        .execute_workflow(&unhosted_doc, "flow", HashMap::new())
+        .await
+        .expect_err("unhosted pre_tool guard must fail closed");
+    assert!(err.to_string().contains("must_not_skip_pre_tool"));
+    let unhosted_events = guarded_unhosted.get_guardrail_telemetry().await;
+    assert!(
+        unhosted_events
+            .iter()
+            .any(|e| e.guardrail_name == "must_not_skip_pre_tool" && e.result == "fail"),
+        "guardrail telemetry must be retained on unhosted pre_tool failure, got: {unhosted_events:?}"
+    );
 }

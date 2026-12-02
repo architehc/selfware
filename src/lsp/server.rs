@@ -50,7 +50,9 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 
 pub struct SelfwareLspServer {
+    initial_root: PathBuf,
     root: PathBuf,
+    safety_config: crate::config::SafetyConfig,
     safety: SafetyChecker,
     shutdown_requested: bool,
 }
@@ -63,42 +65,160 @@ impl Default for SelfwareLspServer {
 
 impl SelfwareLspServer {
     pub fn new() -> Self {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let safety_config = crate::config::Config::load(None)
             .map(|c| c.safety)
             .unwrap_or_default();
+        Self::with_root_and_safety_config(root, safety_config)
+    }
+
+    pub fn with_root_and_safety_config(
+        root: PathBuf,
+        safety_config: crate::config::SafetyConfig,
+    ) -> Self {
+        let root = root.canonicalize().unwrap_or(root);
+        let safety = SafetyChecker::with_working_dir(&safety_config, root.clone());
         Self {
-            root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            safety: SafetyChecker::new(&safety_config),
+            initial_root: root.clone(),
+            root,
+            safety_config,
+            safety,
             shutdown_requested: false,
         }
     }
 
-    fn resolve_validated_uri(&self, uri: &str) -> std::result::Result<PathBuf, JsonRpcError> {
-        let raw_path = uri_to_path(uri).ok_or_else(|| invalid_params("Invalid file URI"))?;
-        if self.safety.is_path_denied(&raw_path) {
-            return Err(invalid_params("Access denied: path is not permitted"));
-        }
-        let canonical = raw_path
-            .canonicalize()
-            .map_err(|e| invalid_params(&format!("Cannot resolve file URI '{}': {}", uri, e)))?;
+    fn validate_workspace_path(
+        &self,
+        raw_path: &Path,
+    ) -> std::result::Result<PathBuf, JsonRpcError> {
         let root_canonical = self
             .root
             .canonicalize()
             .map_err(|e| internal_error(&format!("Cannot canonicalize workspace root: {}", e)))?;
+        if crate::safety::source_context::path_contains_private_discovery_state(&self.root)
+            || crate::safety::source_context::path_contains_private_discovery_state(&root_canonical)
+        {
+            return Err(invalid_params(
+                "Access denied: workspace root is not permitted",
+            ));
+        }
+
+        let resolved_input = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            root_canonical.join(raw_path)
+        };
+        if crate::safety::source_context::path_contains_private_discovery_state(raw_path)
+            || crate::safety::source_context::path_contains_private_discovery_state(&resolved_input)
+            || self.safety.is_path_denied(raw_path)
+            || self.safety.is_path_denied(&resolved_input)
+        {
+            return Err(invalid_params("Access denied: path is not permitted"));
+        }
+
+        let canonical = resolved_input.canonicalize().map_err(|e| {
+            invalid_params(&format!(
+                "Cannot resolve file path '{}': {}",
+                raw_path.display(),
+                e
+            ))
+        })?;
         if !canonical.starts_with(&root_canonical) {
             return Err(invalid_params("File URI escapes workspace root"));
         }
-        if self.safety.is_path_denied(&canonical) {
+        if crate::safety::source_context::path_contains_private_discovery_state(&canonical)
+            || self.safety.is_path_denied(&canonical)
+        {
             return Err(invalid_params("Access denied: path is not permitted"));
         }
+
+        let validator = crate::safety::path_validator::PathValidator::new(
+            &self.safety_config,
+            root_canonical.clone(),
+        );
         if let Ok(rel) = canonical.strip_prefix(&root_canonical) {
-            if self.safety.is_path_denied(rel)
-                || self.safety.check_path(&rel.to_string_lossy()).is_err()
+            if crate::safety::source_context::path_contains_private_discovery_state(rel)
+                || self.safety.is_path_denied(rel)
+                || validator.validate(&rel.to_string_lossy()).is_err()
             {
                 return Err(invalid_params("Access denied: path is not permitted"));
             }
         }
+        validator
+            .validate(&canonical.to_string_lossy())
+            .map_err(|_| invalid_params("Access denied: path is not permitted"))?;
         Ok(canonical)
+    }
+
+    fn resolve_validated_uri(&self, uri: &str) -> std::result::Result<PathBuf, JsonRpcError> {
+        let raw_path = uri_to_path(uri).ok_or_else(|| invalid_params("Invalid file URI"))?;
+        let canonical = self.validate_workspace_path(&raw_path)?;
+        if !crate::safety::source_context::broad_discovery_file_is_safe(&raw_path) {
+            return Err(invalid_params("Access denied: path is not permitted"));
+        }
+        Ok(canonical)
+    }
+
+    fn read_validated_uri(
+        &self,
+        uri: &str,
+    ) -> std::result::Result<(PathBuf, String), JsonRpcError> {
+        let raw_path = uri_to_path(uri).ok_or_else(|| invalid_params("Invalid file URI"))?;
+        let canonical = self.validate_workspace_path(&raw_path)?;
+        let root_canonical = self
+            .root
+            .canonicalize()
+            .map_err(|e| internal_error(&format!("Cannot canonicalize workspace root: {}", e)))?;
+
+        // Open with O_NOFOLLOW + regular-file + nlink == 1 verification, then
+        // re-validate the opened descriptor's real path before reading from it.
+        let file = crate::safety::source_context::open_broad_discovery_regular(&raw_path)
+            .map_err(|_| invalid_params("Access denied: path is not permitted"))?;
+
+        #[cfg(any(unix, windows))]
+        {
+            let real_path = crate::safety::path_validator::fd_real_path(&file, &canonical)
+                .map_err(|_| invalid_params("Access denied: path is not permitted"))?;
+            if !real_path.starts_with(&root_canonical) {
+                return Err(invalid_params("File URI escapes workspace root"));
+            }
+            let real_rel = real_path
+                .strip_prefix(&root_canonical)
+                .unwrap_or(&real_path);
+            let validator = crate::safety::path_validator::PathValidator::new(
+                &self.safety_config,
+                root_canonical,
+            );
+            if crate::safety::source_context::path_contains_private_discovery_state(real_rel)
+                || crate::safety::source_context::path_contains_private_discovery_state(&real_path)
+                || self.safety.is_path_denied(real_rel)
+                || self.safety.is_path_denied(&real_path)
+                || validator.validate(&real_rel.to_string_lossy()).is_err()
+                || validator.validate(&real_path.to_string_lossy()).is_err()
+            {
+                return Err(invalid_params("Access denied: path is not permitted"));
+            }
+        }
+
+        let content = crate::tools::file::read_handle_to_string_capped(
+            file,
+            crate::tools::file::MAX_SOURCE_READ_SIZE,
+        )
+        .with_context(|| format!("failed to read '{}'", canonical.display()))
+        .map_err(|err| internal_error(&err.to_string()))?;
+        Ok((canonical, content))
+    }
+
+    fn is_trusted_symbol_file(&self, file: &Path) -> bool {
+        let resolved = if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            self.root.join(file)
+        };
+        if !crate::safety::source_context::broad_discovery_file_is_safe(&resolved) {
+            return false;
+        }
+        self.validate_workspace_path(&resolved).is_ok()
     }
 
     async fn handle_request(&mut self, request: JsonRpcRequest) -> Option<JsonRpcResponse> {
@@ -175,8 +295,73 @@ impl SelfwareLspServer {
     }
 
     fn initialize(&mut self, params: Option<&Value>) -> std::result::Result<Value, JsonRpcError> {
-        if let Some(root) = extract_root(params) {
-            self.root = root;
+        if let Some(raw_uri) = extract_root_uri(params) {
+            let requested_root =
+                uri_to_path(raw_uri).ok_or_else(|| invalid_params("Invalid workspace root URI"))?;
+            if crate::safety::source_context::discovery_root_is_private(&requested_root)
+                || self.safety.is_path_denied(&requested_root)
+            {
+                return Err(invalid_params(
+                    "Access denied: workspace root is not permitted",
+                ));
+            }
+            let canon = requested_root.canonicalize().map_err(|e| {
+                invalid_params(&format!(
+                    "Cannot resolve workspace root '{}': {}",
+                    raw_uri, e
+                ))
+            })?;
+            if !canon.is_dir() {
+                return Err(invalid_params("Workspace root is not a directory"));
+            }
+            if crate::safety::source_context::discovery_root_is_private(&canon)
+                || self.safety.is_path_denied(&canon)
+            {
+                return Err(invalid_params(
+                    "Access denied: workspace root is not permitted",
+                ));
+            }
+            let initial_root_canon = self.initial_root.canonicalize().map_err(|e| {
+                internal_error(&format!("Cannot canonicalize initial server root: {}", e))
+            })?;
+            if !canon.starts_with(&initial_root_canon) {
+                return Err(invalid_params(
+                    "Access denied: workspace root escapes server root",
+                ));
+            }
+            let validator = crate::safety::path_validator::PathValidator::new(
+                &self.safety_config,
+                initial_root_canon.clone(),
+            );
+            let allowed = if validator.validate(&canon.to_string_lossy()).is_ok() {
+                true
+            } else if canon == initial_root_canon {
+                // `./**` allows every entry under the initial root without matching
+                // the bare root directory itself; probe a child path under it.
+                validator
+                    .validate(&canon.join("_").to_string_lossy())
+                    .is_ok()
+            } else {
+                false
+            };
+            if !allowed {
+                return Err(invalid_params(
+                    "Access denied: workspace root is outside allowed paths",
+                ));
+            }
+            if let Ok(rel) = canon.strip_prefix(&initial_root_canon) {
+                if !rel.as_os_str().is_empty()
+                    && (crate::safety::source_context::path_contains_private_discovery_state(rel)
+                        || self.safety.is_path_denied(rel)
+                        || validator.validate(&rel.to_string_lossy()).is_err())
+                {
+                    return Err(invalid_params(
+                        "Access denied: workspace root is not permitted",
+                    ));
+                }
+            }
+            self.safety = SafetyChecker::with_working_dir(&self.safety_config, canon.clone());
+            self.root = canon;
         }
 
         Ok(serde_json::json!({
@@ -232,7 +417,9 @@ impl SelfwareLspServer {
             .search(query)
             .into_iter()
             .filter_map(|result| match result {
-                SearchResult::Symbol(symbol) => Some(workspace_symbol_value(&symbol)),
+                SearchResult::Symbol(symbol) if self.is_trusted_symbol_file(&symbol.file) => {
+                    Some(workspace_symbol_value(&symbol))
+                }
                 _ => None,
             })
             .take(100)
@@ -250,7 +437,7 @@ impl SelfwareLspServer {
             return Err(invalid_params("Missing textDocument.uri"));
         };
 
-        let path = self.resolve_validated_uri(uri)?;
+        let (path, content) = self.read_validated_uri(uri)?;
         let position = params
             .and_then(|p| p.get("position"))
             .ok_or_else(|| invalid_params("Missing position"))?;
@@ -260,12 +447,6 @@ impl SelfwareLspServer {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
 
-        let content = crate::tools::file::read_to_string_capped(
-            &path,
-            crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .with_context(|| format!("failed to read '{}'", path.display()))
-        .map_err(|err| internal_error(&err.to_string()))?;
         let Some(token) = extract_token_at(&content, line, character) else {
             return Ok(Value::Null);
         };
@@ -280,10 +461,7 @@ impl SelfwareLspServer {
             return Ok(Value::Null);
         };
 
-        let target = matches
-            .iter()
-            .find(|symbol| symbol.file == path)
-            .or_else(|| matches.first());
+        let target = resolve_symbol_for_file(matches, &path, |f| self.is_trusted_symbol_file(f));
 
         Ok(target.map(location_value).unwrap_or(Value::Null))
     }
@@ -297,7 +475,7 @@ impl SelfwareLspServer {
             return Err(invalid_params("Missing textDocument.uri"));
         };
 
-        let path = self.resolve_validated_uri(uri)?;
+        let (path, content) = self.read_validated_uri(uri)?;
         let position = params
             .and_then(|p| p.get("position"))
             .ok_or_else(|| invalid_params("Missing position"))?;
@@ -307,12 +485,6 @@ impl SelfwareLspServer {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
 
-        let content = crate::tools::file::read_to_string_capped(
-            &path,
-            crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .with_context(|| format!("failed to read '{}'", path.display()))
-        .map_err(|err| internal_error(&err.to_string()))?;
         let Some(token) = extract_token_at(&content, line, character) else {
             return Ok(Value::Null);
         };
@@ -323,10 +495,7 @@ impl SelfwareLspServer {
             .read()
             .map_err(|_| internal_error("Failed to acquire symbol index"))?;
         let Some(symbol) = symbols.get(&token).and_then(|items| {
-            items
-                .iter()
-                .find(|item| item.file == path)
-                .or_else(|| items.first())
+            resolve_symbol_for_file(items, &path, |f| self.is_trusted_symbol_file(f))
         }) else {
             return Ok(Value::Null);
         };
@@ -397,40 +566,83 @@ pub async fn run_lsp_server() -> Result<()> {
     Ok(())
 }
 
+fn extract_root_uri(params: Option<&Value>) -> Option<&str> {
+    params.and_then(|p| {
+        p.get("workspaceFolders")
+            .and_then(Value::as_array)
+            .and_then(|folders| folders.first())
+            .and_then(|folder| folder.get("uri"))
+            .and_then(Value::as_str)
+            .or_else(|| p.get("rootUri").and_then(Value::as_str))
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_root(params: Option<&Value>) -> Option<PathBuf> {
-    params
-        .and_then(|p| {
-            p.get("workspaceFolders")
-                .and_then(Value::as_array)
-                .and_then(|folders| folders.first())
-                .and_then(|folder| folder.get("uri"))
-                .and_then(Value::as_str)
-                .or_else(|| p.get("rootUri").and_then(Value::as_str))
-        })
-        .and_then(uri_to_path)
+    extract_root_uri(params).and_then(uri_to_path)
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    Url::parse(uri).ok()?.to_file_path().ok()
+    let url = Url::parse(uri).ok()?;
+    if url.scheme() != "file" {
+        return None;
+    }
+    if let Some(host) = url.host_str() {
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+    }
+    url.to_file_path().ok()
 }
 
 fn path_to_uri(path: &Path) -> Option<String> {
     Url::from_file_path(path).ok().map(|url| url.to_string())
 }
 
+fn resolve_symbol_for_file<'a>(
+    matches: &'a [Symbol],
+    current_file: &Path,
+    is_trusted: impl Fn(&Path) -> bool,
+) -> Option<&'a Symbol> {
+    let trusted: Vec<&'a Symbol> = matches
+        .iter()
+        .filter(|symbol| is_trusted(&symbol.file))
+        .collect();
+    if let Some(same_file) = trusted.iter().copied().find(|symbol| {
+        symbol.file == current_file
+            || symbol.file.canonicalize().ok().as_deref() == Some(current_file)
+    }) {
+        return Some(same_file);
+    }
+    if trusted.len() == 1 {
+        Some(trusted[0])
+    } else {
+        None
+    }
+}
+
+fn utf16_col_to_char_index(line_chars: &[char], utf16_col: usize) -> usize {
+    let mut seen_utf16 = 0usize;
+    for (idx, ch) in line_chars.iter().enumerate() {
+        if seen_utf16 >= utf16_col {
+            return idx;
+        }
+        seen_utf16 += ch.len_utf16();
+    }
+    line_chars.len().saturating_sub(1)
+}
+
 fn extract_token_at(content: &str, line: usize, character: usize) -> Option<String> {
     let line_content = content.lines().nth(line)?;
-    let chars = line_content.char_indices().collect::<Vec<_>>();
+    let line_chars = line_content.chars().collect::<Vec<_>>();
 
-    if chars.is_empty() {
+    if line_chars.is_empty() {
         return None;
     }
 
-    let line_len = line_content.chars().count();
-    let clamped = character.min(line_len.saturating_sub(1));
+    let clamped = utf16_col_to_char_index(&line_chars, character);
     let mut start = clamped;
     let mut end = clamped;
-    let line_chars = line_content.chars().collect::<Vec<_>>();
 
     if !is_identifier_char(*line_chars.get(clamped)?) {
         if clamped > 0 && is_identifier_char(line_chars[clamped - 1]) {
@@ -452,7 +664,7 @@ fn extract_token_at(content: &str, line: usize, character: usize) -> Option<Stri
 }
 
 fn is_identifier_char(ch: char) -> bool {
-    ch == '_' || ch.is_ascii_alphanumeric()
+    ch == '_' || ch.is_alphanumeric()
 }
 
 fn document_symbol_value(symbol: &Symbol) -> Value {
@@ -485,9 +697,10 @@ fn location_value(symbol: &Symbol) -> Value {
 fn symbol_range(symbol: &Symbol) -> Value {
     let line = symbol.line.saturating_sub(1) as u64;
     // Compute the real column span from the symbol's 1-indexed column and
-    // the length of its name, instead of hardcoding 0..200.
+    // the UTF-16 code-unit length of its name (LSP Position.character uses
+    // UTF-16 code units, not UTF-8 bytes).
     let start_char = symbol.column.saturating_sub(1) as u64;
-    let end_char = start_char + symbol.name.len() as u64;
+    let end_char = start_char + symbol.name.encode_utf16().count() as u64;
     serde_json::json!({
         "start": { "line": line, "character": start_char },
         "end": { "line": line, "character": end_char }

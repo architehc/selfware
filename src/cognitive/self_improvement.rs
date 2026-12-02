@@ -1606,13 +1606,15 @@ impl SelfImprovementEngine {
         if !self.learning_enabled {
             return;
         }
-        if let Ok(mut optimizer) = self.prompt_optimizer.write() {
-            optimizer.record(
-                PromptRecord::new(prompt.to_string(), task_type.to_string(), outcome)
-                    .with_quality(quality)
-                    .with_tokens(tokens_used),
-            );
-        }
+        let mut optimizer = self
+            .prompt_optimizer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        optimizer.record(
+            PromptRecord::new(prompt.to_string(), task_type.to_string(), outcome)
+                .with_quality(quality)
+                .with_tokens(tokens_used),
+        );
     }
 
     /// Record a tool usage
@@ -1627,7 +1629,8 @@ impl SelfImprovementEngine {
         if !self.learning_enabled {
             return;
         }
-        if let Ok(mut learner) = self.tool_learner.write() {
+        {
+            let mut learner = self.tool_learner.write().unwrap_or_else(|e| e.into_inner());
             let mut record = ToolUsageRecord::new(tool.to_string(), context.to_string(), outcome)
                 .with_execution_time(time_ms);
             if let Some(err) = error {
@@ -1637,9 +1640,11 @@ impl SelfImprovementEngine {
         }
 
         // Also record in usage analyzer
-        if let Ok(mut analyzer) = self.usage_analyzer.write() {
-            analyzer.record_tool_usage(tool);
-        }
+        let mut analyzer = self
+            .usage_analyzer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        analyzer.record_tool_usage(tool);
     }
 
     /// Record an error
@@ -1654,7 +1659,11 @@ impl SelfImprovementEngine {
         if !self.learning_enabled {
             return;
         }
-        if let Ok(mut learner) = self.error_learner.write() {
+        {
+            let mut learner = self
+                .error_learner
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mut record = ErrorRecord::new(
                 message.to_string(),
                 error_type.to_string(),
@@ -1668,27 +1677,23 @@ impl SelfImprovementEngine {
         }
 
         // Also record in usage analyzer
-        if let Ok(mut analyzer) = self.usage_analyzer.write() {
-            analyzer.record_error();
-        }
+        let mut analyzer = self
+            .usage_analyzer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        analyzer.record_error();
     }
 
     /// Get best tools for a context
     pub fn best_tools_for(&self, context: &str) -> Vec<(String, f32)> {
-        if let Ok(learner) = self.tool_learner.read() {
-            learner.best_tools_for(context)
-        } else {
-            Vec::new()
-        }
+        let learner = self.tool_learner.read().unwrap_or_else(|e| e.into_inner());
+        learner.best_tools_for(context)
     }
 
     /// Check for potential errors
     pub fn check_for_errors(&self, action: &str, context: &str) -> Vec<ErrorWarning> {
-        if let Ok(learner) = self.error_learner.read() {
-            learner.might_trigger_error(action, context)
-        } else {
-            Vec::new()
-        }
+        let learner = self.error_learner.read().unwrap_or_else(|e| e.into_inner());
+        learner.might_trigger_error(action, context)
     }
 
     /// Get prompt suggestions
@@ -1697,11 +1702,11 @@ impl SelfImprovementEngine {
         prompt: &str,
         task_type: &str,
     ) -> Vec<PromptSuggestion> {
-        if let Ok(optimizer) = self.prompt_optimizer.read() {
-            optimizer.suggest_improvements(prompt, task_type)
-        } else {
-            Vec::new()
-        }
+        let optimizer = self
+            .prompt_optimizer
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        optimizer.suggest_improvements(prompt, task_type)
     }
 
     /// Rank mutated prompt variants by structural priors plus recorded history
@@ -1710,40 +1715,66 @@ impl SelfImprovementEngine {
         if !self.learning_enabled {
             return None;
         }
-        if let Ok(mut optimizer) = self.prompt_optimizer.write() {
-            Some(optimizer.evolve_prompt(task_type, prompt))
-        } else {
-            None
-        }
+        let mut optimizer = self
+            .prompt_optimizer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(optimizer.evolve_prompt(task_type, prompt))
     }
 
     /// Start a usage session
     pub fn start_session(&self, session_id: &str) {
-        if let Ok(mut analyzer) = self.usage_analyzer.write() {
-            analyzer.start_session(session_id);
-        }
+        let mut analyzer = self
+            .usage_analyzer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        analyzer.start_session(session_id);
     }
 
     /// Record task attempt
     pub fn record_task(&self, completed: bool) {
-        if let Ok(mut analyzer) = self.usage_analyzer.write() {
-            analyzer.record_task_attempt(completed);
-        }
+        let mut analyzer = self
+            .usage_analyzer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        analyzer.record_task_attempt(completed);
     }
 
     /// End session
     pub fn end_session(&self, satisfaction: Option<f32>) {
-        if let Ok(mut analyzer) = self.usage_analyzer.write() {
-            analyzer.end_session(satisfaction);
-        }
+        let mut analyzer = self
+            .usage_analyzer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        analyzer.end_session(satisfaction);
     }
 
     /// Get comprehensive stats
     pub fn get_stats(&self) -> ImprovementStats {
-        let prompt_stats = self.prompt_optimizer.read().ok().map(|o| o.get_stats());
-        let tool_stats = self.tool_learner.read().ok().map(|l| l.get_stats());
-        let error_stats = self.error_learner.read().ok().map(|l| l.get_stats());
-        let usage_stats = self.usage_analyzer.read().ok().map(|a| a.get_stats());
+        let prompt_stats = Some(
+            self.prompt_optimizer
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_stats(),
+        );
+        let tool_stats = Some(
+            self.tool_learner
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_stats(),
+        );
+        let error_stats = Some(
+            self.error_learner
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_stats(),
+        );
+        let usage_stats = Some(
+            self.usage_analyzer
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_stats(),
+        );
 
         ImprovementStats {
             prompt_stats,
@@ -1772,22 +1803,22 @@ impl SelfImprovementEngine {
             prompt_optimizer: self
                 .prompt_optimizer
                 .read()
-                .map_err(|e| anyhow::anyhow!("Lock poisoned: {}", e))?
+                .unwrap_or_else(|e| e.into_inner())
                 .to_snapshot(),
             tool_learner: self
                 .tool_learner
                 .read()
-                .map_err(|e| anyhow::anyhow!("Lock poisoned: {}", e))?
+                .unwrap_or_else(|e| e.into_inner())
                 .to_snapshot(),
             error_learner: self
                 .error_learner
                 .read()
-                .map_err(|e| anyhow::anyhow!("Lock poisoned: {}", e))?
+                .unwrap_or_else(|e| e.into_inner())
                 .to_snapshot(),
             usage_analyzer: self
                 .usage_analyzer
                 .read()
-                .map_err(|e| anyhow::anyhow!("Lock poisoned: {}", e))?
+                .unwrap_or_else(|e| e.into_inner())
                 .to_snapshot(),
             learning_enabled: self.learning_enabled,
         };

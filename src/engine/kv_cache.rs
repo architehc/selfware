@@ -721,6 +721,39 @@ impl KvPage {
         let start = (token_in_page * self.n_kv_heads + kv_head) * self.head_stride;
         start..start + self.head_stride
     }
+
+    fn copy_from(&mut self, src: &Self) -> bool {
+        if self.token_capacity != src.token_capacity
+            || self.n_kv_heads != src.n_kv_heads
+            || self.head_stride != src.head_stride
+        {
+            return false;
+        }
+        match (&mut self.data, &src.data) {
+            (KvPageData::F32 { k: dk, v: dv }, KvPageData::F32 { k: sk, v: sv })
+                if dk.len() == sk.len() && dv.len() == sv.len() =>
+            {
+                dk.copy_from_slice(sk);
+                dv.copy_from_slice(sv);
+                true
+            }
+            (KvPageData::F16 { k: dk, v: dv }, KvPageData::F16 { k: sk, v: sv })
+                if dk.len() == sk.len() && dv.len() == sv.len() =>
+            {
+                dk.copy_from_slice(sk);
+                dv.copy_from_slice(sv);
+                true
+            }
+            (KvPageData::Bytes { k: dk, v: dv }, KvPageData::Bytes { k: sk, v: sv })
+                if dk.len() == sk.len() && dv.len() == sv.len() =>
+            {
+                dk.copy_from_slice(sk);
+                dv.copy_from_slice(sv);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Lazily paged Key/Value cache for a single full-attention or sliding-window
@@ -1920,6 +1953,387 @@ impl KvCache {
             recurrent_state_bytes,
         }
     }
+
+    /// Smallest sliding-window attention ring size across all layers in this
+    /// cache, or `None` when no [`LayerCacheKind::SlidingWindowAttention`]
+    /// layers are present.
+    pub fn min_swa_window(&self) -> Option<usize> {
+        self.layers
+            .iter()
+            .filter_map(|layer| match layer {
+                LayerStorage::Attention(attn) => attn.window_size(),
+                LayerStorage::ShortConv(_) | LayerStorage::GatedDeltaNet(_) => None,
+            })
+            .min()
+    }
+
+    /// Returns `true` if any layer in this cache stores recurrent
+    /// (`ShortConv` or `GatedDeltaNet`) state.
+    pub fn has_recurrent_layers(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                LayerStorage::ShortConv(_) | LayerStorage::GatedDeltaNet(_)
+            )
+        })
+    }
+
+    /// Check whether this cache can be truncated back to `target_seq_len`
+    /// without losing any active attention window entries or desynchronizing
+    /// recurrent states.
+    ///
+    /// Returns `true` iff `target_seq_len <= self.seq_len` AND either:
+    /// - `target_seq_len == self.seq_len` (no rollback required), OR
+    /// - `!self.has_recurrent_layers()` AND no sliding-window layer has wrapped
+    ///   (`self.seq_len <= min_swa_window` and zero prior ring evictions).
+    ///
+    /// When `false`, callers must restore an exact [`KvPrefixCheckpoint`]
+    /// captured at `target_seq_len` or call [`Self::clear`] before re-prefilling.
+    pub fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
+        if target_seq_len > self.seq_len {
+            return false;
+        }
+        if target_seq_len == self.seq_len {
+            return true;
+        }
+        if self.has_recurrent_layers() {
+            return false;
+        }
+        for layer in &self.layers {
+            if let LayerStorage::Attention(attn) = layer {
+                if let Some(window) = attn.window_size() {
+                    if self.seq_len > window || attn.evicted_before > 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Capture a compact, lossless [`KvPrefixCheckpoint`] at the current
+    /// `self.seq_len` turn boundary.
+    ///
+    /// **Zero-copy FullAttention**: `FullAttention` KV pages are strictly
+    /// append-only and are **never** duplicated in the checkpoint — only the
+    /// bounded `SlidingWindowAttention` ring pages, `ShortConv` causal rings,
+    /// and `GatedDeltaNet` recurrent states are snapshotted.
+    pub fn capture_prefix_checkpoint(&self) -> KvPrefixCheckpoint {
+        self.capture_prefix_checkpoint_with_hash(0)
+    }
+
+    /// Capture a compact, lossless [`KvPrefixCheckpoint`] tagged with an
+    /// explicit prefix `token_hash` (see [`KvPrefixCheckpoint::hash_token_ids`]).
+    pub fn capture_prefix_checkpoint_with_hash(&self, token_hash: u64) -> KvPrefixCheckpoint {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            match layer {
+                LayerStorage::Attention(attn) => match attn.window_size() {
+                    None => {
+                        layers.push(LayerCheckpoint::FullAttention {
+                            tokens_written: attn.tokens_written,
+                        });
+                    }
+                    Some(window_size) => {
+                        let live_pages = attn.needed_page_count().min(attn.pages.len());
+                        layers.push(LayerCheckpoint::SlidingWindow {
+                            n_kv_heads: attn.n_kv_heads,
+                            head_dim: attn.head_dim,
+                            window_size,
+                            slot_capacity: attn.slot_capacity,
+                            tokens_written: attn.tokens_written,
+                            evicted_before: attn.evicted_before,
+                            pages: attn.pages[..live_pages].to_vec(),
+                        });
+                    }
+                },
+                LayerStorage::ShortConv(sc) => {
+                    layers.push(LayerCheckpoint::ShortConv(sc.clone()));
+                }
+                LayerStorage::GatedDeltaNet(gdn) => {
+                    layers.push(LayerCheckpoint::GatedDeltaNet(gdn.clone()));
+                }
+            }
+        }
+
+        KvPrefixCheckpoint {
+            seq_len: self.seq_len,
+            token_hash,
+            precision: self.precision,
+            num_layers: self.layers.len(),
+            page_tokens: self.page_tokens,
+            layers,
+        }
+    }
+
+    /// Restore this cache to the exact state captured in `ckpt`.
+    ///
+    /// Requires `ckpt.seq_len <= self.seq_len` and matching cache topology and
+    /// precision. Full-attention layers are restored in `O(1)` via truncation
+    /// with zero page bytes copied; bounded SWA rings, `ShortConv` rings, and
+    /// `GatedDeltaNet` recurrent states are restored bit-for-bit. Validation
+    /// runs atomically before any mutation so a failed restore never leaves
+    /// the cache partially modified (`AGENTS.md` Rule 3).
+    pub fn restore_prefix_checkpoint(&mut self, ckpt: &KvPrefixCheckpoint) -> Result<()> {
+        ensure!(
+            ckpt.seq_len <= self.seq_len,
+            "cannot restore KvPrefixCheckpoint at seq_len={} past current cache seq_len={}",
+            ckpt.seq_len,
+            self.seq_len
+        );
+        ensure!(
+            ckpt.precision == self.precision,
+            "KvPrefixCheckpoint precision {} does not match cache precision {}",
+            ckpt.precision,
+            self.precision
+        );
+        ensure!(
+            ckpt.page_tokens == self.page_tokens,
+            "KvPrefixCheckpoint page_tokens {} does not match cache page_tokens {}",
+            ckpt.page_tokens,
+            self.page_tokens
+        );
+        ensure!(
+            ckpt.num_layers == self.layers.len() && ckpt.layers.len() == self.layers.len(),
+            "KvPrefixCheckpoint layer count {} does not match cache layer count {}",
+            ckpt.layers.len(),
+            self.layers.len()
+        );
+
+        // Pass 1: Validate every layer before mutating any state.
+        for (idx, (layer, snap)) in self.layers.iter().zip(ckpt.layers.iter()).enumerate() {
+            match (layer, snap) {
+                (
+                    LayerStorage::Attention(attn),
+                    LayerCheckpoint::FullAttention { tokens_written },
+                ) => {
+                    ensure!(
+                        attn.window_size().is_none(),
+                        "layer {idx} mismatch: cache is SlidingWindowAttention, checkpoint is FullAttention"
+                    );
+                    ensure!(
+                        *tokens_written <= attn.tokens_written,
+                        "layer {idx} FullAttention checkpoint tokens_written={} exceeds current {}",
+                        tokens_written,
+                        attn.tokens_written
+                    );
+                }
+                (
+                    LayerStorage::Attention(attn),
+                    LayerCheckpoint::SlidingWindow {
+                        n_kv_heads,
+                        head_dim,
+                        window_size,
+                        slot_capacity,
+                        ..
+                    },
+                ) => {
+                    ensure!(
+                        attn.window_size() == Some(*window_size),
+                        "layer {idx} SWA window mismatch: cache={:?}, checkpoint=Some({window_size})",
+                        attn.window_size()
+                    );
+                    ensure!(
+                        attn.n_kv_heads == *n_kv_heads
+                            && attn.head_dim == *head_dim
+                            && attn.slot_capacity == *slot_capacity,
+                        "layer {idx} SWA geometry mismatch: cache=({}, {}, {}), checkpoint=({n_kv_heads}, {head_dim}, {slot_capacity})",
+                        attn.n_kv_heads,
+                        attn.head_dim,
+                        attn.slot_capacity
+                    );
+                }
+                (LayerStorage::ShortConv(sc), LayerCheckpoint::ShortConv(sc_ckpt)) => {
+                    ensure!(
+                        sc.channels == sc_ckpt.channels && sc.kernel_len == sc_ckpt.kernel_len,
+                        "layer {idx} ShortConv geometry mismatch: cache=({}, {}), checkpoint=({}, {})",
+                        sc.channels,
+                        sc.kernel_len,
+                        sc_ckpt.channels,
+                        sc_ckpt.kernel_len
+                    );
+                }
+                (LayerStorage::GatedDeltaNet(gdn), LayerCheckpoint::GatedDeltaNet(gdn_ckpt)) => {
+                    ensure!(
+                        gdn.conv.channels == gdn_ckpt.conv.channels
+                            && gdn.conv.kernel_len == gdn_ckpt.conv.kernel_len
+                            && gdn.num_v_heads == gdn_ckpt.num_v_heads
+                            && gdn.key_dim == gdn_ckpt.key_dim
+                            && gdn.val_dim == gdn_ckpt.val_dim,
+                        "layer {idx} GatedDeltaNet geometry mismatch"
+                    );
+                }
+                _ => {
+                    bail!("layer {idx} kind mismatch between KvCache and KvPrefixCheckpoint");
+                }
+            }
+        }
+
+        // Pass 2: Apply exact restoration.
+        self.seq_len = ckpt.seq_len;
+        for (layer, snap) in self.layers.iter_mut().zip(ckpt.layers.iter()) {
+            match (layer, snap) {
+                (
+                    LayerStorage::Attention(attn),
+                    LayerCheckpoint::FullAttention { tokens_written },
+                ) => {
+                    attn.truncate(*tokens_written);
+                }
+                (
+                    LayerStorage::Attention(attn),
+                    LayerCheckpoint::SlidingWindow {
+                        tokens_written,
+                        evicted_before,
+                        pages,
+                        ..
+                    },
+                ) => {
+                    attn.tokens_written = *tokens_written;
+                    attn.evicted_before = *evicted_before;
+                    attn.pages.truncate(pages.len());
+                    for (i, src_page) in pages.iter().enumerate() {
+                        if let Some(dst_page) = attn.pages.get_mut(i) {
+                            if !dst_page.copy_from(src_page) {
+                                *dst_page = src_page.clone();
+                            }
+                        } else {
+                            attn.pages.push(src_page.clone());
+                        }
+                    }
+                }
+                (LayerStorage::ShortConv(sc), LayerCheckpoint::ShortConv(sc_ckpt)) => {
+                    sc.buf.copy_from_slice(&sc_ckpt.buf);
+                    sc.cursor = sc_ckpt.cursor;
+                }
+                (LayerStorage::GatedDeltaNet(gdn), LayerCheckpoint::GatedDeltaNet(gdn_ckpt)) => {
+                    gdn.conv.buf.copy_from_slice(&gdn_ckpt.conv.buf);
+                    gdn.conv.cursor = gdn_ckpt.conv.cursor;
+                    gdn.recurrent.copy_from_slice(&gdn_ckpt.recurrent);
+                }
+                _ => unreachable!("layer kinds validated in pass 1"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact measured heap byte footprint of `ckpt` (`AGENTS.md` Rule 4:
+    /// measured, not estimated; `FullAttention` layers contribute `0` bytes).
+    #[inline]
+    pub fn checkpoint_bytes(ckpt: &KvPrefixCheckpoint) -> usize {
+        ckpt.measured_bytes()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LayerCheckpoint {
+    /// Append-only FullAttention layer: zero page bytes duplicated; restored
+    /// in `O(1)` by truncating `tokens_written`.
+    FullAttention { tokens_written: usize },
+    /// Complete snapshot of a bounded SlidingWindowAttention ring buffer.
+    SlidingWindow {
+        n_kv_heads: usize,
+        head_dim: usize,
+        window_size: usize,
+        slot_capacity: usize,
+        tokens_written: usize,
+        evicted_before: usize,
+        pages: Vec<KvPage>,
+    },
+    /// Complete snapshot of a causal `ShortConv` ring buffer.
+    ShortConv(ShortConvState),
+    /// Complete snapshot of a `GatedDeltaNet` recurrent matrix + conv1d ring.
+    GatedDeltaNet(GatedDeltaNetState),
+}
+
+/// Compact, lossless multi-turn prefix checkpoint for a [`KvCache`].
+///
+/// Captures `seq_len`, an optional prefix `token_hash`, and **only** the small
+/// non-append-only states (`SlidingWindowAttention` rings, `ShortConv` causal
+/// rings, and `GatedDeltaNet` recurrent matrices). `FullAttention` pages are
+/// never duplicated because they are append-only and restored in `O(1)` via
+/// truncation when restoring to `ckpt.seq_len <= cache.seq_len()`.
+#[derive(Debug, Clone)]
+pub struct KvPrefixCheckpoint {
+    /// Logical sequence length at capture time.
+    pub seq_len: usize,
+    /// Optional 64-bit FNV-1a fingerprint of the prefix token IDs (`0` if unset).
+    pub token_hash: u64,
+    precision: KvPrecision,
+    num_layers: usize,
+    page_tokens: usize,
+    layers: Vec<LayerCheckpoint>,
+}
+
+impl KvPrefixCheckpoint {
+    /// Logical sequence length captured by this checkpoint.
+    #[inline]
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    /// Prefix token fingerprint recorded with this checkpoint (`0` if unset).
+    #[inline]
+    pub fn token_hash(&self) -> u64 {
+        self.token_hash
+    }
+
+    /// Attach a 64-bit prefix token fingerprint to this checkpoint.
+    #[inline]
+    pub fn with_token_hash(mut self, token_hash: u64) -> Self {
+        self.token_hash = token_hash;
+        self
+    }
+
+    /// Active [`KvPrecision`] of the checkpointed cache.
+    #[inline]
+    pub fn precision(&self) -> KvPrecision {
+        self.precision
+    }
+
+    /// Number of layers represented in this checkpoint.
+    #[inline]
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    /// Compute a deterministic 64-bit FNV-1a fingerprint for a prefix token
+    /// sequence (`token_ids`) with zero external dependencies.
+    pub fn hash_token_ids(token_ids: &[u32]) -> u64 {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0100_0000_01b3;
+        let mut h = FNV_OFFSET_BASIS;
+        for &tok in token_ids {
+            for b in tok.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+        }
+        h ^= token_ids.len() as u64;
+        h.wrapping_mul(FNV_PRIME)
+    }
+
+    /// Exact measured heap bytes retained by this checkpoint across all SWA
+    /// rings and recurrent states (`FullAttention` layers contribute `0` B).
+    pub fn measured_bytes(&self) -> usize {
+        self.layers.iter().fold(0usize, |acc, layer| {
+            let bytes = match layer {
+                LayerCheckpoint::FullAttention { .. } => 0,
+                LayerCheckpoint::SlidingWindow { pages, .. } => {
+                    pages.iter().map(KvPage::allocated_bytes).sum()
+                }
+                LayerCheckpoint::ShortConv(sc) => sc.allocated_bytes(),
+                LayerCheckpoint::GatedDeltaNet(gdn) => gdn.allocated_bytes(),
+            };
+            acc.saturating_add(bytes)
+        })
+    }
+}
+
+/// Measure the exact heap byte footprint of a [`KvPrefixCheckpoint`]
+/// (`AGENTS.md` Rule 4: measured, not estimated).
+#[inline]
+pub fn checkpoint_bytes(ckpt: &KvPrefixCheckpoint) -> usize {
+    ckpt.measured_bytes()
 }
 
 // ============================================================================
@@ -2914,5 +3328,348 @@ mod tests {
             resolve_auto_kv_plan(256, bonsai_weight_bytes, true, &bonsai_like_specs, 4_096)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn can_truncate_prefix_losslessly_catches_swa_wrap_and_recurrent_layers() {
+        // 1. SWA cache with window = 512 (plus a larger SWA window = 1024): min_swa_window == 512.
+        let swa_specs = vec![
+            KvLayerSpec::full_attention(0, 1, 32),
+            KvLayerSpec::sliding_window(1, 1, 32, 512),
+            KvLayerSpec::sliding_window(2, 1, 32, 1024),
+        ];
+        let mut swa_cache = KvCache::new(swa_specs, 2048, KvPrecision::Q8_0).unwrap();
+        assert_eq!(swa_cache.min_swa_window(), Some(512));
+        assert!(!swa_cache.has_recurrent_layers());
+
+        let k = synthetic_vec(32, 1);
+        let v = synthetic_vec(32, 2);
+
+        // Append 300 tokens (< window 512): truncation to 100 is strictly lossless.
+        for pos in 0..300usize {
+            swa_cache.append_kv(0, pos, &k, &v).unwrap();
+            swa_cache.append_kv(1, pos, &k, &v).unwrap();
+            swa_cache.append_kv(2, pos, &k, &v).unwrap();
+        }
+        assert_eq!(swa_cache.seq_len(), 300);
+        assert!(swa_cache.can_truncate_prefix_losslessly(100));
+        assert!(swa_cache.can_truncate_prefix_losslessly(300));
+        assert!(swa_cache.can_truncate_prefix_losslessly(0));
+        assert!(!swa_cache.can_truncate_prefix_losslessly(301));
+
+        // Append through 600 tokens (> window 512): ring wrapped and overwrote 0..88.
+        for pos in 300..600usize {
+            swa_cache.append_kv(0, pos, &k, &v).unwrap();
+            swa_cache.append_kv(1, pos, &k, &v).unwrap();
+            swa_cache.append_kv(2, pos, &k, &v).unwrap();
+        }
+        assert_eq!(swa_cache.seq_len(), 600);
+        assert!(
+            !swa_cache.can_truncate_prefix_losslessly(550),
+            "SWA wrap-around overwrite at seq_len=600, window=512 must reject target=550"
+        );
+        assert!(
+            !swa_cache.can_truncate_prefix_losslessly(100),
+            "SWA wrap-around overwrite must reject target=100"
+        );
+        assert!(
+            swa_cache.can_truncate_prefix_losslessly(600),
+            "exact tip continuation target == seq_len requires no rollback"
+        );
+        assert!(!swa_cache.can_truncate_prefix_losslessly(601));
+
+        // Even after a manual truncate to 400 (<= 512), evicted_before=88 > 0 must still block lossless truncate!
+        swa_cache.truncate(400);
+        assert!(!swa_cache.can_truncate_prefix_losslessly(300));
+
+        // 2. FullAttention-only cache: min_swa_window == None, any target <= seq_len is lossless.
+        let full_specs = vec![KvLayerSpec::full_attention(0, 2, 32)];
+        let mut full_cache = KvCache::new(full_specs, 1024, KvPrecision::F16).unwrap();
+        assert_eq!(full_cache.min_swa_window(), None);
+        assert!(!full_cache.has_recurrent_layers());
+        let k2 = synthetic_vec(64, 3);
+        let v2 = synthetic_vec(64, 4);
+        for pos in 0..600usize {
+            full_cache.append_kv(0, pos, &k2, &v2).unwrap();
+        }
+        assert!(full_cache.can_truncate_prefix_losslessly(550));
+        assert!(full_cache.can_truncate_prefix_losslessly(100));
+        assert!(full_cache.can_truncate_prefix_losslessly(0));
+        assert!(!full_cache.can_truncate_prefix_losslessly(601));
+
+        // 3. Hybrid recurrent cache (ShortConv + GatedDeltaNet): cannot truncate backwards losslessly.
+        let rec_specs = vec![
+            KvLayerSpec::full_attention(0, 1, 32),
+            KvLayerSpec::short_conv(1, 64, 4),
+            KvLayerSpec::gated_delta_net(2, 32, 4, 2, 8, 8),
+        ];
+        let mut rec_cache = KvCache::new(rec_specs, 512, KvPrecision::Q8_0).unwrap();
+        assert_eq!(rec_cache.min_swa_window(), None);
+        assert!(rec_cache.has_recurrent_layers());
+        for pos in 0..20usize {
+            rec_cache.append_kv(0, pos, &k, &v).unwrap();
+        }
+        assert!(!rec_cache.can_truncate_prefix_losslessly(10));
+        assert!(!rec_cache.can_truncate_prefix_losslessly(0));
+        assert!(rec_cache.can_truncate_prefix_losslessly(20));
+        assert!(!rec_cache.can_truncate_prefix_losslessly(21));
+    }
+
+    #[test]
+    fn prefix_checkpoint_capture_append_50_and_restore_is_bit_identical() {
+        let head_dim = 64usize;
+        let n_kv_heads = 2usize;
+        let swa_window = 32usize;
+        let sc_channels = 48usize;
+        let sc_kernel = 5usize; // history_len = 4
+        let gdn_conv_ch = 32usize;
+        let gdn_conv_k = 4usize; // history_len = 3
+        let gdn_heads = 4usize;
+        let gdn_kd = 16usize;
+        let gdn_vd = 16usize;
+
+        for precision in [
+            KvPrecision::F32,
+            KvPrecision::Q8_0,
+            KvPrecision::RotatedQ4_0,
+        ] {
+            let specs = vec![
+                KvLayerSpec::full_attention(0, n_kv_heads, head_dim),
+                KvLayerSpec::sliding_window(1, n_kv_heads, head_dim, swa_window),
+                KvLayerSpec::short_conv(2, sc_channels, sc_kernel),
+                KvLayerSpec::gated_delta_net(3, gdn_conv_ch, gdn_conv_k, gdn_heads, gdn_kd, gdn_vd),
+            ];
+            let mut cache = KvCache::new(specs, 512, precision).unwrap();
+
+            // Helper to deterministically step all 4 layers at token position `pos` with branch `salt`.
+            let step_token = |c: &mut KvCache, pos: usize, salt: usize| {
+                let k = synthetic_vec(n_kv_heads * head_dim, pos * 17 + salt * 997 + 1);
+                let v = synthetic_vec(n_kv_heads * head_dim, pos * 19 + salt * 997 + 2);
+                c.append_kv(0, pos, &k, &v).unwrap();
+                c.append_kv(1, pos, &k, &v).unwrap();
+
+                let sc_in = synthetic_vec(sc_channels, pos * 23 + salt * 997 + 3);
+                c.shortconv_state_mut(2).unwrap().push(&sc_in).unwrap();
+
+                let gdn_conv_in = synthetic_vec(gdn_conv_ch, pos * 29 + salt * 997 + 4);
+                let gdn = c.gdn_state_mut(3).unwrap();
+                gdn.conv_mut().push(&gdn_conv_in).unwrap();
+                for h in 0..gdn_heads {
+                    let mat = gdn.head_state_mut(h).unwrap();
+                    for (i, slot) in mat.iter_mut().enumerate() {
+                        *slot = *slot * 0.95
+                            + (((pos + h * 7 + i + salt * 13) % 31) as f32 - 15.0) * 0.01;
+                    }
+                }
+            };
+
+            // Prefill 45 tokens (past SWA window 32 so ring has wrapped with evicted_before = 13).
+            let capture_len = 45usize;
+            for pos in 0..capture_len {
+                step_token(&mut cache, pos, 0);
+            }
+            assert_eq!(cache.seq_len(), capture_len);
+            assert_eq!(cache.valid_range(0, capture_len), 0..45);
+            assert_eq!(cache.valid_range(1, capture_len), 13..45);
+
+            // Record exact ground-truth state at capture time.
+            let mut ref_full_k = Vec::new();
+            let mut ref_full_v = Vec::new();
+            let mut tmp_k = vec![0.0f32; head_dim];
+            let mut tmp_v = vec![0.0f32; head_dim];
+            for pos in 0..capture_len {
+                for h in 0..n_kv_heads {
+                    cache.read_k_head(0, pos, h, &mut tmp_k).unwrap();
+                    cache.read_v_head(0, pos, h, &mut tmp_v).unwrap();
+                    ref_full_k.push(tmp_k.clone());
+                    ref_full_v.push(tmp_v.clone());
+                }
+            }
+            let mut ref_swa_k = Vec::new();
+            let mut ref_swa_v = Vec::new();
+            for pos in 13..capture_len {
+                for h in 0..n_kv_heads {
+                    cache.read_k_head(1, pos, h, &mut tmp_k).unwrap();
+                    cache.read_v_head(1, pos, h, &mut tmp_v).unwrap();
+                    ref_swa_k.push(tmp_k.clone());
+                    ref_swa_v.push(tmp_v.clone());
+                }
+            }
+            let ref_sc_cursor = cache.shortconv_state(2).unwrap().cursor();
+            let ref_sc_lags: Vec<Vec<f32>> = (1..sc_kernel)
+                .map(|lag| {
+                    cache
+                        .shortconv_state(2)
+                        .unwrap()
+                        .history_lag(lag)
+                        .unwrap()
+                        .to_vec()
+                })
+                .collect();
+            let ref_gdn_conv_cursor = cache.gdn_state(3).unwrap().conv().cursor();
+            let ref_gdn_conv_lags: Vec<Vec<f32>> = (1..gdn_conv_k)
+                .map(|lag| {
+                    cache
+                        .gdn_state(3)
+                        .unwrap()
+                        .conv()
+                        .history_lag(lag)
+                        .unwrap()
+                        .to_vec()
+                })
+                .collect();
+            let ref_gdn_heads: Vec<Vec<f32>> = (0..gdn_heads)
+                .map(|h| cache.gdn_state(3).unwrap().head_state(h).unwrap().to_vec())
+                .collect();
+
+            // Capture compact checkpoint (FullAttention must contribute 0 bytes!).
+            let prefix_tokens: Vec<u32> = (1000..1000 + capture_len as u32).collect();
+            let hash = KvPrefixCheckpoint::hash_token_ids(&prefix_tokens);
+            let ckpt = cache.capture_prefix_checkpoint().with_token_hash(hash);
+            assert_eq!(ckpt.seq_len(), capture_len);
+            assert_eq!(ckpt.token_hash(), hash);
+            assert_eq!(ckpt.precision(), precision);
+            assert_eq!(ckpt.num_layers(), 4);
+
+            let expected_ckpt_bytes = cache.attention_layer(1).unwrap().allocated_bytes()
+                + cache.shortconv_state(2).unwrap().allocated_bytes()
+                + cache.gdn_state(3).unwrap().allocated_bytes();
+            assert_eq!(KvCache::checkpoint_bytes(&ckpt), expected_ckpt_bytes);
+            assert_eq!(checkpoint_bytes(&ckpt), expected_ckpt_bytes);
+            assert!(
+                KvCache::checkpoint_bytes(&ckpt) < cache.stats().allocated_bytes,
+                "FullAttention pages must NOT be duplicated inside KvPrefixCheckpoint"
+            );
+
+            // Append 50 more tokens (45..95), completely wrapping the 32-token SWA ring
+            // and heavily mutating ShortConv + GatedDeltaNet states.
+            for pos in capture_len..(capture_len + 50) {
+                step_token(&mut cache, pos, 1);
+            }
+            assert_eq!(cache.seq_len(), capture_len + 50);
+            assert_eq!(cache.valid_range(1, capture_len + 50), 63..95);
+
+            // Restore checkpoint and verify 100% bit-identical state across every layer.
+            cache.restore_prefix_checkpoint(&ckpt).unwrap();
+            assert_eq!(cache.seq_len(), capture_len);
+            assert_eq!(cache.valid_range(0, capture_len), 0..45);
+            assert_eq!(cache.valid_range(1, capture_len), 13..45);
+            assert!(cache.read_k_head(1, 12, 0, &mut tmp_k).is_err());
+
+            let mut idx = 0usize;
+            for pos in 0..capture_len {
+                for h in 0..n_kv_heads {
+                    cache.read_k_head(0, pos, h, &mut tmp_k).unwrap();
+                    cache.read_v_head(0, pos, h, &mut tmp_v).unwrap();
+                    assert_eq!(
+                        tmp_k.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_full_k[idx]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{precision} FullAttention K mismatch at pos={pos} head={h}"
+                    );
+                    assert_eq!(
+                        tmp_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_full_v[idx]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{precision} FullAttention V mismatch at pos={pos} head={h}"
+                    );
+                    idx += 1;
+                }
+            }
+
+            let mut swa_idx = 0usize;
+            for pos in 13..capture_len {
+                for h in 0..n_kv_heads {
+                    cache.read_k_head(1, pos, h, &mut tmp_k).unwrap();
+                    cache.read_v_head(1, pos, h, &mut tmp_v).unwrap();
+                    assert_eq!(
+                        tmp_k.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_swa_k[swa_idx]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{precision} SWA K mismatch at pos={pos} head={h}"
+                    );
+                    assert_eq!(
+                        tmp_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_swa_v[swa_idx]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{precision} SWA V mismatch at pos={pos} head={h}"
+                    );
+                    swa_idx += 1;
+                }
+            }
+
+            assert_eq!(cache.shortconv_state(2).unwrap().cursor(), ref_sc_cursor);
+            for lag in 1..sc_kernel {
+                let got = cache.shortconv_state(2).unwrap().history_lag(lag).unwrap();
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_sc_lags[lag - 1]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "{precision} ShortConv lag={lag} mismatch"
+                );
+            }
+
+            assert_eq!(
+                cache.gdn_state(3).unwrap().conv().cursor(),
+                ref_gdn_conv_cursor
+            );
+            for lag in 1..gdn_conv_k {
+                let got = cache.gdn_state(3).unwrap().conv().history_lag(lag).unwrap();
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_gdn_conv_lags[lag - 1]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "{precision} GDN conv lag={lag} mismatch"
+                );
+            }
+            for (h, ref_head) in ref_gdn_heads.iter().enumerate() {
+                let got = cache.gdn_state(3).unwrap().head_state(h).unwrap();
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_head.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{precision} GDN head={h} matrix mismatch"
+                );
+            }
+
+            // Branching multi-turn reuse: append a second distinct continuation and restore again.
+            for pos in capture_len..(capture_len + 20) {
+                step_token(&mut cache, pos, 2);
+            }
+            cache.restore_prefix_checkpoint(&ckpt).unwrap();
+            assert_eq!(cache.seq_len(), capture_len);
+            assert_eq!(
+                cache.gdn_state(3).unwrap().head_state(0).unwrap(),
+                ref_gdn_heads[0].as_slice()
+            );
+
+            // Clearing the cache sets seq_len = 0 < ckpt.seq_len -> restore must reject honestly.
+            cache.clear();
+            assert!(cache.restore_prefix_checkpoint(&ckpt).is_err());
+        }
+
+        // Mismatched topology / precision must fail atomically without mutating target cache.
+        let specs_a = vec![KvLayerSpec::full_attention(0, 2, 64)];
+        let specs_b = vec![KvLayerSpec::sliding_window(0, 2, 64, 32)];
+        let mut cache_a = KvCache::new(specs_a, 128, KvPrecision::F32).unwrap();
+        let mut cache_b = KvCache::new(specs_b, 128, KvPrecision::F32).unwrap();
+        let k = synthetic_vec(128, 7);
+        let v = synthetic_vec(128, 8);
+        cache_a.append_kv(0, 0, &k, &v).unwrap();
+        cache_b.append_kv(0, 0, &k, &v).unwrap();
+        let ckpt_a = cache_a.capture_prefix_checkpoint();
+        assert!(cache_b.restore_prefix_checkpoint(&ckpt_a).is_err());
+        assert_eq!(cache_b.seq_len(), 1);
     }
 }

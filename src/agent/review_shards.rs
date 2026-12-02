@@ -285,6 +285,24 @@ pub(crate) enum ShardFailure {
     /// Dropped at the synthesis reserve — the harness's own cut, no
     /// evidence about the endpoint.
     ReserveCut,
+    /// Task cancellation or hard budget stop — not an endpoint failure and
+    /// must not be retried or counted against the breaker.
+    Cancelled,
+}
+
+/// Whether a shard error may be retried once by [`schedule_shards`].
+pub(crate) trait RetryableShardError {
+    fn is_retryable(&self) -> bool {
+        true
+    }
+}
+
+impl RetryableShardError for String {}
+
+impl RetryableShardError for ShardError {
+    fn is_retryable(&self) -> bool {
+        self.kind != ShardFailure::Cancelled
+    }
 }
 
 /// A failed shard attempt: its kind (for the breaker) and what happened.
@@ -378,6 +396,9 @@ impl ShardBreaker {
         match outcome {
             Err(ShardFailure::ReserveCut) => {
                 self.reserve_cuts += 1;
+                return None;
+            }
+            Err(ShardFailure::Cancelled) => {
                 return None;
             }
             Ok(()) => self.counted.push(None),
@@ -517,6 +538,7 @@ pub(crate) async fn schedule_shards<T, E, C, Fut, G, D, B>(
     mut breaker: B,
 ) -> ScheduleTotals
 where
+    E: RetryableShardError,
     C: Fn(usize, u8) -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
     G: FnMut() -> Dispatch,
@@ -575,6 +597,9 @@ where
         }
         match result {
             Ok(_) => totals.succeeded.push(i),
+            Err(ref e) if !e.is_retryable() => {
+                totals.not_run.push(i);
+            }
             Err(_) if attempt == 0 => {
                 totals.retried += 1;
                 queue.push_back((i, 1));
@@ -1357,8 +1382,10 @@ impl Agent {
                     synthesis_reserve_secs(max, self.call_forecast().answer_secs()),
                 )
             });
+        let shard_cancel = self.cancel_token();
         let call = |i: usize, attempt: u8| {
             let client = client.clone();
+            let cancel = std::sync::Arc::clone(&shard_cancel);
             let governor = std::sync::Arc::clone(&governor);
             let messages = prompts[i].clone();
             let first = attempt == 0;
@@ -1383,17 +1410,24 @@ impl Agent {
                     spec.thinking_off()
                 };
                 let _longest = LongestGuard(longest_ref, tokio::time::Instant::now());
-                let response = client.side_chat(messages, spec).await.map_err(|e| {
-                    let kind = if e
-                        .chain()
-                        .any(|c| c.is::<crate::api::client::SideCallTimeout>())
-                    {
-                        ShardFailure::Timeout
-                    } else {
-                        ShardFailure::Transport
-                    };
-                    ShardError::new(kind, format!("{e:#}"))
-                })?;
+                let response =
+                    super::side_chat_cancelable(&client, Some(cancel.as_ref()), messages, spec)
+                        .await
+                        .map_err(|e| {
+                            let kind = if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                || super::is_cancellation_or_hard_budget_error(&e)
+                            {
+                                ShardFailure::Cancelled
+                            } else if e
+                                .chain()
+                                .any(|c| c.is::<crate::api::client::SideCallTimeout>())
+                            {
+                                ShardFailure::Timeout
+                            } else {
+                                ShardFailure::Transport
+                            };
+                            ShardError::new(kind, format!("{e:#}"))
+                        })?;
                 let text = response
                     .choices
                     .first()
@@ -1495,6 +1529,14 @@ impl Agent {
                             if attempt > 0 { " on retry" } else { "" },
                             outcome.verified.len(),
                             unverified
+                        )
+                    }
+                    Err(e) if e.kind == ShardFailure::Cancelled => {
+                        let detail: String = e.detail.chars().take(200).collect();
+                        format!(
+                            "shard {}/{} cancelled ({detail}); not retried",
+                            i + 1,
+                            shards.len()
                         )
                     }
                     Err(e) => {
@@ -1638,3 +1680,53 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/unit/agent/review_shards_formal_test.rs"]
 mod formal_conformance;
+
+#[cfg(test)]
+mod cancel_classification_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_shards_are_not_retried_and_never_trip_breaker() {
+        let mut breaker = ShardBreaker::new(2);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let totals = schedule_shards(
+            6,
+            2,
+            Duration::from_millis(5),
+            || Dispatch::Go,
+            |_i, _attempt| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    Err::<(), ShardError>(ShardError::new(
+                        ShardFailure::Cancelled,
+                        "task cancelled",
+                    ))
+                }
+            },
+            |_, _, _| {},
+            |r: &Result<(), ShardError>| {
+                breaker.observe(r.as_ref().map(|_| ()).map_err(|e| e.kind))
+            },
+        )
+        .await;
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            6,
+            "cancelled shards must not be retried"
+        );
+        assert_eq!(totals.retried, 0);
+        assert!(totals.failed.is_empty());
+        assert_eq!(totals.not_run, vec![0, 1, 2, 3, 4, 5]);
+        assert!(
+            totals.tripped.is_none(),
+            "cancelled shards must never trip ShardBreaker: {:?}",
+            totals.tripped
+        );
+        assert_eq!(
+            breaker.failure_counts(),
+            (0, 0, 0, 0),
+            "cancelled shards must not be counted as transport/format/timeout failures"
+        );
+    }
+}

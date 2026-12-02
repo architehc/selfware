@@ -173,19 +173,29 @@ impl Tool for GlobFind {
             };
 
             let mut files = Vec::new();
+            let mut truncated = false;
+            let mut walk_errors = 0usize;
+            let mut first_walk_error: Option<String> = None;
 
             // Walk directory and match against pattern
             for entry in WalkDir::new(base_path)
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(retain_search_entry)
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file() && !e.path_is_symlink())
             {
-                if files.len() >= max_results {
-                    break;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        walk_errors = walk_errors.saturating_add(1);
+                        if first_walk_error.is_none() {
+                            first_walk_error = Some(err.to_string());
+                        }
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_file() || entry.path_is_symlink() {
+                    continue;
                 }
-
                 let path = entry.path();
                 let path_str = path.to_string_lossy();
 
@@ -209,6 +219,10 @@ impl Tool for GlobFind {
                 let match_path = path_str.strip_prefix("./").unwrap_or(&path_str);
 
                 if glob_pattern.matches_with(match_path, glob_options) {
+                    if files.len() >= max_results {
+                        truncated = true;
+                        break;
+                    }
                     let metadata = std::fs::metadata(path).ok();
                     let modified = metadata.as_ref().and_then(|m| {
                         m.modified().ok().map(|t| {
@@ -225,13 +239,17 @@ impl Tool for GlobFind {
                 }
             }
 
-            let truncated = files.len() >= max_results;
-
-            Ok(serde_json::json!({
+            let truncated = truncated || walk_errors > 0;
+            let mut response = serde_json::json!({
                 "files": files,
                 "count": files.len(),
-                "truncated": truncated
-            }))
+                "truncated": truncated,
+                "walk_errors": walk_errors
+            });
+            if let Some(error) = first_walk_error {
+                response["first_walk_error"] = Value::String(error);
+            }
+            Ok(response)
         })
         .await??;
         Ok(result)
@@ -313,25 +331,36 @@ impl Tool for SymbolSearch {
 
             // Build patterns for different symbol types
             let patterns = build_symbol_patterns(symbol_type, name_pattern)?;
+            let name_pattern_lower = name_pattern.to_lowercase();
 
             let mut symbols = Vec::new();
+            let mut total_matches = 0usize;
+            let mut unreadable_files = 0usize;
+            let mut walk_errors = 0usize;
+            let mut first_walk_error: Option<String> = None;
 
             // Walk Rust files
             for entry in WalkDir::new(base_path)
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(retain_search_entry)
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_type().is_file()
-                        && !e.path_is_symlink()
-                        && e.path().extension().map(|ext| ext == "rs").unwrap_or(false)
-                })
             {
-                if symbols.len() >= max_results {
-                    break;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        walk_errors = walk_errors.saturating_add(1);
+                        if first_walk_error.is_none() {
+                            first_walk_error = Some(err.to_string());
+                        }
+                        continue;
+                    }
+                };
+                if !entry.file_type().is_file()
+                    || entry.path_is_symlink()
+                    || entry.path().extension() != Some(std::ffi::OsStr::new("rs"))
+                {
+                    continue;
                 }
-
                 let path = entry.path();
                 let path_str = path.to_string_lossy();
 
@@ -339,7 +368,9 @@ impl Tool for SymbolSearch {
                 // search reads every `.rs` descendant, so a denied
                 // subdirectory inside an allowed root must not be read (the
                 // root itself was validated up front).
-                if validate_tool_path(&path_str, &safety).is_err() {
+                if crate::safety::source_context::path_contains_private_discovery_state(path)
+                    || validate_tool_path(&path_str, &safety).is_err()
+                {
                     continue;
                 }
 
@@ -362,46 +393,70 @@ impl Tool for SymbolSearch {
                             .map_err(std::io::Error::other)
                         }) {
                         Ok(content) => content,
-                        Err(_) => continue,
+                        Err(_) => {
+                            unreadable_files += 1;
+                            continue;
+                        }
                     };
 
-                for (regex, sym_type) in &patterns {
-                    if symbols.len() >= max_results {
-                        break;
+                // Mask comments and string/char literals while preserving
+                // exact 1:1 line numbering so `// fn foo` and `"fn foo"`
+                // are never reported as definitions.
+                let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+                    &content,
+                    crate::tools::introspect::parser::Language::Rust,
+                );
+
+                for (line_num, (raw_line, masked_line)) in
+                    content.lines().zip(masked.lines()).enumerate()
+                {
+                    if masked_line.trim().is_empty() {
+                        continue;
                     }
+                    for (regex, sym_type) in &patterns {
+                        if let Some(caps) = regex.captures(masked_line) {
+                            let symbol_name = caps
+                                .get(1)
+                                .or_else(|| caps.get(2))
+                                .map(|m| m.as_str())
+                                .unwrap_or("");
 
-                    for (line_num, line) in content.lines().enumerate() {
-                        if symbols.len() >= max_results {
-                            break;
-                        }
-
-                        if let Some(caps) = regex.captures(line) {
-                            let symbol_name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-
-                            // Verify the name matches our pattern
-                            if !symbol_name
-                                .to_lowercase()
-                                .contains(&name_pattern.to_lowercase())
+                            if symbol_name.is_empty()
+                                || !symbol_name.to_lowercase().contains(&name_pattern_lower)
                             {
                                 continue;
                             }
 
-                            symbols.push(Symbol {
-                                name: symbol_name.to_string(),
-                                symbol_type: sym_type.to_string(),
-                                file: path_str.to_string(),
-                                line: (line_num + 1) as u32,
-                                signature: line.trim().to_string(),
-                            });
+                            total_matches += 1;
+                            if symbols.len() < max_results {
+                                symbols.push(Symbol {
+                                    name: symbol_name.to_string(),
+                                    symbol_type: sym_type.to_string(),
+                                    file: path_str.to_string(),
+                                    line: (line_num + 1) as u32,
+                                    signature: raw_line.trim().to_string(),
+                                });
+                            }
+                            break;
                         }
                     }
                 }
             }
 
-            Ok(serde_json::json!({
+            let truncated = total_matches > symbols.len() || walk_errors > 0;
+
+            let mut response = serde_json::json!({
                 "symbols": symbols,
-                "count": symbols.len()
-            }))
+                "count": symbols.len(),
+                "total_matches": total_matches,
+                "truncated": truncated,
+                "unreadable_files": unreadable_files,
+                "walk_errors": walk_errors,
+            });
+            if let Some(error) = first_walk_error {
+                response["first_walk_error"] = Value::String(error);
+            }
+            Ok(response)
         })
         .await??;
         Ok(result)
@@ -424,15 +479,26 @@ struct SymbolRegexes {
     mod_pattern: Regex,
 }
 
-static SYMBOL_REGEXES: Lazy<SymbolRegexes> = Lazy::new(|| SymbolRegexes {
-    fn_pattern: Regex::new(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)").unwrap(),
-    struct_pattern: Regex::new(r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)").unwrap(),
-    enum_pattern: Regex::new(r"(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(\w+)").unwrap(),
-    trait_pattern: Regex::new(r"(?:pub(?:\s*\([^)]*\))?\s+)?trait\s+(\w+)").unwrap(),
-    impl_pattern: Regex::new(r"impl(?:<[^>]*>)?\s+(?:(\w+)|(?:\w+\s+for\s+(\w+)))").unwrap(),
-    const_pattern: Regex::new(r"(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(\w+)").unwrap(),
-    type_pattern: Regex::new(r"(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(\w+)").unwrap(),
-    mod_pattern: Regex::new(r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)").unwrap(),
+static SYMBOL_REGEXES: Lazy<SymbolRegexes> = Lazy::new(|| {
+    SymbolRegexes {
+    fn_pattern: Regex::new(
+        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)",
+    )
+    .unwrap(),
+    struct_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)").unwrap(),
+    enum_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(\w+)").unwrap(),
+    trait_pattern: Regex::new(
+        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)",
+    )
+    .unwrap(),
+    impl_pattern: Regex::new(
+        r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:(\w+)\s*(?:<[^>]*>)?\s*(?:\{|where\b|;|$)|[\w:]+(?:<[^>]*>)?\s+for\s+(\w+))",
+    )
+    .unwrap(),
+    const_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(\w+)\s*:").unwrap(),
+    type_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(\w+)").unwrap(),
+    mod_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)").unwrap(),
+}
 });
 
 /// Build regex patterns for different Rust symbol types.

@@ -35,70 +35,78 @@ struct CheckpointEnvelope {
 }
 
 impl CheckpointEnvelope {
-    /// Get or create the HMAC key for checkpoint integrity verification.
+    fn hmac_key_default_path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("selfware")
+            .join("checkpoint_hmac_key")
+    }
+
+    /// Load an existing 32-byte HMAC key from `path` or generate and atomically
+    /// persist a new one under an advisory file lock.
     ///
-    /// This function attempts to load an existing key from the data directory.
-    /// If no key exists or the key file is invalid, a new random key is generated
-    /// and persisted to disk with restrictive permissions (0o600 on Unix).
-    ///
-    /// # Returns
-    /// A 32-byte key for HMAC-SHA-256 operations.
-    fn get_hmac_key() -> Vec<u8> {
-        static CACHED_KEY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        CACHED_KEY
-            .get_or_init(|| {
-                let path = dirs::data_local_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("selfware")
-                    .join("checkpoint_hmac_key");
-                let key_lock = path
-                    .parent()
-                    .and_then(|parent| ensure_private_checkpoint_dir(parent).ok())
-                    .and_then(|_| FileLock::acquire(&path).ok());
+    /// Never falls back to an unpersisted in-memory key: if acquiring the lock,
+    /// reading an existing file, or persisting a newly generated key fails,
+    /// returns `Err` so callers never write a checkpoint whose HMAC cannot be
+    /// verified by a subsequent process.
+    pub(crate) fn load_or_create_hmac_key_at(path: &std::path::Path) -> Result<[u8; 32]> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_private_checkpoint_dir(parent)
+                .with_context(|| format!("Failed to secure HMAC key directory {:?}", parent))?;
+        }
+        let _key_lock = FileLock::acquire(path).with_context(|| {
+            format!(
+                "Failed to acquire the checkpoint HMAC key lock at {:?}",
+                path
+            )
+        })?;
 
-                // Try to load an existing regular file without following a
-                // pre-seeded symlink at the key path.
-                if let Ok(mut file) = open_regular_checkpoint_file(&path, "checkpoint HMAC key") {
-                    let mut key = Vec::new();
-                    if file.read_to_end(&mut key).is_ok() {
-                        if key.len() == 32 {
-                            return key;
-                        }
-                        tracing::warn!(
-                            "Existing HMAC key at {:?} has invalid length (expected 32, got {}). Generating new key.",
-                            path,
-                            key.len()
-                        );
-                    }
-                }
-
-                // Generate new key
-                let mut key = vec![0u8; 32];
-                rand::Rng::fill_bytes(&mut rand::rng(), &mut key);
-
-                // Attempt to persist the key with best-effort error handling
-                if key_lock.is_none() {
-                    tracing::warn!(
-                        "Failed to acquire the checkpoint HMAC key lock at {:?}; using an ephemeral key for this session.",
-                        path
-                    );
-                } else if let Err(e) = Self::persist_hmac_key(&path, &key) {
-                    tracing::warn!(
-                        "Failed to persist HMAC key to {:?}: {}. Key will be ephemeral for this session.",
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                let file = open_regular_checkpoint_file(path, "checkpoint HMAC key")?;
+                let mut key = Vec::with_capacity(33);
+                file.take(33)
+                    .read_to_end(&mut key)
+                    .with_context(|| format!("Failed to read checkpoint HMAC key at {:?}", path))?;
+                let arr: [u8; 32] = key.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!(
+                        "Corrupt checkpoint HMAC key at {:?} (expected 32 bytes, found {}); refusing to overwrite",
                         path,
-                        e
-                    );
-                }
+                        key.len()
+                    )
+                })?;
+                return Ok(arr);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to inspect checkpoint HMAC key at {:?}", path)
+                });
+            }
+        }
 
-                key
-            })
-            .clone()
+        let mut key = [0u8; 32];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut key);
+        Self::persist_hmac_key(path, &key)?;
+        Ok(key)
+    }
+
+    /// Get or create the durable 32-byte HMAC key for checkpoint integrity
+    /// verification. Caches the key in `OnceLock` ONLY after it has been
+    /// durably read from or persisted to disk.
+    fn get_hmac_key() -> Result<[u8; 32]> {
+        static CACHED_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        if let Some(key) = CACHED_KEY.get() {
+            return Ok(*key);
+        }
+        let key = Self::load_or_create_hmac_key_at(&Self::hmac_key_default_path())?;
+        let _ = CACHED_KEY.set(key);
+        Ok(*CACHED_KEY.get().unwrap_or(&key))
     }
 
     /// Persist the HMAC key to disk with appropriate permissions.
-    fn persist_hmac_key(path: &PathBuf, key: &[u8]) -> Result<()> {
-        // Ensure parent directory exists
-        if let Some(parent) = path.parent() {
+    fn persist_hmac_key(path: &std::path::Path, key: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_checkpoint_dir(parent)
                 .with_context(|| format!("Failed to secure HMAC key directory {:?}", parent))?;
         }
@@ -107,14 +115,21 @@ impl CheckpointEnvelope {
         Ok(())
     }
 
-    /// Create a new envelope by computing the HMAC-SHA-256 hash of the payload.
-    fn wrap(payload: serde_json::Value) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn wrap_with_key_path(
+        payload: serde_json::Value,
+        key_path: &std::path::Path,
+    ) -> Result<Self> {
+        let key = Self::load_or_create_hmac_key_at(key_path)?;
+        Self::wrap_with_key(payload, &key)
+    }
+
+    fn wrap_with_key(payload: serde_json::Value, key: &[u8; 32]) -> Result<Self> {
         use hmac::{Hmac, Mac};
         let canonical =
             serde_json::to_string(&payload).context("Failed to serialize payload for hashing")?;
 
-        let mut mac = Hmac::<Sha256>::new_from_slice(&Self::get_hmac_key())
-            .expect("HMAC can take key of any size");
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC can take key of any size");
         mac.update(canonical.as_bytes());
         let hash = hex::encode(mac.finalize().into_bytes());
         Ok(Self {
@@ -123,25 +138,38 @@ impl CheckpointEnvelope {
         })
     }
 
-    /// Verify the integrity of the envelope by recomputing the HMAC.
-    fn verify(&self) -> Result<()> {
+    /// Create a new envelope by computing the HMAC-SHA-256 hash of the payload.
+    fn wrap(payload: serde_json::Value) -> Result<Self> {
+        let key = Self::get_hmac_key()?;
+        Self::wrap_with_key(payload, &key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_with_key_path(&self, key_path: &std::path::Path) -> Result<()> {
+        let key = Self::load_or_create_hmac_key_at(key_path)?;
+        self.verify_with_key(&key)
+    }
+
+    fn verify_with_key(&self, key: &[u8; 32]) -> Result<()> {
         use hmac::{Hmac, Mac};
+        let provided_bytes = hex::decode(&self.sha256).map_err(|_| {
+            anyhow::anyhow!("Checkpoint integrity check failed: invalid HMAC format")
+        })?;
         let canonical = serde_json::to_string(&self.payload)
             .context("Failed to serialize payload for verification")?;
 
-        let mut mac = Hmac::<Sha256>::new_from_slice(&Self::get_hmac_key())
-            .expect("HMAC can take key of any size");
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC can take key of any size");
         mac.update(canonical.as_bytes());
-        let expected = hex::encode(mac.finalize().into_bytes());
-
-        if expected != self.sha256 {
-            bail!(
-                "Checkpoint integrity check failed: expected HMAC {}, got {}",
-                expected,
-                self.sha256
-            );
-        }
+        mac.verify_slice(&provided_bytes).map_err(|_| {
+            anyhow::anyhow!("Checkpoint integrity check failed: HMAC verification mismatch")
+        })?;
         Ok(())
+    }
+
+    /// Verify the integrity of the envelope by recomputing the HMAC.
+    fn verify(&self) -> Result<()> {
+        let key = Self::get_hmac_key()?;
+        self.verify_with_key(&key)
     }
 }
 

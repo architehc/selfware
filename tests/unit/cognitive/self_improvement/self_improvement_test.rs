@@ -1073,3 +1073,36 @@ fn loading_drops_persisted_status_records_and_keeps_real_errors() {
         .iter()
         .all(|r| r.action != "task_execution" || !is_legacy_status_error_message(&r.message)));
 }
+
+#[test]
+fn test_poisoned_rwlocks_recover_without_dropping_learning_records() {
+    use std::sync::Arc;
+    let engine = Arc::new(SelfImprovementEngine::new());
+
+    // Poison all four RwLocks inside SelfImprovementEngine.
+    let e_clone = Arc::clone(&engine);
+    let _ = std::thread::spawn(move || {
+        let _g1 = e_clone.prompt_optimizer.write().unwrap();
+        let _g2 = e_clone.tool_learner.write().unwrap();
+        let _g3 = e_clone.error_learner.write().unwrap();
+        let _g4 = e_clone.usage_analyzer.write().unwrap();
+        panic!("intentional poison");
+    })
+    .join();
+
+    // Subsequent record calls must recover via into_inner() and retain data.
+    engine.record_prompt("fix bug", "bugfix", Outcome::Success, 0.95, 420);
+    engine.record_tool("file_read", "inspecting", Outcome::Success, 12, None);
+    engine.record_error("connection reset", "network", "http", "api_call", None);
+
+    let stats = engine.get_stats();
+    assert_eq!(stats.prompt_stats.unwrap().total_records, 1);
+    assert_eq!(stats.tool_stats.unwrap().total_records, 1);
+    assert_eq!(stats.error_stats.unwrap().total_errors, 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let save_path = dir.path().join("recovered.json");
+    engine
+        .save(&save_path)
+        .expect("save must succeed after poison recovery");
+}

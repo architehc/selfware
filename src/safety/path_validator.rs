@@ -30,7 +30,7 @@ const O_NOFOLLOW: i32 = 0;
 /// I/O layer re-opens through [`PathValidator::open_regular_file`] /
 /// [`open_parent_dir_fd`] and rejects non-regular files there.
 #[cfg(unix)]
-fn open_nofollow_and_resolve(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn open_nofollow_and_resolve(path: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let fd = std::fs::OpenOptions::new()
@@ -41,7 +41,7 @@ fn open_nofollow_and_resolve(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn open_nofollow_and_resolve(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn open_nofollow_and_resolve(path: &Path) -> std::io::Result<PathBuf> {
     path.canonicalize()
 }
 
@@ -253,6 +253,14 @@ pub(crate) fn open_parent_dir_fd(
             ))
         }
     };
+    if name
+        .to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+    {
+        return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+            path: target.display().to_string(),
+        }));
+    }
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -480,6 +488,20 @@ impl PathValidator {
 
     /// Canonicalize and check a file path for safety.
     pub fn validate(&self, path: &str) -> Result<()> {
+        self.validate_impl(path, false)
+    }
+
+    /// Canonicalize and check a directory-creation path (e.g. `mkdir .git`).
+    ///
+    /// Identical to [`Self::validate`], except a not-yet-existing final `.git`
+    /// directory component (exact lowercase `.git`) is permitted so `mkdir .git`
+    /// keeps working while existing `.git` non-directories (gitdir pointer files
+    /// or symlinks) and alternate-case `.GIT` spellings remain refused.
+    pub(crate) fn validate_for_dir_create(&self, path: &str) -> Result<()> {
+        self.validate_impl(path, true)
+    }
+
+    fn validate_impl(&self, path: &str, allow_new_git_dir: bool) -> Result<()> {
         // SECURITY: Reject null bytes early — they can truncate paths at the OS/C-library
         // boundary, allowing an attacker to bypass later validation checks.
         // Example: "/safe/path\0/../../../etc/passwd" could be interpreted as just
@@ -660,25 +682,64 @@ impl PathValidator {
             }
         }
 
+        // Refuse alternate-case `.GIT` components on all platforms (prevents
+        // planting `.GIT` gitdir pointers or directories on case-insensitive
+        // APFS/NTFS volumes) as well as any final `.git` component that is not
+        // an existing real directory (refusing both existing gitdir pointer
+        // files/symlinks and prospective `.git` file/symlink creation; only
+        // explicit directory creation via `validate_for_dir_create` permits a
+        // not-yet-existing lowercase `.git`).
+        for comp in lexical.components().chain(canonical.components()) {
+            if let std::path::Component::Normal(name) = comp {
+                if let Some(s) = name.to_str() {
+                    if s.eq_ignore_ascii_case(".git") && s != ".git" {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                            path: path.to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+        let final_is_dot_git = [lexical.file_name(), canonical.file_name()]
+            .into_iter()
+            .flatten()
+            .any(|n| {
+                n.to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+            });
+        if final_is_dot_git {
+            let meta = std::fs::symlink_metadata(&resolved);
+            let is_existing_dir = meta.as_ref().is_ok_and(|m| m.is_dir());
+            let is_existing_non_dir = meta.as_ref().is_ok_and(|m| !m.is_dir());
+            if is_existing_non_dir || (!allow_new_git_dir && !is_existing_dir) {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                    path: path.to_string(),
+                }));
+            }
+        }
+
         // Always validate denied patterns, even for paths in allowed_paths
         // This prevents accidentally allowing dangerous paths via overly broad allowed_paths
         // Check against denied patterns using both original and canonical paths.
         //
         // Cross-platform: convert `\` to `/` in BOTH the pattern and the input
         // before glob matching, since the `glob` crate treats `\` as an escape
-        // character. This is a no-op on Unix.
+        // character. Match case-insensitively on every platform so `.ENV`,
+        // `.GIT/config`, and `.SSH/id_rsa` cannot bypass lowercase deny globs
+        // on APFS or NTFS.
         let canonical_glob = to_glob_form(&canonical_str);
         let path_glob = to_glob_form(path);
+        let deny_opts = crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS;
         for pattern in &self.config.denied_paths {
             let pattern_glob = to_glob_form(pattern);
             let glob_pattern = glob::Pattern::new(&pattern_glob)?;
 
-            if glob_pattern.matches(&canonical_glob) {
+            if glob_pattern.matches_with(&canonical_glob, deny_opts) {
                 return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                     pattern: pattern.clone(),
                 }));
             }
-            if glob_pattern.matches(&path_glob) {
+            if glob_pattern.matches_with(&path_glob, deny_opts) {
                 return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                     pattern: pattern.clone(),
                 }));
@@ -690,7 +751,7 @@ impl PathValidator {
                     let name_str = name.to_string_lossy();
                     if !pattern.contains('/')
                         && !pattern.contains('\\')
-                        && glob_pattern.matches(&name_str)
+                        && glob_pattern.matches_with(&name_str, deny_opts)
                     {
                         return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                             pattern: pattern.clone(),
@@ -938,7 +999,11 @@ impl PathValidator {
     ) -> Result<(std::fs::File, std::ffi::OsString)> {
         self.validate(path)?;
         let target = self.absolute(path);
-        if target.file_name().is_some_and(|name| name == ".git") {
+        if target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        {
             return Err(SelfwareError::Safety(SafetyError::BlockedPath {
                 path: path.to_string(),
             }));

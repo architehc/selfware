@@ -1084,6 +1084,7 @@ pub async fn run_boot_chat() -> Result<()> {
 
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let stdin = std::io::stdin();

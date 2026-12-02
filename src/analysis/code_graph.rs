@@ -303,7 +303,7 @@ impl GraphEdge {
 }
 
 /// The code graph
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CodeGraph {
     /// Graph name
     pub name: String,
@@ -311,12 +311,20 @@ pub struct CodeGraph {
     pub nodes: HashMap<String, GraphNode>,
     /// All edges
     pub edges: Vec<GraphEdge>,
+    /// Whether an explicit focus filter matched at least one node (defaults to `true` when unfiltered).
+    pub focus_matched: bool,
     /// Index: node name -> node ID
     name_index: HashMap<String, String>,
     /// Index: source node -> outgoing edges
     outgoing: HashMap<String, Vec<usize>>,
     /// Index: target node -> incoming edges
     incoming: HashMap<String, Vec<usize>>,
+}
+
+impl Default for CodeGraph {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
 
 impl CodeGraph {
@@ -326,6 +334,7 @@ impl CodeGraph {
             name: name.to_string(),
             nodes: HashMap::new(),
             edges: Vec::new(),
+            focus_matched: true,
             name_index: HashMap::new(),
             outgoing: HashMap::new(),
             incoming: HashMap::new(),

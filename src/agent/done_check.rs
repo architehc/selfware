@@ -1355,7 +1355,7 @@ impl super::Agent {
                 .max_tokens(DONE_CHECK_MAX_TOKENS)
                 .time_cap_secs(DONE_CHECK_CAP_SECS)
                 .thinking_from(crate::config::TurnWorkload::Planning);
-            let response = self.client.side_chat(messages.clone(), spec).await;
+            let response = self.cancelable_side_chat(messages.clone(), spec).await;
             self.sync_api_usage();
             let response = response.map_err(|e| DoneCheckError::Call(e.to_string()))?;
             crate::output::record_tokens(
@@ -1464,7 +1464,14 @@ impl super::Agent {
         self.last_assistant_response = answer.clone();
         // The answer clears the same gates as any final answer.
         Box::pin(self.attribute_blocking_failures()).await;
-        if let Some(gate_msg) = self.check_completion_gate().await {
+        if self.is_cancelled() {
+            return DoneResolution::Unavailable("cancelled".to_string());
+        }
+        let gate_verdict = self.check_completion_gate().await;
+        if self.is_cancelled() {
+            return DoneResolution::Unavailable("cancelled".to_string());
+        }
+        if let Some(gate_msg) = gate_verdict {
             crate::output::gate_blocked(&gate_msg);
             self.emit_progress(super::progress::ProgressEvent::TurnDecision {
                 decision: "done_check_gate_refused".to_string(),
@@ -1505,6 +1512,9 @@ impl super::Agent {
     pub(super) async fn done_check_before_turn(&mut self) -> Option<DoneResolution> {
         if let Some((trigger, fallback)) = self.done_check.take_pending() {
             let resolution = self.run_done_check(trigger).await;
+            if self.is_cancelled() {
+                return Some(DoneResolution::Unavailable("cancelled".to_string()));
+            }
             if let (DoneResolution::Unavailable(_), Some(directive)) = (&resolution, fallback) {
                 self.emit_progress(super::progress::ProgressEvent::GuardFired {
                     kind: "finish_stall_nudge".to_string(),

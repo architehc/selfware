@@ -460,6 +460,25 @@ impl StdioTransport {
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
     ) -> Result<Self> {
+        Self::spawn_named_with_registry(
+            server_name,
+            command,
+            args,
+            env,
+            cwd,
+            crate::resources::ResourceRegistry::global(),
+        )
+        .await
+    }
+
+    async fn spawn_named_with_registry(
+        server_name: &str,
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: Option<&Path>,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Self> {
         info!("Spawning MCP server: {} {:?}", command, args);
 
         // The server's working directory is the operator's choice, not the
@@ -502,15 +521,28 @@ impl StdioTransport {
         // by `selfware resources`, drained at session end (including an idle
         // REPL's SIGTERM) and reaped after a crash.
         let pgid = child.id().filter(|_| cfg!(unix));
-        let resource_id = child.id().map(|pid| {
-            crate::resources::register_session_process(
-                crate::resources::ResourceRegistry::global(),
+        let resource_id = match child.id() {
+            Some(pid) => match crate::resources::register_session_process(
+                registry,
                 crate::resources::ResourceKind::Mcp,
                 pid,
                 pgid,
                 format!("MCP server {server_name} ({command})"),
-            )
-        });
+            ) {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    // Never leave an untracked MCP server running: tear down its
+                    // process group and reap the child before propagating the error.
+                    kill_group_while_unreaped(&child, pgid);
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(err).with_context(|| {
+                        format!("Failed to persist MCP session resource for server '{server_name}'")
+                    });
+                }
+            },
+            None => None,
+        };
 
         let stdin = child
             .stdin
@@ -935,3 +967,48 @@ fn kill_group_while_unreaped(child: &Child, process_group: Option<u32>) {
 #[cfg(test)]
 #[path = "../../tests/unit/mcp/transport/transport_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod persist_failure_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_kills_child_and_returns_error_when_registry_persist_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"blocker").expect("write blocker file");
+        let failing_registry =
+            crate::resources::ResourceRegistry::at_path(blocker.join("resources.json"));
+
+        // `sleep 300` would block `child.wait().await` for 5 minutes unless
+        // the persist-failure path kills and reaps it before returning `Err`.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            StdioTransport::spawn_named_with_registry(
+                "persist-fail-mcp",
+                "sleep",
+                &["300".to_string()],
+                &HashMap::new(),
+                Some(dir.path()),
+                &failing_registry,
+            ),
+        )
+        .await
+        .expect("persist failure must kill and reap child promptly");
+
+        let err = match result {
+            Ok(_) => panic!("persist failure must fail spawn instead of leaving server untracked"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed to persist MCP session resource"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            failing_registry.unreleased().is_empty(),
+            "failed persist must leave no registry entry behind"
+        );
+    }
+}

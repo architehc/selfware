@@ -3168,7 +3168,13 @@ impl Agent {
     /// release builds (the verdict stands there — like `lifecycle::Tracked`,
     /// the oracle reports, it does not decide).
     pub(super) async fn check_completion_gate(&self) -> Option<String> {
+        if self.is_cancelled() {
+            return Some("cancelled".to_string());
+        }
         let verdict = self.completion_gate_verdict().await;
+        if self.is_cancelled() {
+            return Some("cancelled".to_string());
+        }
         if verdict.is_none() {
             let observation = self.gate_observation();
             let model = model_gate_verdict(observation);
@@ -3936,7 +3942,7 @@ impl Agent {
         bound_audit_evidence(&files, REQUIREMENTS_AUDIT_EVIDENCE_MAX_TOKENS)
     }
 
-    async fn requirements_audit(&self, instruction: &str) -> Option<String> {
+    pub(super) async fn requirements_audit(&self, instruction: &str) -> Option<String> {
         let summary = self
             .messages
             .iter()
@@ -3981,9 +3987,15 @@ impl Agent {
             .max_tokens(REQUIREMENTS_AUDIT_MAX_TOKENS)
             .time_cap_secs(REQUIREMENTS_AUDIT_CAP_SECS)
             .thinking_from(crate::config::TurnWorkload::Planning);
-        let response = match self.client.side_chat(messages, spec).await {
+        if self.is_cancelled() {
+            return Some("cancelled".to_string());
+        }
+        let response = match self.cancelable_side_chat(messages, spec).await {
             Ok(resp) => resp,
             Err(e) => {
+                if self.is_cancelled() || super::is_cancellation_or_hard_budget_error(&e) {
+                    return Some("cancelled".to_string());
+                }
                 // Advisory on infra failure: completion is allowed, but the
                 // run must say the audit did NOT run (AGENTS.md rule 3).
                 let reason = requirements_audit_failure_reason(&e);
@@ -3992,6 +4004,9 @@ impl Agent {
                 return None;
             }
         };
+        if self.is_cancelled() {
+            return Some("cancelled".to_string());
+        }
         // Meter the audit call (external review of 6e231e2e, finding #5): the
         // audit burns a real request every run, and discarding its usage made
         // reported totals incomplete. Feed the session token counter and the
@@ -4534,10 +4549,10 @@ impl Agent {
         // checks are configured), so ZERO checks actually ran. Crediting it
         // would mark the mutation sequence verified without verifying
         // anything (AGENTS.md rule 3: honest status over optimistic success).
-        if report.overall_passed && report.checks.is_empty() {
+        if report.checks.is_empty() {
             return PostEditVerdict::NoChecks;
         }
-        if report.overall_passed && report.all_checks_not_run() {
+        if report.all_checks_not_run() {
             self.last_not_run_verification_mutation_sequence = self.mutation_sequence;
             return PostEditVerdict::NotRun(format!(
                 "\n\n<verification_not_run>\nNo post-edit check could run in this environment, \
@@ -4551,7 +4566,10 @@ impl Agent {
         // post-edit check must clear only the same check's failure, never
         // a red test suite the model ran itself (per-check records).
         self.note_verification_report(tool_name, path, report);
-        if report.overall_passed {
+        let ran_checks_passed = report.overall_passed
+            && report.checks.iter().all(|c| c.passed)
+            && report.checks.iter().any(|c| !c.not_run);
+        if ran_checks_passed {
             self.last_successful_verification_mutation_sequence = self.mutation_sequence;
             let caveats = report.caveats();
             let note = (!caveats.is_empty()).then(|| {

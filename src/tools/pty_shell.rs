@@ -1482,7 +1482,21 @@ pub fn session_cwd_blocking(session_id: &str) -> Option<String> {
 
 impl PtyShellTool {
     async fn handle_start(&self, args: PtyArgs) -> Result<Value> {
-        if SESSIONS.read().await.len() >= MAX_SESSIONS {
+        self.handle_start_with_store_and_registry(
+            args,
+            &SESSIONS,
+            crate::resources::ResourceRegistry::global(),
+        )
+        .await
+    }
+
+    async fn handle_start_with_store_and_registry(
+        &self,
+        args: PtyArgs,
+        sessions_store: &RwLock<HashMap<String, SharedPtySession>>,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
+        if sessions_store.read().await.len() >= MAX_SESSIONS {
             bail!(
                 "Maximum number of concurrent sessions ({}) reached. \
                  Close an existing session first.",
@@ -1493,30 +1507,31 @@ impl PtyShellTool {
         let session_id = Uuid::new_v4().to_string();
         let shell = args.shell.as_deref();
         let safety = resolve_safety_config(self.safety_config.as_ref());
-        let mut session = PtySession::new(shell, safety).await?;
+        let session = PtySession::new(shell, safety).await?;
         let cwd = session.cwd.display().to_string();
         let pid = session.pid();
+        let shared = Arc::new(Mutex::new(session));
 
         let active_sessions = {
-            let mut sessions = SESSIONS.write().await;
+            let mut sessions = sessions_store.write().await;
             // Recheck after the async spawn so concurrent starts cannot race
             // past the global limit.
             if sessions.len() >= MAX_SESSIONS {
                 drop(sessions);
-                session.close().await;
+                shared.lock().await.close().await;
                 bail!(
                     "Maximum number of concurrent sessions ({}) reached. \
                      Close an existing session first.",
                     MAX_SESSIONS
                 );
             }
-            sessions.insert(session_id.clone(), Arc::new(Mutex::new(session)));
+            sessions.insert(session_id.clone(), Arc::clone(&shared));
             sessions.len()
         };
 
         if let Some(pid) = pid {
-            use crate::resources::{NewResource, ResourceHandle, ResourceKind, ResourceRegistry};
-            ResourceRegistry::global().register(NewResource::new(
+            use crate::resources::{NewResource, ResourceHandle, ResourceKind};
+            if let Err(err) = registry.register(NewResource::new(
                 ResourceKind::Pty,
                 ResourceHandle::Pty {
                     session_id: session_id.clone(),
@@ -1525,7 +1540,24 @@ impl PtyShellTool {
                     start_time: crate::resources::driver::process_start_time(pid),
                 },
                 format!("pty_shell {}", shell.unwrap_or("default shell")),
-            ));
+            )) {
+                // Never leave an untracked PTY shell session running: remove it
+                // from the active session store, kill its process group, and
+                // reap the child cleanly before propagating the error.
+                {
+                    let mut sessions = sessions_store.write().await;
+                    if sessions
+                        .get(&session_id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &shared))
+                    {
+                        sessions.remove(&session_id);
+                    }
+                }
+                shared.lock().await.close().await;
+                return Err(err).with_context(|| {
+                    format!("Failed to persist pty_shell session resource for '{session_id}'")
+                });
+            }
         }
         Ok(serde_json::json!({
             "status": "started",
@@ -1730,3 +1762,53 @@ impl PtyShellTool {
 #[cfg(test)]
 #[path = "../../tests/unit/tools/pty_shell/pty_shell_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod persist_failure_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_kills_pty_session_removes_entry_and_returns_error_when_registry_persist_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"blocker").expect("write blocker file");
+        let failing_registry =
+            crate::resources::ResourceRegistry::at_path(blocker.join("resources.json"));
+        let local_sessions: RwLock<HashMap<String, SharedPtySession>> = RwLock::new(HashMap::new());
+
+        let tool = PtyShellTool::new();
+        let args = PtyArgs {
+            action: "start".to_string(),
+            session_id: None,
+            command: None,
+            shell: Some("/bin/sh".to_string()),
+            timeout_secs: default_timeout(),
+            cols: None,
+            rows: None,
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            tool.handle_start_with_store_and_registry(args, &local_sessions, &failing_registry),
+        )
+        .await
+        .expect("persist failure must terminate and reap PTY session promptly");
+
+        let err = result.expect_err(
+            "persist failure must fail pty_shell start instead of leaving it untracked",
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed to persist pty_shell session resource"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            local_sessions.read().await.is_empty(),
+            "failed persist must remove the session from the active store"
+        );
+        assert!(
+            failing_registry.unreleased().is_empty(),
+            "failed persist must leave no registry entry behind"
+        );
+    }
+}

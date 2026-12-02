@@ -350,3 +350,24 @@ fn test_hover_response_indexing_honesty() {
     assert_eq!(r["status"], "ok");
     assert_eq!(r["hover"], "fn f()");
 }
+
+#[tokio::test]
+async fn test_lsp_client_handle_wires_safety_config_into_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SafetyConfig::default();
+    cfg.denied_paths.push("src/custom_secret.rs".to_string());
+
+    let handle = LspClientHandle::new(dir.path().to_path_buf(), Some(cfg));
+    let client = handle.get().await.expect("initialize client handle");
+    let wired = client
+        .safety_config()
+        .expect("LspClientHandle::get must wire safety_config into LspClient");
+    assert!(
+        wired
+            .denied_paths
+            .iter()
+            .any(|p| p == "src/custom_secret.rs"),
+        "expected custom denied_paths to be forwarded: {:?}",
+        wired.denied_paths
+    );
+}

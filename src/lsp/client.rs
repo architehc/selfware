@@ -431,6 +431,23 @@ impl LspServerConnection {
         root: &Path,
         language: Language,
     ) -> Result<Self> {
+        Self::spawn_with_registry(
+            command,
+            args,
+            root,
+            language,
+            crate::resources::ResourceRegistry::global(),
+        )
+        .await
+    }
+
+    async fn spawn_with_registry(
+        command: &str,
+        args: &[String],
+        root: &Path,
+        language: Language,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Self> {
         info!(
             "Spawning LSP server: {} {:?} (lang={:?})",
             command, args, language
@@ -481,15 +498,28 @@ impl LspServerConnection {
         // serves every later task: owned by the session, so session end (and
         // the reaper after a crash) stops it, never a task teardown.
         let process_group = cfg!(unix).then_some(child.id()).flatten();
-        let resource_id = child.id().map(|pid| {
-            crate::resources::register_session_process(
-                crate::resources::ResourceRegistry::global(),
+        let resource_id = match child.id() {
+            Some(pid) => match crate::resources::register_session_process(
+                registry,
                 crate::resources::ResourceKind::Process,
                 pid,
                 process_group,
                 format!("LSP server {command} ({language:?})"),
-            )
-        });
+            ) {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    // Never leave an untracked LSP server running: tear down its
+                    // process group and reap the child before propagating the error.
+                    kill_lsp_process_group(&child, process_group);
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(err).with_context(|| {
+                        format!("Failed to persist LSP session resource for '{command}'")
+                    });
+                }
+            },
+            None => None,
+        };
 
         let stdin = child.stdin.take().context("Failed to capture LSP stdin")?;
         let stdout = child
@@ -615,7 +645,7 @@ impl LspServerConnection {
             })
         };
 
-        let root_uri = format!("file://{}", root.display());
+        let root_uri = LspClient::file_uri(&root.to_string_lossy());
 
         Ok(Self {
             stdin: Arc::new(Mutex::new(stdin)),
@@ -701,7 +731,7 @@ impl LspServerConnection {
         store: &Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
     ) {
         let uri = match params.get("uri").and_then(|v| v.as_str()) {
-            Some(u) => u.to_string(),
+            Some(u) => LspClient::file_uri(u),
             None => return,
         };
 
@@ -1037,6 +1067,8 @@ pub struct LspClient {
     candidate_overrides: HashMap<Language, Vec<(String, Vec<String>)>>,
     /// Upper bound on waiting for indexing before retrying an empty query.
     indexing_wait: Duration,
+    /// Optional per-instance safety configuration for returned-location gating.
+    safety_config: Option<crate::config::SafetyConfig>,
 }
 
 impl LspClient {
@@ -1050,7 +1082,19 @@ impl LspClient {
             start_lock: Mutex::new(()),
             candidate_overrides: HashMap::new(),
             indexing_wait: DEFAULT_INDEXING_WAIT,
+            safety_config: None,
         }
+    }
+
+    /// Override the safety policy used to validate server-returned locations.
+    pub fn with_safety_config(mut self, config: crate::config::SafetyConfig) -> Self {
+        self.safety_config = Some(config);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn safety_config(&self) -> Option<&crate::config::SafetyConfig> {
+        self.safety_config.as_ref()
     }
 
     /// Use `candidates` (command, args) instead of the built-in server list
@@ -1183,31 +1227,91 @@ impl LspClient {
         )
     }
 
-    /// Build a `TextDocumentIdentifier` from a file path.
-    ///
-    /// Normalizes the path to an absolute, canonical `file://` URI so that
-    /// LSP servers receive the same identifier regardless of whether the
-    /// caller passed a relative or absolute path.
-    fn file_uri(file: &str) -> String {
-        if file.starts_with("file://") {
-            return file.to_string();
+    fn has_windows_drive_prefix(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
+    }
+
+    fn strip_verbatim_prefix(path: String) -> String {
+        path.strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or(path)
+    }
+
+    fn normalize_lexical_slashes(path: &str) -> String {
+        let slashed = path.replace('\\', "/");
+        let leading_slash = slashed.starts_with('/');
+        let mut drive: Option<String> = None;
+        let mut stack: Vec<&str> = Vec::new();
+
+        for (idx, seg) in slashed.split('/').enumerate() {
+            if idx == 0
+                && !leading_slash
+                && seg.len() == 2
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg.as_bytes()[1] == b':'
+            {
+                drive = Some(seg.to_string());
+                continue;
+            }
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
         }
 
+        let joined = stack.join("/");
+        if let Some(d) = drive {
+            if joined.is_empty() {
+                format!("{d}/")
+            } else {
+                format!("{d}/{joined}")
+            }
+        } else if leading_slash {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    }
+
+    /// Build a `TextDocumentIdentifier` from a file path or `file://` URI.
+    ///
+    /// Normalizes the path to an absolute, canonical `file://` URI (with full
+    /// UTF-8 percent-encoding and unescaped Windows drive colons) so that LSP
+    /// servers receive the same identifier regardless of whether the caller
+    /// passed a relative path, absolute path, or `file://` URI.
+    fn file_uri(file: &str) -> String {
+        let candidate = if Self::strip_file_uri_scheme(file).is_some() {
+            Self::uri_to_path(file)
+        } else {
+            file.to_string()
+        };
+
         // Resolve to an absolute, canonical path when possible.
-        let abs = if Path::new(file).is_absolute() {
-            // Canonicalize to resolve symlinks and `.`/`..` components.
-            std::fs::canonicalize(file)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| file.to_string())
+        let abs = if Path::new(&candidate).is_absolute()
+            || candidate.starts_with('/')
+            || Self::has_windows_drive_prefix(&candidate)
+        {
+            std::fs::canonicalize(&candidate)
+                .map(|p| Self::strip_verbatim_prefix(p.display().to_string()))
+                .unwrap_or_else(|_| Self::normalize_lexical_slashes(&candidate))
         } else {
             std::env::current_dir()
-                .and_then(|cwd| {
-                    let joined = cwd.join(file);
+                .map(|cwd| {
+                    let joined = cwd.join(&candidate);
                     std::fs::canonicalize(&joined)
-                        .map(|p| p.display().to_string())
-                        .or(Ok(joined.display().to_string()))
+                        .map(|p| Self::strip_verbatim_prefix(p.display().to_string()))
+                        .unwrap_or_else(|_| {
+                            Self::normalize_lexical_slashes(&joined.display().to_string())
+                        })
                 })
-                .unwrap_or_else(|_| file.to_string())
+                .unwrap_or_else(|_| Self::normalize_lexical_slashes(&candidate))
         };
 
         // On Windows, absolute paths look like `C:\...`; on Unix, `/...`.
@@ -1215,28 +1319,40 @@ impl LspClient {
         // Unix) or `file:///C:/...` on Windows (with forward slashes).
         let normalized = abs.replace('\\', "/");
 
-        // Percent-encode characters that are not allowed unencoded in a
-        // file URI path component.  We encode the path segment-by-segment
-        // (splitting on `/`) so that the path separators themselves are
-        // preserved.
+        // Percent-encode UTF-8 bytes of characters that are not allowed
+        // unencoded in a file URI path component, preserving Windows
+        // drive-letter segments (`C:`) unescaped.
+        let starts_with_slash = normalized.starts_with('/');
         let encoded: String = normalized
             .split('/')
-            .map(|segment| {
-                segment
-                    .chars()
-                    .map(|ch| {
-                        if ch.is_ascii_alphanumeric()
-                            || ch == '-'
-                            || ch == '.'
-                            || ch == '_'
-                            || ch == '~'
-                        {
-                            ch.to_string()
-                        } else {
-                            format!("%{:02X}", ch as u8)
+            .enumerate()
+            .map(|(idx, segment)| {
+                let is_drive_segment = (idx == 0 || (idx == 1 && starts_with_slash))
+                    && segment.len() == 2
+                    && segment.as_bytes()[0].is_ascii_alphabetic()
+                    && segment.as_bytes()[1] == b':';
+                if is_drive_segment {
+                    return segment.to_string();
+                }
+
+                let mut out = String::with_capacity(segment.len());
+                let mut utf8_buf = [0u8; 4];
+                for ch in segment.chars() {
+                    if ch.is_ascii_alphanumeric()
+                        || ch == '-'
+                        || ch == '.'
+                        || ch == '_'
+                        || ch == '~'
+                    {
+                        out.push(ch);
+                    } else {
+                        for &byte in ch.encode_utf8(&mut utf8_buf).as_bytes() {
+                            use std::fmt::Write;
+                            let _ = write!(out, "%{:02X}", byte);
                         }
-                    })
-                    .collect::<String>()
+                    }
+                }
+                out
             })
             .collect::<Vec<_>>()
             .join("/");
@@ -1249,9 +1365,84 @@ impl LspClient {
         }
     }
 
-    /// Strip `file://` prefix from a URI, returning a plain path.
+    fn hex_nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn strip_file_uri_scheme(uri: &str) -> Option<&str> {
+        let prefix = uri.get(..7)?;
+        if prefix.eq_ignore_ascii_case("file://") {
+            Some(&uri[7..])
+        } else {
+            None
+        }
+    }
+
+    /// Parse a local `file://` URI into a percent-decoded filesystem path,
+    /// rejecting non-`file://` schemes and non-empty, non-`localhost`
+    /// authorities (e.g. `file://evil.host/src/main.rs`).
+    fn parse_file_uri(uri: &str) -> Option<String> {
+        let rest = Self::strip_file_uri_scheme(uri)?;
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else {
+            let slash = rest.find('/')?;
+            let host = &rest[..slash];
+            if !host.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            &rest[slash..]
+        };
+
+        let bytes = path_part.as_bytes();
+        let mut decoded_bytes = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
+                    Self::hex_nibble(bytes[i + 1]),
+                    Self::hex_nibble(bytes[i + 2]),
+                ) {
+                    decoded_bytes.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded_bytes.push(bytes[i]);
+            i += 1;
+        }
+
+        let decoded = String::from_utf8(decoded_bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
+
+        // Windows drive URI `file:///C:/...` decodes to `/C:/...` -> `C:/...`.
+        let db = decoded.as_bytes();
+        if db.len() >= 3
+            && db[0] == b'/'
+            && db[1].is_ascii_alphabetic()
+            && db[2] == b':'
+            && (db.len() == 3 || db[3] == b'/')
+        {
+            Some(decoded[1..].to_string())
+        } else {
+            Some(decoded)
+        }
+    }
+
+    /// Convert a `file://` URI into a percent-decoded filesystem path.
+    /// Rejects non-empty, non-`localhost` `file://` authorities by returning an
+    /// empty string so callers fail closed.
     fn uri_to_path(uri: &str) -> String {
-        uri.strip_prefix("file://").unwrap_or(uri).to_string()
+        if Self::strip_file_uri_scheme(uri).is_some() {
+            Self::parse_file_uri(uri).unwrap_or_default()
+        } else {
+            uri.to_string()
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1260,10 +1451,11 @@ impl LspClient {
 
     /// Notify the server that a file has been opened.
     pub async fn did_open(&self, file: &str, content: &str) -> Result<()> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
 
-        let uri = Self::file_uri(file);
+        let uri = Self::file_uri(&local_path);
         {
             let mut versions = self.document_versions.lock().await;
             versions.insert(uri.clone(), 1);
@@ -1290,10 +1482,11 @@ impl LspClient {
     /// associated with the document.  Call this after a `did_open` when the
     /// caller no longer needs diagnostics / navigation for that file.
     pub async fn did_close(&self, file: &str) -> Result<()> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
 
-        let uri = Self::file_uri(file);
+        let uri = Self::file_uri(&local_path);
         {
             let mut versions = self.document_versions.lock().await;
             versions.remove(&uri);
@@ -1333,6 +1526,109 @@ impl LspClient {
         .await
     }
 
+    /// Validate that a server-returned location resolves inside the workspace
+    /// root, avoids private discovery trees, and passes the workspace path
+    /// safety gate.
+    fn filter_trusted_locations(&self, locations: Vec<Location>) -> Vec<Location> {
+        if locations.is_empty() {
+            return locations;
+        }
+        let Ok(root_canon) = std::fs::canonicalize(&self.project_root) else {
+            return Vec::new();
+        };
+        if crate::safety::source_context::path_contains_private_discovery_state(&self.project_root)
+            || crate::safety::source_context::path_contains_private_discovery_state(&root_canon)
+        {
+            return Vec::new();
+        }
+
+        let safety = match &self.safety_config {
+            Some(cfg) => {
+                let mut cfg = cfg.clone();
+                let raw_root_prefix = self.project_root.to_string_lossy();
+                let canon_root_prefix = root_canon.to_string_lossy();
+                if raw_root_prefix != canon_root_prefix {
+                    let rewritten: Vec<String> = cfg
+                        .allowed_paths
+                        .iter()
+                        .filter_map(|pat| {
+                            pat.strip_prefix(raw_root_prefix.as_ref())
+                                .map(|suffix| format!("{canon_root_prefix}{suffix}"))
+                        })
+                        .collect();
+                    cfg.allowed_paths.extend(rewritten);
+                }
+                cfg
+            }
+            None => crate::config::SafetyConfig {
+                allowed_paths: vec![format!("{}/**", root_canon.display()), "./**".into()],
+                ..Default::default()
+            },
+        };
+        let validator =
+            crate::safety::path_validator::PathValidator::new(&safety, root_canon.clone());
+        let checker = crate::safety::SafetyChecker::with_working_dir(&safety, root_canon.clone());
+
+        locations
+            .into_iter()
+            .filter(|loc| {
+                let raw_path = Path::new(&loc.file);
+                if loc.file.is_empty()
+                    || crate::safety::source_context::path_contains_private_discovery_state(
+                        raw_path,
+                    )
+                {
+                    return false;
+                }
+                let candidate = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    self.project_root.join(raw_path)
+                };
+                if !crate::safety::source_context::broad_discovery_file_is_safe(&candidate) {
+                    return false;
+                }
+                let Ok(canon) = std::fs::canonicalize(&candidate) else {
+                    return false;
+                };
+                if !canon.starts_with(&root_canon) {
+                    return false;
+                }
+                let rel = canon.strip_prefix(&root_canon).unwrap_or(&canon);
+                if crate::safety::source_context::path_contains_private_discovery_state(rel)
+                    || crate::safety::source_context::path_contains_private_discovery_state(&canon)
+                    || checker.is_path_denied(rel)
+                    || checker.is_path_denied(&canon)
+                {
+                    return false;
+                }
+                validator.validate(&rel.to_string_lossy()).is_ok()
+                    && validator.validate(&canon.to_string_lossy()).is_ok()
+            })
+            .collect()
+    }
+
+    /// Filter parsed LSP symbols using [`Self::filter_trusted_locations`] for any
+    /// entry carrying a `location` (such as `SymbolInformation` / `WorkspaceSymbol`).
+    /// When `require_location` is true (`workspace/symbol`), symbols lacking a valid
+    /// trusted location are dropped.
+    fn filter_trusted_symbols(
+        &self,
+        items: Vec<(SymbolInfo, Option<Location>)>,
+        require_location: bool,
+    ) -> Vec<SymbolInfo> {
+        items
+            .into_iter()
+            .filter_map(|(symbol, loc)| match loc {
+                Some(location) => {
+                    (!self.filter_trusted_locations(vec![location]).is_empty()).then_some(symbol)
+                }
+                None if require_location => None,
+                None => Some(symbol),
+            })
+            .collect()
+    }
+
     /// Issue a position-based location request (`definition`, `references`,
     /// `implementation`) with indexing settling.
     async fn location_query(
@@ -1341,15 +1637,18 @@ impl LspClient {
         method: &'static str,
         params: Value,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
-        self.settled(conn, Vec::is_empty, || {
-            let conn = Arc::clone(conn);
-            let params = params.clone();
-            async move {
-                let result = conn.request(method, params).await?;
-                Self::parse_locations(&result)
-            }
-        })
-        .await
+        let mut outcome = self
+            .settled(conn, Vec::is_empty, || {
+                let conn = Arc::clone(conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request(method, params).await?;
+                    Self::parse_locations(&result)
+                }
+            })
+            .await?;
+        outcome.value = self.filter_trusted_locations(outcome.value);
+        Ok(outcome)
     }
 
     /// Go to the definition of the symbol at the given position.
@@ -1362,31 +1661,32 @@ impl LspClient {
         line: u32,
         col: u32,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
 
         let content = crate::tools::file::read_to_string_capped_async(
-            Path::new(file.strip_prefix("file://").unwrap_or(file)),
+            Path::new(&local_path),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
         .with_context(|| format!("Failed to read '{}' for LSP goto_definition", file))?;
-        self.did_open(file, &content).await?;
+        self.did_open(&local_path, &content).await?;
 
         let outcome = self
             .location_query(
                 &conn,
                 "textDocument/definition",
                 serde_json::json!({
-                    "textDocument": { "uri": Self::file_uri(file) },
+                    "textDocument": { "uri": Self::file_uri(&local_path) },
                     "position": { "line": line, "character": col }
                 }),
             )
             .await;
 
         // Close the document so the server doesn't leak it.
-        let _ = self.did_close(file).await;
+        let _ = self.did_close(&local_path).await;
         outcome
     }
 
@@ -1400,7 +1700,8 @@ impl LspClient {
         line: u32,
         col: u32,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
 
@@ -1408,7 +1709,7 @@ impl LspClient {
             &conn,
             "textDocument/references",
             serde_json::json!({
-                "textDocument": { "uri": Self::file_uri(file) },
+                "textDocument": { "uri": Self::file_uri(&local_path) },
                 "position": { "line": line, "character": col },
                 "context": { "includeDeclaration": true }
             }),
@@ -1418,22 +1719,28 @@ impl LspClient {
 
     /// List all symbols in a document.
     pub async fn document_symbols(&self, file: &str) -> Result<LspQueryOutcome<Vec<SymbolInfo>>> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
         let params = serde_json::json!({
-            "textDocument": { "uri": Self::file_uri(file) }
+            "textDocument": { "uri": Self::file_uri(&local_path) }
         });
 
-        self.settled(&conn, Vec::is_empty, || {
-            let conn = Arc::clone(&conn);
-            let params = params.clone();
-            async move {
-                let result = conn.request("textDocument/documentSymbol", params).await?;
-                Self::parse_symbols(&result)
-            }
+        let outcome = self
+            .settled(&conn, Vec::is_empty, || {
+                let conn = Arc::clone(&conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request("textDocument/documentSymbol", params).await?;
+                    Self::parse_symbols_with_locations(&result)
+                }
+            })
+            .await?;
+        Ok(LspQueryOutcome {
+            value: self.filter_trusted_symbols(outcome.value, false),
+            still_indexing: outcome.still_indexing,
         })
-        .await
     }
 
     /// Get hover information for a symbol.
@@ -1443,11 +1750,12 @@ impl LspClient {
         line: u32,
         col: u32,
     ) -> Result<LspQueryOutcome<Option<String>>> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
         let params = serde_json::json!({
-            "textDocument": { "uri": Self::file_uri(file) },
+            "textDocument": { "uri": Self::file_uri(&local_path) },
             "position": { "line": line, "character": col }
         });
 
@@ -1496,12 +1804,13 @@ impl LspClient {
 
     /// Get current diagnostics for a file (from last `publishDiagnostics` notification).
     pub async fn diagnostics(&self, file: &str) -> Result<Vec<Diagnostic>> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
 
         let diag_store = conn.diagnostics.lock().await;
-        let uri = Self::file_uri(file);
+        let uri = Self::file_uri(&local_path);
         Ok(diag_store.get(&uri).cloned().unwrap_or_default())
     }
 
@@ -1512,15 +1821,20 @@ impl LspClient {
         query: &str,
     ) -> Result<LspQueryOutcome<Vec<SymbolInfo>>> {
         let params = serde_json::json!({ "query": query });
-        self.settled(conn, Vec::is_empty, || {
-            let conn = Arc::clone(conn);
-            let params = params.clone();
-            async move {
-                let result = conn.request("workspace/symbol", params).await?;
-                Self::parse_symbols(&result)
-            }
+        let outcome = self
+            .settled(conn, Vec::is_empty, || {
+                let conn = Arc::clone(conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request("workspace/symbol", params).await?;
+                    Self::parse_symbols_with_locations(&result)
+                }
+            })
+            .await?;
+        Ok(LspQueryOutcome {
+            value: self.filter_trusted_symbols(outcome.value, true),
+            still_indexing: outcome.still_indexing,
         })
-        .await
     }
 
     /// Find workspace symbols matching a query string.
@@ -1569,31 +1883,32 @@ impl LspClient {
         line: u32,
         col: u32,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
-        let lang = Language::from_path(file)
+        let local_path = Self::uri_to_path(file);
+        let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
 
         let content = crate::tools::file::read_to_string_capped_async(
-            Path::new(file.strip_prefix("file://").unwrap_or(file)),
+            Path::new(&local_path),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .with_context(|| format!("Failed to read '{}' for LSP goto_definition", file))?;
-        self.did_open(file, &content).await?;
+        .with_context(|| format!("Failed to read '{}' for LSP goto_implementation", file))?;
+        self.did_open(&local_path, &content).await?;
 
         let outcome = self
             .location_query(
                 &conn,
                 "textDocument/implementation",
                 serde_json::json!({
-                    "textDocument": { "uri": Self::file_uri(file) },
+                    "textDocument": { "uri": Self::file_uri(&local_path) },
                     "position": { "line": line, "character": col }
                 }),
             )
             .await;
 
         // Close the document so the server doesn't leak it.
-        let _ = self.did_close(file).await;
+        let _ = self.did_close(&local_path).await;
         outcome
     }
 
@@ -1679,6 +1994,13 @@ impl LspClient {
         // Standard Location: { uri, range: { start: { line, character } } }
         let uri = value.get("uri").or_else(|| value.get("targetUri"))?;
         let uri_str = uri.as_str()?;
+        let file = if Self::strip_file_uri_scheme(uri_str).is_some() {
+            Self::parse_file_uri(uri_str)?
+        } else if uri_str.contains("://") {
+            return None;
+        } else {
+            uri_str.to_string()
+        };
 
         let range = value
             .get("range")
@@ -1687,17 +2009,23 @@ impl LspClient {
         let line = start.get("line")?.as_u64()? as u32;
         let column = start.get("character")?.as_u64()? as u32;
 
-        Some(Location {
-            file: Self::uri_to_path(uri_str),
-            line,
-            column,
-        })
+        Some(Location { file, line, column })
     }
 
     /// Parse document symbols response.
     ///
     /// Can be `DocumentSymbol[]` (hierarchical) or `SymbolInformation[]` (flat).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn parse_symbols(value: &Value) -> Result<Vec<SymbolInfo>> {
+        Ok(Self::parse_symbols_with_locations(value)?
+            .into_iter()
+            .map(|(sym, _)| sym)
+            .collect())
+    }
+
+    /// Parse symbols together with any `location` attached to `SymbolInformation`
+    /// / `WorkspaceSymbol` entries so callers can enforce workspace trust checks.
+    fn parse_symbols_with_locations(value: &Value) -> Result<Vec<(SymbolInfo, Option<Location>)>> {
         if value.is_null() {
             return Ok(vec![]);
         }
@@ -1707,14 +2035,18 @@ impl LspClient {
         let mut symbols = Vec::new();
 
         for item in arr {
-            Self::collect_symbols(item, &mut symbols);
+            Self::collect_symbols_with_locations(item, &mut symbols);
         }
 
         Ok(symbols)
     }
 
-    /// Recursively collect symbols (handles hierarchical DocumentSymbol).
-    fn collect_symbols(value: &Value, out: &mut Vec<SymbolInfo>) {
+    /// Recursively collect symbols (handles hierarchical DocumentSymbol and flat
+    /// SymbolInformation / WorkspaceSymbol).
+    fn collect_symbols_with_locations(
+        value: &Value,
+        out: &mut Vec<(SymbolInfo, Option<Location>)>,
+    ) {
         let name = match value.get("name").and_then(|n| n.as_str()) {
             Some(n) => n.to_string(),
             None => return,
@@ -1723,35 +2055,51 @@ impl LspClient {
         let kind_num = value.get("kind").and_then(|k| k.as_u64()).unwrap_or(0);
         let kind = symbol_kind_name(kind_num);
 
-        // DocumentSymbol has "selectionRange", SymbolInformation has "location".
-        let (line, column) = if let Some(sel_range) = value.get("selectionRange") {
+        // DocumentSymbol has "selectionRange", SymbolInformation / WorkspaceSymbol has "location".
+        let (line, column, location) = if let Some(sel_range) = value.get("selectionRange") {
             let start = sel_range.get("start").unwrap_or(&Value::Null);
             (
                 start.get("line").and_then(|l| l.as_u64()).unwrap_or(0) as u32,
                 start.get("character").and_then(|c| c.as_u64()).unwrap_or(0) as u32,
+                None,
             )
-        } else if let Some(location) = value.get("location") {
-            let range = location.get("range").unwrap_or(&Value::Null);
+        } else if let Some(loc_val) = value.get("location") {
+            let range = loc_val.get("range").unwrap_or(&Value::Null);
             let start = range.get("start").unwrap_or(&Value::Null);
-            (
-                start.get("line").and_then(|l| l.as_u64()).unwrap_or(0) as u32,
-                start.get("character").and_then(|c| c.as_u64()).unwrap_or(0) as u32,
-            )
+            let line = start.get("line").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+            let column = start.get("character").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
+            let file = loc_val
+                .get("uri")
+                .and_then(|u| u.as_str())
+                .and_then(|uri_str| {
+                    if Self::strip_file_uri_scheme(uri_str).is_some() {
+                        Self::parse_file_uri(uri_str)
+                    } else if uri_str.contains("://") {
+                        None
+                    } else {
+                        Some(uri_str.to_string())
+                    }
+                })
+                .unwrap_or_default();
+            (line, column, Some(Location { file, line, column }))
         } else {
-            (0, 0)
+            (0, 0, None)
         };
 
-        out.push(SymbolInfo {
-            name,
-            kind,
-            line,
-            column,
-        });
+        out.push((
+            SymbolInfo {
+                name,
+                kind,
+                line,
+                column,
+            },
+            location,
+        ));
 
         // Recurse into children (DocumentSymbol).
         if let Some(children) = value.get("children").and_then(|c| c.as_array()) {
             for child in children {
-                Self::collect_symbols(child, out);
+                Self::collect_symbols_with_locations(child, out);
             }
         }
     }

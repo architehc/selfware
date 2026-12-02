@@ -1442,7 +1442,10 @@ async fn test_verify_change_all_excluded_files() {
         )
         .await
         .unwrap();
-    assert!(report.overall_passed);
+    assert!(
+        !report.overall_passed,
+        "vacuous zero-check report on excluded files must not claim overall_passed"
+    );
     assert!(report.checks.is_empty());
     assert_eq!(report.total_duration_ms, 0);
     assert_eq!(report.triggered_by, "test_trigger");
@@ -1485,12 +1488,20 @@ async fn test_verify_change_no_checks_enabled_with_rs_file() {
         .verify_change(&["src/main.rs".to_string()], "no_checks")
         .await
         .unwrap();
-    assert!(report.overall_passed);
-    assert!(report.checks.is_empty());
-    assert_eq!(
-        report.suggested_next_steps,
-        vec!["All checks passed - safe to proceed"]
+    assert!(
+        !report.overall_passed,
+        "zero enabled checks must not claim overall_passed"
     );
+    assert!(report.checks.is_empty());
+    assert!(
+        !report
+            .suggested_next_steps
+            .iter()
+            .any(|s| s.contains("safe to proceed")),
+        "unverified zero-check report must not say safe to proceed: {:?}",
+        report.suggested_next_steps
+    );
+    assert!(report.suggested_next_steps[0].contains("No verification checks ran"));
 }
 
 #[tokio::test]
@@ -1602,8 +1613,15 @@ async fn test_full_verify_with_no_files() {
     };
     let mut gate = VerificationGate::new(".", config);
     let report = gate.full_verify().await.unwrap();
-    assert!(report.overall_passed);
+    assert!(
+        !report.overall_passed,
+        "full_verify with zero enabled checks must not report overall_passed"
+    );
     assert!(report.checks.is_empty());
+    assert_eq!(
+        report.suggested_next_steps,
+        vec!["No verification checks enabled in config"]
+    );
 }
 
 #[test]
@@ -1938,7 +1956,10 @@ async fn test_verify_change_mixed_excluded_and_non_excluded() {
         .verify_change(&["README.md".to_string(), "script.py".to_string()], "mixed")
         .await
         .unwrap();
-    assert!(report.overall_passed);
+    assert!(
+        !report.overall_passed,
+        "zero enabled checks must not claim overall_passed"
+    );
     assert!(report.affected_files.contains(&"script.py".to_string()));
     assert!(!report.affected_files.contains(&"README.md".to_string()));
 }
@@ -2044,11 +2065,17 @@ async fn test_verify_change_uses_cache_on_unchanged_files() {
         test_on_edit: false,
         lint_on_edit: false,
         format_on_edit: false,
+        custom_checks: vec![CustomCheck {
+            name: "real_pass".to_string(),
+            command: "true".to_string(),
+            args: vec![],
+            run_on: vec!["*.rs".to_string()],
+        }],
         ..Default::default()
     };
     let mut gate = VerificationGate::new(temp.path(), config);
 
-    // First verification with a file
+    // First verification runs the real check and passes
     let report1 = gate
         .verify_change(&["src/lib.rs".to_string()], "first")
         .await
@@ -2057,16 +2084,15 @@ async fn test_verify_change_uses_cache_on_unchanged_files() {
     // Verify the file hash was cached
     assert!(gate.file_hash_cache.contains_key("src/lib.rs"));
 
-    // Second verification with same file (will detect as changed because
-    // we can't actually read the file in this test, but the cache mechanism is tested)
+    // Second verification with unchanged file hits the cache
     let report2 = gate
         .verify_change(&["src/lib.rs".to_string()], "second")
         .await
         .unwrap();
 
-    // Both should pass
     assert!(report1.overall_passed);
     assert!(report2.overall_passed);
+    assert_eq!(report2.triggered_by, "second (cached)");
 }
 
 #[test]
@@ -2961,7 +2987,8 @@ fn syntax_tally_outcomes_are_honest() {
     t.record(ToolRun::NotRun("`javac` not found on PATH".into()));
     assert_not_run_shape(&t.finish(1));
 
-    // Partial: a pass that names the part that did not run.
+    // Partial: a mixed pass + missing-toolchain part stays `not_run: true`
+    // so a skipped verifier cannot satisfy `overall_passed`.
     let mut t = SyntaxTally::new(RepoLanguage::JavaScript, &files);
     t.record(ToolRun::Done {
         success: true,
@@ -2969,7 +2996,7 @@ fn syntax_tally_outcomes_are_honest() {
     });
     t.record(ToolRun::NotRun("no tsc for JSX".into()));
     let r = t.finish(1);
-    assert!(r.passed && !r.not_run);
+    assert!(r.passed && r.not_run);
     assert!(r.output.contains("NOT RUN for 1 part(s)"), "{}", r.output);
     assert!(r.warnings.iter().any(|w| w.contains("no tsc for JSX")));
 
@@ -3449,7 +3476,11 @@ fn report_renders_not_run_reason_and_warnings() {
     assert!(s.contains("○ lint: not run ("), "{s}");
     assert!(s.contains("no ESLint configuration"), "{s}");
     assert!(s.contains("⚠ TypeScript syntax check used fallback"), "{s}");
-    assert!(s.contains("PASSED (1 not run)"), "{s}");
+    assert!(s.contains("○ INCOMPLETE (1 not run)"), "{s}");
+    assert!(
+        !s.contains("✓ PASSED"),
+        "report with not-run checks must never render green PASSED: {s}"
+    );
     let caveats = report.caveats();
     assert_eq!(caveats.len(), 3, "{caveats:?}");
 }
@@ -3624,4 +3655,107 @@ async fn read_pipe_capped_truncates_and_drains_to_eof() {
 
     let empty: Option<std::io::Cursor<Vec<u8>>> = None;
     assert!(read_pipe_capped(empty, 128).await.is_empty());
+}
+
+#[test]
+fn syntax_tally_mixed_completed_and_not_run_sets_not_run_and_preserves_warnings() {
+    let files = vec!["a.sql".to_string(), "b.sql".to_string()];
+    let mut tally = SyntaxTally::new(RepoLanguage::Sql, &files);
+    tally.record(ToolRun::Done {
+        success: true,
+        output: "ok".to_string(),
+    });
+    tally.record(ToolRun::NotRun("sqlfluff is not installed".to_string()));
+
+    let res = tally.finish(12);
+    assert!(res.passed, "partial not-run has no syntax error");
+    assert!(
+        res.not_run,
+        "mixed pass + not-run must stay marked not_run so it cannot satisfy overall_passed"
+    );
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("sqlfluff is not installed")),
+        "per-part not_run reason must remain in warnings: {:?}",
+        res.warnings
+    );
+
+    let report = VerificationReport {
+        triggered_by: "edit".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_duration_ms: 12,
+        checks: vec![res],
+        overall_passed: false,
+        affected_files: files,
+        side_effects: vec![],
+        suggested_next_steps: vec![],
+    };
+    assert_eq!(report.not_run_count(), 1);
+    let rendered = report.to_string();
+    assert!(
+        !rendered.contains("✓ PASSED"),
+        "incomplete report must never render as ✓ PASSED:\n{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn not_run_checks_do_not_satisfy_overall_passed_or_quick_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. JS project without a "test" script produces deterministic `not_run: true` test stages.
+    std::fs::write(dir.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
+    std::fs::write(dir.path().join("app.js"), "const x = 1;\n").unwrap();
+    let config = VerificationConfig {
+        check_on_edit: false,
+        test_on_edit: true,
+        lint_on_edit: false,
+        format_on_edit: false,
+        ..Default::default()
+    };
+    let mut gate = VerificationGate::new(dir.path(), config);
+
+    let report = gate
+        .verify_change(&["app.js".to_string()], "edit:app.js")
+        .await
+        .unwrap();
+    assert!(!report.checks.is_empty());
+    assert!(report.checks.iter().all(|c| c.not_run));
+    assert!(
+        !report.overall_passed,
+        "a report whose checks are not_run must NOT set overall_passed=true"
+    );
+    assert!(
+        !report
+            .suggested_next_steps
+            .iter()
+            .any(|s| s.contains("safe to proceed")),
+        "not_run report must NOT say safe to proceed: {:?}",
+        report.suggested_next_steps
+    );
+    assert!(
+        report
+            .suggested_next_steps
+            .iter()
+            .any(|s| s.contains("Verification incomplete")),
+        "expected honest incomplete suggestion, got: {:?}",
+        report.suggested_next_steps
+    );
+
+    // 2. Directory without Cargo.toml -> `cargo_not_applicable` returns `not_run: true` for cargo check:
+    // both `quick_verify` and `full_verify` must return false!
+    let mut cargo_gate = VerificationGate::new(dir.path(), VerificationConfig::fast());
+    assert!(
+        !cargo_gate
+            .quick_verify(&["src/lib.rs".to_string()])
+            .await
+            .unwrap(),
+        "quick_verify must return false when cargo check is not_run"
+    );
+    let full = cargo_gate.full_verify().await.unwrap();
+    assert_eq!(full.checks.len(), 1);
+    assert!(full.checks[0].not_run);
+    assert!(
+        !full.overall_passed,
+        "full_verify must return overall_passed=false when cargo check is not_run"
+    );
 }

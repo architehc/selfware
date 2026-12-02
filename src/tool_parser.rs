@@ -1505,11 +1505,19 @@ fn try_parse_deepseek_tools(
             })
         };
 
-        let call_res = parsed_args.map(|arguments| ParsedToolCall {
-            tool_name,
-            arguments,
-            raw_text: raw,
-            parse_method: ParseMethod::Xml,
+        let call_res = parsed_args.and_then(|arguments| {
+            if !arguments.is_object() {
+                anyhow::bail!(
+                    "Expected JSON object arguments in DeepSeek tool call '{}'",
+                    tool_name
+                );
+            }
+            Ok(ParsedToolCall {
+                tool_name,
+                arguments,
+                raw_text: raw,
+                parse_method: ParseMethod::Xml,
+            })
         });
 
         results.push((call_res, span));
@@ -1561,11 +1569,19 @@ fn try_parse_deepseek_tools(
             })
         };
 
-        let call_res = parsed_args.map(|arguments| ParsedToolCall {
-            tool_name,
-            arguments,
-            raw_text: raw,
-            parse_method: ParseMethod::Xml,
+        let call_res = parsed_args.and_then(|arguments| {
+            if !arguments.is_object() {
+                anyhow::bail!(
+                    "Expected JSON object arguments in DeepSeek tool call '{}'",
+                    tool_name
+                );
+            }
+            Ok(ParsedToolCall {
+                tool_name,
+                arguments,
+                raw_text: raw,
+                parse_method: ParseMethod::Xml,
+            })
         });
 
         results.push((call_res, span));
@@ -1647,11 +1663,19 @@ fn try_parse_kimi_tools(
                 })
             };
 
-            let call_res = parsed_args.map(|arguments| ParsedToolCall {
-                tool_name,
-                arguments,
-                raw_text: raw.clone(),
-                parse_method: ParseMethod::Xml,
+            let call_res = parsed_args.and_then(|arguments| {
+                if !arguments.is_object() {
+                    anyhow::bail!(
+                        "Expected JSON object arguments in Kimi tool call '{}'",
+                        tool_name
+                    );
+                }
+                Ok(ParsedToolCall {
+                    tool_name,
+                    arguments,
+                    raw_text: raw.clone(),
+                    parse_method: ParseMethod::Xml,
+                })
             });
 
             (call_res, span)
@@ -2296,8 +2320,19 @@ fn parse_qwen3_parameters(captured_name: &str, params_str: &str) -> Result<serde
     }
 
     if args.is_empty() {
-        // Return empty object if no parameters found
-        Ok(serde_json::json!({}))
+        let trimmed = params_str.trim();
+        if trimmed.is_empty() {
+            // Return empty object when no parameters were supplied
+            return Ok(serde_json::json!({}));
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(json @ serde_json::Value::Object(_)) = parse_json_lenient(trimmed) {
+                return Ok(json);
+            }
+        }
+        anyhow::bail!(
+            "Invalid <arguments> body: expected a JSON object or XML <key>value</key> elements"
+        );
     } else {
         Ok(serde_json::Value::Object(args))
     }
@@ -2440,9 +2475,12 @@ fn parse_json_lenient(s: &str) -> serde_json::Result<serde_json::Value> {
     }
 }
 
-/// Parse arguments from XML format (can be JSON or XML elements)
+/// Parse arguments from XML format (can be a JSON object or XML elements)
 fn parse_xml_arguments(args_str: &str) -> Result<serde_json::Value> {
     let trimmed = args_str.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
 
     // First try: extract a balanced JSON object via brace counting, then parse.
     // This handles cases where HTML tags inside JSON string values would confuse
@@ -2451,16 +2489,20 @@ fn parse_xml_arguments(args_str: &str) -> Result<serde_json::Value> {
     // so braces inside an XML `<content>{...}</content>` child are not mistaken
     // for the top-level arguments object.
     if !trimmed.starts_with('<') {
-        if let Some((json_str, _end)) = extract_json_balanced(trimmed) {
-            if let Ok(json) = parse_json_lenient(json_str) {
-                return Ok(json);
-            }
+        if let Some(json) = extract_json_balanced(trimmed)
+            .and_then(|(json_str, _end)| parse_json_lenient(json_str).ok())
+            .filter(serde_json::Value::is_object)
+        {
+            return Ok(json);
         }
     }
 
     // Second try: parse as JSON directly (handles the simple/clean case)
     if let Ok(json) = parse_json_lenient(trimmed) {
-        return Ok(json);
+        if json.is_object() {
+            return Ok(json);
+        }
+        anyhow::bail!("Expected JSON object in <arguments>, got non-object JSON value");
     }
 
     // Third try: Qwen3-style `<parameter=key>value</parameter>` tags inside `<arguments>`
@@ -2520,8 +2562,9 @@ fn parse_xml_arguments(args_str: &str) -> Result<serde_json::Value> {
                 parse_json_lenient(trimmed).expect_err("valid JSON would have returned early");
             anyhow::bail!("Invalid JSON in <arguments>: {}", err);
         }
-        // Last resort: treat the whole thing as a string argument
-        Ok(serde_json::json!({"input": trimmed}))
+        anyhow::bail!(
+            "Invalid <arguments> body: expected a JSON object or XML <key>value</key> elements"
+        );
     } else {
         Ok(serde_json::Value::Object(args))
     }
@@ -3075,5 +3118,45 @@ mod cohort_dialect_tests {
         assert_eq!(res_seq.tool_calls[0].tool_name, "file_read");
         assert_eq!(res_seq.tool_calls[1].tool_name, "file_write");
         assert_eq!(res_seq.tool_calls[2].tool_name, "file_read");
+    }
+
+    #[test]
+    fn qwen3_function_rejects_plain_text_body_but_allows_empty_body() {
+        let bare_malformed = "<function=knowledge_stats>not json and not tags</function>";
+        let bare_res = parse_tool_calls(bare_malformed);
+        assert!(
+            bare_res.tool_calls.is_empty(),
+            "bare <function=...> must not execute on unparsed plain text: {bare_res:?}"
+        );
+        assert_eq!(bare_res.rejections.len(), 1, "{bare_res:?}");
+        assert_eq!(
+            bare_res.rejections[0].tool_name.as_deref(),
+            Some("knowledge_stats")
+        );
+
+        let wrapped_malformed =
+            "<tool_call><function=knowledge_stats>not json and not tags</function></tool_call>";
+        let wrapped_res = parse_tool_calls(wrapped_malformed);
+        assert!(
+            wrapped_res.tool_calls.is_empty(),
+            "<tool_call><function=...> must not execute on unparsed plain text: {wrapped_res:?}"
+        );
+        assert_eq!(wrapped_res.rejections.len(), 1, "{wrapped_res:?}");
+        assert_eq!(
+            wrapped_res.rejections[0].tool_name.as_deref(),
+            Some("knowledge_stats")
+        );
+
+        for empty in [
+            "<function=knowledge_stats></function>",
+            "<function=knowledge_stats>\n  \n</function>",
+            "<tool_call><function=knowledge_stats></function></tool_call>",
+        ] {
+            let ok_res = parse_tool_calls(empty);
+            assert!(ok_res.rejections.is_empty(), "{empty}: {ok_res:?}");
+            assert_eq!(ok_res.tool_calls.len(), 1, "{empty}: {ok_res:?}");
+            assert_eq!(ok_res.tool_calls[0].tool_name, "knowledge_stats");
+            assert_eq!(ok_res.tool_calls[0].arguments, serde_json::json!({}));
+        }
     }
 }

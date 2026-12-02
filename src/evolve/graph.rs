@@ -663,7 +663,18 @@ struct GitVisibleRepository {
 
 impl GitVisibleRepository {
     fn for_root(root: &Path) -> Option<Self> {
-        let files = crate::analysis::repo_inventory::git_visible_files(root)?;
+        let files = match crate::analysis::repo_inventory::probe_git_visible_files(root) {
+            crate::analysis::repo_inventory::GitVisibleProbe::Visible(files) => files,
+            crate::analysis::repo_inventory::GitVisibleProbe::NotAGitRepository => return None,
+            crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(reason) => {
+                tracing::warn!(
+                    root = %root.display(),
+                    reason = %reason,
+                    "git ls-files failed; falling back to repository exclusion policy without .gitignore filtering"
+                );
+                return None;
+            }
+        };
         // `git ls-files` is empty when `root` itself is an explicitly selected
         // ignored subtree. Preserve the established explicit-root behavior in
         // that case instead of hiding every child.

@@ -664,22 +664,8 @@ pub struct ApiClient {
     /// [`Self::with_progress_emitter`] so the same observability pipe used by
     /// step / tool events also covers the LLM round trip.
     progress_emitter: Arc<dyn crate::agent::progress::ProgressEmitter>,
-    /// Run-level wall-clock anchor: the instant the FIRST billable request of
-    /// this run was attempted. `agent.max_wall_secs` is measured from here so
-    /// the budget bounds the WHOLE run, not each request independently —
-    /// previously every call built a fresh `Instant::now() + max_wall_secs`
-    /// deadline, so N calls (and every retry) each received a full-length
-    /// budget and the run could bill long past expiry. Shared across clones
-    /// so derived clients observe the same anchor.
-    ///
-    /// The anchor follows the TASK boundary, not the client lifetime: the
-    /// agent calls [`Self::reset_wall_budget`] from `run_task` so a queued
-    /// follow-up task gets its own budget window (previously the anchor
-    /// latched once per ApiClient, so every request after the first task's
-    /// budget elapsed failed even though the agent had reset its own
-    /// per-task clock).
-    ///
-    /// Rebuilds retain the same run anchor and usage ledger.
+    /// Per-task wall-clock anchor latched on the first billable request, shared
+    /// across clones and rebuilds, and cleared by [`Self::reset_wall_budget`].
     wall_budget_start: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Capabilities are scoped to endpoint AND model; credentials do not reset them.
     native_fc_disabled: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
@@ -689,10 +675,12 @@ pub struct ApiClient {
     /// adaptive non-streaming response timeout so slow local CPU servers get
     /// proportionally longer budgets than fast remote ones.
     pub(crate) speed_tracker: Arc<std::sync::Mutex<ServerSpeedTracker>>,
-    /// Selects `reqwest::retry::never()` for both reqwest clients. True only
-    /// on the artifact harness; ordinary clients keep protocol-nack retries.
-    /// A local endpoint forces `no_proxy` and does not set this.
+    /// Disables `reqwest`'s internal HTTP/2 protocol-nack retries (`retry::never()`)
+    /// so non-idempotent POSTs are never replayed beneath the application loop.
     pub(crate) single_physical_request: bool,
+    /// Whether environment proxies were explicitly disabled for this client
+    /// regardless of endpoint locality (e.g., artifact harness).
+    force_no_proxy: bool,
     /// Test-only override for the zero-content long-call threshold, so unit
     /// tests can exercise the typed outcome without waiting out the real
     /// (60 s) constant.
@@ -817,33 +805,67 @@ pub fn extra_body_pins_reasoning(
 }
 
 impl ApiClient {
+    fn is_https_endpoint(endpoint: &str) -> bool {
+        url::Url::parse(endpoint.trim())
+            .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+            .unwrap_or_else(|_| {
+                endpoint
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("https://")
+            })
+    }
+
     fn apply_transport_policy(
         builder: reqwest::ClientBuilder,
         disable_environment_proxies: bool,
-        single_physical_request: bool,
+        https_only: bool,
+        _single_physical_request: bool,
     ) -> reqwest::ClientBuilder {
         let builder = if disable_environment_proxies {
             builder.no_proxy()
         } else {
             builder
         };
-        if single_physical_request {
-            // A reserved source POST must not be replayed by HTTP/2 nack handling.
-            builder.retry(reqwest::retry::never())
+        let builder = if https_only {
+            builder.https_only(true)
         } else {
             builder
+        };
+        // Every ApiClient issues non-idempotent completion / chat / tool POSTs;
+        // disable reqwest's HTTP/2 protocol-nack / GOAWAY NO_ERROR replay unconditionally.
+        builder.retry(reqwest::retry::never())
+    }
+
+    fn stream_client_for_endpoint(&self, endpoint: &str) -> Result<std::borrow::Cow<'_, Client>> {
+        let target_https = Self::is_https_endpoint(endpoint);
+        let base_https = Self::is_https_endpoint(&self.base_url);
+        let target_no_proxy = self.force_no_proxy || crate::config::is_local_endpoint(endpoint);
+        let base_no_proxy = self.force_no_proxy || crate::config::is_local_endpoint(&self.base_url);
+        if target_https == base_https && target_no_proxy == base_no_proxy {
+            return Ok(std::borrow::Cow::Borrowed(&self.stream_client));
         }
+        let client = Self::apply_transport_policy(
+            Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none()),
+            target_no_proxy,
+            target_https,
+            self.single_physical_request,
+        )
+        .build()
+        .context("Failed to build profile streaming HTTP client")?;
+        Ok(std::borrow::Cow::Owned(client))
     }
 
     pub fn new(config: &crate::config::Config) -> Result<Self> {
-        Self::new_with_transport_policy(config, false, false)
+        Self::new_with_transport_policy(config, false, true)
     }
 
     /// Build the model transport used for source-bearing artifact calls.
     /// Environment proxies are disabled so a loopback endpoint remains local;
-    /// redirects are disabled for every API client because replaying a POST can
-    /// move prompts and credentials to a different authority. HTTP/2
-    /// protocol-nack retries are disabled so that POST is not replayed in place.
+    /// redirects and HTTP/2 protocol-nack retries are disabled across all API
+    /// clients so POSTs are never moved or replayed beneath the caller.
     pub(crate) fn new_for_artifact_harness(config: &crate::config::Config) -> Result<Self> {
         // The artifact runtime reserves one bounded completion against the
         // measured messages it constructs. General-purpose `extra_body`
@@ -859,16 +881,17 @@ impl ApiClient {
         Self::new_with_transport_policy(&artifact_config, true, true)
     }
 
-    /// `single_physical_request` selects `reqwest::retry::never()` and is set
-    /// only by the artifact harness. A local endpoint forces `no_proxy` and
-    /// does not disable protocol-nack retries.
+    /// Build both underlying `reqwest::Client` instances with redirects and
+    /// protocol-nack retries disabled; local endpoints also force `no_proxy`.
     fn new_with_transport_policy(
         config: &crate::config::Config,
         disable_environment_proxies: bool,
         single_physical_request: bool,
     ) -> Result<Self> {
+        let force_no_proxy = disable_environment_proxies;
         let disable_environment_proxies =
             disable_environment_proxies || crate::config::is_local_endpoint(&config.endpoint);
+        let https_only = Self::is_https_endpoint(&config.endpoint);
         // Total-timeout client, used only by the short FIM `complete` path.
         let request_timeout = config.agent.step_timeout_secs.max(60);
         let client = Self::apply_transport_policy(
@@ -877,6 +900,7 @@ impl ApiClient {
                 .connect_timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none()),
             disable_environment_proxies,
+            https_only,
             single_physical_request,
         )
         .build()
@@ -892,6 +916,7 @@ impl ApiClient {
                 .connect_timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none()),
             disable_environment_proxies,
+            https_only,
             single_physical_request,
         )
         .build()
@@ -940,6 +965,7 @@ impl ApiClient {
             usage_ledger: super::usage::UsageLedger::default(),
             speed_tracker: Arc::new(std::sync::Mutex::new(ServerSpeedTracker::new())),
             single_physical_request,
+            force_no_proxy,
             #[cfg(test)]
             zero_content_threshold_override_ms: None,
             #[cfg(test)]
@@ -1320,7 +1346,12 @@ impl ApiClient {
                         result = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), response.text()) => result,
                     };
                     let body = match body {
-                        Ok(body) => body?,
+                        Ok(Ok(text)) => text,
+                        Ok(Err(e)) => {
+                            let err_text =
+                                Self::sanitize_reqwest_error(&e, &[&url, &self.base_url]);
+                            return Err(ApiError::Network(err_text).into());
+                        }
                         Err(_) => {
                             if let Some(stop) = self.budget_stop() {
                                 return Err(stop);
@@ -1370,7 +1401,7 @@ impl ApiClient {
                             self.config.api_key.as_ref(),
                         ));
                     }
-                    if Self::is_retryable_status(status) && attempt < max_attempts {
+                    if self.is_retryable_status(status) && attempt < max_attempts {
                         let sleep_ms = self.retry_sleep_ms(delay_ms, retry_after);
                         warn!(
                             "completion retryable error {} (attempt {}/{}); retrying after {}ms (jittered)",
@@ -1388,17 +1419,18 @@ impl ApiClient {
                     ));
                 }
                 Err(e) => {
+                    let err_text = Self::sanitize_reqwest_error(&e, &[&url, &self.base_url]);
                     if attempt < max_attempts {
                         let sleep_ms = self.retry_sleep_ms(delay_ms, None);
                         warn!(
                             "completion network error {} (attempt {}/{}); retrying after {}ms (jittered)",
-                            e, attempt, max_attempts, sleep_ms
+                            err_text, attempt, max_attempts, sleep_ms
                         );
                         self.retry_pause(Duration::from_millis(sleep_ms)).await?;
                         delay_ms = (delay_ms * 2).min(self.retry_config.max_delay_ms);
                         continue;
                     }
-                    return Err(e.into());
+                    return Err(ApiError::Network(err_text).into());
                 }
             }
         }
@@ -1798,6 +1830,13 @@ impl ApiClient {
     ) -> Result<ChatResponse> {
         use crate::agent::llm_wait::{await_with_phase_ticks, LlmWaitPhase, LlmWaitTicker};
         crate::safety::killswitch::check_killswitch(None)?;
+        if crate::is_shutdown_requested() {
+            return Err(ApiError::ShutdownRequested(format!(
+                "Shutdown requested before side call '{}'",
+                spec.purpose
+            ))
+            .into());
+        }
         let cap_secs = spec.effective_cap_secs(self.config.agent.max_call_secs);
         let cap = Duration::from_secs(cap_secs);
         let started = Instant::now();
@@ -1835,6 +1874,13 @@ impl ApiClient {
 
         let mut gateway_retry_used = false;
         loop {
+            if crate::is_shutdown_requested() {
+                return Err(ApiError::ShutdownRequested(format!(
+                    "Shutdown requested during side call '{}'",
+                    spec.purpose
+                ))
+                .into());
+            }
             let remaining = cap.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(timeout_err(started));
@@ -1872,7 +1918,18 @@ impl ApiClient {
                 LlmWaitPhase::SideCall(spec.purpose),
                 |event| self.progress_emitter.emit(event),
             );
-            let err = match attempt.await {
+            let attempt_res = tokio::select! {
+                biased;
+                _ = crate::shutdown_requested() => {
+                    return Err(ApiError::ShutdownRequested(format!(
+                        "Shutdown requested during side call '{}'",
+                        spec.purpose
+                    ))
+                    .into());
+                }
+                res = attempt => res,
+            };
+            let err = match attempt_res {
                 Err(_elapsed) => return Err(timeout_err(started)),
                 Ok(Ok(response)) => {
                     let finish_reason = response
@@ -2187,7 +2244,7 @@ impl ApiClient {
                                     self.config.api_key.as_ref(),
                                 ));
                             }
-                            if Self::is_retryable_status(status) && attempt < max_attempts {
+                            if self.is_retryable_status(status) && attempt < max_attempts {
                                 let sleep_ms = self.retry_sleep_ms(delay_ms, retry_after);
                                 warn!(
                                 "Streaming request retryable error {} (attempt {}/{}); retrying after {}ms{}",
@@ -2207,12 +2264,9 @@ impl ApiClient {
                         }
                         Err(e) => {
                             saw_connect_error |= e.is_connect();
-                            let redacted_url = crate::config::redact_endpoint(&url);
                             let redacted_endpoint = crate::config::redact_endpoint(&self.base_url);
-                            let err_text = e
-                                .to_string()
-                                .replace(&url, &redacted_url)
-                                .replace(&self.base_url, &redacted_endpoint);
+                            let err_text =
+                                Self::sanitize_reqwest_error(&e, &[&url, &self.base_url]);
                             if attempt < max_attempts {
                                 let sleep_ms = self.retry_sleep_ms(delay_ms, None);
                                 warn!(
@@ -2294,8 +2348,11 @@ impl ApiClient {
 
     /// A rebuild changes transport/provider settings, never the running task's budget.
     pub fn rebuild(&self, config: &crate::config::Config) -> Result<Self> {
-        let mut client =
-            Self::new_with_transport_policy(config, false, self.single_physical_request)?;
+        let mut client = Self::new_with_transport_policy(
+            config,
+            self.force_no_proxy,
+            self.single_physical_request,
+        )?;
         client.wall_budget_start = Arc::clone(&self.wall_budget_start);
         client.usage_ledger = self.usage_ledger.clone();
         client.native_fc_disabled = Arc::clone(&self.native_fc_disabled);
@@ -2424,8 +2481,28 @@ impl ApiClient {
         self.wall_budget_stop()
     }
 
-    pub(crate) fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-        status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    pub(crate) fn sanitize_reqwest_error(err: &reqwest::Error, raw_urls: &[&str]) -> String {
+        let mut text = err.to_string();
+        if let Some(url) = err.url() {
+            let raw = url.as_str();
+            let redacted = crate::config::redact_endpoint(raw);
+            let clean = redacted.split('#').next().unwrap_or(&redacted);
+            text = text.replace(raw, clean);
+        }
+        for raw in raw_urls {
+            if !raw.is_empty() {
+                let redacted = crate::config::redact_endpoint(raw);
+                let clean = redacted.split('#').next().unwrap_or(&redacted);
+                text = text.replace(raw, clean);
+            }
+        }
+        crate::observability::telemetry::redact_secrets(&text)
+    }
+
+    pub(crate) fn is_retryable_status(&self, status: reqwest::StatusCode) -> bool {
+        self.retry_config
+            .retryable_status_codes
+            .contains(&status.as_u16())
     }
 
     /// Build the terminal error for a non-retryable HTTP status. A 401 gets a
@@ -2692,8 +2769,8 @@ impl ApiClient {
             // model (GLM-5.2 ~2.5 t/s → a 1000-token reply is ~400s) that hard
             // cap aborts a healthy generation, and the fallback then re-sends
             // the full history and retries — a 30-min-per-turn amplifier.
-            let mut request = self
-                .stream_client
+            let stream_client = self.stream_client_for_endpoint(endpoint)?;
+            let mut request = stream_client
                 .post(&url)
                 .header("Content-Type", "application/json");
 
@@ -2798,7 +2875,15 @@ impl ApiClient {
                             ) => r,
                         };
                         let body_text = match read_result {
-                            Ok(r) => r.context("Failed to read response body")?,
+                            Ok(Ok(text)) => text,
+                            Ok(Err(e)) => {
+                                let err_text = Self::sanitize_reqwest_error(&e, &[&url, endpoint]);
+                                return Err(ApiError::Network(format!(
+                                    "Failed to read response body: {}",
+                                    err_text
+                                ))
+                                .into());
+                            }
                             Err(_elapsed) => {
                                 if let Some(stop) = self.budget_stop() {
                                     return Err(stop);
@@ -3039,12 +3124,7 @@ impl ApiClient {
                     ));
                 }
                 Err(e) => {
-                    let redacted_url = crate::config::redact_endpoint(&url);
-                    let redacted_endpoint = crate::config::redact_endpoint(endpoint);
-                    let err_text = e
-                        .to_string()
-                        .replace(&url, &redacted_url)
-                        .replace(endpoint, &redacted_endpoint);
+                    let err_text = Self::sanitize_reqwest_error(&e, &[&url, endpoint]);
                     if e.is_timeout() || e.is_connect() {
                         saw_connect_error |= e.is_connect();
                         warn!("Network error (retrying): {}", err_text);
@@ -3486,22 +3566,42 @@ fn counts_toward_circuit_breaker(err: &anyhow::Error) -> bool {
 }
 
 pub fn detect_backend(endpoint: &str) -> Result<String> {
+    let trimmed = endpoint.trim();
+    if crate::config::endpoint_has_userinfo(trimmed) {
+        anyhow::bail!("Refusing to probe endpoint with embedded userinfo");
+    }
+    let mut parsed = url::Url::parse(trimmed).context("Invalid endpoint URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("Endpoint URL must use http:// or https://");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("Refusing to probe endpoint with embedded userinfo");
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let base_path = parsed.path().trim_end_matches('/').to_string();
+    parsed.set_path(&format!("{base_path}/models"));
+    let url = parsed.to_string();
+
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10));
-    if crate::config::is_local_endpoint(endpoint) {
+    if parsed.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    if crate::config::is_local_endpoint(parsed.as_str()) {
         builder = builder.no_proxy();
     }
     let client = builder
         .build()
         .context("Failed to build blocking HTTP client")?;
 
-    let url = format!("{}/models", endpoint.trim_end_matches('/'));
-
-    let response = client
-        .get(&url)
-        .send()
-        .context("Failed to query /v1/models")?;
+    let response = client.get(&url).send().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to query /v1/models: {}",
+            ApiClient::sanitize_reqwest_error(&e, &[&url, endpoint])
+        )
+    })?;
 
     // Header hints
     if let Some(server) = response.headers().get("server") {

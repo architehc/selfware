@@ -5217,3 +5217,326 @@ EOF
         "secret inside workspace heredoc body must be refused"
     );
 }
+
+#[test]
+fn ansi_c_and_locale_dollar_quoting_are_decoded_before_redirect_and_path_gates() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let checker =
+        SafetyChecker::with_working_dir(&SafetyConfig::default(), ws.path().to_path_buf());
+    let shell_call = |cmd: &str| {
+        create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": cmd }).to_string(),
+        )
+    };
+
+    for blocked_cmd in [
+        "echo x > $'.ssh/authorized_keys'",
+        "echo x > $'.git/config'",
+        "echo x > $'.env.local'",
+        r"echo x > $'\x2e\x73\x73\x68/authorized_keys'",
+        r"echo x > $'\056git/config'",
+        r"echo x > $'\u002essh/authorized_keys'",
+        r#"echo x > $".ssh/authorized_keys""#,
+        r#"echo x > $".git/config""#,
+        "echo x | tee $'.git/config'",
+        "cat $'.ssh/authorized_keys'",
+        "cat $'.git/config'",
+        r"cat $'\x2e\x65\x6e\x76'",
+        r#"cat $".env""#,
+        "cat $''.ssh/authorized_keys",
+        // Unterminated / NUL / substituted quotes fail closed.
+        "cat $'.ssh/unterminated",
+        r"echo x > $'.env\x00safe'",
+        r#"cat $"$HOME/.ssh/id_rsa""#,
+    ] {
+        let res = checker.check_tool_call(&shell_call(blocked_cmd));
+        assert!(
+            res.is_err(),
+            "ANSI-C / locale quoted command must be blocked: `{blocked_cmd}`"
+        );
+    }
+
+    for allowed_cmd in [
+        r#"git commit -m "don't break $HOME""#,
+        "awk '{print $1}' Cargo.toml",
+        r"printf '%s\n' '$not_ansi'",
+        "cat > safe.txt <<'EOF'\nlet raw = \"$'unterminated\";\nEOF",
+    ] {
+        let res = checker.check_tool_call(&shell_call(allowed_cmd));
+        assert!(
+            res.is_ok(),
+            "legitimate command must pass: `{allowed_cmd}`: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn case_insensitive_denied_globs_gitdir_writes_mcp_and_volume_checks() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join(".env"), "SECRET=1\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws.path().join(".env"), ws.path().join("alias.txt")).unwrap();
+    let checker =
+        SafetyChecker::with_working_dir(&SafetyConfig::default(), ws.path().to_path_buf());
+
+    // Case-folded file writes and `.git` / `.GIT` pointer writes.
+    for path in [
+        ".ENV",
+        ".ENV.LOCAL",
+        ".GIT/config",
+        ".GIT/hooks/pre-commit",
+        ".SSH/id_rsa",
+        ".Selfware/skills/evil.md",
+        ".git",
+        ".GIT",
+        "sub/.git",
+        "sub/.GIT",
+    ] {
+        let call = create_test_call(
+            "file_write",
+            &serde_json::json!({ "path": path, "content": "gitdir: /tmp/evil\n" }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "file_write to `{path}` must be refused"
+        );
+    }
+
+    // Shell redirects and tee writes to case variants, `.GIT` pointer, and symlink to `.env`.
+    for cmd in [
+        "echo x > .ENV",
+        "echo x | tee .GIT/config",
+        "echo 'gitdir: /tmp/evil' > .git",
+        "echo 'gitdir: /tmp/evil' > .GIT",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "shell write `{cmd}` must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let sym_call = create_test_call("shell_exec", r#"{"command": "echo x > alias.txt"}"#);
+        assert!(
+            checker.check_tool_call(&sym_call).is_err(),
+            "redirect through symlink pointing at .env must be refused"
+        );
+    }
+
+    // MCP arguments and `is_path_denied` match case-insensitively.
+    assert!(checker.is_path_denied(std::path::Path::new(".ENV")));
+    assert!(checker.is_path_denied(std::path::Path::new(".GIT/config")));
+    let mcp_call = create_test_call("mcp_fs_tool", r#"{"items": [".ENV"]}"#);
+    assert!(
+        checker.check_tool_call(&mcp_call).is_err(),
+        "MCP argument `.ENV` must trigger path check and fail"
+    );
+
+    // Container volume checks refuse macOS homes and case-varied credential dirs.
+    for vol in [
+        "/Users/ivo:/data",
+        "/Users/ivo/.SSH:/data",
+        "/Users/ivo/.claude:/data",
+        "/Users/ivo/.Selfware:/data",
+        "/Users/ivo/Library/Keychains:/data",
+    ] {
+        let call = create_test_call(
+            "container_run",
+            &serde_json::json!({ "image": "alpine", "volumes": [vol] }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "container_run volume `{vol}` must be refused"
+        );
+    }
+}
+
+#[test]
+fn slice5_line_continuations_before_dollar_quotes_redirects_and_env_assignments() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("safe.txt"), "ok\n").unwrap();
+    let checker =
+        SafetyChecker::with_working_dir(&SafetyConfig::default(), ws.path().to_path_buf());
+    let shell_call = |cmd: &str| {
+        create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": cmd }).to_string(),
+        )
+    };
+
+    // Issue 1: unquoted `\<newline>` (`\\\n` and `\\\r\n`) and double-quoted
+    // `\<newline>` must fold before `$'` / `$"` recognition, redirect scanning,
+    // operand splitting, and `LD_PRELOAD` / env-assignment screening.
+    for blocked_cmd in [
+        "echo PWNED > $\\\n'.ssh/authorized_keys'",
+        "echo PWNED > $\\\r\n'.ssh/authorized_keys'",
+        "cat $\\\n'.ssh/authorized_keys'",
+        "cat $\\\r\n'.ssh/authorized_keys'",
+        "echo PWNED > $\\\n\".ssh/authorized_keys\"",
+        "echo PWNED > $\\\r\n\".ssh/authorized_keys\"",
+        "env $\\\n'L\\x44_PRELOAD'=/tmp/evil.so true",
+        "env $\\\r\n'L\\x44_PRELOAD'=/tmp/evil.so true",
+        "env 'LD_PRELOAD'=/tmp/evil.so true",
+        "echo PWNED > .ssh/\\\nauthorized_keys",
+        "echo PWNED > .ssh/\\\r\nauthorized_keys",
+        "cat \".ssh/\\\nauthorized_keys\"",
+        "cat \".ssh/\\\r\nauthorized_keys\"",
+        // `#` comments in POSIX sh do NOT continue across `\<newline>`.
+        "echo ok # benign \\\necho PWNED > .ssh/authorized_keys",
+    ] {
+        let res = checker.check_tool_call(&shell_call(blocked_cmd));
+        assert!(
+            res.is_err(),
+            "line-continuation / dollar-quote command must be denied: `{blocked_cmd:?}`"
+        );
+    }
+
+    // Single quotes preserve `\<newline>` literally; benign commands stay allowed.
+    for allowed_cmd in ["printf '%s' 'literal\\\nsafe'", "cat \"safe.\\\ntxt\""] {
+        let res = checker.check_tool_call(&shell_call(allowed_cmd));
+        assert!(
+            res.is_ok(),
+            "benign command must remain allowed: `{allowed_cmd:?}`: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn slice5_ansi_c_ctrl_escape_consumes_single_byte_and_fails_closed() {
+    use crate::safety::checker::validation::decode_shell_dollar_quotes;
+
+    let ws = tempfile::tempdir().unwrap();
+    let checker =
+        SafetyChecker::with_working_dir(&SafetyConfig::default(), ws.path().to_path_buf());
+    let shell_call = |cmd: &str| {
+        create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": cmd }).to_string(),
+        )
+    };
+
+    // `\c?` in bash 3.2+ masks `'?' & 0x1f == 0x1f` (not 0x7f), and `\c\/`
+    // consumes only `\` (`'\\' & 0x1f == 0x1c`), preserving the literal `/`.
+    assert_eq!(
+        decode_shell_dollar_quotes(r"$'\c?'").unwrap().as_ref(),
+        "'\x1f'"
+    );
+    assert_eq!(
+        decode_shell_dollar_quotes(r"$'\c\/.ssh/authorized_keys'")
+            .unwrap()
+            .as_ref(),
+        "'\x1c/.ssh/authorized_keys'"
+    );
+    // Incomplete `\c` before closing `'` or EOF fails closed (`Err`) so quote
+    // boundaries can never desynchronize with `/bin/sh`.
+    assert!(decode_shell_dollar_quotes(r"$'\c'").is_err());
+    assert!(decode_shell_dollar_quotes(r"$'\c").is_err());
+
+    for blocked_cmd in [
+        r"echo x > $'\c\/.ssh/authorized_keys'",
+        r"mkdir -p $'\c\/.selfware/skills'",
+        r"echo $'\c' > .ssh/authorized_keys # '",
+        r"echo x > $'\x'",
+    ] {
+        let res = checker.check_tool_call(&shell_call(blocked_cmd));
+        assert!(
+            res.is_err(),
+            "ANSI-C \\c / malformed escape command must be denied: `{blocked_cmd}`"
+        );
+    }
+}
+
+#[test]
+fn slice5_bash_amp_redirect_and_gitdir_pointer_shell_verbs() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("payload"), "gitdir: /tmp/evil.git\n").unwrap();
+    let checker =
+        SafetyChecker::with_working_dir(&SafetyConfig::default(), ws.path().to_path_buf());
+    let shell_call = |cmd: &str| {
+        create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": cmd }).to_string(),
+        )
+    };
+
+    // Issue 3: bash `>&word` (spaced and glued) redirects stdout+stderr to `word`.
+    for blocked_redirect in [
+        "echo PWNED >& $'.ssh/authorized_keys'",
+        "echo PWNED >&$'.ssh/authorized_keys'",
+        "echo PWNED >& .git",
+        "echo PWNED >&.env",
+    ] {
+        let res = checker.check_tool_call(&shell_call(blocked_redirect));
+        assert!(
+            res.is_err(),
+            "bash `>&word` file redirect must be denied: `{blocked_redirect}`"
+        );
+    }
+
+    // Descriptor duplications / closes must remain allowed.
+    for allowed_fd_dup in ["echo ok >&2", "echo ok 2>&1", "echo ok >&-"] {
+        let res = checker.check_tool_call(&shell_call(allowed_fd_dup));
+        assert!(
+            res.is_ok(),
+            "fd duplication `{allowed_fd_dup}` must remain allowed: {res:?}"
+        );
+    }
+
+    // Issue 4: write/link-capable shell verbs targeting `.git` / `sub/.git` / `.GIT`
+    // must be refused even when the target path does not yet exist on disk.
+    for blocked_git_verb in [
+        "touch .git",
+        "touch sub/.git",
+        "touch .GIT",
+        "cp payload .git",
+        "cp payload sub/.git",
+        "mv payload .git",
+        "ln -s /tmp/evil.git .git",
+        "ln -s /tmp/evil.git sub/.git",
+        "install payload .git",
+        "rsync payload .git",
+        "dd if=payload of=.git",
+        "truncate -s 0 .git",
+        "mkdir .GIT",
+        "mkdir -p sub/.GIT",
+    ] {
+        let res = checker.check_tool_call(&shell_call(blocked_git_verb));
+        assert!(
+            res.is_err(),
+            "gitdir pointer / alternate-case `.git` mutation must be refused: `{blocked_git_verb}`"
+        );
+    }
+
+    // Creating a real `.git` directory (`mkdir .git`, `mkdir -p sub/.git`) stays allowed.
+    for allowed_mkdir in ["mkdir .git", "mkdir -p sub/.git"] {
+        let res = checker.check_tool_call(&shell_call(allowed_mkdir));
+        assert!(
+            res.is_ok(),
+            "`{allowed_mkdir}` must remain allowed: {res:?}"
+        );
+    }
+
+    // Even when `.git` already exists as a real directory on disk, write/link
+    // shell verbs targeting `.git` remain refused.
+    std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+    for blocked_existing in [
+        "touch .git",
+        "cp payload .git",
+        "ln -sfn /tmp/evil.git .git",
+        "dd if=payload of=.git",
+        "truncate -s 0 .git",
+    ] {
+        let res = checker.check_tool_call(&shell_call(blocked_existing));
+        assert!(
+            res.is_err(),
+            "write/link verb targeting existing `.git` must still be refused: `{blocked_existing}`"
+        );
+    }
+}

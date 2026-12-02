@@ -123,6 +123,8 @@ pub struct ContextCompressor {
     /// [`PathKeys`]). A standalone compressor falls back to the current
     /// project root.
     path_keys: Option<PathKeys>,
+    /// Shared cancellation token from the owning `Agent`, if any.
+    cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Progress that must outlive every trim/compaction (see [`WorkLedger`]).
     /// Behind a mutex so the `&self` compression paths can record what they
     /// are about to drop before dropping it.
@@ -144,8 +146,18 @@ impl ContextCompressor {
             summary_backoff_failed: false,
             summary_failures: 0,
             path_keys: None,
+            cancel_token: None,
             ledger: Mutex::new(WorkLedger::new()),
         }
+    }
+
+    /// Attach the owning agent's cancellation token so context-summary side
+    /// calls abort promptly on cancel/shutdown.
+    pub(crate) fn set_cancel_token(
+        &mut self,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.cancel_token = Some(cancel);
     }
 
     /// Update the compression threshold when the session's context budget or
@@ -527,14 +539,15 @@ impl ContextCompressor {
         // outer timeout (external review 2026-09-25 wire capture). 90 s
         // matches full_compact, which likewise summarizes the whole
         // pre-tail history.
-        let response = client
-            .side_chat(
-                summary_request,
-                SideCall::new(CONTEXT_SUMMARY_PURPOSE)
-                    .max_tokens(super::compression::COMPACT_SUMMARY_MAX_TOKENS)
-                    .time_cap_secs(CONTEXT_SUMMARY_TIME_CAP_SECS),
-            )
-            .await?;
+        let response = super::side_chat_cancelable(
+            client,
+            self.cancel_token.as_deref(),
+            summary_request,
+            SideCall::new(CONTEXT_SUMMARY_PURPOSE)
+                .max_tokens(super::compression::COMPACT_SUMMARY_MAX_TOKENS)
+                .time_cap_secs(CONTEXT_SUMMARY_TIME_CAP_SECS),
+        )
+        .await?;
 
         let summary = response
             .choices

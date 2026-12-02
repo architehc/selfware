@@ -366,6 +366,156 @@ async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8>
     buf
 }
 
+/// Reject mount-spec delimiters (`:` outside a Windows drive prefix, `,`, `"`,
+/// NUL, CR/LF) so a sandbox working directory can never be split or quoted into
+/// extra container `--mount` CSV options.
+fn has_disallowed_sandbox_mount_chars(s: &str) -> bool {
+    if s.contains([',', '"', '\0', '\n', '\r']) {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let rest = if cfg!(windows)
+        && bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        &s[2..]
+    } else {
+        s
+    };
+    rest.contains(':')
+}
+
+/// Validate and canonicalize the host directory bind-mounted at `/workspace`
+/// when container sandbox mode is active.
+pub(crate) fn validate_sandbox_mount_dir(
+    cwd: Option<&str>,
+    workspace_root: &Path,
+) -> Result<std::path::PathBuf> {
+    let canon_workspace = workspace_root.canonicalize().map_err(|e| {
+        anyhow::anyhow!(
+            "Sandbox workspace root '{}' cannot be canonicalized: {}",
+            workspace_root.display(),
+            e
+        )
+    })?;
+
+    let canon_mount = if let Some(raw) = cwd {
+        if raw.trim().is_empty() {
+            anyhow::bail!("Sandbox cwd must not be empty");
+        }
+        if has_disallowed_sandbox_mount_chars(raw) {
+            anyhow::bail!(
+                "Sandbox cwd must not contain ':' or ',' mount delimiters or control characters: {}",
+                raw
+            );
+        }
+        let raw_path = Path::new(raw);
+        for component in raw_path.components() {
+            if matches!(component, std::path::Component::ParentDir) {
+                anyhow::bail!("cwd must not contain path traversal (..): {}", raw);
+            }
+        }
+        if crate::safety::source_context::path_contains_private_discovery_state(raw_path) {
+            anyhow::bail!(
+                "Sandbox cwd must not enter private or VCS directory: {}",
+                raw
+            );
+        }
+
+        // Walk component-by-component pushing each `Component::Normal(seg)` onto
+        // `cursor` (which strips trailing path separators) and calling
+        // `symlink_metadata` at every step so trailing slashes like `inner_link/`
+        // cannot force `lstat` to dereference a symlink and bypass the refusal.
+        let (mut cursor, walk_path) = if raw_path.is_absolute() {
+            if let Ok(rel) = raw_path.strip_prefix(&canon_workspace) {
+                (canon_workspace.clone(), rel)
+            } else if let Ok(rel) = raw_path.strip_prefix(workspace_root) {
+                (canon_workspace.clone(), rel)
+            } else {
+                (std::path::PathBuf::new(), raw_path)
+            }
+        } else {
+            (canon_workspace.clone(), raw_path)
+        };
+
+        for component in walk_path.components() {
+            match component {
+                std::path::Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
+                std::path::Component::RootDir => cursor.push(component.as_os_str()),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    anyhow::bail!("cwd must not contain path traversal (..): {}", raw);
+                }
+                std::path::Component::Normal(seg) => {
+                    cursor.push(seg);
+                    let meta = std::fs::symlink_metadata(&cursor).map_err(|e| {
+                        anyhow::anyhow!("Sandbox cwd '{}' cannot be inspected: {}", raw, e)
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        anyhow::bail!("Sandbox cwd must not be or traverse a symlink: {}", raw);
+                    }
+                }
+            }
+        }
+        let requested = cursor;
+
+        let canon = requested
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("Sandbox cwd '{}' cannot be canonicalized: {}", raw, e))?;
+        if !canon.is_dir() {
+            anyhow::bail!("Sandbox cwd '{}' is not a directory", raw);
+        }
+        if !canon.starts_with(&canon_workspace) {
+            anyhow::bail!(
+                "Sandbox cwd '{}' resolves outside workspace root '{}'",
+                raw,
+                canon_workspace.display()
+            );
+        }
+        canon
+    } else {
+        if !canon_workspace.is_dir() {
+            anyhow::bail!(
+                "Sandbox workspace root '{}' is not a directory",
+                canon_workspace.display()
+            );
+        }
+        canon_workspace.clone()
+    };
+
+    if let Ok(rel) = canon_mount.strip_prefix(&canon_workspace) {
+        if crate::safety::source_context::path_contains_private_discovery_state(rel) {
+            anyhow::bail!(
+                "Sandbox cwd '{}' resolves inside a private or VCS directory",
+                canon_mount.display()
+            );
+        }
+    }
+
+    let canon_str = canon_mount.to_string_lossy();
+    if has_disallowed_sandbox_mount_chars(&canon_str) {
+        anyhow::bail!(
+            "Sandbox mount path '{}' contains disallowed mount delimiter (':' or ',')",
+            canon_str
+        );
+    }
+
+    let mount_safe = crate::tools::workspace_root::sync_scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(canon_workspace.clone()),
+        || crate::tools::container::is_safe_host_mount(&canon_str),
+    );
+    if !mount_safe {
+        anyhow::bail!(
+            "Sandbox mount source '{}' is blocked by container host-mount safety policy",
+            canon_str
+        );
+    }
+
+    Ok(canon_mount)
+}
+
 /// Shell command execution tool.
 pub struct ShellExec;
 
@@ -423,12 +573,8 @@ impl Tool for ShellExec {
 
         let mut args: Args = serde_json::from_value(args)?;
 
-        // Build/test commands routinely take far longer than the 60s default on
-        // large projects. Killing them at 60s returns empty output, and the model
-        // — unable to see the result — loops re-running the command (observed:
-        // `cargo check` self-improvement runs spinning to MAX_ITERATIONS). Give
-        // known long-running build/test commands a generous floor so they can
-        // actually finish and report.
+        // Known build and test commands receive a 600s timeout floor so slow
+        // compilations finish instead of being killed blind and retried.
         if command_is_long_running_build(&args.command) {
             args.timeout_secs = args.timeout_secs.max(600);
         }
@@ -453,10 +599,8 @@ impl Tool for ShellExec {
             anyhow::bail!("Blocked potentially dangerous shell pattern: {}", pattern);
         }
 
-        // Validate cwd: no path traversal. A relative cwd (".", "sub/dir")
-        // is resolved against the agent's workspace root — models naturally
-        // write `cwd: "."`, which used to be rejected outright (UX field
-        // test, 0.9.0).
+        // Validate cwd: no path traversal; relative paths resolve against the workspace root.
+        let raw_cwd = args.cwd.clone();
         if let Some(cwd) = args.cwd.clone() {
             let cwd_path = Path::new(&cwd);
             for component in cwd_path.components() {
@@ -527,17 +671,14 @@ impl Tool for ShellExec {
         }
 
         let mut cmd = if is_container_sandbox_enabled() {
+            let workspace_root = crate::tools::workspace_root::current_path();
+            let mount_dir = validate_sandbox_mount_dir(raw_cwd.as_deref(), &workspace_root)?;
             let runtime = detect_container_runtime().ok_or_else(|| {
                 anyhow::anyhow!(
                     "Container sandbox mode is enabled (/sandbox on or SELFWARE_SANDBOX=1), \
                      but neither docker nor podman was found on PATH"
                 )
             })?;
-            let mount_dir = args
-                .cwd
-                .as_ref()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(crate::tools::workspace_root::current_path);
             let image = std::env::var("SELFWARE_SANDBOX_IMAGE")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -562,8 +703,11 @@ impl Tool for ShellExec {
                 "ALL",
                 "--security-opt",
                 "no-new-privileges",
-                "-v",
-                &format!("{}:/workspace:rw", mount_dir.display()),
+                "--mount",
+                &format!(
+                    "type=bind,source={},destination=/workspace",
+                    mount_dir.display()
+                ),
                 "-w",
                 "/workspace",
             ]);

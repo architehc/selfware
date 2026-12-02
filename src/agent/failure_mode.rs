@@ -137,6 +137,11 @@ pub(crate) const PREEXISTING_FAILURE_NOTE: &str =
 /// `cli_banner` keys its non-clean header on it.
 pub(crate) const AUDIT_NOT_PERFORMED_NOTE: &str = "requirements audit NOT PERFORMED";
 
+/// Evidence note for a completed run whose requirements-audit ledger stepped
+/// aside with blocking findings still open; `cli_banner` keys its non-clean
+/// header on it so the banner and text outcome line agree.
+pub(crate) const AUDIT_OPEN_FINDINGS_NOTE: &str = "requirements audit has OPEN findings";
+
 /// Evidence marker for a completed run whose answer (or written deliverable)
 /// still carries citations the deterministic check could not verify;
 /// `cli_banner` keys its non-clean header on it. The full note reads
@@ -780,13 +785,42 @@ impl FailureMode {
                 "⚠️ Review finished with PARTIAL coverage ({}) — {detail}",
                 self.kind.tag()
             )
-        } else if self.kind.is_success() && self.evidence.contains(AUDIT_NOT_PERFORMED_NOTE) {
+        } else if self.kind.is_nonfailure() && self.evidence.contains(AUDIT_NOT_PERFORMED_NOTE) {
             // Allowed with an explicit warning: the audit infrastructure
             // failed, so the result was never audited — no clean ✅ claim.
             format!(
                 "⚠️ Task completed ({}) — {AUDIT_NOT_PERFORMED_NOTE}; the result was not audited",
                 self.kind.tag()
             )
+        } else if self.kind.is_nonfailure() && self.evidence.contains(AUDIT_OPEN_FINDINGS_NOTE) {
+            // Allowed after bounded audit-ledger rejections, with an explicit
+            // warning: open findings remain — never a clean ✅ claim.
+            let detail = self
+                .evidence
+                .split(AUDIT_OPEN_FINDINGS_NOTE)
+                .nth(1)
+                .map(|d| {
+                    let trimmed = d.trim_start();
+                    let trimmed = trimmed
+                        .strip_prefix('(')
+                        .unwrap_or(trimmed)
+                        .split("; citations")
+                        .next()
+                        .unwrap_or("")
+                        .trim_end();
+                    trimmed.strip_suffix(')').unwrap_or(trimmed).to_string()
+                })
+                .filter(|d| !d.is_empty());
+            match detail {
+                Some(detail) => format!(
+                    "⚠️ Task completed ({}) — {AUDIT_OPEN_FINDINGS_NOTE}: {detail}",
+                    self.kind.tag()
+                ),
+                None => format!(
+                    "⚠️ Task completed ({}) — {AUDIT_OPEN_FINDINGS_NOTE}",
+                    self.kind.tag()
+                ),
+            }
         } else if matches!(self.kind, FailureKind::NoChange)
             && self.evidence.contains(PREEXISTING_FAILURE_NOTE)
         {
@@ -1013,15 +1047,22 @@ pub(crate) fn with_audit_status(
     base: FailureMode,
     audit: Option<&crate::agent::RequirementsAuditStatus>,
 ) -> FailureMode {
+    if !base.kind.is_nonfailure() {
+        return base;
+    }
     match audit {
-        Some(crate::agent::RequirementsAuditStatus::NotPerformed(reason))
-            if base.kind.is_nonfailure() =>
-        {
-            FailureMode {
-                evidence: format!("{}; {AUDIT_NOT_PERFORMED_NOTE} ({reason})", base.evidence),
-                ..base
-            }
-        }
+        Some(crate::agent::RequirementsAuditStatus::NotPerformed(reason)) => FailureMode {
+            evidence: format!("{}; {AUDIT_NOT_PERFORMED_NOTE} ({reason})", base.evidence),
+            ..base
+        },
+        Some(status) if status.open_findings() > 0 => FailureMode {
+            evidence: format!(
+                "{}; {AUDIT_OPEN_FINDINGS_NOTE} ({})",
+                base.evidence,
+                status.label()
+            ),
+            ..base
+        },
         _ => base,
     }
 }
