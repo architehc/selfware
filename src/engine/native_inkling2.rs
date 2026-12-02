@@ -3335,10 +3335,8 @@ impl NativeInkling2Engine {
         }
 
         // Record each token's routed expert activations in exact sequential token order.
-        for t in 0..batch_size {
-            let _ = self
-                .residency
-                .record_activations(&bscratch.active_experts[t], 0);
+        for active in bscratch.active_experts.iter().take(batch_size) {
+            let _ = self.residency.record_activations(active, 0);
         }
 
         // 5. Final depth mix + output RMSNorm + unpadded lm_head + softcap for the LAST token.

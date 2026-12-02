@@ -298,11 +298,15 @@ async fn npm_install_future_cancellation_reaps_process_group() {
     fn pid_is_running(pid: i32) -> bool {
         use nix::sys::signal::kill;
         use nix::unistd::Pid;
-        if kill(Pid::from_raw(pid), None).is_err() {
-            return false;
+        #[cfg(not(target_os = "linux"))]
+        {
+            kill(Pid::from_raw(pid), None).is_ok()
         }
         #[cfg(target_os = "linux")]
         {
+            if kill(Pid::from_raw(pid), None).is_err() {
+                return false;
+            }
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
                 let state = stat
                     .rsplit(')')
@@ -312,8 +316,8 @@ async fn npm_install_future_cancellation_reaps_process_group() {
                     return false;
                 }
             }
+            true
         }
-        true
     }
 
     let mut alive = true;

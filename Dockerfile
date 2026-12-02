@@ -86,7 +86,7 @@ FROM debian:bookworm-slim AS runtime
 # - ca-certificates: Required for HTTPS connections
 # - libssl3: Required for TLS/SSL
 # - libgcc-s1: Required for Rust binaries
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     libgcc-s1 \

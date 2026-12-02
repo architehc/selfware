@@ -648,11 +648,8 @@ fn scan_rust_char_literal(content: &str, quote_idx: usize) -> Option<usize> {
         if j >= bytes.len() || bytes[j] == b'\n' {
             return None;
         }
-        if let Some(escaped) = content[j..].chars().next() {
-            j += escaped.len_utf8();
-        } else {
-            return None;
-        }
+        let escaped = content[j..].chars().next()?;
+        j += escaped.len_utf8();
         let max_end = (quote_idx + 16).min(bytes.len());
         while j < max_end && bytes[j] != b'\n' {
             if bytes[j] == b'\'' {

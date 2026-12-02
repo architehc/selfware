@@ -897,6 +897,9 @@ pub fn discover_cuda_toolkit_lib_dirs(min_major: Option<u32>) -> Vec<PathBuf> {
 }
 
 fn is_abs_path_for_sep(path: &Path, sep: char) -> bool {
+    if sep == ':' {
+        return path.to_string_lossy().starts_with('/');
+    }
     if path.is_absolute() {
         return true;
     }

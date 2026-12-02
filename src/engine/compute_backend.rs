@@ -341,16 +341,13 @@ pub fn probe_cpu_simd_backend() -> ComputeBackendReport {
 /// compute kernels.
 const METAL_MIN_THREADS_PER_THREADGROUP: usize = 256;
 
-/// Returns `true` when `info` advertises an Apple Silicon GPU family
-/// (`Apple7+` / `Metal4`, which guarantees 32-wide simdgroups matching the
-/// embedded MSL matvec and reduction kernels) and at least `256` threads per
+/// Returns `true` when `info` reports a 32-wide simdgroup execution width
+/// (either measured directly from `[MTLComputePipelineState threadExecutionWidth]`
+/// — including on Apple Virtualization `Apple Paravirtual device` — or from
+/// `Apple7+` / `Metal4` family metadata) and at least `256` threads per
 /// threadgroup.
 fn metal_supports_32_wide_kernels(info: &MetalDeviceInfo) -> bool {
-    let apple_32_wide = info.supports_apple7
-        || info.supports_apple8
-        || info.supports_apple9
-        || info.supports_metal4;
-    apple_32_wide && info.max_threads_per_threadgroup >= METAL_MIN_THREADS_PER_THREADGROUP
+    info.simd_width() == 32 && info.max_threads_per_threadgroup >= METAL_MIN_THREADS_PER_THREADGROUP
 }
 
 /// Probe every compiled-in pure-Rust compute accelerator backend on this host
@@ -1379,8 +1376,30 @@ mod tests {
             supports_apple9: false,
             supports_metal3: true,
             supports_metal4: false,
+            measured_simd_width: 32,
         };
         assert!(metal_supports_32_wide_kernels(&apple_m2));
+
+        let paravirt_apple_vm = MetalDeviceInfo {
+            name: "Apple Paravirtual device".into(),
+            has_unified_memory: true,
+            recommended_max_working_set_bytes: 8 * 1024 * 1024 * 1024,
+            max_buffer_length: 4 * 1024 * 1024 * 1024,
+            max_threads_per_threadgroup: 1024,
+            supports_apple7: false,
+            supports_apple8: false,
+            supports_apple9: false,
+            supports_metal3: false,
+            supports_metal4: false,
+            measured_simd_width: 32,
+        };
+        assert!(metal_supports_32_wide_kernels(&paravirt_apple_vm));
+
+        let non_32_wavefront = MetalDeviceInfo {
+            measured_simd_width: 64,
+            ..paravirt_apple_vm.clone()
+        };
+        assert!(!metal_supports_32_wide_kernels(&non_32_wavefront));
 
         let legacy_intel = MetalDeviceInfo {
             name: "Intel UHD Graphics 630".into(),
@@ -1393,6 +1412,7 @@ mod tests {
             supports_apple9: false,
             supports_metal3: false,
             supports_metal4: false,
+            measured_simd_width: 0,
         };
         assert!(!metal_supports_32_wide_kernels(&legacy_intel));
 

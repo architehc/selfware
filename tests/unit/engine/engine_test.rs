@@ -3589,14 +3589,23 @@ fn cuda_driver_version_routing_and_multi_gpu_execution_plans() {
     assert_eq!(lin_found, vec![lin_128.clone()]);
 
     // Empty `LD_LIBRARY_PATH` must NEVER get a leading `:` (which ld.so treats as CWD `.`).
-    let merged_empty = append_env_search_paths(Some(""), &lin_found, ':').unwrap();
+    let posix_cuda_dirs = vec![std::path::PathBuf::from("/usr/local/cuda-12.8/lib64")];
+    let merged_empty = append_env_search_paths(Some(""), &posix_cuda_dirs, ':').unwrap();
     assert!(!merged_empty.starts_with(':'));
-    assert_eq!(merged_empty, lin_128.to_string_lossy());
+    assert_eq!(merged_empty, "/usr/local/cuda-12.8/lib64");
 
     let merged_existing =
-        append_env_search_paths(Some("/usr/lib/x86_64-linux-gnu"), &lin_found, ':').unwrap();
+        append_env_search_paths(Some("/usr/lib/x86_64-linux-gnu"), &posix_cuda_dirs, ':').unwrap();
     assert_eq!(
         merged_existing,
-        format!("/usr/lib/x86_64-linux-gnu:{}", lin_128.display())
+        "/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64"
+    );
+
+    // Windows `;` PATH merging handles drive-letter colons (`C:\` / `D:\`) cleanly across OSes.
+    let merged_win = append_env_search_paths(Some(""), &win_found, ';').unwrap();
+    assert!(!merged_win.starts_with(';'));
+    assert_eq!(
+        merged_win,
+        format!("{};{}", win_v128_bin.display(), win_v124_bin.display())
     );
 }

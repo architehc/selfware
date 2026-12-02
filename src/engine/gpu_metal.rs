@@ -96,13 +96,22 @@ pub struct MetalDeviceInfo {
     pub supports_metal3: bool,
     /// True if `[MTLDevice supportsFamily:MTLGPUFamilyMetal4]`.
     pub supports_metal4: bool,
+    /// Measured `[MTLComputePipelineState threadExecutionWidth]` (`32` once
+    /// pipelines are compiled; `0` before pipeline compilation).
+    #[serde(default)]
+    pub measured_simd_width: u32,
 }
 
 impl MetalDeviceInfo {
-    /// Hardware simdgroup execution width (`32` on Apple7+ / Metal4 GPUs, `0` if unsupported).
+    /// Hardware simdgroup execution width: returns the measured
+    /// `threadExecutionWidth` when compiled pipelines have been probed (e.g.
+    /// `32` on physical Apple Silicon and Apple Virtualization `Apple Paravirtual device`),
+    /// falling back to `32` on `Apple7+` / `Metal4` family metadata or `0` otherwise.
     #[inline]
     pub fn simd_width(&self) -> u32 {
-        if self.supports_apple7
+        if self.measured_simd_width != 0 {
+            self.measured_simd_width
+        } else if self.supports_apple7
             || self.supports_apple8
             || self.supports_apple9
             || self.supports_metal4
@@ -3604,7 +3613,7 @@ mod imp {
                 anyhow!("MTLCreateSystemDefaultDevice returned nil (no Metal GPU available)")
             })?;
 
-            let info = unsafe { query_device_info(device.as_ptr()) };
+            let mut info = unsafe { query_device_info(device.as_ptr()) };
             ensure!(
                 info.max_threads_per_threadgroup >= 256,
                 "Metal device `{}` maxThreadsPerThreadgroup ({}) is below required 256",
@@ -3785,6 +3794,7 @@ mod imp {
                 "Metal device `{}` threadExecutionWidth is {simd_width}, expected 32",
                 info.name
             );
+            info.measured_simd_width = simd_width;
             let iq_codebooks = build_iq_codebook_buffer(device.as_ptr(), &sels)?;
 
             info!(
@@ -4579,6 +4589,7 @@ mod imp {
             supports_apple9,
             supports_metal3,
             supports_metal4,
+            measured_simd_width: 0,
         }
     }
 
@@ -9384,7 +9395,10 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             {
                 assert!(info.has_unified_memory, "Apple Silicon must report UMA");
-                assert!(info.supports_apple7, "Apple Silicon must support Apple7+");
+                assert!(
+                    info.supports_apple7 || info.name.contains("Paravirtual"),
+                    "Apple Silicon must support Apple7+ (or Paravirtual VM Metal): {info:?}"
+                );
             }
         }
 
