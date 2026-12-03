@@ -211,6 +211,17 @@ pub fn supports_fused_multi_token(qtype: GgmlType) -> bool {
     )
 }
 
+/// Exact packed byte stride per Key or Value head vector for 4-bit
+/// `RotatedQ4_0` GPU KV cache storage (`head_dim.div_ceil(32) * 18` bytes,
+/// matching `KvPrecision::RotatedQ4_0.bytes_per_head_vec(head_dim)`).
+#[inline]
+pub fn kv_q4_rot_head_bytes(head_dim: usize) -> usize {
+    if head_dim == 0 {
+        return 0;
+    }
+    head_dim.div_ceil(32).saturating_mul(18)
+}
+
 /// Compute exact row byte length for any quantization type supported by Metal.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn metal_row_byte_size(qtype: GgmlType, in_cols: usize) -> Result<usize> {
@@ -415,6 +426,26 @@ fn validate_f16_buf_slice(
     Ok(())
 }
 
+/// Validate byte bounds for a packed byte (`u8`) slice (e.g. `RotatedQ4_0`
+/// 18-byte KV blocks) at `byte_offset` inside a `MetalBuffer` of length
+/// `buf_bytes`.
+#[cfg(target_os = "macos")]
+fn validate_u8_buf_slice(
+    buf_bytes: usize,
+    byte_offset: usize,
+    byte_count: usize,
+    label: &str,
+) -> Result<()> {
+    let need = byte_offset
+        .checked_add(byte_count)
+        .ok_or_else(|| anyhow::anyhow!("Metal {label} buffer offset overflow"))?;
+    ensure!(
+        need <= buf_bytes,
+        "Metal {label} slice [{byte_offset}..{need}] exceeds buffer length {buf_bytes}"
+    );
+    Ok(())
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn validate_gdn_conv1d(conv_channels: usize, kernel_len: usize, conv_cursor: u32) -> Result<()> {
     ensure!(
@@ -537,6 +568,178 @@ fn validate_moe_weighted_sum(dim: usize, k_used: usize) -> Result<()> {
 
 #[cfg(any(target_os = "macos", test))]
 #[allow(clippy::too_many_arguments)]
+fn validate_flash_attn_decode(
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    start_pos: usize,
+    end_pos: usize,
+    kv_capacity: usize,
+    scale: f32,
+    logit_softcap: f32,
+    label: &str,
+) -> Result<()> {
+    ensure!(
+        n_head > 0 && n_head_kv > 0 && n_head.is_multiple_of(n_head_kv),
+        "Metal {label} requires n_head ({n_head}) to be a positive multiple of n_head_kv ({n_head_kv})"
+    );
+    ensure!(
+        head_dim > 0 && head_dim <= 512,
+        "Metal {label} requires head_dim in 1..=512 (got {head_dim})"
+    );
+    ensure!(
+        kv_capacity > 0,
+        "Metal {label} requires kv_capacity > 0 (got 0)"
+    );
+    ensure!(
+        start_pos < end_pos,
+        "Metal {label} requires non-empty half-open range start_pos ({start_pos}) < end_pos ({end_pos})"
+    );
+    ensure!(
+        end_pos - start_pos <= kv_capacity,
+        "Metal {label} active window ({}) exceeds kv_capacity ({kv_capacity})",
+        end_pos - start_pos
+    );
+    ensure!(
+        scale.is_finite() && scale > 0.0,
+        "Metal {label} requires finite scale > 0 (got {scale})"
+    );
+    ensure!(
+        logit_softcap.is_finite(),
+        "Metal {label} requires finite logit_softcap (got {logit_softcap})"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_kv_write_q4_rot(
+    n_head_kv: usize,
+    head_dim: usize,
+    kv_capacity: usize,
+) -> Result<(usize, usize)> {
+    ensure!(
+        n_head_kv > 0,
+        "Metal kv_write_q4_rot requires n_head_kv > 0"
+    );
+    ensure!(
+        head_dim > 0 && head_dim <= 512,
+        "Metal kv_write_q4_rot requires head_dim in 1..=512 (got {head_dim})"
+    );
+    ensure!(
+        kv_capacity > 0,
+        "Metal kv_write_q4_rot requires kv_capacity > 0"
+    );
+    let padded_head_dim = head_dim.div_ceil(32) * 32;
+    let rot_block_size = crate::engine::kv_cache::KvPrecision::rotation_block_size(head_dim);
+    Ok((padded_head_dim, rot_block_size))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn validate_gemma3_qkv_prep(
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    rope_theta: f32,
+    rope_scaling_factor: f32,
+    kv_capacity: usize,
+    rms_eps: f32,
+) -> Result<()> {
+    validate_bonsai_full_attn(n_head, n_head_kv, head_dim, rope_dim, rope_theta, rms_eps)?;
+    ensure!(
+        rope_scaling_factor.is_finite() && rope_scaling_factor > 0.0,
+        "Metal gemma3_qkv_prep requires finite rope_scaling_factor > 0 (got {rope_scaling_factor})"
+    );
+    ensure!(
+        kv_capacity > 0,
+        "Metal gemma3_qkv_prep requires kv_capacity > 0"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_lfm3_shortconv(
+    n_embd: usize,
+    l_cache: usize,
+    conv_cursor: u32,
+    batch_size: usize,
+) -> Result<()> {
+    ensure!(n_embd > 0, "Metal lfm3_shortconv requires n_embd > 0");
+    ensure!(
+        l_cache > 1,
+        "Metal lfm3_shortconv requires l_cache > 1 (got {l_cache})"
+    );
+    ensure!(
+        batch_size > 0,
+        "Metal lfm3_shortconv requires batch_size > 0"
+    );
+    let d_conv = l_cache - 1;
+    ensure!(
+        (conv_cursor as usize) < d_conv,
+        "Metal lfm3_shortconv conv_cursor {conv_cursor} >= d_conv {d_conv}"
+    );
+    let weight_elems = l_cache
+        .checked_mul(n_embd)
+        .ok_or_else(|| anyhow::anyhow!("Metal lfm3_shortconv weight element count overflow"))?;
+    ensure!(
+        u32::try_from(weight_elems).is_ok(),
+        "Metal lfm3_shortconv weight element count {weight_elems} exceeds u32::MAX"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn validate_lfm3_qkv_prep(
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    kv_capacity: usize,
+    rms_eps: f32,
+) -> Result<()> {
+    ensure!(
+        n_head > 0 && n_head_kv > 0 && n_head.is_multiple_of(n_head_kv),
+        "Metal lfm3_qkv_prep requires n_head ({n_head}) to be a positive multiple of n_head_kv ({n_head_kv})"
+    );
+    ensure!(
+        head_dim > 0 && head_dim <= 512 && head_dim.is_multiple_of(2),
+        "Metal lfm3_qkv_prep requires even head_dim in 2..=512 (got {head_dim})"
+    );
+    ensure!(
+        rope_dim > 0 && rope_dim <= head_dim && rope_dim.is_multiple_of(2),
+        "Metal lfm3_qkv_prep requires even rope_dim in 2..={head_dim} (got {rope_dim})"
+    );
+    ensure!(
+        kv_capacity > 0,
+        "Metal lfm3_qkv_prep requires kv_capacity > 0"
+    );
+    ensure!(
+        rms_eps.is_finite() && rms_eps > 0.0,
+        "Metal lfm3_qkv_prep requires finite rms_eps > 0 (got {rms_eps})"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_lfm3_head_gate(n_total_heads: usize, head_dim: usize) -> Result<()> {
+    ensure!(
+        n_total_heads > 0 && head_dim > 0,
+        "Metal lfm3_head_sigmoid_gate requires non-zero n_total_heads ({n_total_heads}) and head_dim ({head_dim})"
+    );
+    let total = n_total_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| anyhow::anyhow!("Metal lfm3_head_sigmoid_gate element count overflow"))?;
+    ensure!(
+        u32::try_from(total).is_ok(),
+        "Metal lfm3_head_sigmoid_gate element count {total} exceeds u32::MAX"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
 fn validate_multi_token_geometry(
     qtype: GgmlType,
     region_len: usize,
@@ -591,11 +794,14 @@ mod imp {
     use tracing::{debug, info, warn};
 
     use super::{
-        align_threadgroup_mem_16, validate_bonsai_full_attn, validate_dense_scalar_qtype,
-        validate_f16_buf_slice, validate_f32_buf_slice, validate_gate_mul, validate_gdn_conv1d,
-        validate_gdn_recurrent, validate_hadamard, validate_matvec_geometry,
-        validate_moe_weighted_sum, validate_multi_token_geometry, validate_rmsnorm,
-        validate_situ_glu_batch, MetalDeviceInfo, MetalMatvecJob, MetalPod,
+        align_threadgroup_mem_16, kv_q4_rot_head_bytes, validate_bonsai_full_attn,
+        validate_dense_scalar_qtype, validate_f16_buf_slice, validate_f32_buf_slice,
+        validate_flash_attn_decode, validate_gate_mul, validate_gdn_conv1d, validate_gdn_recurrent,
+        validate_gemma3_qkv_prep, validate_hadamard, validate_kv_write_q4_rot,
+        validate_lfm3_head_gate, validate_lfm3_qkv_prep, validate_lfm3_shortconv,
+        validate_matvec_geometry, validate_moe_weighted_sum, validate_multi_token_geometry,
+        validate_rmsnorm, validate_situ_glu_batch, validate_u8_buf_slice, MetalDeviceInfo,
+        MetalMatvecJob, MetalPod,
     };
     use crate::engine::gguf_preflight::GgmlType;
     use crate::engine::iq_lowbit::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
@@ -1201,6 +1407,111 @@ mod imp {
         k_used: u32,
         has_shared: u32,
         _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FlashAttnDecodeParams {
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        padded_head_dim: u32,
+        rot_block_size: u32,
+        start_pos: u32,
+        end_pos: u32,
+        kv_capacity: u32,
+        scale: f32,
+        logit_softcap: f32,
+        inv_logit_softcap: f32,
+        has_gate: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KvWriteQ4RotParams {
+        n_head_kv: u32,
+        head_dim: u32,
+        padded_head_dim: u32,
+        rot_block_size: u32,
+        pos: u32,
+        kv_capacity: u32,
+        _pad0: u32,
+        _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct QkvPrepExtParams {
+        q_norm_byte_offset: u64,
+        k_norm_byte_offset: u64,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        padded_head_dim: u32,
+        rot_block_size: u32,
+        rope_dim: u32,
+        pos: u32,
+        kv_capacity: u32,
+        pos_scaled: f32,
+        rms_eps: f32,
+        neg_2_ln_base_over_rope_dim: f32,
+        norm_weight_offset: f32,
+        q_norm_type: u32,
+        k_norm_type: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VecScaleParams {
+        dim: u32,
+        scale: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LogitSoftcapParams {
+        dim: u32,
+        cap: f32,
+        inv_cap: f32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Lfm3ShortConvParams {
+        weight_byte_offset: u64,
+        n_embd: u32,
+        l_cache: u32,
+        conv_cursor: u32,
+        batch_size: u32,
+        weight_type: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Lfm3QkvPrepParams {
+        q_norm_byte_offset: u64,
+        k_norm_byte_offset: u64,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        padded_head_dim: u32,
+        rot_block_size: u32,
+        rope_dim: u32,
+        pos: u32,
+        kv_capacity: u32,
+        rms_eps: f32,
+        q_norm_type: u32,
+        k_norm_type: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Lfm3HeadGateParams {
+        n_total_heads: u32,
+        head_dim: u32,
     }
 
     // ------------------------------------------------------------------------
@@ -1903,6 +2214,323 @@ mod imp {
                     (&params as *const RmsNormRegionParams).cast::<c_void>(),
                     std::mem::size_of::<RmsNormRegionParams>(),
                     3,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode Gemma 3 unit-offset RMSNorm (`x[i] * inv_rms * (1.0 + w[i])`)
+        /// reading dense (`F32`, `F16`, or `BF16`) norm weights directly from a
+        /// zero-copy [`MetalWeightRegion`].
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_rmsnorm_unit_offset_region(
+            &mut self,
+            x: &MetalBuffer,
+            x_byte_offset: usize,
+            weight_region: &MetalWeightRegion,
+            weight_byte_offset: usize,
+            weight_qtype: GgmlType,
+            out: &MetalBuffer,
+            out_byte_offset: usize,
+            dim: usize,
+            eps: f32,
+        ) -> Result<()> {
+            validate_rmsnorm(dim, dim, dim, eps)?;
+            let (weight_type, elem_bytes) =
+                validate_dense_scalar_qtype(weight_qtype, "rmsnorm_unit_offset_region")?;
+            validate_f32_buf_slice(
+                x.byte_len(),
+                x_byte_offset,
+                dim,
+                "rmsnorm_unit_offset_region x",
+            )?;
+            validate_f32_buf_slice(
+                out.byte_len(),
+                out_byte_offset,
+                dim,
+                "rmsnorm_unit_offset_region out",
+            )?;
+            let w_bytes = dim
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| anyhow!("rmsnorm_unit_offset_region weight byte length overflow"))?;
+            let (w_buf, local_w_off) = weight_region.resolve_slice(weight_byte_offset, w_bytes)?;
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = RmsNormRegionParams {
+                weight_byte_offset: local_w_off,
+                dim: u32::try_from(dim)
+                    .context("rmsnorm_unit_offset_region dim exceeds u32::MAX")?,
+                eps,
+                weight_type,
+                _pad: 0,
+            };
+            let sels = &self.backend.sels;
+            let grid = MtlSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_rmsnorm_unit_offset_region.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    x.as_mtl_ptr(),
+                    x_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    w_buf.as_mtl_ptr(),
+                    0,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    out.as_mtl_ptr(),
+                    out_byte_offset,
+                    2,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const RmsNormRegionParams).cast::<c_void>(),
+                    std::mem::size_of::<RmsNormRegionParams>(),
+                    3,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode in-place vector scaling `buf[i] *= scale` (e.g. Gemma 3
+        /// embedding `sqrt(n_embd)` scaling).
+        pub fn encode_vec_scale_inplace(
+            &mut self,
+            buf: &MetalBuffer,
+            byte_offset: usize,
+            len: usize,
+            scale: f32,
+        ) -> Result<()> {
+            ensure!(
+                scale.is_finite(),
+                "Metal vec_scale_inplace requires finite scale (got {scale})"
+            );
+            validate_f32_buf_slice(buf.byte_len(), byte_offset, len, "vec_scale_inplace")?;
+            if len == 0 {
+                return Ok(());
+            }
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = VecScaleParams {
+                dim: u32::try_from(len).context("vec_scale_inplace len exceeds u32::MAX")?,
+                scale,
+            };
+            let sels = &self.backend.sels;
+            let tg_w = 256usize;
+            let grid = MtlSize {
+                width: len.div_ceil(tg_w),
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_w,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_vec_scale_inplace.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    buf.as_mtl_ptr(),
+                    byte_offset,
+                    0,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const VecScaleParams).cast::<c_void>(),
+                    std::mem::size_of::<VecScaleParams>(),
+                    1,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode scaled residual accumulation `dst[i] += src[i] * scale`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_scale_and_add_residual(
+            &mut self,
+            dst: &MetalBuffer,
+            dst_byte_offset: usize,
+            src: &MetalBuffer,
+            src_byte_offset: usize,
+            len: usize,
+            scale: f32,
+        ) -> Result<()> {
+            ensure!(
+                scale.is_finite(),
+                "Metal scale_and_add_residual requires finite scale (got {scale})"
+            );
+            validate_f32_buf_slice(
+                dst.byte_len(),
+                dst_byte_offset,
+                len,
+                "scale_and_add_residual dst",
+            )?;
+            validate_f32_buf_slice(
+                src.byte_len(),
+                src_byte_offset,
+                len,
+                "scale_and_add_residual src",
+            )?;
+            if len == 0 {
+                return Ok(());
+            }
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = VecScaleParams {
+                dim: u32::try_from(len).context("scale_and_add_residual len exceeds u32::MAX")?,
+                scale,
+            };
+            let sels = &self.backend.sels;
+            let tg_w = 256usize;
+            let grid = MtlSize {
+                width: len.div_ceil(tg_w),
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_w,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_scale_add_residual.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    dst.as_mtl_ptr(),
+                    dst_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    src.as_mtl_ptr(),
+                    src_byte_offset,
+                    1,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const VecScaleParams).cast::<c_void>(),
+                    std::mem::size_of::<VecScaleParams>(),
+                    2,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode in-place final logit softcapping `logits[i] = cap * tanh(logits[i] / cap)`
+        /// (no-op when `cap <= 0.0`, matching `native_gemma3.rs`).
+        pub fn encode_logit_softcap(
+            &mut self,
+            logits: &MetalBuffer,
+            logits_byte_offset: usize,
+            len: usize,
+            cap: f32,
+        ) -> Result<()> {
+            ensure!(
+                cap.is_finite(),
+                "Metal logit_softcap requires finite cap (got {cap})"
+            );
+            validate_f32_buf_slice(logits.byte_len(), logits_byte_offset, len, "logit_softcap")?;
+            if len == 0 || cap <= 0.0 {
+                return Ok(());
+            }
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = LogitSoftcapParams {
+                dim: u32::try_from(len).context("logit_softcap len exceeds u32::MAX")?,
+                cap,
+                inv_cap: 1.0f32 / cap,
+                _pad: 0,
+            };
+            let sels = &self.backend.sels;
+            let tg_w = 256usize;
+            let grid = MtlSize {
+                width: len.div_ceil(tg_w),
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_w,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_logit_softcap.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    logits.as_mtl_ptr(),
+                    logits_byte_offset,
+                    0,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const LogitSoftcapParams).cast::<c_void>(),
+                    std::mem::size_of::<LogitSoftcapParams>(),
+                    1,
                 );
                 msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
             }
@@ -3070,6 +3698,1516 @@ mod imp {
             )
         }
 
+        /// Encode FlashAttention-2 tiled online-softmax single-token decode over
+        /// half-open logical range `start_pos..end_pos` in a ring-indexed F16
+        /// GPU KV cache (`slot = pos % kv_capacity`).
+        ///
+        /// Supports all four local cohort architectures (`Gemma3`, `LFM3`,
+        /// `Bonsai`, `Inkling2`) with $O(1)$ threadgroup memory independent of
+        /// sequence length, GQA head broadcasting, optional `logit_softcap`
+        /// (`<= 0.0` disables), and optional Bonsai interleaved `[q, gate]`
+        /// `sigmoid(gate)` output gating (`has_gate == true`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_f16(
+            &mut self,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k_cache: &MetalBuffer,
+            k_cache_byte_offset: usize,
+            v_cache: &MetalBuffer,
+            v_cache_byte_offset: usize,
+            attn_out: &MetalBuffer,
+            attn_out_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            start_pos: usize,
+            end_pos: usize,
+            kv_capacity: usize,
+            scale: f32,
+            logit_softcap: f32,
+            has_gate: bool,
+        ) -> Result<()> {
+            validate_flash_attn_decode(
+                n_head,
+                n_head_kv,
+                head_dim,
+                start_pos,
+                end_pos,
+                kv_capacity,
+                scale,
+                logit_softcap,
+                "flash_attn_decode_f16",
+            )?;
+            let out_elems = n_head
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("flash_attn_decode_f16 out size overflow"))?;
+            let q_elems = if has_gate {
+                out_elems
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow!("flash_attn_decode_f16 q_full size overflow"))?
+            } else {
+                out_elems
+            };
+            let min_slots = end_pos.min(kv_capacity);
+            let kv_elems = min_slots
+                .checked_mul(n_head_kv)
+                .and_then(|n| n.checked_mul(head_dim))
+                .ok_or_else(|| anyhow!("flash_attn_decode_f16 kv_cache size overflow"))?;
+
+            validate_f32_buf_slice(
+                q.byte_len(),
+                q_byte_offset,
+                q_elems,
+                "flash_attn_decode_f16 q",
+            )?;
+            validate_f16_buf_slice(
+                k_cache.byte_len(),
+                k_cache_byte_offset,
+                kv_elems,
+                "flash_attn_decode_f16 k_cache",
+            )?;
+            validate_f16_buf_slice(
+                v_cache.byte_len(),
+                v_cache_byte_offset,
+                kv_elems,
+                "flash_attn_decode_f16 v_cache",
+            )?;
+            validate_f32_buf_slice(
+                attn_out.byte_len(),
+                attn_out_byte_offset,
+                out_elems,
+                "flash_attn_decode_f16 attn_out",
+            )?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = FlashAttnDecodeParams {
+                n_head: u32::try_from(n_head).context("n_head exceeds u32::MAX")?,
+                n_head_kv: u32::try_from(n_head_kv).context("n_head_kv exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                rot_block_size: 32,
+                start_pos: u32::try_from(start_pos).context("start_pos exceeds u32::MAX")?,
+                end_pos: u32::try_from(end_pos).context("end_pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                scale,
+                logit_softcap,
+                inv_logit_softcap: if logit_softcap > 0.0 {
+                    1.0f32 / logit_softcap
+                } else {
+                    0.0
+                },
+                has_gate: u32::from(has_gate),
+            };
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                (8 * head_dim + 16) * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "flash_attn_decode_f16",
+            )?;
+            let grid = MtlSize {
+                width: n_head,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles, validated bounds, dynamic TG memory <= device limit.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_flash_attn_decode_f16.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    q.as_mtl_ptr(),
+                    q_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache.as_mtl_ptr(),
+                    k_cache_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache.as_mtl_ptr(),
+                    v_cache_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    attn_out.as_mtl_ptr(),
+                    attn_out_byte_offset,
+                    3,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const FlashAttnDecodeParams).cast::<c_void>(),
+                    std::mem::size_of::<FlashAttnDecodeParams>(),
+                    4,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode 4-bit `RotatedQ4_0` GPU KV write: pads `k_cur` and `v_cur`
+        /// (`[n_head_kv * head_dim]` f32) to `div_ceil(head_dim, 32) * 32`,
+        /// applies normalized Sylvester FWHT (`KvPrecision::rotation_block_size(head_dim)`),
+        /// quantizes each 32-element block to exact 18-byte GGML `Q4_0`, and
+        /// stores at ring slot `pos % kv_capacity`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_kv_write_q4_rot(
+            &mut self,
+            k_cur: &MetalBuffer,
+            k_cur_byte_offset: usize,
+            v_cur: &MetalBuffer,
+            v_cur_byte_offset: usize,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            pos: usize,
+            kv_capacity: usize,
+        ) -> Result<()> {
+            let (padded_head_dim, rot_block_size) =
+                validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
+            let kv_elems = n_head_kv
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("kv_write_q4_rot kv size overflow"))?;
+            let slot = pos % kv_capacity;
+            let head_bytes = kv_q4_rot_head_bytes(head_dim);
+            let min_cache_bytes = slot
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(n_head_kv))
+                .and_then(|n| n.checked_mul(head_bytes))
+                .ok_or_else(|| anyhow!("kv_write_q4_rot cache byte size overflow"))?;
+
+            validate_f32_buf_slice(
+                k_cur.byte_len(),
+                k_cur_byte_offset,
+                kv_elems,
+                "kv_write_q4_rot k_cur",
+            )?;
+            validate_f32_buf_slice(
+                v_cur.byte_len(),
+                v_cur_byte_offset,
+                kv_elems,
+                "kv_write_q4_rot v_cur",
+            )?;
+            validate_u8_buf_slice(
+                k_cache_q4.byte_len(),
+                k_cache_q4_byte_offset,
+                min_cache_bytes,
+                "kv_write_q4_rot k_cache_q4",
+            )?;
+            validate_u8_buf_slice(
+                v_cache_q4.byte_len(),
+                v_cache_q4_byte_offset,
+                min_cache_bytes,
+                "kv_write_q4_rot v_cache_q4",
+            )?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = KvWriteQ4RotParams {
+                n_head_kv: u32::try_from(n_head_kv).context("n_head_kv exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(padded_head_dim)
+                    .context("padded_head_dim exceeds u32::MAX")?,
+                rot_block_size: u32::try_from(rot_block_size)
+                    .context("rot_block_size exceeds u32::MAX")?,
+                pos: u32::try_from(pos).context("pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let tg_threads = padded_head_dim.clamp(32, 256);
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                padded_head_dim * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "kv_write_q4_rot",
+            )?;
+            let grid = MtlSize {
+                width: n_head_kv * 2,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_threads,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_kv_write_q4_rot.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cur.as_mtl_ptr(),
+                    k_cur_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cur.as_mtl_ptr(),
+                    v_cur_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache_q4.as_mtl_ptr(),
+                    k_cache_q4_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache_q4.as_mtl_ptr(),
+                    v_cache_q4_byte_offset,
+                    3,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const KvWriteQ4RotParams).cast::<c_void>(),
+                    std::mem::size_of::<KvWriteQ4RotParams>(),
+                    4,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode Bonsai-27B Q/K RMSNorm + partial NeoX RoPE fused with direct
+        /// 4-bit `RotatedQ4_0` GPU KV write (normalized Sylvester FWHT + 18-byte
+        /// GGML `Q4_0` block packing at ring slot `pos % kv_capacity`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_qkv_prep_and_kv_write_q4_rot(
+            &mut self,
+            q_full: &MetalBuffer,
+            q_full_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            n_head: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            rope_freq_base: f32,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+        ) -> Result<()> {
+            validate_bonsai_full_attn(
+                n_head,
+                n_kv_heads,
+                head_dim,
+                rope_dim,
+                rope_freq_base,
+                rms_eps,
+            )?;
+            let (padded_head_dim, rot_block_size) =
+                validate_kv_write_q4_rot(n_kv_heads, head_dim, kv_capacity)?;
+            let (q_norm_type, q_norm_elem_bytes) =
+                validate_dense_scalar_qtype(q_norm_qtype, "bonsai_qkv_prep_q4_rot q_norm")?;
+            let (k_norm_type, k_norm_elem_bytes) =
+                validate_dense_scalar_qtype(k_norm_qtype, "bonsai_qkv_prep_q4_rot k_norm")?;
+
+            let q_full_elems = n_head
+                .checked_mul(head_dim)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot q_full size overflow"))?;
+            let kv_elems = n_kv_heads
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot kv size overflow"))?;
+            let slot = pos % kv_capacity;
+            let head_bytes = kv_q4_rot_head_bytes(head_dim);
+            let min_cache_bytes = slot
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(n_kv_heads))
+                .and_then(|n| n.checked_mul(head_bytes))
+                .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot kv_cache size overflow"))?;
+
+            validate_f32_buf_slice(
+                q_full.byte_len(),
+                q_full_byte_offset,
+                q_full_elems,
+                "bonsai_qkv_prep_q4_rot q_full",
+            )?;
+            validate_f32_buf_slice(
+                k.byte_len(),
+                k_byte_offset,
+                kv_elems,
+                "bonsai_qkv_prep_q4_rot k",
+            )?;
+            validate_f32_buf_slice(
+                v.byte_len(),
+                v_byte_offset,
+                kv_elems,
+                "bonsai_qkv_prep_q4_rot v",
+            )?;
+            validate_u8_buf_slice(
+                k_cache_q4.byte_len(),
+                k_cache_q4_byte_offset,
+                min_cache_bytes,
+                "bonsai_qkv_prep_q4_rot k_cache_q4",
+            )?;
+            validate_u8_buf_slice(
+                v_cache_q4.byte_len(),
+                v_cache_q4_byte_offset,
+                min_cache_bytes,
+                "bonsai_qkv_prep_q4_rot v_cache_q4",
+            )?;
+
+            let (qn_buf, qn_local_off) = weights_region.resolve_slice(
+                q_norm_byte_offset,
+                head_dim
+                    .checked_mul(q_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot q_norm size overflow"))?,
+            )?;
+            let (kn_buf, kn_local_off) = weights_region.resolve_slice(
+                k_norm_byte_offset,
+                head_dim
+                    .checked_mul(k_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot k_norm size overflow"))?,
+            )?;
+
+            let neg_2_ln_base_over_rope_dim = if rope_dim > 0 {
+                (-2.0 * f64::from(rope_freq_base).ln() / (rope_dim as f64)) as f32
+            } else {
+                0.0
+            };
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = QkvPrepExtParams {
+                q_norm_byte_offset: qn_local_off,
+                k_norm_byte_offset: kn_local_off,
+                n_head: u32::try_from(n_head).context("n_head exceeds u32::MAX")?,
+                n_head_kv: u32::try_from(n_kv_heads).context("n_kv_heads exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(padded_head_dim)
+                    .context("padded_head_dim exceeds u32::MAX")?,
+                rot_block_size: u32::try_from(rot_block_size)
+                    .context("rot_block_size exceeds u32::MAX")?,
+                rope_dim: u32::try_from(rope_dim).context("rope_dim exceeds u32::MAX")?,
+                pos: u32::try_from(pos).context("pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                pos_scaled: pos as f32,
+                rms_eps,
+                neg_2_ln_base_over_rope_dim,
+                norm_weight_offset: 0.0,
+                q_norm_type,
+                k_norm_type,
+            };
+
+            let tg_threads = padded_head_dim.clamp(32, 256);
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                (padded_head_dim + 16) * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "bonsai_qkv_prep_q4_rot",
+            )?;
+            let grid = MtlSize {
+                width: n_head + 2 * n_kv_heads,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_threads,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_bonsai_qkv_prep_q4_rot.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    q_full.as_mtl_ptr(),
+                    q_full_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k.as_mtl_ptr(),
+                    k_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v.as_mtl_ptr(),
+                    v_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    qn_buf.as_mtl_ptr(),
+                    0,
+                    3,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    kn_buf.as_mtl_ptr(),
+                    0,
+                    4,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache_q4.as_mtl_ptr(),
+                    k_cache_q4_byte_offset,
+                    5,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache_q4.as_mtl_ptr(),
+                    v_cache_q4_byte_offset,
+                    6,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const QkvPrepExtParams).cast::<c_void>(),
+                    std::mem::size_of::<QkvPrepExtParams>(),
+                    7,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode TRUE 4-bit GPU FlashAttention-2 decode directly over packed
+        /// `RotatedQ4_0` (`18 B / 32`) GPU KV caches across half-open range
+        /// `start_pos..end_pos` (`slot = pos % kv_capacity`).
+        ///
+        /// Rotates `q` once in threadgroup memory via normalized Sylvester FWHT,
+        /// dequantizes 4-bit K/V blocks on the fly in registers (zero inverse
+        /// FWHT inside the KV loop), merges 8-simdgroup online-softmax states
+        /// in rotated space, applies ONE inverse FWHT at the end, and optionally
+        /// applies Bonsai `sigmoid(gate)` when `has_gate == true`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_q4_rot(
+            &mut self,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            attn_out: &MetalBuffer,
+            attn_out_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            start_pos: usize,
+            end_pos: usize,
+            kv_capacity: usize,
+            scale: f32,
+            logit_softcap: f32,
+            has_gate: bool,
+        ) -> Result<()> {
+            validate_flash_attn_decode(
+                n_head,
+                n_head_kv,
+                head_dim,
+                start_pos,
+                end_pos,
+                kv_capacity,
+                scale,
+                logit_softcap,
+                "flash_attn_decode_q4_rot",
+            )?;
+            let (padded_head_dim, rot_block_size) =
+                validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
+            let out_elems = n_head
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("flash_attn_decode_q4_rot out size overflow"))?;
+            let q_elems = if has_gate {
+                out_elems
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow!("flash_attn_decode_q4_rot q_full size overflow"))?
+            } else {
+                out_elems
+            };
+            let min_slots = end_pos.min(kv_capacity);
+            let head_bytes = kv_q4_rot_head_bytes(head_dim);
+            let kv_bytes = min_slots
+                .checked_mul(n_head_kv)
+                .and_then(|n| n.checked_mul(head_bytes))
+                .ok_or_else(|| anyhow!("flash_attn_decode_q4_rot kv_cache size overflow"))?;
+
+            validate_f32_buf_slice(
+                q.byte_len(),
+                q_byte_offset,
+                q_elems,
+                "flash_attn_decode_q4_rot q",
+            )?;
+            validate_u8_buf_slice(
+                k_cache_q4.byte_len(),
+                k_cache_q4_byte_offset,
+                kv_bytes,
+                "flash_attn_decode_q4_rot k_cache_q4",
+            )?;
+            validate_u8_buf_slice(
+                v_cache_q4.byte_len(),
+                v_cache_q4_byte_offset,
+                kv_bytes,
+                "flash_attn_decode_q4_rot v_cache_q4",
+            )?;
+            validate_f32_buf_slice(
+                attn_out.byte_len(),
+                attn_out_byte_offset,
+                out_elems,
+                "flash_attn_decode_q4_rot attn_out",
+            )?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = FlashAttnDecodeParams {
+                n_head: u32::try_from(n_head).context("n_head exceeds u32::MAX")?,
+                n_head_kv: u32::try_from(n_head_kv).context("n_head_kv exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(padded_head_dim)
+                    .context("padded_head_dim exceeds u32::MAX")?,
+                rot_block_size: u32::try_from(rot_block_size)
+                    .context("rot_block_size exceeds u32::MAX")?,
+                start_pos: u32::try_from(start_pos).context("start_pos exceeds u32::MAX")?,
+                end_pos: u32::try_from(end_pos).context("end_pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                scale,
+                logit_softcap,
+                inv_logit_softcap: if logit_softcap > 0.0 {
+                    1.0f32 / logit_softcap
+                } else {
+                    0.0
+                },
+                has_gate: u32::from(has_gate),
+            };
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                (8 * padded_head_dim + 16) * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "flash_attn_decode_q4_rot",
+            )?;
+            let grid = MtlSize {
+                width: n_head,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles, validated bounds, dynamic TG memory <= device limit.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_flash_attn_decode_q4_rot.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    q.as_mtl_ptr(),
+                    q_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache_q4.as_mtl_ptr(),
+                    k_cache_q4_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache_q4.as_mtl_ptr(),
+                    v_cache_q4_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    attn_out.as_mtl_ptr(),
+                    attn_out_byte_offset,
+                    3,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const FlashAttnDecodeParams).cast::<c_void>(),
+                    std::mem::size_of::<FlashAttnDecodeParams>(),
+                    4,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode the complete Bonsai-27B single-token Full Attention step
+        /// backed by 4-bit `RotatedQ4_0` GPU KV cache
+        /// (`encode_bonsai_qkv_prep_and_kv_write_q4_rot` -> `memory_barrier` ->
+        /// `encode_flash_attn_decode_q4_rot`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_full_attn_step_q4_rot(
+            &mut self,
+            q_full: &MetalBuffer,
+            q_full_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            attn_out: &MetalBuffer,
+            attn_out_byte_offset: usize,
+            n_head: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            rope_freq_base: f32,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+        ) -> Result<()> {
+            self.encode_bonsai_qkv_prep_and_kv_write_q4_rot(
+                q_full,
+                q_full_byte_offset,
+                k,
+                k_byte_offset,
+                v,
+                v_byte_offset,
+                weights_region,
+                q_norm_byte_offset,
+                q_norm_qtype,
+                k_norm_byte_offset,
+                k_norm_qtype,
+                k_cache_q4,
+                k_cache_q4_byte_offset,
+                v_cache_q4,
+                v_cache_q4_byte_offset,
+                n_head,
+                n_kv_heads,
+                head_dim,
+                rope_dim,
+                rope_freq_base,
+                pos,
+                kv_capacity,
+                rms_eps,
+            )?;
+            self.memory_barrier()?;
+            let end_pos = pos
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("bonsai_full_attn_step_q4_rot pos overflow"))?;
+            let start_pos = end_pos.saturating_sub(kv_capacity);
+            self.encode_flash_attn_decode_q4_rot(
+                q_full,
+                q_full_byte_offset,
+                k_cache_q4,
+                k_cache_q4_byte_offset,
+                v_cache_q4,
+                v_cache_q4_byte_offset,
+                attn_out,
+                attn_out_byte_offset,
+                n_head,
+                n_kv_heads,
+                head_dim,
+                start_pos,
+                end_pos,
+                kv_capacity,
+                1.0f32 / (head_dim as f32).sqrt(),
+                0.0,
+                true,
+            )
+        }
+
+        /// Encode Gemma 3 per-head `q_norm` / `k_norm` RMSNorm + NeoX half-split
+        /// RoPE (`rope_theta`, `rope_scaling_factor`, `pos`) fused with GPU KV
+        /// write into either `F16` (`use_q4_rot == false`) or 4-bit `RotatedQ4_0`
+        /// (`use_q4_rot == true`) cache at ring slot `pos % kv_capacity`.
+        ///
+        /// Set `unit_offset_norm = true` for raw `(1.0 + w)` Gemma 3 weights or
+        /// `false` for GGUF norm weights with `+1.0` already baked in (matching
+        /// `native_gemma3.rs`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gemma3_qkv_prep_and_kv_write(
+            &mut self,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            k_cache: &MetalBuffer,
+            k_cache_byte_offset: usize,
+            v_cache: &MetalBuffer,
+            v_cache_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            rope_theta: f32,
+            rope_scaling_factor: f32,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+            unit_offset_norm: bool,
+            use_q4_rot: bool,
+        ) -> Result<()> {
+            validate_gemma3_qkv_prep(
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_dim,
+                rope_theta,
+                rope_scaling_factor,
+                kv_capacity,
+                rms_eps,
+            )?;
+            let (q_norm_type, q_norm_elem_bytes) =
+                validate_dense_scalar_qtype(q_norm_qtype, "gemma3_qkv_prep q_norm")?;
+            let (k_norm_type, k_norm_elem_bytes) =
+                validate_dense_scalar_qtype(k_norm_qtype, "gemma3_qkv_prep k_norm")?;
+
+            let q_elems = n_head
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("gemma3_qkv_prep q size overflow"))?;
+            let kv_elems = n_head_kv
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("gemma3_qkv_prep kv size overflow"))?;
+            validate_f32_buf_slice(q.byte_len(), q_byte_offset, q_elems, "gemma3_qkv_prep q")?;
+            validate_f32_buf_slice(k.byte_len(), k_byte_offset, kv_elems, "gemma3_qkv_prep k")?;
+            validate_f32_buf_slice(v.byte_len(), v_byte_offset, kv_elems, "gemma3_qkv_prep v")?;
+
+            let slot = pos % kv_capacity;
+            let (padded_head_dim, rot_block_size) = if use_q4_rot {
+                let (padded, rot) = validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
+                let head_bytes = kv_q4_rot_head_bytes(head_dim);
+                let min_bytes = slot
+                    .checked_add(1)
+                    .and_then(|s| s.checked_mul(n_head_kv))
+                    .and_then(|n| n.checked_mul(head_bytes))
+                    .ok_or_else(|| anyhow!("gemma3_qkv_prep q4_rot cache size overflow"))?;
+                validate_u8_buf_slice(
+                    k_cache.byte_len(),
+                    k_cache_byte_offset,
+                    min_bytes,
+                    "gemma3_qkv_prep k_cache_q4",
+                )?;
+                validate_u8_buf_slice(
+                    v_cache.byte_len(),
+                    v_cache_byte_offset,
+                    min_bytes,
+                    "gemma3_qkv_prep v_cache_q4",
+                )?;
+                (padded, rot)
+            } else {
+                let min_elems = slot
+                    .checked_add(1)
+                    .and_then(|s| s.checked_mul(kv_elems))
+                    .ok_or_else(|| anyhow!("gemma3_qkv_prep f16 cache size overflow"))?;
+                validate_f16_buf_slice(
+                    k_cache.byte_len(),
+                    k_cache_byte_offset,
+                    min_elems,
+                    "gemma3_qkv_prep k_cache_f16",
+                )?;
+                validate_f16_buf_slice(
+                    v_cache.byte_len(),
+                    v_cache_byte_offset,
+                    min_elems,
+                    "gemma3_qkv_prep v_cache_f16",
+                )?;
+                (head_dim, 32)
+            };
+
+            let (qn_buf, qn_local_off) = weights_region.resolve_slice(
+                q_norm_byte_offset,
+                head_dim
+                    .checked_mul(q_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("gemma3_qkv_prep q_norm size overflow"))?,
+            )?;
+            let (kn_buf, kn_local_off) = weights_region.resolve_slice(
+                k_norm_byte_offset,
+                head_dim
+                    .checked_mul(k_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("gemma3_qkv_prep k_norm size overflow"))?,
+            )?;
+
+            let neg_2_ln_base_over_rope_dim = if rope_dim > 0 {
+                (-2.0 * f64::from(rope_theta).ln() / (rope_dim as f64)) as f32
+            } else {
+                0.0
+            };
+            let pos_scaled = ((pos as f64) / f64::from(rope_scaling_factor)) as f32;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = QkvPrepExtParams {
+                q_norm_byte_offset: qn_local_off,
+                k_norm_byte_offset: kn_local_off,
+                n_head: u32::try_from(n_head).context("n_head exceeds u32::MAX")?,
+                n_head_kv: u32::try_from(n_head_kv).context("n_head_kv exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(padded_head_dim)
+                    .context("padded_head_dim exceeds u32::MAX")?,
+                rot_block_size: u32::try_from(rot_block_size)
+                    .context("rot_block_size exceeds u32::MAX")?,
+                rope_dim: u32::try_from(rope_dim).context("rope_dim exceeds u32::MAX")?,
+                pos: u32::try_from(pos).context("pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                pos_scaled,
+                rms_eps,
+                neg_2_ln_base_over_rope_dim,
+                norm_weight_offset: if unit_offset_norm { 1.0f32 } else { 0.0f32 },
+                q_norm_type,
+                k_norm_type,
+            };
+
+            let tg_threads = if use_q4_rot {
+                padded_head_dim.clamp(32, 256)
+            } else {
+                head_dim.next_multiple_of(32).clamp(32, 256)
+            };
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                (padded_head_dim + 16) * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "gemma3_qkv_prep",
+            )?;
+            let grid = MtlSize {
+                width: if use_q4_rot {
+                    n_head + 2 * n_head_kv
+                } else {
+                    n_head + n_head_kv
+                },
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_threads,
+                height: 1,
+                depth: 1,
+            };
+            let pso = if use_q4_rot {
+                self.backend.pso_gemma3_qkv_prep_q4_rot.as_ptr()
+            } else {
+                self.backend.pso_gemma3_qkv_prep_f16.as_ptr()
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso);
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    q.as_mtl_ptr(),
+                    q_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k.as_mtl_ptr(),
+                    k_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v.as_mtl_ptr(),
+                    v_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    qn_buf.as_mtl_ptr(),
+                    0,
+                    3,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    kn_buf.as_mtl_ptr(),
+                    0,
+                    4,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache.as_mtl_ptr(),
+                    k_cache_byte_offset,
+                    5,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache.as_mtl_ptr(),
+                    v_cache_byte_offset,
+                    6,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const QkvPrepExtParams).cast::<c_void>(),
+                    std::mem::size_of::<QkvPrepExtParams>(),
+                    7,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode LFM3 fused causal depthwise `ShortConv` across `batch_size >= 1`
+        /// sequential tokens in a single GPU dispatch (zero inter-token barriers):
+        /// splits each token's `bcx` `[3 * n_embd]` into `(B, C, x)`, forms
+        /// `bx = B * x`, evaluates causal depthwise conv1d over the `l_cache - 1`
+        /// history ring plus current `bx`, updates the ring in-place, and writes
+        /// post-gated `out = C * conv_out`.
+        ///
+        /// Caller advances its host cursor by `batch_size % (l_cache - 1)` after
+        /// the command buffer succeeds.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_shortconv_step(
+            &mut self,
+            bcx: &MetalBuffer,
+            bcx_byte_offset: usize,
+            out: &MetalBuffer,
+            out_byte_offset: usize,
+            conv_state: &MetalBuffer,
+            conv_state_byte_offset: usize,
+            conv_weight_region: &MetalWeightRegion,
+            conv_weight_byte_offset: usize,
+            conv_weight_qtype: GgmlType,
+            conv_cursor: u32,
+            n_embd: usize,
+            l_cache: usize,
+            batch_size: usize,
+        ) -> Result<()> {
+            validate_lfm3_shortconv(n_embd, l_cache, conv_cursor, batch_size)?;
+            let (weight_type, elem_bytes) =
+                validate_dense_scalar_qtype(conv_weight_qtype, "lfm3_shortconv_step")?;
+
+            let bcx_elems = batch_size
+                .checked_mul(3)
+                .and_then(|n| n.checked_mul(n_embd))
+                .ok_or_else(|| anyhow!("lfm3_shortconv_step bcx size overflow"))?;
+            let out_elems = batch_size
+                .checked_mul(n_embd)
+                .ok_or_else(|| anyhow!("lfm3_shortconv_step out size overflow"))?;
+            let d_conv = l_cache - 1;
+            let state_elems = d_conv
+                .checked_mul(n_embd)
+                .ok_or_else(|| anyhow!("lfm3_shortconv_step conv_state size overflow"))?;
+
+            validate_f32_buf_slice(
+                bcx.byte_len(),
+                bcx_byte_offset,
+                bcx_elems,
+                "lfm3_shortconv_step bcx",
+            )?;
+            validate_f32_buf_slice(
+                out.byte_len(),
+                out_byte_offset,
+                out_elems,
+                "lfm3_shortconv_step out",
+            )?;
+            validate_f32_buf_slice(
+                conv_state.byte_len(),
+                conv_state_byte_offset,
+                state_elems,
+                "lfm3_shortconv_step conv_state",
+            )?;
+            let w_bytes = l_cache
+                .checked_mul(n_embd)
+                .and_then(|n| n.checked_mul(elem_bytes))
+                .ok_or_else(|| anyhow!("lfm3_shortconv_step weight size overflow"))?;
+            let (w_buf, local_w_off) =
+                conv_weight_region.resolve_slice(conv_weight_byte_offset, w_bytes)?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = Lfm3ShortConvParams {
+                weight_byte_offset: local_w_off,
+                n_embd: u32::try_from(n_embd).context("lfm3_shortconv n_embd exceeds u32::MAX")?,
+                l_cache: u32::try_from(l_cache)
+                    .context("lfm3_shortconv l_cache exceeds u32::MAX")?,
+                conv_cursor,
+                batch_size: u32::try_from(batch_size)
+                    .context("lfm3_shortconv batch_size exceeds u32::MAX")?,
+                weight_type,
+                _pad: 0,
+            };
+            let tg_w = 256usize;
+            let grid = MtlSize {
+                width: n_embd.div_ceil(tg_w),
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_w,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_lfm3_shortconv_step.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    bcx.as_mtl_ptr(),
+                    bcx_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    out.as_mtl_ptr(),
+                    out_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    conv_state.as_mtl_ptr(),
+                    conv_state_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    w_buf.as_mtl_ptr(),
+                    0,
+                    3,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const Lfm3ShortConvParams).cast::<c_void>(),
+                    std::mem::size_of::<Lfm3ShortConvParams>(),
+                    4,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode LFM3 fused per-head Q/K RMSNorm + partial/frequency-factored
+        /// NeoX RoPE (using explicit `inv_freq` `[rope_dim / 2]` f32 table) +
+        /// SWA/Full GPU KV write (`F16` when `use_q4_rot == false`, or 4-bit
+        /// Sylvester-FWHT `RotatedQ4_0` when `use_q4_rot == true`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_qkv_prep_and_kv_write(
+            &mut self,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            inv_freq: &MetalBuffer,
+            inv_freq_byte_offset: usize,
+            k_cache: &MetalBuffer,
+            k_cache_byte_offset: usize,
+            v_cache: &MetalBuffer,
+            v_cache_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+            use_q4_rot: bool,
+        ) -> Result<()> {
+            validate_lfm3_qkv_prep(n_head, n_head_kv, head_dim, rope_dim, kv_capacity, rms_eps)?;
+            let (q_norm_type, q_norm_elem_bytes) =
+                validate_dense_scalar_qtype(q_norm_qtype, "lfm3_qkv_prep q_norm")?;
+            let (k_norm_type, k_norm_elem_bytes) =
+                validate_dense_scalar_qtype(k_norm_qtype, "lfm3_qkv_prep k_norm")?;
+
+            let q_elems = n_head
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("lfm3_qkv_prep q size overflow"))?;
+            let kv_elems = n_head_kv
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("lfm3_qkv_prep kv size overflow"))?;
+            let half_rope = rope_dim / 2;
+            validate_f32_buf_slice(q.byte_len(), q_byte_offset, q_elems, "lfm3_qkv_prep q")?;
+            validate_f32_buf_slice(k.byte_len(), k_byte_offset, kv_elems, "lfm3_qkv_prep k")?;
+            validate_f32_buf_slice(v.byte_len(), v_byte_offset, kv_elems, "lfm3_qkv_prep v")?;
+            validate_f32_buf_slice(
+                inv_freq.byte_len(),
+                inv_freq_byte_offset,
+                half_rope,
+                "lfm3_qkv_prep inv_freq",
+            )?;
+
+            let slot = pos % kv_capacity;
+            let (padded_head_dim, rot_block_size) = if use_q4_rot {
+                let (padded, rot) = validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
+                let head_bytes = kv_q4_rot_head_bytes(head_dim);
+                let min_bytes = slot
+                    .checked_add(1)
+                    .and_then(|s| s.checked_mul(n_head_kv))
+                    .and_then(|n| n.checked_mul(head_bytes))
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep q4_rot cache size overflow"))?;
+                validate_u8_buf_slice(
+                    k_cache.byte_len(),
+                    k_cache_byte_offset,
+                    min_bytes,
+                    "lfm3_qkv_prep k_cache_q4",
+                )?;
+                validate_u8_buf_slice(
+                    v_cache.byte_len(),
+                    v_cache_byte_offset,
+                    min_bytes,
+                    "lfm3_qkv_prep v_cache_q4",
+                )?;
+                (padded, rot)
+            } else {
+                let min_elems = slot
+                    .checked_add(1)
+                    .and_then(|s| s.checked_mul(kv_elems))
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep f16 cache size overflow"))?;
+                validate_f16_buf_slice(
+                    k_cache.byte_len(),
+                    k_cache_byte_offset,
+                    min_elems,
+                    "lfm3_qkv_prep k_cache_f16",
+                )?;
+                validate_f16_buf_slice(
+                    v_cache.byte_len(),
+                    v_cache_byte_offset,
+                    min_elems,
+                    "lfm3_qkv_prep v_cache_f16",
+                )?;
+                (head_dim, 32)
+            };
+
+            let (qn_buf, qn_local_off) = weights_region.resolve_slice(
+                q_norm_byte_offset,
+                head_dim
+                    .checked_mul(q_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep q_norm size overflow"))?,
+            )?;
+            let (kn_buf, kn_local_off) = weights_region.resolve_slice(
+                k_norm_byte_offset,
+                head_dim
+                    .checked_mul(k_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep k_norm size overflow"))?,
+            )?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = Lfm3QkvPrepParams {
+                q_norm_byte_offset: qn_local_off,
+                k_norm_byte_offset: kn_local_off,
+                n_head: u32::try_from(n_head).context("n_head exceeds u32::MAX")?,
+                n_head_kv: u32::try_from(n_head_kv).context("n_head_kv exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(padded_head_dim)
+                    .context("padded_head_dim exceeds u32::MAX")?,
+                rot_block_size: u32::try_from(rot_block_size)
+                    .context("rot_block_size exceeds u32::MAX")?,
+                rope_dim: u32::try_from(rope_dim).context("rope_dim exceeds u32::MAX")?,
+                pos: u32::try_from(pos).context("pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                rms_eps,
+                q_norm_type,
+                k_norm_type,
+                _pad: 0,
+            };
+
+            let tg_threads = if use_q4_rot {
+                padded_head_dim.clamp(32, 256)
+            } else {
+                head_dim.next_multiple_of(32).clamp(32, 256)
+            };
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                (padded_head_dim + 16) * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "lfm3_qkv_prep",
+            )?;
+            let grid = MtlSize {
+                width: if use_q4_rot {
+                    n_head + 2 * n_head_kv
+                } else {
+                    n_head + n_head_kv
+                },
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_threads,
+                height: 1,
+                depth: 1,
+            };
+            let pso = if use_q4_rot {
+                self.backend.pso_lfm3_qkv_prep_q4_rot.as_ptr()
+            } else {
+                self.backend.pso_lfm3_qkv_prep_f16.as_ptr()
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso);
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    q.as_mtl_ptr(),
+                    q_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k.as_mtl_ptr(),
+                    k_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v.as_mtl_ptr(),
+                    v_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    qn_buf.as_mtl_ptr(),
+                    0,
+                    3,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    kn_buf.as_mtl_ptr(),
+                    0,
+                    4,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache.as_mtl_ptr(),
+                    k_cache_byte_offset,
+                    5,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache.as_mtl_ptr(),
+                    v_cache_byte_offset,
+                    6,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    inv_freq.as_mtl_ptr(),
+                    inv_freq_byte_offset,
+                    7,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const Lfm3QkvPrepParams).cast::<c_void>(),
+                    std::mem::size_of::<Lfm3QkvPrepParams>(),
+                    8,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode LFM3 per-head scalar sigmoid attention output gate in-place:
+        /// `attn_out[h * head_dim + d] *= sigmoid(gate[h])` for `h in 0..n_total_heads`.
+        ///
+        /// Supports both single-token decode (`n_total_heads = n_head`) and batched
+        /// multi-token prefill (`n_total_heads = batch_size * n_head`) in ONE dispatch.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_head_sigmoid_gate_inplace(
+            &mut self,
+            attn_out: &MetalBuffer,
+            attn_out_byte_offset: usize,
+            gate: &MetalBuffer,
+            gate_byte_offset: usize,
+            n_total_heads: usize,
+            head_dim: usize,
+        ) -> Result<()> {
+            validate_lfm3_head_gate(n_total_heads, head_dim)?;
+            let total = n_total_heads
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("lfm3_head_sigmoid_gate size overflow"))?;
+            validate_f32_buf_slice(
+                attn_out.byte_len(),
+                attn_out_byte_offset,
+                total,
+                "lfm3_head_sigmoid_gate attn_out",
+            )?;
+            validate_f32_buf_slice(
+                gate.byte_len(),
+                gate_byte_offset,
+                n_total_heads,
+                "lfm3_head_sigmoid_gate gate",
+            )?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = Lfm3HeadGateParams {
+                n_total_heads: u32::try_from(n_total_heads)
+                    .context("n_total_heads exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+            };
+            let tg_w = 256usize;
+            let grid = MtlSize {
+                width: total.div_ceil(tg_w),
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_w,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_lfm3_head_sigmoid_gate.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    attn_out.as_mtl_ptr(),
+                    attn_out_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    gate.as_mtl_ptr(),
+                    gate_byte_offset,
+                    1,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const Lfm3HeadGateParams).cast::<c_void>(),
+                    std::mem::size_of::<Lfm3HeadGateParams>(),
+                    2,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
         /// Encode Inkling-2-Mini batched exact SiTU-GLU across `k_used` active
         /// experts: `beta * tanh(g / beta) * sigmoid(g) * (lb > 0 ? lb * tanh(u / lb) : u)`.
         ///
@@ -3539,8 +5677,12 @@ mod imp {
         multi_token_pipelines: HashMap<GgmlType, KernelPipeline>,
         pso_rmsnorm: OwnedObjc,
         pso_rmsnorm_region: OwnedObjc,
+        pso_rmsnorm_unit_offset_region: OwnedObjc,
         pso_vec_add: OwnedObjc,
         pso_vec_copy: OwnedObjc,
+        pso_vec_scale_inplace: OwnedObjc,
+        pso_scale_add_residual: OwnedObjc,
+        pso_logit_softcap: OwnedObjc,
         pso_silu_mul: OwnedObjc,
         pso_geglu_mul: OwnedObjc,
         pso_prism_hadamard: OwnedObjc,
@@ -3549,7 +5691,17 @@ mod imp {
         pso_gdn_recurrent_128x128: OwnedObjc,
         gdn_128x128_max_tg: usize,
         pso_bonsai_qkv_prep: OwnedObjc,
+        pso_bonsai_qkv_prep_q4_rot: OwnedObjc,
         pso_bonsai_full_attn_decode: OwnedObjc,
+        pso_flash_attn_decode_f16: OwnedObjc,
+        pso_kv_write_q4_rot: OwnedObjc,
+        pso_flash_attn_decode_q4_rot: OwnedObjc,
+        pso_gemma3_qkv_prep_f16: OwnedObjc,
+        pso_gemma3_qkv_prep_q4_rot: OwnedObjc,
+        pso_lfm3_shortconv_step: OwnedObjc,
+        pso_lfm3_qkv_prep_f16: OwnedObjc,
+        pso_lfm3_qkv_prep_q4_rot: OwnedObjc,
+        pso_lfm3_head_sigmoid_gate: OwnedObjc,
         pso_situ_glu_batch: OwnedObjc,
         pso_moe_weighted_sum: OwnedObjc,
         iq_codebooks: MetalBuffer,
@@ -3731,10 +5883,33 @@ mod imp {
             let pso_rmsnorm_region =
                 build_pipeline(device.as_ptr(), library.as_ptr(), "rmsnorm_region_f32")?;
             validate_pso_geometry(&pso_rmsnorm_region, "rmsnorm_region_f32", 256, true)?;
+            let pso_rmsnorm_unit_offset_region = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "rmsnorm_unit_offset_region_f32",
+            )?;
+            validate_pso_geometry(
+                &pso_rmsnorm_unit_offset_region,
+                "rmsnorm_unit_offset_region_f32",
+                256,
+                true,
+            )?;
             let pso_vec_add = build_pipeline(device.as_ptr(), library.as_ptr(), "vec_add_f32")?;
             validate_pso_geometry(&pso_vec_add, "vec_add_f32", 256, false)?;
             let pso_vec_copy = build_pipeline(device.as_ptr(), library.as_ptr(), "vec_copy_f32")?;
             validate_pso_geometry(&pso_vec_copy, "vec_copy_f32", 256, false)?;
+            let pso_vec_scale_inplace =
+                build_pipeline(device.as_ptr(), library.as_ptr(), "vec_scale_inplace_f32")?;
+            validate_pso_geometry(&pso_vec_scale_inplace, "vec_scale_inplace_f32", 256, true)?;
+            let pso_scale_add_residual =
+                build_pipeline(device.as_ptr(), library.as_ptr(), "scale_add_residual_f32")?;
+            validate_pso_geometry(&pso_scale_add_residual, "scale_add_residual_f32", 256, true)?;
+            let pso_logit_softcap = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "logit_softcap_inplace_f32",
+            )?;
+            validate_pso_geometry(&pso_logit_softcap, "logit_softcap_inplace_f32", 256, true)?;
             let pso_silu_mul = build_pipeline(device.as_ptr(), library.as_ptr(), "silu_mul_f32")?;
             validate_pso_geometry(&pso_silu_mul, "silu_mul_f32", 256, false)?;
             let pso_geglu_mul = build_pipeline(device.as_ptr(), library.as_ptr(), "geglu_mul_f32")?;
@@ -3770,6 +5945,17 @@ mod imp {
                 256,
                 true,
             )?;
+            let pso_bonsai_qkv_prep_q4_rot = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "bonsai_qkv_prep_kv_write_q4_rot_f32",
+            )?;
+            validate_pso_geometry(
+                &pso_bonsai_qkv_prep_q4_rot,
+                "bonsai_qkv_prep_kv_write_q4_rot_f32",
+                256,
+                true,
+            )?;
             let pso_bonsai_full_attn_decode = build_pipeline(
                 device.as_ptr(),
                 library.as_ptr(),
@@ -3780,6 +5966,91 @@ mod imp {
                 "bonsai_full_attn_decode_f32",
                 256,
                 true,
+            )?;
+            let pso_flash_attn_decode_f16 =
+                build_pipeline(device.as_ptr(), library.as_ptr(), "flash_attn_decode_f16")?;
+            validate_pso_geometry(
+                &pso_flash_attn_decode_f16,
+                "flash_attn_decode_f16",
+                256,
+                true,
+            )?;
+            let pso_kv_write_q4_rot =
+                build_pipeline(device.as_ptr(), library.as_ptr(), "kv_write_q4_rot")?;
+            validate_pso_geometry(&pso_kv_write_q4_rot, "kv_write_q4_rot", 256, true)?;
+            let pso_flash_attn_decode_q4_rot = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "flash_attn_decode_q4_rot",
+            )?;
+            validate_pso_geometry(
+                &pso_flash_attn_decode_q4_rot,
+                "flash_attn_decode_q4_rot",
+                256,
+                true,
+            )?;
+            let pso_gemma3_qkv_prep_f16 = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "gemma3_qkv_prep_kv_write_f16",
+            )?;
+            validate_pso_geometry(
+                &pso_gemma3_qkv_prep_f16,
+                "gemma3_qkv_prep_kv_write_f16",
+                256,
+                true,
+            )?;
+            let pso_gemma3_qkv_prep_q4_rot = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "gemma3_qkv_prep_kv_write_q4_rot",
+            )?;
+            validate_pso_geometry(
+                &pso_gemma3_qkv_prep_q4_rot,
+                "gemma3_qkv_prep_kv_write_q4_rot",
+                256,
+                true,
+            )?;
+            let pso_lfm3_shortconv_step =
+                build_pipeline(device.as_ptr(), library.as_ptr(), "lfm3_shortconv_step_f32")?;
+            validate_pso_geometry(
+                &pso_lfm3_shortconv_step,
+                "lfm3_shortconv_step_f32",
+                256,
+                false,
+            )?;
+            let pso_lfm3_qkv_prep_f16 = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "lfm3_qkv_prep_kv_write_f16",
+            )?;
+            validate_pso_geometry(
+                &pso_lfm3_qkv_prep_f16,
+                "lfm3_qkv_prep_kv_write_f16",
+                256,
+                true,
+            )?;
+            let pso_lfm3_qkv_prep_q4_rot = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "lfm3_qkv_prep_kv_write_q4_rot",
+            )?;
+            validate_pso_geometry(
+                &pso_lfm3_qkv_prep_q4_rot,
+                "lfm3_qkv_prep_kv_write_q4_rot",
+                256,
+                true,
+            )?;
+            let pso_lfm3_head_sigmoid_gate = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "lfm3_head_sigmoid_gate_inplace_f32",
+            )?;
+            validate_pso_geometry(
+                &pso_lfm3_head_sigmoid_gate,
+                "lfm3_head_sigmoid_gate_inplace_f32",
+                256,
+                false,
             )?;
             let pso_situ_glu_batch =
                 build_pipeline(device.as_ptr(), library.as_ptr(), "situ_glu_batch_f32")?;
@@ -3802,7 +6073,7 @@ mod imp {
                 family = info.family_label(),
                 simd_width,
                 max_tg_mem_bytes,
-                kernels = matvec_pipelines.len() + multi_token_pipelines.len() + 14,
+                kernels = matvec_pipelines.len() + multi_token_pipelines.len() + 28,
                 gdn_128x128_max_tg,
                 "compiled Metal MSL compute backend ready"
             );
@@ -3820,8 +6091,12 @@ mod imp {
                     multi_token_pipelines,
                     pso_rmsnorm,
                     pso_rmsnorm_region,
+                    pso_rmsnorm_unit_offset_region,
                     pso_vec_add,
                     pso_vec_copy,
+                    pso_vec_scale_inplace,
+                    pso_scale_add_residual,
+                    pso_logit_softcap,
                     pso_silu_mul,
                     pso_geglu_mul,
                     pso_prism_hadamard,
@@ -3830,7 +6105,17 @@ mod imp {
                     pso_gdn_recurrent_128x128,
                     gdn_128x128_max_tg,
                     pso_bonsai_qkv_prep,
+                    pso_bonsai_qkv_prep_q4_rot,
                     pso_bonsai_full_attn_decode,
+                    pso_flash_attn_decode_f16,
+                    pso_kv_write_q4_rot,
+                    pso_flash_attn_decode_q4_rot,
+                    pso_gemma3_qkv_prep_f16,
+                    pso_gemma3_qkv_prep_q4_rot,
+                    pso_lfm3_shortconv_step,
+                    pso_lfm3_qkv_prep_f16,
+                    pso_lfm3_qkv_prep_q4_rot,
+                    pso_lfm3_head_sigmoid_gate,
                     pso_situ_glu_batch,
                     pso_moe_weighted_sum,
                     iq_codebooks,
@@ -3854,6 +6139,12 @@ mod imp {
         /// Allocate a writable shared-memory GPU buffer (`MTLResourceStorageModeShared`).
         pub fn alloc_shared_buffer(&self, byte_len: usize) -> Result<MetalBuffer> {
             MetalBuffer::new_shared(self.inner.device.as_ptr(), &self.inner.sels, byte_len)
+        }
+
+        /// Allocate a writable shared-memory GPU buffer sized for `len` raw bytes
+        /// (e.g. packed 4-bit `RotatedQ4_0` GPU KV cache slabs).
+        pub fn alloc_shared_bytes(&self, len: usize) -> Result<MetalBuffer> {
+            self.alloc_shared_buffer(len)
         }
 
         /// Allocate a writable shared-memory GPU buffer sized for `len` `f32` elements.
@@ -4809,6 +7100,95 @@ struct MoeWeightedSumParams {
     uint k_used;
     uint has_shared;
     uint _pad;
+};
+
+struct FlashAttnDecodeParams {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint padded_head_dim;
+    uint rot_block_size;
+    uint start_pos;
+    uint end_pos;
+    uint kv_capacity;
+    float scale;
+    float logit_softcap;
+    float inv_logit_softcap;
+    uint has_gate;
+};
+
+struct KvWriteQ4RotParams {
+    uint n_head_kv;
+    uint head_dim;
+    uint padded_head_dim;
+    uint rot_block_size;
+    uint pos;
+    uint kv_capacity;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct QkvPrepExtParams {
+    ulong q_norm_byte_offset;
+    ulong k_norm_byte_offset;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint padded_head_dim;
+    uint rot_block_size;
+    uint rope_dim;
+    uint pos;
+    uint kv_capacity;
+    float pos_scaled;
+    float rms_eps;
+    float neg_2_ln_base_over_rope_dim;
+    float norm_weight_offset;
+    uint q_norm_type;
+    uint k_norm_type;
+};
+
+struct VecScaleParams {
+    uint dim;
+    float scale;
+};
+
+struct LogitSoftcapParams {
+    uint dim;
+    float cap;
+    float inv_cap;
+    uint _pad;
+};
+
+struct Lfm3ShortConvParams {
+    ulong weight_byte_offset;
+    uint n_embd;
+    uint l_cache;
+    uint conv_cursor;
+    uint batch_size;
+    uint weight_type;
+    uint _pad;
+};
+
+struct Lfm3QkvPrepParams {
+    ulong q_norm_byte_offset;
+    ulong k_norm_byte_offset;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint padded_head_dim;
+    uint rot_block_size;
+    uint rope_dim;
+    uint pos;
+    uint kv_capacity;
+    float rms_eps;
+    uint q_norm_type;
+    uint k_norm_type;
+    uint _pad;
+};
+
+struct Lfm3HeadGateParams {
+    uint n_total_heads;
+    uint head_dim;
 };
 
 constant char KVALUES_IQ4NL[16] = {
@@ -6506,6 +8886,70 @@ kernel void rmsnorm_region_f32(
     }
 }
 
+kernel void rmsnorm_unit_offset_region_f32(
+    device const float* x           [[buffer(0)]],
+    device const uchar* weights     [[buffer(1)]],
+    device float* out               [[buffer(2)]],
+    constant RmsNormRegionParams& p [[buffer(3)]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_sums[8];
+    float local_sq = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float v = x[i];
+        local_sq = fma(v, v, local_sq);
+    }
+    float s = simd_sum(local_sq);
+    if (lane == 0u) {
+        sg_sums[sg_id] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) total += sg_sums[k];
+        sg_sums[0] = rsqrt(total / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_rms = sg_sums[0];
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float w = 1.0f + read_dense_scalar(weights, p.weight_byte_offset, i, p.weight_type);
+        out[i] = x[i] * inv_rms * w;
+    }
+}
+
+kernel void vec_scale_inplace_f32(
+    device float* buf            [[buffer(0)]],
+    constant VecScaleParams& p   [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.dim) return;
+    buf[gid] *= p.scale;
+}
+
+kernel void scale_add_residual_f32(
+    device float* dst            [[buffer(0)]],
+    device const float* src      [[buffer(1)]],
+    constant VecScaleParams& p   [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.dim) return;
+    dst[gid] = fma(src[gid], p.scale, dst[gid]);
+}
+
+kernel void logit_softcap_inplace_f32(
+    device float* logits           [[buffer(0)]],
+    constant LogitSoftcapParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.dim) return;
+    float x = logits[gid];
+    logits[gid] = p.cap * tanh(clamp(x * p.inv_cap, -15.0f, 15.0f));
+}
+
 // ============================================================================
 // 7. Bonsai-27B Full On-GPU Gated DeltaNet (Causal Conv1d+SiLU + Recurrence)
 // ============================================================================
@@ -7172,6 +9616,1248 @@ kernel void bonsai_full_attn_decode_f32(
         const float g = gate_h[d];
         const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
         out_h[d] = (acc * inv_l) * sig;
+    }
+}
+
+// ============================================================================
+// 8b. Generalized FlashAttention-2 (F16 & True 4-Bit RotatedQ4_0) + Gemma 3 QKV
+// ============================================================================
+
+inline void tg_fwht_normalized_inplace(
+    threadgroup float* buf,
+    uint padded_dim,
+    uint rot_block_size,
+    uint tid,
+    uint tg_size
+) {
+    const uint half_total = padded_dim >> 1;
+    const uint half_blk = rot_block_size >> 1;
+    for (uint h = 1u; h < rot_block_size; h <<= 1) {
+        for (uint pair = tid; pair < half_total; pair += tg_size) {
+            const uint local_pair = pair & (half_blk - 1u);
+            const uint blk_base = (pair - local_pair) << 1;
+            const uint j = local_pair & (h - 1u);
+            const uint idx0 = blk_base + (((local_pair ^ j) << 1) + j);
+            const uint idx1 = idx0 + h;
+            const float u = buf[idx0];
+            const float v = buf[idx1];
+            buf[idx0] = u + v;
+            buf[idx1] = u - v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float scale = rsqrt(float(rot_block_size));
+    for (uint i = tid; i < padded_dim; i += tg_size) {
+        buf[i] *= scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void simd_quantize_q4_0_block(
+    threadgroup const float* src32,
+    device uchar* dst18,
+    uint lane
+) {
+    const float raw_v = src32[lane];
+    const float v = isfinite(raw_v) ? raw_v : 0.0f;
+    const float av = fabs(v);
+    const float max_av = simd_max(av);
+    const uint match_lane = (av == max_av) ? lane : 32u;
+    uint winner = simd_min(match_lane);
+    if (winner >= 32u) winner = 0u;
+    const float max_signed = simd_broadcast(v, ushort(winner));
+    const float d = (max_av > 0.0f) ? (max_signed * (-0.125f)) : 0.0f;
+    const float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+
+    if (lane == 0u) {
+        const ushort d_bits = as_type<ushort>(half(d));
+        dst18[0] = uchar(d_bits & 0xFFu);
+        dst18[1] = uchar(d_bits >> 8);
+    }
+    if (lane < 16u) {
+        const float raw0 = src32[lane];
+        const float raw1 = src32[lane + 16u];
+        const float v0 = isfinite(raw0) ? raw0 : 0.0f;
+        const float v1 = isfinite(raw1) ? raw1 : 0.0f;
+        const int q0 = clamp(int(floor(v0 * inv_d + 8.5f)), 0, 15);
+        const int q1 = clamp(int(floor(v1 * inv_d + 8.5f)), 0, 15);
+        dst18[2u + lane] = uchar(q0 | (q1 << 4));
+    }
+}
+
+kernel void kv_write_q4_rot(
+    device const float* k_cur      [[buffer(0)]],
+    device const float* v_cur      [[buffer(1)]],
+    device uchar* k_cache_q4       [[buffer(2)]],
+    device uchar* v_cache_q4       [[buffer(3)]],
+    constant KvWriteQ4RotParams& p [[buffer(4)]],
+    threadgroup float* tg_vec      [[threadgroup(0)]],
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg_id   [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tg_id >= 2u * p.n_head_kv) return;
+    const bool is_key = (tg_id < p.n_head_kv);
+    const uint kh = is_key ? tg_id : (tg_id - p.n_head_kv);
+    const uint slot = p.pos % p.kv_capacity;
+    const uint n_q4_blocks = p.padded_head_dim >> 5;
+    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    const ulong dst_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+
+    device const float* src = (is_key ? k_cur : v_cur) + ulong(kh) * ulong(p.head_dim);
+    device uchar* dst = (is_key ? k_cache_q4 : v_cache_q4) + dst_off;
+
+    for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+        tg_vec[d] = (d < p.head_dim) ? src[d] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+    const uint n_sg = tg_size >> 5;
+    for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+        simd_quantize_q4_0_block(tg_vec + b * 32u, dst + ulong(b) * 18ul, lane);
+    }
+}
+
+kernel void bonsai_qkv_prep_kv_write_q4_rot_f32(
+    device float* q_full           [[buffer(0)]],
+    device const float* k_buf      [[buffer(1)]],
+    device const float* v_buf      [[buffer(2)]],
+    device const uchar* q_norm_w   [[buffer(3)]],
+    device const uchar* k_norm_w   [[buffer(4)]],
+    device uchar* k_cache_q4       [[buffer(5)]],
+    device uchar* v_cache_q4       [[buffer(6)]],
+    constant QkvPrepExtParams& p   [[buffer(7)]],
+    threadgroup float* tg_mem      [[threadgroup(0)]],
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg_id   [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    const uint n_sg = tg_size >> 5;
+    const uint half_rope = p.rope_dim >> 1;
+    const uint n_q4_blocks = p.padded_head_dim >> 5;
+    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    threadgroup float* tg_vec = tg_mem;
+    threadgroup float* tg_sg  = tg_mem + p.padded_head_dim;
+
+    if (tg_id < p.n_head) {
+        device float* q_h = q_full + ulong(tg_id) * ulong(p.head_dim) * 2ul;
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float v = q_h[d];
+            tg_vec[d] = v;
+            local_sq = fma(v, v, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(q_norm_w, p.q_norm_byte_offset, d, p.q_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = (j == 0u)
+                ? p.pos_scaled
+                : (p.pos_scaled * exp(float(j) * p.neg_2_ln_base_over_rope_dim));
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            q_h[d] = tg_vec[d];
+        }
+    } else if (tg_id < p.n_head + p.n_head_kv) {
+        const uint kh = tg_id - p.n_head;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            float kv = (d < p.head_dim) ? k_h[d] : 0.0f;
+            tg_vec[d] = kv;
+            local_sq = fma(kv, kv, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(k_norm_w, p.k_norm_byte_offset, d, p.k_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = (j == 0u)
+                ? p.pos_scaled
+                : (p.pos_scaled * exp(float(j) * p.neg_2_ln_base_over_rope_dim));
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+            simd_quantize_q4_0_block(tg_vec + b * 32u, kc + ulong(b) * 18ul, lane);
+        }
+    } else {
+        const uint kh = tg_id - p.n_head - p.n_head_kv;
+        if (kh >= p.n_head_kv) return;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            tg_vec[d] = (d < p.head_dim) ? v_h[d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+            simd_quantize_q4_0_block(tg_vec + b * 32u, vc + ulong(b) * 18ul, lane);
+        }
+    }
+}
+
+kernel void gemma3_qkv_prep_kv_write_f16(
+    device float* q_buf          [[buffer(0)]],
+    device const float* k_buf    [[buffer(1)]],
+    device const float* v_buf    [[buffer(2)]],
+    device const uchar* q_norm_w [[buffer(3)]],
+    device const uchar* k_norm_w [[buffer(4)]],
+    device half* k_cache         [[buffer(5)]],
+    device half* v_cache         [[buffer(6)]],
+    constant QkvPrepExtParams& p [[buffer(7)]],
+    threadgroup float* tg_mem    [[threadgroup(0)]],
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg_id   [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    const uint n_sg = tg_size >> 5;
+    const uint half_rope = p.rope_dim >> 1;
+    threadgroup float* tg_vec = tg_mem;
+    threadgroup float* tg_sg  = tg_mem + p.head_dim;
+
+    if (tg_id < p.n_head) {
+        device float* q_h = q_buf + ulong(tg_id) * ulong(p.head_dim);
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float v = q_h[d];
+            tg_vec[d] = v;
+            local_sq = fma(v, v, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = p.norm_weight_offset + read_dense_scalar(q_norm_w, p.q_norm_byte_offset, d, p.q_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = (j == 0u)
+                ? p.pos_scaled
+                : (p.pos_scaled * exp(float(j) * p.neg_2_ln_base_over_rope_dim));
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            q_h[d] = tg_vec[d];
+        }
+    } else {
+        const uint kh = tg_id - p.n_head;
+        if (kh >= p.n_head_kv) return;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
+        device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
+        const ulong cache_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.head_dim);
+        device half* kc = k_cache + cache_off;
+        device half* vc = v_cache + cache_off;
+
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float kv = k_h[d];
+            tg_vec[d] = kv;
+            local_sq = fma(kv, kv, local_sq);
+            vc[d] = half(v_h[d]);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = p.norm_weight_offset + read_dense_scalar(k_norm_w, p.k_norm_byte_offset, d, p.k_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = (j == 0u)
+                ? p.pos_scaled
+                : (p.pos_scaled * exp(float(j) * p.neg_2_ln_base_over_rope_dim));
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            kc[d] = half(tg_vec[d]);
+        }
+    }
+}
+
+kernel void gemma3_qkv_prep_kv_write_q4_rot(
+    device float* q_buf          [[buffer(0)]],
+    device const float* k_buf    [[buffer(1)]],
+    device const float* v_buf    [[buffer(2)]],
+    device const uchar* q_norm_w [[buffer(3)]],
+    device const uchar* k_norm_w [[buffer(4)]],
+    device uchar* k_cache_q4     [[buffer(5)]],
+    device uchar* v_cache_q4     [[buffer(6)]],
+    constant QkvPrepExtParams& p [[buffer(7)]],
+    threadgroup float* tg_mem    [[threadgroup(0)]],
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg_id   [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    const uint n_sg = tg_size >> 5;
+    const uint half_rope = p.rope_dim >> 1;
+    const uint n_q4_blocks = p.padded_head_dim >> 5;
+    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    threadgroup float* tg_vec = tg_mem;
+    threadgroup float* tg_sg  = tg_mem + p.padded_head_dim;
+
+    if (tg_id < p.n_head) {
+        device float* q_h = q_buf + ulong(tg_id) * ulong(p.head_dim);
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float v = q_h[d];
+            tg_vec[d] = v;
+            local_sq = fma(v, v, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = p.norm_weight_offset + read_dense_scalar(q_norm_w, p.q_norm_byte_offset, d, p.q_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = (j == 0u)
+                ? p.pos_scaled
+                : (p.pos_scaled * exp(float(j) * p.neg_2_ln_base_over_rope_dim));
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            q_h[d] = tg_vec[d];
+        }
+    } else if (tg_id < p.n_head + p.n_head_kv) {
+        const uint kh = tg_id - p.n_head;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            float kv = (d < p.head_dim) ? k_h[d] : 0.0f;
+            tg_vec[d] = kv;
+            local_sq = fma(kv, kv, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = p.norm_weight_offset + read_dense_scalar(k_norm_w, p.k_norm_byte_offset, d, p.k_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = (j == 0u)
+                ? p.pos_scaled
+                : (p.pos_scaled * exp(float(j) * p.neg_2_ln_base_over_rope_dim));
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+            simd_quantize_q4_0_block(tg_vec + b * 32u, kc + ulong(b) * 18ul, lane);
+        }
+    } else {
+        const uint kh = tg_id - p.n_head - p.n_head_kv;
+        if (kh >= p.n_head_kv) return;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            tg_vec[d] = (d < p.head_dim) ? v_h[d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+            simd_quantize_q4_0_block(tg_vec + b * 32u, vc + ulong(b) * 18ul, lane);
+        }
+    }
+}
+
+// ============================================================================
+// 8b. LFM3 Hybrid Kernels (ShortConv, Partial/Factor RoPE QKV Prep, Head Gate)
+// ============================================================================
+
+kernel void lfm3_shortconv_step_f32(
+    device const float* bcx         [[buffer(0)]],
+    device float* out               [[buffer(1)]],
+    device float* conv_state        [[buffer(2)]],
+    device const uchar* conv_w      [[buffer(3)]],
+    constant Lfm3ShortConvParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n_embd) return;
+    const uint l_cache = p.l_cache;
+    const uint d_conv = l_cache - 1u;
+    const ulong n_embd = ulong(p.n_embd);
+    const uint w_base = gid * l_cache;
+    uint cur = p.conv_cursor;
+
+    for (uint t = 0u; t < p.batch_size; ++t) {
+        const ulong bcx_base = ulong(t) * 3ul * n_embd + ulong(gid);
+        const float b_val = bcx[bcx_base];
+        const float c_val = bcx[bcx_base + n_embd];
+        const float x_val = bcx[bcx_base + 2ul * n_embd];
+        const float bx = b_val * x_val;
+
+        float acc = bx * read_dense_scalar(conv_w, p.weight_byte_offset, w_base + d_conv, p.weight_type);
+        for (uint j = 0u; j < d_conv; ++j) {
+            const uint slot = (cur + j) % d_conv;
+            const float h_val = conv_state[ulong(slot) * n_embd + ulong(gid)];
+            const float w_val = read_dense_scalar(conv_w, p.weight_byte_offset, w_base + j, p.weight_type);
+            acc = fma(h_val, w_val, acc);
+        }
+        conv_state[ulong(cur) * n_embd + ulong(gid)] = bx;
+        cur = (cur + 1u) % d_conv;
+
+        out[ulong(t) * n_embd + ulong(gid)] = c_val * acc;
+    }
+}
+
+kernel void lfm3_qkv_prep_kv_write_f16(
+    device float* q_buf          [[buffer(0)]],
+    device const float* k_buf    [[buffer(1)]],
+    device const float* v_buf    [[buffer(2)]],
+    device const uchar* q_norm_w [[buffer(3)]],
+    device const uchar* k_norm_w [[buffer(4)]],
+    device half* k_cache         [[buffer(5)]],
+    device half* v_cache         [[buffer(6)]],
+    device const float* inv_freq [[buffer(7)]],
+    constant Lfm3QkvPrepParams& p [[buffer(8)]],
+    threadgroup float* tg_mem    [[threadgroup(0)]],
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg_id   [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    const uint n_sg = tg_size >> 5;
+    const uint half_rope = p.rope_dim >> 1;
+    const float pos_f = float(p.pos);
+    threadgroup float* tg_vec = tg_mem;
+    threadgroup float* tg_sg  = tg_mem + p.head_dim;
+
+    if (tg_id < p.n_head) {
+        device float* q_h = q_buf + ulong(tg_id) * ulong(p.head_dim);
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float v = q_h[d];
+            tg_vec[d] = v;
+            local_sq = fma(v, v, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(q_norm_w, p.q_norm_byte_offset, d, p.q_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = pos_f * inv_freq[j];
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            q_h[d] = tg_vec[d];
+        }
+    } else {
+        const uint kh = tg_id - p.n_head;
+        if (kh >= p.n_head_kv) return;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
+        device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
+        const ulong cache_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.head_dim);
+        device half* kc = k_cache + cache_off;
+        device half* vc = v_cache + cache_off;
+
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float kv = k_h[d];
+            tg_vec[d] = kv;
+            local_sq = fma(kv, kv, local_sq);
+            vc[d] = half(v_h[d]);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(k_norm_w, p.k_norm_byte_offset, d, p.k_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = pos_f * inv_freq[j];
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            kc[d] = half(tg_vec[d]);
+        }
+    }
+}
+
+kernel void lfm3_qkv_prep_kv_write_q4_rot(
+    device float* q_buf          [[buffer(0)]],
+    device const float* k_buf    [[buffer(1)]],
+    device const float* v_buf    [[buffer(2)]],
+    device const uchar* q_norm_w [[buffer(3)]],
+    device const uchar* k_norm_w [[buffer(4)]],
+    device uchar* k_cache_q4     [[buffer(5)]],
+    device uchar* v_cache_q4     [[buffer(6)]],
+    device const float* inv_freq [[buffer(7)]],
+    constant Lfm3QkvPrepParams& p [[buffer(8)]],
+    threadgroup float* tg_mem    [[threadgroup(0)]],
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg_id   [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    const uint n_sg = tg_size >> 5;
+    const uint half_rope = p.rope_dim >> 1;
+    const float pos_f = float(p.pos);
+    const uint n_q4_blocks = p.padded_head_dim >> 5;
+    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    threadgroup float* tg_vec = tg_mem;
+    threadgroup float* tg_sg  = tg_mem + p.padded_head_dim;
+
+    if (tg_id < p.n_head) {
+        device float* q_h = q_buf + ulong(tg_id) * ulong(p.head_dim);
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float v = q_h[d];
+            tg_vec[d] = v;
+            local_sq = fma(v, v, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(q_norm_w, p.q_norm_byte_offset, d, p.q_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = pos_f * inv_freq[j];
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            q_h[d] = tg_vec[d];
+        }
+    } else if (tg_id < p.n_head + p.n_head_kv) {
+        const uint kh = tg_id - p.n_head;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            float kv = (d < p.head_dim) ? k_h[d] : 0.0f;
+            tg_vec[d] = kv;
+            local_sq = fma(kv, kv, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(k_norm_w, p.k_norm_byte_offset, d, p.k_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = pos_f * inv_freq[j];
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+            simd_quantize_q4_0_block(tg_vec + b * 32u, kc + ulong(b) * 18ul, lane);
+        }
+    } else {
+        const uint kh = tg_id - p.n_head - p.n_head_kv;
+        if (kh >= p.n_head_kv) return;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            tg_vec[d] = (d < p.head_dim) ? v_h[d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+            simd_quantize_q4_0_block(tg_vec + b * 32u, vc + ulong(b) * 18ul, lane);
+        }
+    }
+}
+
+kernel void lfm3_head_sigmoid_gate_inplace_f32(
+    device float* attn_out         [[buffer(0)]],
+    device const float* gate       [[buffer(1)]],
+    constant Lfm3HeadGateParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint total = p.n_total_heads * p.head_dim;
+    if (gid >= total) return;
+    const uint h = gid / p.head_dim;
+    const float g = gate[h];
+    const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
+    attn_out[gid] *= sig;
+}
+
+kernel void flash_attn_decode_f16(
+    device const float* q             [[buffer(0)]],
+    device const half* k_cache        [[buffer(1)]],
+    device const half* v_cache        [[buffer(2)]],
+    device float* attn_out            [[buffer(3)]],
+    constant FlashAttnDecodeParams& p [[buffer(4)]],
+    threadgroup float* tg_mem         [[threadgroup(0)]],
+    uint h     [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    if (h >= p.n_head) return;
+    const uint gqa_group = p.n_head / p.n_head_kv;
+    const uint kv_h = h / gqa_group;
+    const ulong q_stride = (p.has_gate != 0u) ? (ulong(p.head_dim) * 2ul) : ulong(p.head_dim);
+    device const float* q_h = q + ulong(h) * q_stride;
+    device const float* gate_h = q_h + p.head_dim;
+
+    threadgroup float* tg_o = tg_mem;
+    threadgroup float* tg_m = tg_mem + 8u * p.head_dim;
+    threadgroup float* tg_l = tg_m + 8u;
+
+    float m_sg = -INFINITY;
+    float l_sg = 0.0f;
+
+    if (p.head_dim == 128u) {
+        const float q0 = q_h[lane];
+        const float q1 = q_h[lane + 32u];
+        const float q2 = q_h[lane + 64u];
+        const float q3 = q_h[lane + 96u];
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong kv_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * 128ul;
+            device const half* kt = k_cache + kv_off;
+            float dot_p = q0 * float(kt[lane]);
+            dot_p = fma(q1, float(kt[lane + 32u]), dot_p);
+            dot_p = fma(q2, float(kt[lane + 64u]), dot_p);
+            dot_p = fma(q3, float(kt[lane + 96u]), dot_p);
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const half* vt = v_cache + kv_off;
+            o0 = fma(o0, alpha, w * float(vt[lane]));
+            o1 = fma(o1, alpha, w * float(vt[lane + 32u]));
+            o2 = fma(o2, alpha, w * float(vt[lane + 64u]));
+            o3 = fma(o3, alpha, w * float(vt[lane + 96u]));
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) {
+            tg_l[sg_id] = l_sg * w_sg;
+        }
+        threadgroup float* dst_o = tg_o + sg_id * 128u;
+        dst_o[lane]       = o0 * w_sg;
+        dst_o[lane + 32u] = o1 * w_sg;
+        dst_o[lane + 64u] = o2 * w_sg;
+        dst_o[lane + 96u] = o3 * w_sg;
+    } else if (p.head_dim == 256u) {
+        const float q0 = q_h[lane];
+        const float q1 = q_h[lane + 32u];
+        const float q2 = q_h[lane + 64u];
+        const float q3 = q_h[lane + 96u];
+        const float q4 = q_h[lane + 128u];
+        const float q5 = q_h[lane + 160u];
+        const float q6 = q_h[lane + 192u];
+        const float q7 = q_h[lane + 224u];
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong kv_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * 256ul;
+            device const half* kt = k_cache + kv_off;
+            float dot_p = q0 * float(kt[lane]);
+            dot_p = fma(q1, float(kt[lane + 32u]),  dot_p);
+            dot_p = fma(q2, float(kt[lane + 64u]),  dot_p);
+            dot_p = fma(q3, float(kt[lane + 96u]),  dot_p);
+            dot_p = fma(q4, float(kt[lane + 128u]), dot_p);
+            dot_p = fma(q5, float(kt[lane + 160u]), dot_p);
+            dot_p = fma(q6, float(kt[lane + 192u]), dot_p);
+            dot_p = fma(q7, float(kt[lane + 224u]), dot_p);
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const half* vt = v_cache + kv_off;
+            o0 = fma(o0, alpha, w * float(vt[lane]));
+            o1 = fma(o1, alpha, w * float(vt[lane + 32u]));
+            o2 = fma(o2, alpha, w * float(vt[lane + 64u]));
+            o3 = fma(o3, alpha, w * float(vt[lane + 96u]));
+            o4 = fma(o4, alpha, w * float(vt[lane + 128u]));
+            o5 = fma(o5, alpha, w * float(vt[lane + 160u]));
+            o6 = fma(o6, alpha, w * float(vt[lane + 192u]));
+            o7 = fma(o7, alpha, w * float(vt[lane + 224u]));
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) {
+            tg_l[sg_id] = l_sg * w_sg;
+        }
+        threadgroup float* dst_o = tg_o + sg_id * 256u;
+        dst_o[lane]        = o0 * w_sg;
+        dst_o[lane + 32u]  = o1 * w_sg;
+        dst_o[lane + 64u]  = o2 * w_sg;
+        dst_o[lane + 96u]  = o3 * w_sg;
+        dst_o[lane + 128u] = o4 * w_sg;
+        dst_o[lane + 160u] = o5 * w_sg;
+        dst_o[lane + 192u] = o6 * w_sg;
+        dst_o[lane + 224u] = o7 * w_sg;
+    } else {
+        const uint n_chunks = (p.head_dim + 31u) >> 5;
+        float q_reg[16];
+        float o_reg[16];
+        for (uint k = 0u; k < n_chunks; ++k) {
+            uint d = k * 32u + lane;
+            q_reg[k] = (d < p.head_dim) ? q_h[d] : 0.0f;
+            o_reg[k] = 0.0f;
+        }
+
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong kv_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * ulong(p.head_dim);
+            device const half* kt = k_cache + kv_off;
+            float dot_p = 0.0f;
+            for (uint k = 0u; k < n_chunks; ++k) {
+                uint d = k * 32u + lane;
+                if (d < p.head_dim) {
+                    dot_p = fma(q_reg[k], float(kt[d]), dot_p);
+                }
+            }
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const half* vt = v_cache + kv_off;
+            for (uint k = 0u; k < n_chunks; ++k) {
+                uint d = k * 32u + lane;
+                float vv = (d < p.head_dim) ? float(vt[d]) : 0.0f;
+                o_reg[k] = fma(o_reg[k], alpha, w * vv);
+            }
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) {
+            tg_l[sg_id] = l_sg * w_sg;
+        }
+        threadgroup float* dst_o = tg_o + sg_id * p.head_dim;
+        for (uint k = 0u; k < n_chunks; ++k) {
+            uint d = k * 32u + lane;
+            if (d < p.head_dim) {
+                dst_o[d] = o_reg[k] * w_sg;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float l_global = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) l_global += tg_l[s];
+    const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+    device float* out_h = attn_out + ulong(h) * ulong(p.head_dim);
+    for (uint d = tid; d < p.head_dim; d += 256u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            acc += tg_o[s * p.head_dim + d];
+        }
+        float val = acc * inv_l;
+        if (p.has_gate != 0u) {
+            const float g = gate_h[d];
+            const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
+            val *= sig;
+        }
+        out_h[d] = val;
+    }
+}
+
+inline float dequant_q4_0_lane(device const uchar* blk18, uint q_byte_idx, uint q_shift) {
+    const float d = read_f16(blk18);
+    const int q = int((blk18[q_byte_idx] >> q_shift) & 0x0Fu) - 8;
+    return float(q) * d;
+}
+
+kernel void flash_attn_decode_q4_rot(
+    device const float* q             [[buffer(0)]],
+    device const uchar* k_cache_q4    [[buffer(1)]],
+    device const uchar* v_cache_q4    [[buffer(2)]],
+    device float* attn_out            [[buffer(3)]],
+    constant FlashAttnDecodeParams& p [[buffer(4)]],
+    threadgroup float* tg_mem         [[threadgroup(0)]],
+    uint h     [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    if (h >= p.n_head) return;
+    const uint gqa_group = p.n_head / p.n_head_kv;
+    const uint kv_h = h / gqa_group;
+    const ulong q_stride = (p.has_gate != 0u) ? (ulong(p.head_dim) * 2ul) : ulong(p.head_dim);
+    device const float* q_h = q + ulong(h) * q_stride;
+    device const float* gate_h = q_h + p.head_dim;
+
+    const uint n_blocks = p.padded_head_dim >> 5;
+    const ulong head_bytes = ulong(n_blocks) * 18ul;
+    const uint q_byte_idx = 2u + (lane & 15u);
+    const uint q_shift = (lane >> 4) << 2;
+
+    threadgroup float* tg_o = tg_mem;
+    threadgroup float* tg_m = tg_mem + 8u * p.padded_head_dim;
+    threadgroup float* tg_l = tg_m + 8u;
+
+    // 1. Load Q[0..head_dim] + zero-pad to padded_head_dim, apply ONE normalized FWHT.
+    for (uint d = tid; d < p.padded_head_dim; d += 256u) {
+        tg_o[d] = (d < p.head_dim) ? q_h[d] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized_inplace(tg_o, p.padded_head_dim, p.rot_block_size, tid, 256u);
+
+    float m_sg = -INFINITY;
+    float l_sg = 0.0f;
+
+    if (n_blocks == 4u) {
+        const float q0 = tg_o[lane];
+        const float q1 = tg_o[lane + 32u];
+        const float q2 = tg_o[lane + 64u];
+        const float q3 = tg_o[lane + 96u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong kv_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * 72ul;
+            device const uchar* kt = k_cache_q4 + kv_off;
+            float dot_p = q0 * dequant_q4_0_lane(kt,        q_byte_idx, q_shift);
+            dot_p = fma(q1, dequant_q4_0_lane(kt + 18ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q2, dequant_q4_0_lane(kt + 36ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q3, dequant_q4_0_lane(kt + 54ul, q_byte_idx, q_shift), dot_p);
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const uchar* vt = v_cache_q4 + kv_off;
+            o0 = fma(o0, alpha, w * dequant_q4_0_lane(vt,        q_byte_idx, q_shift));
+            o1 = fma(o1, alpha, w * dequant_q4_0_lane(vt + 18ul, q_byte_idx, q_shift));
+            o2 = fma(o2, alpha, w * dequant_q4_0_lane(vt + 36ul, q_byte_idx, q_shift));
+            o3 = fma(o3, alpha, w * dequant_q4_0_lane(vt + 54ul, q_byte_idx, q_shift));
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) {
+            tg_l[sg_id] = l_sg * w_sg;
+        }
+        threadgroup float* dst_o = tg_o + sg_id * 128u;
+        dst_o[lane]       = o0 * w_sg;
+        dst_o[lane + 32u] = o1 * w_sg;
+        dst_o[lane + 64u] = o2 * w_sg;
+        dst_o[lane + 96u] = o3 * w_sg;
+    } else if (n_blocks == 8u) {
+        const float q0 = tg_o[lane];
+        const float q1 = tg_o[lane + 32u];
+        const float q2 = tg_o[lane + 64u];
+        const float q3 = tg_o[lane + 96u];
+        const float q4 = tg_o[lane + 128u];
+        const float q5 = tg_o[lane + 160u];
+        const float q6 = tg_o[lane + 192u];
+        const float q7 = tg_o[lane + 224u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong kv_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * 144ul;
+            device const uchar* kt = k_cache_q4 + kv_off;
+            float dot_p = q0 * dequant_q4_0_lane(kt,         q_byte_idx, q_shift);
+            dot_p = fma(q1, dequant_q4_0_lane(kt +  18ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q2, dequant_q4_0_lane(kt +  36ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q3, dequant_q4_0_lane(kt +  54ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q4, dequant_q4_0_lane(kt +  72ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q5, dequant_q4_0_lane(kt +  90ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q6, dequant_q4_0_lane(kt + 108ul, q_byte_idx, q_shift), dot_p);
+            dot_p = fma(q7, dequant_q4_0_lane(kt + 126ul, q_byte_idx, q_shift), dot_p);
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const uchar* vt = v_cache_q4 + kv_off;
+            o0 = fma(o0, alpha, w * dequant_q4_0_lane(vt,         q_byte_idx, q_shift));
+            o1 = fma(o1, alpha, w * dequant_q4_0_lane(vt +  18ul, q_byte_idx, q_shift));
+            o2 = fma(o2, alpha, w * dequant_q4_0_lane(vt +  36ul, q_byte_idx, q_shift));
+            o3 = fma(o3, alpha, w * dequant_q4_0_lane(vt +  54ul, q_byte_idx, q_shift));
+            o4 = fma(o4, alpha, w * dequant_q4_0_lane(vt +  72ul, q_byte_idx, q_shift));
+            o5 = fma(o5, alpha, w * dequant_q4_0_lane(vt +  90ul, q_byte_idx, q_shift));
+            o6 = fma(o6, alpha, w * dequant_q4_0_lane(vt + 108ul, q_byte_idx, q_shift));
+            o7 = fma(o7, alpha, w * dequant_q4_0_lane(vt + 126ul, q_byte_idx, q_shift));
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) {
+            tg_l[sg_id] = l_sg * w_sg;
+        }
+        threadgroup float* dst_o = tg_o + sg_id * 256u;
+        dst_o[lane]        = o0 * w_sg;
+        dst_o[lane + 32u]  = o1 * w_sg;
+        dst_o[lane + 64u]  = o2 * w_sg;
+        dst_o[lane + 96u]  = o3 * w_sg;
+        dst_o[lane + 128u] = o4 * w_sg;
+        dst_o[lane + 160u] = o5 * w_sg;
+        dst_o[lane + 192u] = o6 * w_sg;
+        dst_o[lane + 224u] = o7 * w_sg;
+    } else {
+        float q_reg[16];
+        float o_reg[16];
+        for (uint b = 0u; b < n_blocks; ++b) {
+            q_reg[b] = tg_o[b * 32u + lane];
+            o_reg[b] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong kv_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * head_bytes;
+            device const uchar* kt = k_cache_q4 + kv_off;
+            float dot_p = 0.0f;
+            for (uint b = 0u; b < n_blocks; ++b) {
+                dot_p = fma(q_reg[b], dequant_q4_0_lane(kt + ulong(b) * 18ul, q_byte_idx, q_shift), dot_p);
+            }
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const uchar* vt = v_cache_q4 + kv_off;
+            for (uint b = 0u; b < n_blocks; ++b) {
+                o_reg[b] = fma(o_reg[b], alpha, w * dequant_q4_0_lane(vt + ulong(b) * 18ul, q_byte_idx, q_shift));
+            }
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) {
+            tg_l[sg_id] = l_sg * w_sg;
+        }
+        threadgroup float* dst_o = tg_o + sg_id * p.padded_head_dim;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            dst_o[b * 32u + lane] = o_reg[b] * w_sg;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Reduce 8 simdgroups and normalize in rotated space into tg_o[0..padded_head_dim].
+    float l_global = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) l_global += tg_l[s];
+    const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    for (uint d = tid; d < p.padded_head_dim; d += 256u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            acc += tg_o[s * p.padded_head_dim + d];
+        }
+        tg_o[d] = acc * inv_l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. ONE inverse normalized Sylvester FWHT on the merged output vector.
+    tg_fwht_normalized_inplace(tg_o, p.padded_head_dim, p.rot_block_size, tid, 256u);
+
+    // 4. Write [0..head_dim] with optional Bonsai sigmoid(gate).
+    device float* out_h = attn_out + ulong(h) * ulong(p.head_dim);
+    for (uint d = tid; d < p.head_dim; d += 256u) {
+        float val = tg_o[d];
+        if (p.has_gate != 0u) {
+            const float g = gate_h[d];
+            const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
+            val *= sig;
+        }
+        out_h[d] = val;
     }
 }
 
@@ -8507,6 +12193,55 @@ mod imp {
             bail!("{UNAVAILABLE_MSG}")
         }
 
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_rmsnorm_unit_offset_region(
+            &mut self,
+            _x: &MetalBuffer,
+            _x_byte_offset: usize,
+            _weight_region: &MetalWeightRegion,
+            _weight_byte_offset: usize,
+            _weight_qtype: GgmlType,
+            _out: &MetalBuffer,
+            _out_byte_offset: usize,
+            _dim: usize,
+            _eps: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        pub fn encode_vec_scale_inplace(
+            &mut self,
+            _buf: &MetalBuffer,
+            _byte_offset: usize,
+            _len: usize,
+            _scale: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_scale_and_add_residual(
+            &mut self,
+            _dst: &MetalBuffer,
+            _dst_byte_offset: usize,
+            _src: &MetalBuffer,
+            _src_byte_offset: usize,
+            _len: usize,
+            _scale: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        pub fn encode_logit_softcap(
+            &mut self,
+            _logits: &MetalBuffer,
+            _logits_byte_offset: usize,
+            _len: usize,
+            _cap: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
         pub fn encode_vec_add(
             &mut self,
             _dst: &MetalBuffer,
@@ -8699,6 +12434,233 @@ mod imp {
         }
 
         #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_f16(
+            &mut self,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k_cache: &MetalBuffer,
+            _k_cache_byte_offset: usize,
+            _v_cache: &MetalBuffer,
+            _v_cache_byte_offset: usize,
+            _attn_out: &MetalBuffer,
+            _attn_out_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _start_pos: usize,
+            _end_pos: usize,
+            _kv_capacity: usize,
+            _scale: f32,
+            _logit_softcap: f32,
+            _has_gate: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_kv_write_q4_rot(
+            &mut self,
+            _k_cur: &MetalBuffer,
+            _k_cur_byte_offset: usize,
+            _v_cur: &MetalBuffer,
+            _v_cur_byte_offset: usize,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _pos: usize,
+            _kv_capacity: usize,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_qkv_prep_and_kv_write_q4_rot(
+            &mut self,
+            _q_full: &MetalBuffer,
+            _q_full_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _n_head: usize,
+            _n_kv_heads: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _rope_freq_base: f32,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_q4_rot(
+            &mut self,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _attn_out: &MetalBuffer,
+            _attn_out_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _start_pos: usize,
+            _end_pos: usize,
+            _kv_capacity: usize,
+            _scale: f32,
+            _logit_softcap: f32,
+            _has_gate: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_full_attn_step_q4_rot(
+            &mut self,
+            _q_full: &MetalBuffer,
+            _q_full_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _attn_out: &MetalBuffer,
+            _attn_out_byte_offset: usize,
+            _n_head: usize,
+            _n_kv_heads: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _rope_freq_base: f32,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gemma3_qkv_prep_and_kv_write(
+            &mut self,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _k_cache: &MetalBuffer,
+            _k_cache_byte_offset: usize,
+            _v_cache: &MetalBuffer,
+            _v_cache_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _rope_theta: f32,
+            _rope_scaling_factor: f32,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
+            _unit_offset_norm: bool,
+            _use_q4_rot: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_shortconv_step(
+            &mut self,
+            _bcx: &MetalBuffer,
+            _bcx_byte_offset: usize,
+            _out: &MetalBuffer,
+            _out_byte_offset: usize,
+            _conv_state: &MetalBuffer,
+            _conv_state_byte_offset: usize,
+            _conv_weight_region: &MetalWeightRegion,
+            _conv_weight_byte_offset: usize,
+            _conv_weight_qtype: GgmlType,
+            _conv_cursor: u32,
+            _n_embd: usize,
+            _l_cache: usize,
+            _batch_size: usize,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_qkv_prep_and_kv_write(
+            &mut self,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _inv_freq: &MetalBuffer,
+            _inv_freq_byte_offset: usize,
+            _k_cache: &MetalBuffer,
+            _k_cache_byte_offset: usize,
+            _v_cache: &MetalBuffer,
+            _v_cache_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
+            _use_q4_rot: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_head_sigmoid_gate_inplace(
+            &mut self,
+            _attn_out: &MetalBuffer,
+            _attn_out_byte_offset: usize,
+            _gate: &MetalBuffer,
+            _gate_byte_offset: usize,
+            _n_total_heads: usize,
+            _head_dim: usize,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
         pub fn encode_situ_glu_batch(
             &mut self,
             _gate_up: &MetalBuffer,
@@ -8790,6 +12752,10 @@ mod imp {
         }
 
         pub fn alloc_shared_buffer(&self, _byte_len: usize) -> Result<MetalBuffer> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        pub fn alloc_shared_bytes(&self, _len: usize) -> Result<MetalBuffer> {
             bail!("{UNAVAILABLE_MSG}")
         }
 
@@ -9106,6 +13072,65 @@ mod tests {
             ..MetalDeviceInfo::default()
         };
         assert_eq!(apple_gpu.simd_width(), 32);
+    }
+
+    #[test]
+    fn unit_flash_attn_q4_rot_and_gemma3_validation_invariants() {
+        use crate::engine::kv_cache::KvPrecision;
+
+        for hd in [0usize, 6, 32, 48, 64, 96, 128, 192, 256, 512] {
+            assert_eq!(
+                kv_q4_rot_head_bytes(hd),
+                KvPrecision::RotatedQ4_0.bytes_per_head_vec(hd)
+            );
+        }
+        assert_eq!(kv_q4_rot_head_bytes(128), 72);
+        assert_eq!(kv_q4_rot_head_bytes(256), 144);
+
+        assert!(
+            validate_flash_attn_decode(8, 2, 128, 128, 192, 64, 0.08838835, 50.0, "test").is_ok()
+        );
+        assert!(
+            validate_flash_attn_decode(8, 2, 128, 128, 128, 64, 0.08838835, 0.0, "test").is_err()
+        );
+        assert!(
+            validate_flash_attn_decode(8, 2, 128, 0, 100, 64, 0.08838835, 0.0, "test").is_err()
+        );
+        assert!(validate_flash_attn_decode(8, 3, 128, 0, 16, 64, 0.08838835, 0.0, "test").is_err());
+        assert!(validate_flash_attn_decode(8, 2, 513, 0, 16, 64, 0.08838835, 0.0, "test").is_err());
+
+        assert_eq!(validate_kv_write_q4_rot(2, 128, 64).unwrap(), (128, 128));
+        assert_eq!(validate_kv_write_q4_rot(2, 96, 64).unwrap(), (96, 32));
+        assert_eq!(validate_kv_write_q4_rot(2, 256, 64).unwrap(), (256, 256));
+        assert_eq!(validate_kv_write_q4_rot(2, 512, 64).unwrap(), (512, 256));
+        assert_eq!(validate_kv_write_q4_rot(2, 6, 64).unwrap(), (32, 32));
+        assert!(validate_kv_write_q4_rot(0, 128, 64).is_err());
+        assert!(validate_kv_write_q4_rot(2, 0, 64).is_err());
+        assert!(validate_kv_write_q4_rot(2, 128, 0).is_err());
+
+        assert!(validate_gemma3_qkv_prep(4, 1, 256, 256, 1_000_000.0, 8.0, 512, 1e-6).is_ok());
+        assert!(validate_gemma3_qkv_prep(4, 1, 256, 256, 1_000_000.0, 0.0, 512, 1e-6).is_err());
+        assert!(validate_gemma3_qkv_prep(4, 1, 256, 256, 1_000_000.0, 1.0, 0, 1e-6).is_err());
+
+        // LFM3 kernel validators
+        assert!(validate_lfm3_shortconv(2048, 7, 0, 1).is_ok());
+        assert!(validate_lfm3_shortconv(2048, 7, 5, 16).is_ok());
+        assert!(validate_lfm3_shortconv(0, 7, 0, 1).is_err());
+        assert!(validate_lfm3_shortconv(2048, 1, 0, 1).is_err());
+        assert!(validate_lfm3_shortconv(2048, 7, 6, 1).is_err());
+        assert!(validate_lfm3_shortconv(2048, 7, 0, 0).is_err());
+
+        assert!(validate_lfm3_qkv_prep(16, 4, 128, 64, 256, 1e-5).is_ok());
+        assert!(validate_lfm3_qkv_prep(16, 3, 128, 64, 256, 1e-5).is_err());
+        assert!(validate_lfm3_qkv_prep(16, 4, 127, 64, 256, 1e-5).is_err());
+        assert!(validate_lfm3_qkv_prep(16, 4, 128, 0, 256, 1e-5).is_err());
+        assert!(validate_lfm3_qkv_prep(16, 4, 128, 130, 256, 1e-5).is_err());
+        assert!(validate_lfm3_qkv_prep(16, 4, 128, 64, 0, 1e-5).is_err());
+        assert!(validate_lfm3_qkv_prep(16, 4, 128, 64, 256, 0.0).is_err());
+
+        assert!(validate_lfm3_head_gate(16, 128).is_ok());
+        assert!(validate_lfm3_head_gate(0, 128).is_err());
+        assert!(validate_lfm3_head_gate(16, 0).is_err());
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -11476,6 +15501,1499 @@ mod tests {
                 assert!(
                     diff < 1e-4,
                     "bonsai_full_attn(head_dim=6, pos={pos}) diff={diff:.6e}"
+                );
+            }
+        }
+
+        #[test]
+        fn metal_flash_attn_f16_and_q4_rot_match_cpu_with_swa_softcap_and_gate() {
+            use crate::engine::kv_cache::{KvPrecision, PagedKvLayer};
+
+            let backend = MetalComputeBackend::try_new().expect("Metal init");
+            let mut rng = TestRng::new(0xf1a5_4a77_0004_b170);
+
+            let cpu_flash_ref = |kv_layer: &PagedKvLayer,
+                                 q_in: &[f32],
+                                 n_head: usize,
+                                 n_head_kv: usize,
+                                 head_dim: usize,
+                                 start_pos: usize,
+                                 end_pos: usize,
+                                 scale: f32,
+                                 softcap: f32,
+                                 has_gate: bool|
+             -> Vec<f32> {
+                let gqa = n_head / n_head_kv;
+                let mut scratch = vec![0.0f32; kv_layer.padded_head_dim().max(head_dim)];
+                let mut out = vec![0.0f32; n_head * head_dim];
+                for h in 0..n_head {
+                    let kv_h = h / gqa;
+                    let q_base = if has_gate {
+                        h * head_dim * 2
+                    } else {
+                        h * head_dim
+                    };
+                    let q_h = &q_in[q_base..q_base + head_dim];
+                    let mut scores = Vec::with_capacity(end_pos - start_pos);
+                    let mut m = f32::NEG_INFINITY;
+                    for t in start_pos..end_pos {
+                        let dot = kv_layer
+                            .dot_q_k_head(t, kv_h, q_h, &mut scratch, CpuIsa::Scalar)
+                            .unwrap();
+                        let mut s = dot * scale;
+                        if softcap > 0.0 {
+                            s = softcap * (s / softcap).tanh();
+                        }
+                        m = m.max(s);
+                        scores.push(s);
+                    }
+                    let mut l = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - m).exp();
+                        l += *s;
+                    }
+                    let inv_l = 1.0f32 / l;
+                    let out_h = &mut out[h * head_dim..(h + 1) * head_dim];
+                    for (idx, t) in (start_pos..end_pos).enumerate() {
+                        kv_layer
+                            .axpy_v_head(t, kv_h, scores[idx] * inv_l, out_h, &mut scratch)
+                            .unwrap();
+                    }
+                    if has_gate {
+                        let gate_h = &q_in[q_base + head_dim..q_base + 2 * head_dim];
+                        for d in 0..head_dim {
+                            let sig = 1.0f32 / (1.0f32 + (-gate_h[d]).exp());
+                            out_h[d] *= sig;
+                        }
+                    }
+                }
+                out
+            };
+
+            let cosine_sim = |a: &[f32], b: &[f32]| -> f64 {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    let xf = f64::from(x);
+                    let yf = f64::from(y);
+                    dot += xf * yf;
+                    na += xf * xf;
+                    nb += yf * yf;
+                }
+                dot / (na.sqrt() * nb.sqrt())
+            };
+
+            struct Case {
+                label: &'static str,
+                n_head: usize,
+                n_head_kv: usize,
+                head_dim: usize,
+                total_tokens: usize,
+                kv_capacity: usize,
+                start_pos: usize,
+                end_pos: usize,
+                softcap: f32,
+                has_gate: bool,
+            }
+
+            let cases = [
+                Case {
+                    label: "gqa_full_128",
+                    n_head: 8,
+                    n_head_kv: 2,
+                    head_dim: 128,
+                    total_tokens: 192,
+                    kv_capacity: 192,
+                    start_pos: 0,
+                    end_pos: 192,
+                    softcap: 0.0,
+                    has_gate: false,
+                },
+                Case {
+                    label: "swa_ring_wrap_128",
+                    n_head: 8,
+                    n_head_kv: 2,
+                    head_dim: 128,
+                    total_tokens: 192,
+                    kv_capacity: 64,
+                    start_pos: 128,
+                    end_pos: 192,
+                    softcap: 0.0,
+                    has_gate: false,
+                },
+                Case {
+                    label: "gemma3_softcap_256",
+                    n_head: 4,
+                    n_head_kv: 1,
+                    head_dim: 256,
+                    total_tokens: 96,
+                    kv_capacity: 64,
+                    start_pos: 32,
+                    end_pos: 96,
+                    softcap: 50.0,
+                    has_gate: false,
+                },
+                Case {
+                    label: "bonsai_gated_128",
+                    n_head: 8,
+                    n_head_kv: 2,
+                    head_dim: 128,
+                    total_tokens: 72,
+                    kv_capacity: 128,
+                    start_pos: 0,
+                    end_pos: 72,
+                    softcap: 0.0,
+                    has_gate: true,
+                },
+                Case {
+                    label: "bonsai_gated_256",
+                    n_head: 8,
+                    n_head_kv: 2,
+                    head_dim: 256,
+                    total_tokens: 48,
+                    kv_capacity: 64,
+                    start_pos: 0,
+                    end_pos: 48,
+                    softcap: 0.0,
+                    has_gate: true,
+                },
+                Case {
+                    label: "non_pow2_head_dim_96",
+                    n_head: 4,
+                    n_head_kv: 2,
+                    head_dim: 96,
+                    total_tokens: 40,
+                    kv_capacity: 32,
+                    start_pos: 8,
+                    end_pos: 40,
+                    softcap: 30.0,
+                    has_gate: false,
+                },
+                Case {
+                    label: "unaligned_hd_48",
+                    n_head: 4,
+                    n_head_kv: 2,
+                    head_dim: 48,
+                    total_tokens: 36,
+                    kv_capacity: 32,
+                    start_pos: 4,
+                    end_pos: 36,
+                    softcap: 0.0,
+                    has_gate: true,
+                },
+                Case {
+                    label: "max_head_dim_512",
+                    n_head: 2,
+                    n_head_kv: 1,
+                    head_dim: 512,
+                    total_tokens: 24,
+                    kv_capacity: 24,
+                    start_pos: 0,
+                    end_pos: 24,
+                    softcap: 50.0,
+                    has_gate: false,
+                },
+            ];
+
+            for c in &cases {
+                let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+                let window = if c.kv_capacity < c.total_tokens {
+                    Some(c.kv_capacity)
+                } else {
+                    None
+                };
+
+                let mut cpu_f32 = PagedKvLayer::new(
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.total_tokens.max(c.kv_capacity),
+                    window,
+                    KvPrecision::F32,
+                    64,
+                )
+                .unwrap();
+                let mut cpu_f16 = PagedKvLayer::new(
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.total_tokens.max(c.kv_capacity),
+                    window,
+                    KvPrecision::F16,
+                    64,
+                )
+                .unwrap();
+                let mut cpu_q4 = PagedKvLayer::new(
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.total_tokens.max(c.kv_capacity),
+                    window,
+                    KvPrecision::RotatedQ4_0,
+                    64,
+                )
+                .unwrap();
+
+                let mut k_cache_f16 = backend
+                    .alloc_shared_f16(c.kv_capacity * c.n_head_kv * c.head_dim)
+                    .unwrap();
+                let mut v_cache_f16 = backend
+                    .alloc_shared_f16(c.kv_capacity * c.n_head_kv * c.head_dim)
+                    .unwrap();
+                let head_q4_bytes = kv_q4_rot_head_bytes(c.head_dim);
+                let k_cache_q4 = backend
+                    .alloc_shared_bytes(c.kv_capacity * c.n_head_kv * head_q4_bytes)
+                    .unwrap();
+                let v_cache_q4 = backend
+                    .alloc_shared_bytes(c.kv_capacity * c.n_head_kv * head_q4_bytes)
+                    .unwrap();
+
+                let kv_elems = c.n_head_kv * c.head_dim;
+                let mut k_cur_buf = backend.alloc_shared_f32(kv_elems).unwrap();
+                let mut v_cur_buf = backend.alloc_shared_f32(kv_elems).unwrap();
+
+                // Realistic structured K/V channel baselines (including channel outliers that
+                // motivate Sylvester FWHT rotation) + per-token residual variation.
+                let k_base: Vec<f32> = (0..kv_elems)
+                    .map(|i| {
+                        let base = rng.next_f32(0.7);
+                        if i % 31 == 0 {
+                            base + 3.5
+                        } else {
+                            base
+                        }
+                    })
+                    .collect();
+                let v_base: Vec<f32> = (0..kv_elems)
+                    .map(|i| {
+                        let base = rng.next_f32(0.7);
+                        if i % 29 == 0 {
+                            base - 3.2
+                        } else {
+                            base
+                        }
+                    })
+                    .collect();
+
+                // Append all tokens into CPU KV caches, GPU F16 cache, and GPU RotatedQ4_0 cache.
+                for pos in 0..c.total_tokens {
+                    let phase = (pos as f32) * 0.13;
+                    let k_vec: Vec<f32> = (0..kv_elems)
+                        .map(|i| {
+                            k_base[i]
+                                + 0.35 * (phase + (i as f32) * 0.07).sin()
+                                + rng.next_f32(0.25)
+                        })
+                        .collect();
+                    let v_vec: Vec<f32> = (0..kv_elems)
+                        .map(|i| {
+                            v_base[i]
+                                + 0.35 * (phase + (i as f32) * 0.11).cos()
+                                + rng.next_f32(0.25)
+                        })
+                        .collect();
+
+                    cpu_f32.append_kv(pos, &k_vec, &v_vec).unwrap();
+                    cpu_f16.append_kv(pos, &k_vec, &v_vec).unwrap();
+                    cpu_q4.append_kv(pos, &k_vec, &v_vec).unwrap();
+
+                    let slot = pos % c.kv_capacity;
+                    let f16_off = slot * kv_elems;
+                    {
+                        let kf = &mut k_cache_f16.as_mut_slice::<u16>().unwrap()
+                            [f16_off..f16_off + kv_elems];
+                        for (dst, &val) in kf.iter_mut().zip(k_vec.iter()) {
+                            *dst = f32_to_f16(val);
+                        }
+                        let vf = &mut v_cache_f16.as_mut_slice::<u16>().unwrap()
+                            [f16_off..f16_off + kv_elems];
+                        for (dst, &val) in vf.iter_mut().zip(v_vec.iter()) {
+                            *dst = f32_to_f16(val);
+                        }
+                    }
+
+                    k_cur_buf
+                        .as_mut_slice::<f32>()
+                        .unwrap()
+                        .copy_from_slice(&k_vec);
+                    v_cur_buf
+                        .as_mut_slice::<f32>()
+                        .unwrap()
+                        .copy_from_slice(&v_vec);
+                    let mut enc = backend.begin_batch().unwrap();
+                    enc.encode_kv_write_q4_rot(
+                        &k_cur_buf,
+                        0,
+                        &v_cur_buf,
+                        0,
+                        &k_cache_q4,
+                        0,
+                        &v_cache_q4,
+                        0,
+                        c.n_head_kv,
+                        c.head_dim,
+                        pos,
+                        c.kv_capacity,
+                    )
+                    .unwrap();
+                    enc.commit_and_wait().unwrap();
+                }
+
+                let q_len = if c.has_gate {
+                    c.n_head * c.head_dim * 2
+                } else {
+                    c.n_head * c.head_dim
+                };
+                let q_vec: Vec<f32> = (0..q_len).map(|_| rng.next_f32(0.8)).collect();
+                let q_buf = backend.upload_f32(&q_vec).unwrap();
+                let out_f16_buf = backend.alloc_shared_f32(c.n_head * c.head_dim).unwrap();
+                let out_q4_buf = backend.alloc_shared_f32(c.n_head * c.head_dim).unwrap();
+
+                let mut enc = backend.begin_concurrent_batch().unwrap();
+                enc.encode_flash_attn_decode_f16(
+                    &q_buf,
+                    0,
+                    &k_cache_f16,
+                    0,
+                    &v_cache_f16,
+                    0,
+                    &out_f16_buf,
+                    0,
+                    c.n_head,
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.start_pos,
+                    c.end_pos,
+                    c.kv_capacity,
+                    scale,
+                    c.softcap,
+                    c.has_gate,
+                )
+                .unwrap();
+                enc.encode_flash_attn_decode_q4_rot(
+                    &q_buf,
+                    0,
+                    &k_cache_q4,
+                    0,
+                    &v_cache_q4,
+                    0,
+                    &out_q4_buf,
+                    0,
+                    c.n_head,
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.start_pos,
+                    c.end_pos,
+                    c.kv_capacity,
+                    scale,
+                    c.softcap,
+                    c.has_gate,
+                )
+                .unwrap();
+                enc.commit_and_wait().unwrap();
+
+                let ref_f32 = cpu_flash_ref(
+                    &cpu_f32,
+                    &q_vec,
+                    c.n_head,
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.start_pos,
+                    c.end_pos,
+                    scale,
+                    c.softcap,
+                    c.has_gate,
+                );
+                let ref_f16 = cpu_flash_ref(
+                    &cpu_f16,
+                    &q_vec,
+                    c.n_head,
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.start_pos,
+                    c.end_pos,
+                    scale,
+                    c.softcap,
+                    c.has_gate,
+                );
+                let ref_q4 = cpu_flash_ref(
+                    &cpu_q4,
+                    &q_vec,
+                    c.n_head,
+                    c.n_head_kv,
+                    c.head_dim,
+                    c.start_pos,
+                    c.end_pos,
+                    scale,
+                    c.softcap,
+                    c.has_gate,
+                );
+
+                let gpu_f16 = out_f16_buf.as_slice::<f32>().unwrap();
+                let gpu_q4 = out_q4_buf.as_slice::<f32>().unwrap();
+
+                let f16_max_err = gpu_f16
+                    .iter()
+                    .zip(ref_f16.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let q4_max_err = gpu_q4
+                    .iter()
+                    .zip(ref_q4.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let q4_cos_vs_f32 = cosine_sim(gpu_q4, &ref_f32);
+
+                eprintln!(
+                    "[Metal FlashAttn2 | {:20}] f16_max_err={f16_max_err:.3e} q4_rot_max_err={q4_max_err:.3e} q4_cos_vs_f32={q4_cos_vs_f32:.6}",
+                    c.label
+                );
+
+                assert!(
+                    f16_max_err < 2e-3,
+                    "{}: flash_attn_decode_f16 max_err={f16_max_err:.6e} >= 2e-3",
+                    c.label
+                );
+                assert!(
+                    q4_max_err < 5e-3,
+                    "{}: flash_attn_decode_q4_rot max_err={q4_max_err:.6e} >= 5e-3",
+                    c.label
+                );
+                assert!(
+                    q4_cos_vs_f32 > 0.999,
+                    "{}: flash_attn_decode_q4_rot cosine_sim vs F32={q4_cos_vs_f32:.6} <= 0.999",
+                    c.label
+                );
+            }
+
+            // Also verify fused Bonsai full-attention 4-bit RotatedQ4_0 step (QK-norm + partial RoPE + Q4_0 KV + FlashAttn2 + gate).
+            let b_n_head = 8usize;
+            let b_n_kv = 2usize;
+            let b_hd = 256usize;
+            let b_rope = 64usize;
+            let b_base = 10_000_000.0f32;
+            let b_eps = 1e-6f32;
+            let b_cap = 32usize;
+            let b_steps = 12usize;
+
+            let qn_w: Vec<f32> = (0..b_hd).map(|_| 0.9 + rng.next_f32(0.2)).collect();
+            let kn_w: Vec<f32> = (0..b_hd).map(|_| 0.9 + rng.next_f32(0.2)).collect();
+            let mut w_blob = f32_slice_to_le_bytes(&qn_w);
+            let kn_off = w_blob.len();
+            w_blob.extend_from_slice(&f32_slice_to_le_bytes(&kn_w));
+            let w_reg = backend.register_weight_bytes_copied(&w_blob).unwrap();
+
+            let k_q4 = backend
+                .alloc_shared_bytes(b_cap * b_n_kv * kv_q4_rot_head_bytes(b_hd))
+                .unwrap();
+            let v_q4 = backend
+                .alloc_shared_bytes(b_cap * b_n_kv * kv_q4_rot_head_bytes(b_hd))
+                .unwrap();
+            let mut cpu_b_q4 =
+                PagedKvLayer::new(b_n_kv, b_hd, b_cap, None, KvPrecision::RotatedQ4_0, 32).unwrap();
+            let mut worst_bonsai_q4 = 0.0f32;
+            for pos in 0..b_steps {
+                let q_full: Vec<f32> = (0..b_n_head * b_hd * 2)
+                    .map(|_| rng.next_f32(0.7))
+                    .collect();
+                let k_in: Vec<f32> = (0..b_n_kv * b_hd).map(|_| rng.next_f32(0.7)).collect();
+                let v_in: Vec<f32> = (0..b_n_kv * b_hd).map(|_| rng.next_f32(0.7)).collect();
+
+                let q_buf = backend.upload_f32(&q_full).unwrap();
+                let k_buf = backend.upload_f32(&k_in).unwrap();
+                let v_buf = backend.upload_f32(&v_in).unwrap();
+                let out_buf = backend.alloc_shared_f32(b_n_head * b_hd).unwrap();
+
+                let mut enc = backend.begin_batch().unwrap();
+                enc.encode_bonsai_full_attn_step_q4_rot(
+                    &q_buf,
+                    0,
+                    &k_buf,
+                    0,
+                    &v_buf,
+                    0,
+                    &w_reg,
+                    0,
+                    GgmlType::F32,
+                    kn_off,
+                    GgmlType::F32,
+                    &k_q4,
+                    0,
+                    &v_q4,
+                    0,
+                    &out_buf,
+                    0,
+                    b_n_head,
+                    b_n_kv,
+                    b_hd,
+                    b_rope,
+                    b_base,
+                    pos,
+                    b_cap,
+                    b_eps,
+                )
+                .unwrap();
+                enc.commit_and_wait().unwrap();
+
+                let rms_rope = |vec: &mut [f32], w: &[f32]| {
+                    let sq: f32 = vec.iter().map(|v| v * v).sum();
+                    let inv = 1.0f32 / (sq / (b_hd as f32) + b_eps).sqrt();
+                    for i in 0..b_hd {
+                        vec[i] = vec[i] * inv * w[i];
+                    }
+                    let half_r = b_rope / 2;
+                    for j in 0..half_r {
+                        let freq = b_base.powf(-2.0 * (j as f32) / (b_rope as f32));
+                        let (s, c) = ((pos as f32) * freq).sin_cos();
+                        let x0 = vec[j];
+                        let x1 = vec[j + half_r];
+                        vec[j] = x0 * c - x1 * s;
+                        vec[j + half_r] = x0 * s + x1 * c;
+                    }
+                };
+                let mut q_ref = q_full.clone();
+                for h in 0..b_n_head {
+                    rms_rope(&mut q_ref[h * 2 * b_hd..h * 2 * b_hd + b_hd], &qn_w);
+                }
+                let mut k_ref = k_in.clone();
+                for kh in 0..b_n_kv {
+                    rms_rope(&mut k_ref[kh * b_hd..(kh + 1) * b_hd], &kn_w);
+                }
+                cpu_b_q4.append_kv(pos, &k_ref, &v_in).unwrap();
+                let cpu_out = cpu_flash_ref(
+                    &cpu_b_q4,
+                    &q_ref,
+                    b_n_head,
+                    b_n_kv,
+                    b_hd,
+                    0,
+                    pos + 1,
+                    1.0f32 / (b_hd as f32).sqrt(),
+                    0.0,
+                    true,
+                );
+                let gpu_out = out_buf.as_slice::<f32>().unwrap();
+                for (&a, &b) in gpu_out.iter().zip(cpu_out.iter()) {
+                    worst_bonsai_q4 = worst_bonsai_q4.max((a - b).abs());
+                }
+            }
+            eprintln!(
+                "[Metal FlashAttn2 | bonsai_step_q4_256  ] worst_max_err={worst_bonsai_q4:.3e}"
+            );
+            assert!(
+                worst_bonsai_q4 < 5e-3,
+                "bonsai_full_attn_step_q4_rot max_err={worst_bonsai_q4:.6e}"
+            );
+        }
+
+        #[test]
+        fn metal_gemma3_unit_rmsnorm_geglu_and_softcap_match_cpu() {
+            use crate::engine::kv_cache::{KvPrecision, PagedKvLayer};
+
+            let backend = MetalComputeBackend::try_new().expect("Metal init");
+            let mut rng = TestRng::new(0x9e3a_3000_270a_beef);
+
+            // 1. Unit-offset RMSNorm across F32, F16, and BF16 region weights.
+            let dim = 640usize;
+            let eps = 1e-6f32;
+            let x: Vec<f32> = (0..dim).map(|_| rng.next_f32(1.5)).collect();
+            let w: Vec<f32> = (0..dim).map(|_| rng.next_f32(0.4)).collect();
+            let mut blob = Vec::new();
+            let off_f32 = blob.len();
+            blob.extend_from_slice(&f32_slice_to_le_bytes(&w));
+            let off_f16 = blob.len();
+            blob.extend_from_slice(&f32_slice_to_f16_bytes(&w));
+            let off_bf16 = blob.len();
+            blob.extend_from_slice(&f32_slice_to_bf16_bytes(&w));
+            let region = backend.register_weight_bytes_copied(&blob).unwrap();
+
+            let x_buf = backend.upload_f32(&x).unwrap();
+            let out_f32 = backend.alloc_shared_f32(dim).unwrap();
+            let out_f16 = backend.alloc_shared_f32(dim).unwrap();
+            let out_bf16 = backend.alloc_shared_f32(dim).unwrap();
+
+            let mut enc = backend.begin_concurrent_batch().unwrap();
+            enc.encode_rmsnorm_unit_offset_region(
+                &x_buf,
+                0,
+                &region,
+                off_f32,
+                GgmlType::F32,
+                &out_f32,
+                0,
+                dim,
+                eps,
+            )
+            .unwrap();
+            enc.encode_rmsnorm_unit_offset_region(
+                &x_buf,
+                0,
+                &region,
+                off_f16,
+                GgmlType::F16,
+                &out_f16,
+                0,
+                dim,
+                eps,
+            )
+            .unwrap();
+            enc.encode_rmsnorm_unit_offset_region(
+                &x_buf,
+                0,
+                &region,
+                off_bf16,
+                GgmlType::Bf16,
+                &out_bf16,
+                0,
+                dim,
+                eps,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+
+            let sum_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let inv_rms = (1.0 / (sum_sq / (dim as f64) + f64::from(eps)).sqrt()) as f32;
+            let mut max_rms_f32 = 0.0f32;
+            let mut max_rms_f16 = 0.0f32;
+            let mut max_rms_bf16 = 0.0f32;
+            let g_f32 = out_f32.as_slice::<f32>().unwrap();
+            let g_f16 = out_f16.as_slice::<f32>().unwrap();
+            let g_bf16 = out_bf16.as_slice::<f32>().unwrap();
+            for i in 0..dim {
+                let ref_f32 = x[i] * inv_rms * (1.0 + w[i]);
+                let ref_f16 = x[i] * inv_rms * (1.0 + crate::engine::f16_to_f32(f32_to_f16(w[i])));
+                let ref_bf16 = x[i]
+                    * inv_rms
+                    * (1.0 + crate::engine::quant_kernels::bf16_to_f32(f32_to_bf16(w[i])));
+                max_rms_f32 = max_rms_f32.max((g_f32[i] - ref_f32).abs());
+                max_rms_f16 = max_rms_f16.max((g_f16[i] - ref_f16).abs());
+                max_rms_bf16 = max_rms_bf16.max((g_bf16[i] - ref_bf16).abs());
+            }
+            assert!(max_rms_f32 < 1e-5, "unit rmsnorm F32 err={max_rms_f32:.3e}");
+            assert!(max_rms_f16 < 1e-5, "unit rmsnorm F16 err={max_rms_f16:.3e}");
+            assert!(
+                max_rms_bf16 < 1e-5,
+                "unit rmsnorm BF16 err={max_rms_bf16:.3e}"
+            );
+
+            // 2. GeGLU + vec_scale_inplace (sqrt(n_embd)) + scale_and_add_residual + logit_softcap.
+            let n_ff = 2048usize;
+            let gate: Vec<f32> = (0..n_ff).map(|_| rng.next_f32(4.0)).collect();
+            let up: Vec<f32> = (0..n_ff).map(|_| rng.next_f32(2.0)).collect();
+            let gate_buf = backend.upload_f32(&gate).unwrap();
+            let up_buf = backend.upload_f32(&up).unwrap();
+            let geglu_buf = backend.alloc_shared_f32(n_ff).unwrap();
+
+            let emb: Vec<f32> = (0..dim).map(|_| rng.next_f32(1.0)).collect();
+            let delta: Vec<f32> = (0..dim).map(|_| rng.next_f32(0.5)).collect();
+            let emb_buf = backend.upload_f32(&emb).unwrap();
+            let delta_buf = backend.upload_f32(&delta).unwrap();
+
+            let logits_in: Vec<f32> = (0..1024).map(|_| rng.next_f32(80.0)).collect();
+            let logits_buf = backend.upload_f32(&logits_in).unwrap();
+            let logits_noop_buf = backend.upload_f32(&logits_in).unwrap();
+            let emb_scale = (dim as f32).sqrt();
+            let res_scale = 0.75f32;
+            let cap = 30.0f32;
+
+            let mut enc = backend.begin_batch().unwrap();
+            enc.encode_geglu_mul(&gate_buf, 0, &up_buf, 0, &geglu_buf, 0, n_ff)
+                .unwrap();
+            enc.encode_vec_scale_inplace(&emb_buf, 0, dim, emb_scale)
+                .unwrap();
+            enc.encode_scale_and_add_residual(&emb_buf, 0, &delta_buf, 0, dim, res_scale)
+                .unwrap();
+            enc.encode_logit_softcap(&logits_buf, 0, logits_in.len(), cap)
+                .unwrap();
+            enc.encode_logit_softcap(&logits_noop_buf, 0, logits_in.len(), 0.0)
+                .unwrap();
+            enc.commit_and_wait().unwrap();
+
+            let gpu_geglu = geglu_buf.as_slice::<f32>().unwrap();
+            let mut max_geglu_err = 0.0f32;
+            for i in 0..n_ff {
+                let g = gate[i];
+                let expected = 0.5
+                    * g
+                    * (1.0 + (0.797_884_6f32 * g * (1.0 + 0.044_715f32 * g * g)).tanh())
+                    * up[i];
+                max_geglu_err = max_geglu_err.max((gpu_geglu[i] - expected).abs());
+            }
+            assert!(max_geglu_err < 1e-5, "geglu_mul err={max_geglu_err:.3e}");
+
+            let gpu_emb = emb_buf.as_slice::<f32>().unwrap();
+            let mut max_scale_res_err = 0.0f32;
+            for i in 0..dim {
+                let expected = emb[i] * emb_scale + delta[i] * res_scale;
+                max_scale_res_err = max_scale_res_err.max((gpu_emb[i] - expected).abs());
+            }
+            assert!(
+                max_scale_res_err < 1e-4,
+                "vec_scale + scale_add_residual err={max_scale_res_err:.3e}"
+            );
+
+            let gpu_logits = logits_buf.as_slice::<f32>().unwrap();
+            let mut max_softcap_err = 0.0f32;
+            for i in 0..logits_in.len() {
+                let expected = cap * (logits_in[i] / cap).tanh();
+                max_softcap_err = max_softcap_err.max((gpu_logits[i] - expected).abs());
+            }
+            assert!(
+                max_softcap_err < 1e-5,
+                "logit_softcap err={max_softcap_err:.3e}"
+            );
+            assert_eq!(logits_noop_buf.as_slice::<f32>().unwrap(), &logits_in[..]);
+
+            // 3. Gemma 3 QKV prep + ring-wrapped KV write (BOTH F16 & RotatedQ4_0, unit_offset_norm=true & false, rope_scaling_factor=8.0)
+            //    chained straight into FlashAttention-2 with Gemma3 softcap=50.0!
+            let n_head = 4usize;
+            let n_head_kv = 1usize;
+            let head_dim = 256usize;
+            let rope_dim = 256usize;
+            let rope_theta = 1_000_000.0f32;
+            let rope_scaling = 8.0f32;
+            let kv_cap = 16usize;
+            let total_steps = 24usize;
+            let attn_cap = 50.0f32;
+            let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+            let qn_w: Vec<f32> = (0..head_dim).map(|_| rng.next_f32(0.3)).collect();
+            let kn_w: Vec<f32> = (0..head_dim).map(|_| rng.next_f32(0.3)).collect();
+            let mut norm_blob = f32_slice_to_le_bytes(&qn_w);
+            let kn_off = norm_blob.len();
+            norm_blob.extend_from_slice(&f32_slice_to_le_bytes(&kn_w));
+            let norm_reg = backend.register_weight_bytes_copied(&norm_blob).unwrap();
+
+            for &unit_offset in &[true, false] {
+                let k_f16 = backend
+                    .alloc_shared_f16(kv_cap * n_head_kv * head_dim)
+                    .unwrap();
+                let v_f16 = backend
+                    .alloc_shared_f16(kv_cap * n_head_kv * head_dim)
+                    .unwrap();
+                let k_q4 = backend
+                    .alloc_shared_bytes(kv_cap * n_head_kv * kv_q4_rot_head_bytes(head_dim))
+                    .unwrap();
+                let v_q4 = backend
+                    .alloc_shared_bytes(kv_cap * n_head_kv * kv_q4_rot_head_bytes(head_dim))
+                    .unwrap();
+                let mut cpu_f16 = PagedKvLayer::new(
+                    n_head_kv,
+                    head_dim,
+                    total_steps,
+                    Some(kv_cap),
+                    KvPrecision::F16,
+                    16,
+                )
+                .unwrap();
+                let mut cpu_q4 = PagedKvLayer::new(
+                    n_head_kv,
+                    head_dim,
+                    total_steps,
+                    Some(kv_cap),
+                    KvPrecision::RotatedQ4_0,
+                    16,
+                )
+                .unwrap();
+
+                let mut max_g3_f16 = 0.0f32;
+                let mut max_g3_q4 = 0.0f32;
+                let norm_add = if unit_offset { 1.0f32 } else { 0.0f32 };
+
+                for pos in 0..total_steps {
+                    let q_raw: Vec<f32> =
+                        (0..n_head * head_dim).map(|_| rng.next_f32(0.9)).collect();
+                    let k_raw: Vec<f32> = (0..n_head_kv * head_dim)
+                        .map(|_| rng.next_f32(0.9))
+                        .collect();
+                    let v_raw: Vec<f32> = (0..n_head_kv * head_dim)
+                        .map(|_| rng.next_f32(0.9))
+                        .collect();
+
+                    let q_f16_buf = backend.upload_f32(&q_raw).unwrap();
+                    let q_q4_buf = backend.upload_f32(&q_raw).unwrap();
+                    let k_buf = backend.upload_f32(&k_raw).unwrap();
+                    let v_buf = backend.upload_f32(&v_raw).unwrap();
+                    let out_f16_buf = backend.alloc_shared_f32(n_head * head_dim).unwrap();
+                    let out_q4_buf = backend.alloc_shared_f32(n_head * head_dim).unwrap();
+
+                    let end_pos = pos + 1;
+                    let start_pos = end_pos.saturating_sub(kv_cap);
+
+                    let mut enc = backend.begin_batch().unwrap();
+                    enc.encode_gemma3_qkv_prep_and_kv_write(
+                        &q_f16_buf,
+                        0,
+                        &k_buf,
+                        0,
+                        &v_buf,
+                        0,
+                        &norm_reg,
+                        0,
+                        GgmlType::F32,
+                        kn_off,
+                        GgmlType::F32,
+                        &k_f16,
+                        0,
+                        &v_f16,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        rope_dim,
+                        rope_theta,
+                        rope_scaling,
+                        pos,
+                        kv_cap,
+                        eps,
+                        unit_offset,
+                        false,
+                    )
+                    .unwrap();
+                    enc.encode_gemma3_qkv_prep_and_kv_write(
+                        &q_q4_buf,
+                        0,
+                        &k_buf,
+                        0,
+                        &v_buf,
+                        0,
+                        &norm_reg,
+                        0,
+                        GgmlType::F32,
+                        kn_off,
+                        GgmlType::F32,
+                        &k_q4,
+                        0,
+                        &v_q4,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        rope_dim,
+                        rope_theta,
+                        rope_scaling,
+                        pos,
+                        kv_cap,
+                        eps,
+                        unit_offset,
+                        true,
+                    )
+                    .unwrap();
+                    enc.memory_barrier().unwrap();
+                    enc.encode_flash_attn_decode_f16(
+                        &q_f16_buf,
+                        0,
+                        &k_f16,
+                        0,
+                        &v_f16,
+                        0,
+                        &out_f16_buf,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        start_pos,
+                        end_pos,
+                        kv_cap,
+                        attn_scale,
+                        attn_cap,
+                        false,
+                    )
+                    .unwrap();
+                    enc.encode_flash_attn_decode_q4_rot(
+                        &q_q4_buf,
+                        0,
+                        &k_q4,
+                        0,
+                        &v_q4,
+                        0,
+                        &out_q4_buf,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        start_pos,
+                        end_pos,
+                        kv_cap,
+                        attn_scale,
+                        attn_cap,
+                        false,
+                    )
+                    .unwrap();
+                    enc.commit_and_wait().unwrap();
+
+                    // CPU reference matching native_gemma3.rs exactly.
+                    let half_r = rope_dim / 2;
+                    let rope_cos: Vec<f32> = (0..half_r)
+                        .map(|i| {
+                            let inv_f = (1.0 / f64::from(rope_scaling))
+                                * f64::from(rope_theta).powf(-(2.0 * i as f64) / (rope_dim as f64));
+                            ((pos as f64) * inv_f).cos() as f32
+                        })
+                        .collect();
+                    let rope_sin: Vec<f32> = (0..half_r)
+                        .map(|i| {
+                            let inv_f = (1.0 / f64::from(rope_scaling))
+                                * f64::from(rope_theta).powf(-(2.0 * i as f64) / (rope_dim as f64));
+                            ((pos as f64) * inv_f).sin() as f32
+                        })
+                        .collect();
+
+                    let prep_head = |v: &mut [f32], nw: &[f32]| {
+                        let sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                        let inv = (1.0 / (sq / (head_dim as f64) + f64::from(eps)).sqrt()) as f32;
+                        for i in 0..head_dim {
+                            v[i] = v[i] * inv * (norm_add + nw[i]);
+                        }
+                        for j in 0..half_r {
+                            let a = v[j];
+                            let b = v[j + half_r];
+                            v[j] = a * rope_cos[j] - b * rope_sin[j];
+                            v[j + half_r] = a * rope_sin[j] + b * rope_cos[j];
+                        }
+                    };
+
+                    let mut q_cpu = q_raw.clone();
+                    for h in 0..n_head {
+                        prep_head(&mut q_cpu[h * head_dim..(h + 1) * head_dim], &qn_w);
+                    }
+                    let mut k_cpu = k_raw.clone();
+                    for kh in 0..n_head_kv {
+                        prep_head(&mut k_cpu[kh * head_dim..(kh + 1) * head_dim], &kn_w);
+                    }
+                    cpu_f16.append_kv(pos, &k_cpu, &v_raw).unwrap();
+                    cpu_q4.append_kv(pos, &k_cpu, &v_raw).unwrap();
+
+                    let run_cpu_attn = |layer: &PagedKvLayer| -> Vec<f32> {
+                        let mut scratch = vec![0.0f32; layer.padded_head_dim().max(head_dim)];
+                        let mut out = vec![0.0f32; n_head * head_dim];
+                        let gqa = n_head / n_head_kv;
+                        for h in 0..n_head {
+                            let kv_h = h / gqa;
+                            let qh = &q_cpu[h * head_dim..(h + 1) * head_dim];
+                            let mut scores = Vec::with_capacity(end_pos - start_pos);
+                            let mut m = f32::NEG_INFINITY;
+                            for t in start_pos..end_pos {
+                                let dot = layer
+                                    .dot_q_k_head(t, kv_h, qh, &mut scratch, CpuIsa::Scalar)
+                                    .unwrap();
+                                let s = attn_cap * (dot * attn_scale / attn_cap).tanh();
+                                m = m.max(s);
+                                scores.push(s);
+                            }
+                            let mut l = 0.0f32;
+                            for s in &mut scores {
+                                *s = (*s - m).exp();
+                                l += *s;
+                            }
+                            let inv_l = 1.0f32 / l;
+                            let out_h = &mut out[h * head_dim..(h + 1) * head_dim];
+                            for (idx, t) in (start_pos..end_pos).enumerate() {
+                                layer
+                                    .axpy_v_head(t, kv_h, scores[idx] * inv_l, out_h, &mut scratch)
+                                    .unwrap();
+                            }
+                        }
+                        out
+                    };
+
+                    let ref_f16 = run_cpu_attn(&cpu_f16);
+                    let ref_q4 = run_cpu_attn(&cpu_q4);
+                    for (&a, &b) in out_f16_buf
+                        .as_slice::<f32>()
+                        .unwrap()
+                        .iter()
+                        .zip(ref_f16.iter())
+                    {
+                        max_g3_f16 = max_g3_f16.max((a - b).abs());
+                    }
+                    for (&a, &b) in out_q4_buf
+                        .as_slice::<f32>()
+                        .unwrap()
+                        .iter()
+                        .zip(ref_q4.iter())
+                    {
+                        max_g3_q4 = max_g3_q4.max((a - b).abs());
+                    }
+                }
+                eprintln!(
+                    "[Metal Gemma3 | unit_offset={unit_offset:<5}] f16_max_err={max_g3_f16:.3e} q4_rot_max_err={max_g3_q4:.3e}"
+                );
+                assert!(
+                    max_g3_f16 < 2e-3,
+                    "gemma3(unit_offset={unit_offset}) F16 err={max_g3_f16:.6e}"
+                );
+                assert!(
+                    max_g3_q4 < 5e-3,
+                    "gemma3(unit_offset={unit_offset}) RotatedQ4_0 err={max_g3_q4:.6e}"
+                );
+            }
+            eprintln!(
+                "[Metal Gemma3 Ops] unit_rmsnorm(f32={max_rms_f32:.3e}, f16={max_rms_f16:.3e}, bf16={max_rms_bf16:.3e}) geglu={max_geglu_err:.3e} scale_res={max_scale_res_err:.3e} softcap={max_softcap_err:.3e}"
+            );
+        }
+
+        #[test]
+        fn metal_lfm3_shortconv_qkv_prep_and_head_gate_match_cpu() {
+            use crate::engine::kv_cache::{KvPrecision, PagedKvLayer, ShortConvState};
+            use crate::engine::quant_kernels::CpuIsa;
+
+            let backend = MetalComputeBackend::try_new().expect("Metal backend on macOS");
+            let mut rng = TestRng::new(0x1F30_CAFE_BABE_4201);
+
+            // 1. LFM3 ShortConv kernel: single-token sequential vs batched multi-token
+            //    vs CPU ShortConvState across F32, F16, and BF16 conv weights.
+            let n_embd = 384usize;
+            let l_cache = 7usize;
+            let d_conv = l_cache - 1;
+            let total_steps = 15usize; // wraps d_conv=6 more than twice
+
+            let conv_w_f32: Vec<f32> = (0..n_embd * l_cache).map(|_| rng.next_f32(0.45)).collect();
+            let mut w_raw = Vec::new();
+            let off_f32 = 0usize;
+            for &v in &conv_w_f32 {
+                w_raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let off_f16 = w_raw.len();
+            for &v in &conv_w_f32 {
+                w_raw.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+            let off_bf16 = w_raw.len();
+            for &v in &conv_w_f32 {
+                w_raw.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            let w_reg =
+                unsafe { backend.register_weight_slice(w_raw.as_ptr(), w_raw.len()) }.unwrap();
+
+            let bcx_all: Vec<f32> = (0..total_steps * 3 * n_embd)
+                .map(|_| rng.next_f32(0.85))
+                .collect();
+
+            for (label, qtype, w_off, tol) in [
+                ("F32", GgmlType::F32, off_f32, 1e-5f32),
+                ("F16", GgmlType::F16, off_f16, 2e-3f32),
+                ("BF16", GgmlType::Bf16, off_bf16, 1.5e-2f32),
+            ] {
+                // CPU reference using exact ShortConvState ring semantics.
+                let mut cpu_sc = ShortConvState::new(n_embd, l_cache).unwrap();
+                let mut cpu_outs = vec![0.0f32; total_steps * n_embd];
+                let mut bx = vec![0.0f32; n_embd];
+                for t in 0..total_steps {
+                    let bcx_t = &bcx_all[t * 3 * n_embd..(t + 1) * 3 * n_embd];
+                    let b = &bcx_t[0..n_embd];
+                    let c = &bcx_t[n_embd..2 * n_embd];
+                    let x = &bcx_t[2 * n_embd..3 * n_embd];
+                    for ch in 0..n_embd {
+                        bx[ch] = b[ch] * x[ch];
+                        let mut acc = bx[ch] * conv_w_f32[ch * l_cache + d_conv];
+                        for j in 0..d_conv {
+                            let hist = cpu_sc.history_lag(d_conv - j).unwrap();
+                            acc += hist[ch] * conv_w_f32[ch * l_cache + j];
+                        }
+                        cpu_outs[t * n_embd + ch] = c[ch] * acc;
+                    }
+                    cpu_sc.push(&bx).unwrap();
+                }
+
+                // GPU A: single-token steps inside ONE command buffer.
+                let bcx_buf = backend.upload_f32(&bcx_all).unwrap();
+                let out_single = backend.alloc_shared_f32(total_steps * n_embd).unwrap();
+                let mut state_single = backend.alloc_shared_f32(d_conv * n_embd).unwrap();
+                state_single.as_mut_slice::<f32>().unwrap().fill(0.0);
+                {
+                    let mut enc = backend.begin_concurrent_batch().unwrap();
+                    let mut cur = 0u32;
+                    for t in 0..total_steps {
+                        enc.encode_lfm3_shortconv_step(
+                            &bcx_buf,
+                            t * 3 * n_embd * 4,
+                            &out_single,
+                            t * n_embd * 4,
+                            &state_single,
+                            0,
+                            &w_reg,
+                            w_off,
+                            qtype,
+                            cur,
+                            n_embd,
+                            l_cache,
+                            1,
+                        )
+                        .unwrap();
+                        enc.memory_barrier().unwrap();
+                        cur = ((cur as usize + 1) % d_conv) as u32;
+                    }
+                    enc.commit_and_wait().unwrap();
+                }
+
+                // GPU B: batched multi-token chunking (B=7, then B=8).
+                let out_batch = backend.alloc_shared_f32(total_steps * n_embd).unwrap();
+                let mut state_batch = backend.alloc_shared_f32(d_conv * n_embd).unwrap();
+                state_batch.as_mut_slice::<f32>().unwrap().fill(0.0);
+                {
+                    let mut enc = backend.begin_concurrent_batch().unwrap();
+                    enc.encode_lfm3_shortconv_step(
+                        &bcx_buf,
+                        0,
+                        &out_batch,
+                        0,
+                        &state_batch,
+                        0,
+                        &w_reg,
+                        w_off,
+                        qtype,
+                        0,
+                        n_embd,
+                        l_cache,
+                        7,
+                    )
+                    .unwrap();
+                    enc.memory_barrier().unwrap();
+                    enc.encode_lfm3_shortconv_step(
+                        &bcx_buf,
+                        7 * 3 * n_embd * 4,
+                        &out_batch,
+                        7 * n_embd * 4,
+                        &state_batch,
+                        0,
+                        &w_reg,
+                        w_off,
+                        qtype,
+                        (7 % d_conv) as u32,
+                        n_embd,
+                        l_cache,
+                        total_steps - 7,
+                    )
+                    .unwrap();
+                    enc.commit_and_wait().unwrap();
+                }
+
+                let gs = out_single.as_slice::<f32>().unwrap();
+                let gb = out_batch.as_slice::<f32>().unwrap();
+                let max_err_cpu = gs
+                    .iter()
+                    .zip(cpu_outs.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let max_err_batch = gs
+                    .iter()
+                    .zip(gb.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let max_state_diff = state_single
+                    .as_slice::<f32>()
+                    .unwrap()
+                    .iter()
+                    .zip(state_batch.as_slice::<f32>().unwrap().iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "[Metal LFM3 ShortConv | {label}] max_err_cpu={max_err_cpu:.3e} single_vs_batch={max_err_batch:.3e} state_diff={max_state_diff:.3e}"
+                );
+                assert!(
+                    max_err_cpu < tol,
+                    "LFM3 ShortConv ({label}) GPU vs CPU err={max_err_cpu:.6e} >= {tol}"
+                );
+                assert_eq!(
+                    max_err_batch, 0.0,
+                    "LFM3 ShortConv ({label}) batched vs single-token must be bit-exact"
+                );
+                assert_eq!(max_state_diff, 0.0);
+                if qtype == GgmlType::F32 {
+                    let state_cpu_err = state_single
+                        .as_slice::<f32>()
+                        .unwrap()
+                        .iter()
+                        .zip(cpu_sc.as_slice().iter())
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        state_cpu_err < 1e-6,
+                        "LFM3 ShortConv F32 ring state mismatch={state_cpu_err:.6e}"
+                    );
+                }
+            }
+
+            // 2. LFM3 per-head scalar sigmoid gate (single + batched + extreme negative).
+            let gate_heads = 5 * 16usize; // B=5, n_head=16
+            let gate_hd = 64usize;
+            let mut attn_host: Vec<f32> = (0..gate_heads * gate_hd)
+                .map(|_| rng.next_f32(1.5))
+                .collect();
+            let mut gate_vals: Vec<f32> = (0..gate_heads).map(|_| rng.next_f32(4.0)).collect();
+            gate_vals[0] = -120.0; // extreme negative saturation check
+            gate_vals[1] = 120.0; // extreme positive saturation check
+            let attn_buf = backend.upload_f32(&attn_host).unwrap();
+            let gate_buf = backend.upload_f32(&gate_vals).unwrap();
+            {
+                let mut enc = backend.begin_batch().unwrap();
+                enc.encode_lfm3_head_sigmoid_gate_inplace(
+                    &attn_buf, 0, &gate_buf, 0, gate_heads, gate_hd,
+                )
+                .unwrap();
+                enc.commit_and_wait().unwrap();
+            }
+            for h in 0..gate_heads {
+                let g = gate_vals[h];
+                let sig = 1.0f32 / (1.0 + (-g).exp());
+                for d in 0..gate_hd {
+                    attn_host[h * gate_hd + d] *= sig;
+                }
+            }
+            let gate_gpu = attn_buf.as_slice::<f32>().unwrap();
+            assert!(gate_gpu.iter().all(|v| v.is_finite()));
+            let max_gate_err = gate_gpu
+                .iter()
+                .zip(attn_host.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_gate_err < 1e-5,
+                "LFM3 head sigmoid gate max_err={max_gate_err:.6e}"
+            );
+
+            // 3. LFM3 QKV prep (partial RoPE + custom rope_freqs 1e30 NoPE tail +
+            //    plain Q/K RMSNorm + SWA wrap) + FlashAttention-2 (F16 & RotatedQ4_0) +
+            //    per-head sigmoid gate vs exact CPU reference.
+            for (head_dim, rope_dim) in [(64usize, 48usize), (128usize, 128usize)] {
+                let n_head = 8usize;
+                let n_head_kv = 2usize;
+                let kv_cap = 5usize; // forces SWA wrap-around across 12 steps
+                let steps = 12usize;
+                let eps = 1e-5f32;
+                let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+                let half_rope = rope_dim / 2;
+
+                // Mix active rotated frequencies + frozen `1e30` NoPE tail factors.
+                let inv_freq_f64: Vec<f64> = (0..half_rope)
+                    .map(|i| {
+                        let base = 1_000_000.0f64.powf(-(2.0 * i as f64) / (rope_dim as f64));
+                        if i >= half_rope / 2 {
+                            base / 1e30f64
+                        } else {
+                            base / 1.5f64
+                        }
+                    })
+                    .collect();
+                let inv_freq_f32: Vec<f32> = inv_freq_f64.iter().map(|&v| v as f32).collect();
+                let inv_freq_buf = backend.upload_f32(&inv_freq_f32).unwrap();
+
+                let qn_w: Vec<f32> = (0..head_dim).map(|_| 0.8 + rng.next_f32(0.3)).collect();
+                let kn_w: Vec<f32> = (0..head_dim).map(|_| 0.8 + rng.next_f32(0.3)).collect();
+                let mut norm_bytes = Vec::new();
+                for &v in &qn_w {
+                    norm_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let kn_off = norm_bytes.len();
+                for &v in &kn_w {
+                    norm_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let norm_reg =
+                    unsafe { backend.register_weight_slice(norm_bytes.as_ptr(), norm_bytes.len()) }
+                        .unwrap();
+
+                let k_f16 = backend
+                    .alloc_shared_f16(kv_cap * n_head_kv * head_dim)
+                    .unwrap();
+                let v_f16 = backend
+                    .alloc_shared_f16(kv_cap * n_head_kv * head_dim)
+                    .unwrap();
+                let q4_bytes = kv_cap * n_head_kv * kv_q4_rot_head_bytes(head_dim);
+                let k_q4 = backend.alloc_shared_bytes(q4_bytes).unwrap();
+                let v_q4 = backend.alloc_shared_bytes(q4_bytes).unwrap();
+
+                let mut cpu_f16 =
+                    PagedKvLayer::new(n_head_kv, head_dim, 32, Some(kv_cap), KvPrecision::F16, 16)
+                        .unwrap();
+                let mut cpu_q4 = PagedKvLayer::new(
+                    n_head_kv,
+                    head_dim,
+                    32,
+                    Some(kv_cap),
+                    KvPrecision::RotatedQ4_0,
+                    16,
+                )
+                .unwrap();
+
+                let mut max_f16_err = 0.0f32;
+                let mut max_q4_err = 0.0f32;
+                for pos in 0..steps {
+                    let q_raw: Vec<f32> =
+                        (0..n_head * head_dim).map(|_| rng.next_f32(0.9)).collect();
+                    let k_raw: Vec<f32> = (0..n_head_kv * head_dim)
+                        .map(|_| rng.next_f32(0.9))
+                        .collect();
+                    let v_raw: Vec<f32> = (0..n_head_kv * head_dim)
+                        .map(|_| rng.next_f32(0.9))
+                        .collect();
+                    let g_raw: Vec<f32> = (0..n_head).map(|_| rng.next_f32(2.0)).collect();
+
+                    let q_f16_buf = backend.upload_f32(&q_raw).unwrap();
+                    let q_q4_buf = backend.upload_f32(&q_raw).unwrap();
+                    let k_buf = backend.upload_f32(&k_raw).unwrap();
+                    let v_buf = backend.upload_f32(&v_raw).unwrap();
+                    let g_buf = backend.upload_f32(&g_raw).unwrap();
+                    let out_f16 = backend.alloc_shared_f32(n_head * head_dim).unwrap();
+                    let out_q4 = backend.alloc_shared_f32(n_head * head_dim).unwrap();
+
+                    let end_pos = pos + 1;
+                    let start_pos = end_pos.saturating_sub(kv_cap);
+
+                    let mut enc = backend.begin_concurrent_batch().unwrap();
+                    enc.encode_lfm3_qkv_prep_and_kv_write(
+                        &q_f16_buf,
+                        0,
+                        &k_buf,
+                        0,
+                        &v_buf,
+                        0,
+                        &norm_reg,
+                        0,
+                        GgmlType::F32,
+                        kn_off,
+                        GgmlType::F32,
+                        &inv_freq_buf,
+                        0,
+                        &k_f16,
+                        0,
+                        &v_f16,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        rope_dim,
+                        pos,
+                        kv_cap,
+                        eps,
+                        false,
+                    )
+                    .unwrap();
+                    enc.encode_lfm3_qkv_prep_and_kv_write(
+                        &q_q4_buf,
+                        0,
+                        &k_buf,
+                        0,
+                        &v_buf,
+                        0,
+                        &norm_reg,
+                        0,
+                        GgmlType::F32,
+                        kn_off,
+                        GgmlType::F32,
+                        &inv_freq_buf,
+                        0,
+                        &k_q4,
+                        0,
+                        &v_q4,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        rope_dim,
+                        pos,
+                        kv_cap,
+                        eps,
+                        true,
+                    )
+                    .unwrap();
+                    enc.memory_barrier().unwrap();
+                    enc.encode_flash_attn_decode_f16(
+                        &q_f16_buf, 0, &k_f16, 0, &v_f16, 0, &out_f16, 0, n_head, n_head_kv,
+                        head_dim, start_pos, end_pos, kv_cap, attn_scale, 0.0, false,
+                    )
+                    .unwrap();
+                    enc.encode_flash_attn_decode_q4_rot(
+                        &q_q4_buf, 0, &k_q4, 0, &v_q4, 0, &out_q4, 0, n_head, n_head_kv, head_dim,
+                        start_pos, end_pos, kv_cap, attn_scale, 0.0, false,
+                    )
+                    .unwrap();
+                    enc.memory_barrier().unwrap();
+                    enc.encode_lfm3_head_sigmoid_gate_inplace(
+                        &out_f16, 0, &g_buf, 0, n_head, head_dim,
+                    )
+                    .unwrap();
+                    enc.encode_lfm3_head_sigmoid_gate_inplace(
+                        &out_q4, 0, &g_buf, 0, n_head, head_dim,
+                    )
+                    .unwrap();
+                    enc.commit_and_wait().unwrap();
+
+                    // CPU reference matching native_lfm3.rs.
+                    let prep_head = |v: &mut [f32], nw: &[f32]| {
+                        let sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                        let inv = (1.0 / (sq / (head_dim as f64) + f64::from(eps)).sqrt()) as f32;
+                        for i in 0..head_dim {
+                            v[i] = v[i] * inv * nw[i];
+                        }
+                        for j in 0..half_rope {
+                            let (s, c) = ((pos as f64) * inv_freq_f64[j]).sin_cos();
+                            let a = v[j];
+                            let b = v[j + half_rope];
+                            v[j] = a * (c as f32) - b * (s as f32);
+                            v[j + half_rope] = a * (s as f32) + b * (c as f32);
+                        }
+                    };
+                    let mut q_cpu = q_raw.clone();
+                    for h in 0..n_head {
+                        prep_head(&mut q_cpu[h * head_dim..(h + 1) * head_dim], &qn_w);
+                    }
+                    let mut k_cpu = k_raw.clone();
+                    for kh in 0..n_head_kv {
+                        prep_head(&mut k_cpu[kh * head_dim..(kh + 1) * head_dim], &kn_w);
+                    }
+                    cpu_f16.append_kv(pos, &k_cpu, &v_raw).unwrap();
+                    cpu_q4.append_kv(pos, &k_cpu, &v_raw).unwrap();
+
+                    let run_cpu = |layer: &PagedKvLayer| -> Vec<f32> {
+                        let mut scratch = vec![0.0f32; layer.padded_head_dim().max(head_dim) * 2];
+                        let mut out = vec![0.0f32; n_head * head_dim];
+                        let gqa = n_head / n_head_kv;
+                        for h in 0..n_head {
+                            let kv_h = h / gqa;
+                            let qh = &q_cpu[h * head_dim..(h + 1) * head_dim];
+                            let oh = &mut out[h * head_dim..(h + 1) * head_dim];
+                            layer
+                                .flash_attention_head(
+                                    start_pos..end_pos,
+                                    kv_h,
+                                    qh,
+                                    attn_scale,
+                                    None,
+                                    oh,
+                                    &mut scratch,
+                                    CpuIsa::Scalar,
+                                )
+                                .unwrap();
+                            let sig = 1.0f32 / (1.0 + (-g_raw[h]).exp());
+                            for val in oh.iter_mut() {
+                                *val *= sig;
+                            }
+                        }
+                        out
+                    };
+
+                    let ref_f16 = run_cpu(&cpu_f16);
+                    let ref_q4 = run_cpu(&cpu_q4);
+                    for (&a, &b) in out_f16
+                        .as_slice::<f32>()
+                        .unwrap()
+                        .iter()
+                        .zip(ref_f16.iter())
+                    {
+                        max_f16_err = max_f16_err.max((a - b).abs());
+                    }
+                    for (&a, &b) in out_q4.as_slice::<f32>().unwrap().iter().zip(ref_q4.iter()) {
+                        max_q4_err = max_q4_err.max((a - b).abs());
+                    }
+                }
+                eprintln!(
+                    "[Metal LFM3 Attn | hd={head_dim} rope={rope_dim}] f16_max_err={max_f16_err:.3e} q4_rot_max_err={max_q4_err:.3e}"
+                );
+                assert!(
+                    max_f16_err < 2e-3,
+                    "LFM3 Attn (hd={head_dim}, rope={rope_dim}) F16 err={max_f16_err:.6e}"
+                );
+                assert!(
+                    max_q4_err < 5e-3,
+                    "LFM3 Attn (hd={head_dim}, rope={rope_dim}) RotatedQ4_0 err={max_q4_err:.6e}"
                 );
             }
         }

@@ -66,12 +66,14 @@ use super::k_quants::{
 };
 use super::kv_cache::{
     resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
-    ShortConvState,
+    PagedKvLayer, ShortConvState,
 };
 use super::moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{NativeCausalModel, NativeChatMessage, NativeStreamResult};
-use super::quant_kernels::{detect_cpu_isa, dot_f32_slice, CpuIsa};
+use super::quant_kernels::{
+    detect_cpu_isa, dot_f32_slice, fwht_normalized_inplace, scale_f32_slice, CpuIsa,
+};
 use super::EngineKind;
 
 /// Hardcoded RMSNorm epsilon used inside Inkling-2's `mix_stack` and loop
@@ -1167,7 +1169,6 @@ struct ScratchBuffers {
     sinks: Vec<f32>,
     attn_gate: Vec<f32>,
     attn_ctx: Vec<f32>,
-    attn_scores: Vec<f32>,
     kv_head_scratch: Vec<f32>,
     proj_raw: Vec<f32>,
     proj: Vec<f32>,
@@ -1203,7 +1204,9 @@ impl ScratchBuffers {
         let max_q_dim = max_head * cfg.head_dim_k;
         let max_kv_dim = max_head_kv * cfg.head_dim_k;
         let max_conv_channels = 2 * max_kv_dim + 2 * cfg.n_embd;
-        let head_scratch = kv_scratch_len.max(cfg.head_dim_k).max(cfg.head_dim_v);
+        let head_scratch = (kv_scratch_len.saturating_mul(2))
+            .max(cfg.head_dim_k)
+            .max(cfg.head_dim_v);
         let max_blocks = cfg.n_phys.div_ceil(cfg.attn_res_block_size) + 4;
 
         let max_in_cols = (2 * cfg.n_embd)
@@ -1245,7 +1248,6 @@ impl ScratchBuffers {
             sinks: vec![0.0f32; max_head],
             attn_gate: vec![0.0f32; max_q_dim],
             attn_ctx: vec![0.0f32; max_q_dim],
-            attn_scores: vec![0.0f32; cfg.max_context],
             kv_head_scratch: vec![0.0f32; head_scratch],
             proj_raw: vec![0.0f32; cfg.n_embd],
             proj: vec![0.0f32; cfg.n_embd],
@@ -4027,7 +4029,6 @@ impl NativeInkling2Engine {
             self.kv_cache.append_kv(il, pos, k_tok, v_tok)?;
 
             let valid_range = self.kv_cache.valid_range(il, pos + 1);
-            let kv_len = valid_range.len();
             let kv_layer = self.kv_cache.attention_layer(il)?;
             let sinks_tok = &bscratch.sinks[t * n_head..(t + 1) * n_head];
             let attn_ctx_tok = &mut bscratch.attn_ctx[t * q_len..(t + 1) * q_len];
@@ -4037,53 +4038,23 @@ impl NativeInkling2Engine {
                 let q_head = &q_tok[h * head_dim..(h + 1) * head_dim];
                 let r_head = &r_tok[h * n_rel..(h + 1) * n_rel];
                 let sink_logit = sinks_tok[h];
-                let scores = &mut self.scratch.attn_scores[..kv_len];
-
-                let mut max_score = sink_logit;
-                for (idx, past) in valid_range.clone().enumerate() {
-                    let dot = kv_layer.dot_q_k_head(
-                        past,
-                        kv_h,
-                        q_head,
-                        &mut self.scratch.kv_head_scratch,
-                        isa,
-                    )?;
-                    let dist = pos - past;
-                    let rel_bias = if dist < n_extent {
-                        let row = &layer.attn_rel_bias[dist * n_rel..(dist + 1) * n_rel];
-                        dot_f32_slice(row, r_head, isa)
-                    } else {
-                        0.0
-                    };
-                    let s = dot * attn_scale + rel_bias;
-                    scores[idx] = s;
-                    if s > max_score {
-                        max_score = s;
-                    }
-                }
-
-                let mut exp_sum = (sink_logit - max_score).exp();
-                for s in scores.iter_mut() {
-                    let e = (*s - max_score).exp();
-                    *s = e;
-                    exp_sum += e;
-                }
-                let inv_sum = 1.0 / exp_sum;
-                for s in scores.iter_mut() {
-                    *s *= inv_sum;
-                }
-
                 let out_head = &mut attn_ctx_tok[h * head_dim..(h + 1) * head_dim];
-                out_head.fill(0.0);
-                for (idx, past) in valid_range.clone().enumerate() {
-                    kv_layer.axpy_v_head(
-                        past,
-                        kv_h,
-                        scores[idx],
-                        out_head,
-                        &mut self.scratch.kv_head_scratch,
-                    )?;
-                }
+                inkling2_flash_attention_head(
+                    kv_layer,
+                    valid_range.clone(),
+                    pos,
+                    kv_h,
+                    q_head,
+                    r_head,
+                    &layer.attn_rel_bias,
+                    n_rel,
+                    n_extent,
+                    attn_scale,
+                    sink_logit,
+                    out_head,
+                    &mut self.scratch.kv_head_scratch,
+                    isa,
+                )?;
             }
 
             let gate_tok = &bscratch.attn_gate[t * q_len..(t + 1) * q_len];
@@ -4866,9 +4837,10 @@ impl NativeInkling2Engine {
             &self.scratch.v[..kv_len_ch],
         )?;
 
-        // Causal GQA with learned relative-position bias + per-query attention sinks.
+        // Causal GQA with learned relative-position bias + per-query attention sinks
+        // using FlashAttention-2 streaming online softmax (`O(1)` working memory +
+        // `O(1)` FWHT rotations for `RotatedQ4_0`).
         let valid_range = self.kv_cache.valid_range(il, pos + 1);
-        let kv_len = valid_range.len();
         let kv_layer = self.kv_cache.attention_layer(il)?;
 
         for h in 0..n_head {
@@ -4876,54 +4848,23 @@ impl NativeInkling2Engine {
             let q_head = &self.scratch.q[h * head_dim..(h + 1) * head_dim];
             let r_head = &self.scratch.r[h * n_rel..(h + 1) * n_rel];
             let sink_logit = self.scratch.sinks[h];
-            let scores = &mut self.scratch.attn_scores[..kv_len];
-
-            let mut max_score = sink_logit;
-            for (idx, t) in valid_range.clone().enumerate() {
-                let dot = kv_layer.dot_q_k_head(
-                    t,
-                    kv_h,
-                    q_head,
-                    &mut self.scratch.kv_head_scratch,
-                    isa,
-                )?;
-                let dist = pos - t;
-                let rel_bias = if dist < n_extent {
-                    let row = &layer.attn_rel_bias[dist * n_rel..(dist + 1) * n_rel];
-                    dot_f32_slice(row, r_head, isa)
-                } else {
-                    0.0
-                };
-                let s = dot * attn_scale + rel_bias;
-                scores[idx] = s;
-                if s > max_score {
-                    max_score = s;
-                }
-            }
-
-            // Sink logit absorbs `(sink_logit - max_score).exp()` probability mass with zero V.
-            let mut exp_sum = (sink_logit - max_score).exp();
-            for s in scores.iter_mut() {
-                let e = (*s - max_score).exp();
-                *s = e;
-                exp_sum += e;
-            }
-            let inv_sum = 1.0 / exp_sum;
-            for s in scores.iter_mut() {
-                *s *= inv_sum;
-            }
-
             let out_head = &mut self.scratch.attn_ctx[h * head_dim..(h + 1) * head_dim];
-            out_head.fill(0.0);
-            for (idx, t) in valid_range.clone().enumerate() {
-                kv_layer.axpy_v_head(
-                    t,
-                    kv_h,
-                    scores[idx],
-                    out_head,
-                    &mut self.scratch.kv_head_scratch,
-                )?;
-            }
+            inkling2_flash_attention_head(
+                kv_layer,
+                valid_range.clone(),
+                pos,
+                kv_h,
+                q_head,
+                r_head,
+                &layer.attn_rel_bias,
+                n_rel,
+                n_extent,
+                attn_scale,
+                sink_logit,
+                out_head,
+                &mut self.scratch.kv_head_scratch,
+                isa,
+            )?;
         }
 
         // Per-element sigmoid attention gate: `attn_ctx *= sigmoid(attn_gate)`.
@@ -5724,6 +5665,160 @@ fn dispatch_matvec_batch(
         isa,
         num_threads,
     )
+}
+
+/// FlashAttention-2 streaming online-softmax attention for Inkling-2 with
+/// learned relative-position bias (`attn_rel_bias`) and per-query attention
+/// sink (`sink_logit`).
+///
+/// - Uses `O(1)` working memory (zero `O(seq_len)` score buffer allocation).
+/// - For [`KvPrecision::RotatedQ4_0`], pads and rotates `q_head` ONCE via
+///   [`fwht_normalized_inplace`], computes `dot_q_k_rotated_head` + `rel_bias`
+///   and accumulates `axpy_v_rotated_head` directly on packed 4-bit `Q4_0`
+///   blocks in rotated space (zero per-token inverse FWHT), normalizes by
+///   `1 / l_sum`, and applies ONE single inverse FWHT at the end.
+/// - Preserves exact Inkling-2 relative-position bias and attention-sink
+///   probability mass semantics across all four KV precisions (`F32`, `F16`,
+///   `Q8_0`, `RotatedQ4_0`).
+#[allow(clippy::too_many_arguments)]
+fn inkling2_flash_attention_head(
+    kv_layer: &PagedKvLayer,
+    valid_range: Range<usize>,
+    pos: usize,
+    kv_head: usize,
+    q_head: &[f32],
+    r_head: &[f32],
+    attn_rel_bias: &[f32],
+    n_rel: usize,
+    n_extent: usize,
+    attn_scale: f32,
+    sink_logit: f32,
+    out_head: &mut [f32],
+    kv_head_scratch: &mut [f32],
+    isa: CpuIsa,
+) -> Result<()> {
+    if valid_range.is_empty() {
+        out_head.fill(0.0);
+        return Ok(());
+    }
+
+    let head_dim = q_head.len();
+    // Seed online softmax with the virtual attention-sink token (logit = sink_logit, V = 0).
+    let (mut m_max, mut l_sum) = if sink_logit.is_finite() {
+        (sink_logit, 1.0f32)
+    } else {
+        (f32::NEG_INFINITY, 0.0f32)
+    };
+
+    if kv_layer.precision() == KvPrecision::RotatedQ4_0 {
+        const STACK_HEAD_CAP: usize = 512;
+        let padded = kv_layer.padded_head_dim();
+        let rot_block_size = kv_layer.rot_block_size();
+
+        let run_rotated = |q_rot: &mut [f32], out_rot: &mut [f32]| -> Result<()> {
+            q_rot.fill(0.0);
+            q_rot[..head_dim].copy_from_slice(q_head);
+            fwht_normalized_inplace(q_rot, rot_block_size)?;
+            out_rot.fill(0.0);
+
+            for past in valid_range {
+                let dot = kv_layer.dot_q_k_rotated_head(past, kv_head, q_rot, isa)?;
+                let dist = pos - past;
+                let rel_bias = if dist < n_extent {
+                    let row = &attn_rel_bias[dist * n_rel..(dist + 1) * n_rel];
+                    dot_f32_slice(row, r_head, isa)
+                } else {
+                    0.0
+                };
+                let s = dot * attn_scale + rel_bias;
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_rot.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_rot, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    kv_layer.axpy_v_rotated_head(past, kv_head, 1.0, out_rot, isa)?;
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        kv_layer.axpy_v_rotated_head(past, kv_head, w, out_rot, isa)?;
+                    }
+                }
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace(out_rot, rot_block_size)?;
+                out_head.copy_from_slice(&out_rot[..head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            Ok(())
+        };
+
+        if padded <= STACK_HEAD_CAP {
+            let mut q_stack = [0.0f32; STACK_HEAD_CAP];
+            let mut o_stack = [0.0f32; STACK_HEAD_CAP];
+            return run_rotated(&mut q_stack[..padded], &mut o_stack[..padded]);
+        }
+        if kv_head_scratch.len() >= padded * 2 {
+            let (q_rot, rest) = kv_head_scratch.split_at_mut(padded);
+            return run_rotated(q_rot, &mut rest[..padded]);
+        }
+        let mut heap_buf = vec![0.0f32; padded * 2];
+        let (q_rot, out_rot) = heap_buf.split_at_mut(padded);
+        return run_rotated(q_rot, out_rot);
+    }
+
+    // F32 / F16 / Q8_0: O(1)-memory streaming online softmax with rel_bias + sink.
+    out_head.fill(0.0);
+    for past in valid_range {
+        let dot = kv_layer.dot_q_k_head(past, kv_head, q_head, kv_head_scratch, isa)?;
+        let dist = pos - past;
+        let rel_bias = if dist < n_extent {
+            let row = &attn_rel_bias[dist * n_rel..(dist + 1) * n_rel];
+            dot_f32_slice(row, r_head, isa)
+        } else {
+            0.0
+        };
+        let s = dot * attn_scale + rel_bias;
+        if s > m_max {
+            if l_sum > 0.0 {
+                let alpha = (m_max - s).exp();
+                if alpha == 0.0 {
+                    out_head.fill(0.0);
+                } else {
+                    scale_f32_slice(out_head, alpha, isa);
+                }
+                l_sum = l_sum * alpha + 1.0;
+            } else {
+                l_sum = 1.0;
+            }
+            m_max = s;
+            kv_layer.axpy_v_head(past, kv_head, 1.0, out_head, kv_head_scratch)?;
+        } else if s.is_finite() || m_max.is_finite() {
+            let w = (s - m_max).exp();
+            if w > 0.0 {
+                l_sum += w;
+                kv_layer.axpy_v_head(past, kv_head, w, out_head, kv_head_scratch)?;
+            }
+        }
+    }
+
+    if l_sum > 0.0 {
+        scale_f32_slice(out_head, 1.0 / l_sum, isa);
+    } else {
+        out_head.fill(0.0);
+    }
+    Ok(())
 }
 
 impl NativeCausalModel for NativeInkling2Engine {
@@ -8473,6 +8568,123 @@ mod tests {
             assert_eq!(mhit2, m1.prompt_tokens);
             assert_eq!(m2_warm.token_ids, m2_cold.token_ids);
             assert_eq!(m2_warm.text, m2_cold.text);
+        }
+    }
+
+    #[test]
+    fn inkling2_flash_attention_head_matches_two_pass_with_rel_bias_and_sinks() {
+        let isa = detect_cpu_isa();
+        let n_rel = 8usize;
+        let n_extent = 12usize;
+        let n_kv_heads = 2usize;
+
+        for &precision in &[
+            KvPrecision::F32,
+            KvPrecision::F16,
+            KvPrecision::Q8_0,
+            KvPrecision::RotatedQ4_0,
+        ] {
+            for &(head_dim, window_opt, total_tokens) in &[
+                (32usize, None, 20usize),
+                (40usize, Some(10usize), 24usize), // non-pow2 head dim + SWA wraparound
+            ] {
+                let spec = match window_opt {
+                    Some(w) => KvLayerSpec::sliding_window(0, n_kv_heads, head_dim, w),
+                    None => KvLayerSpec::full_attention(0, n_kv_heads, head_dim),
+                };
+                let mut cache = KvCache::new(vec![spec], 64, precision).unwrap();
+                let mut scratch = vec![0.0f32; cache.required_scratch_len().max(head_dim) * 2];
+
+                for pos in 0..total_tokens {
+                    let k: Vec<f32> = (0..n_kv_heads * head_dim)
+                        .map(|i| (((pos * 31 + i * 17) as f32) * 0.13).sin() * 0.7)
+                        .collect();
+                    let v: Vec<f32> = (0..n_kv_heads * head_dim)
+                        .map(|i| (((pos * 23 + i * 11) as f32) * 0.19).cos() * 0.6)
+                        .collect();
+                    cache.append_kv(0, pos, &k, &v).unwrap();
+                }
+
+                let pos = total_tokens - 1;
+                let valid_range = cache.valid_range(0, pos + 1);
+                let kv_layer = cache.attention_layer(0).unwrap();
+                let q_head: Vec<f32> = (0..head_dim)
+                    .map(|i| ((i as f32) * 0.27).sin() * 0.8)
+                    .collect();
+                let r_head: Vec<f32> = (0..n_rel)
+                    .map(|i| ((i as f32) * 0.41).cos() * 0.5)
+                    .collect();
+                let attn_rel_bias: Vec<f32> = (0..n_extent * n_rel)
+                    .map(|i| ((i as f32) * 0.11).sin() * 0.4)
+                    .collect();
+                let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+                for &sink_logit in &[-2.5f32, 0.25f32, 8.0f32, f32::NEG_INFINITY] {
+                    // Two-pass reference using exact dot_q_k_head + rel_bias + sink + axpy_v_head.
+                    let mut scores = Vec::with_capacity(valid_range.len());
+                    let mut max_score = sink_logit;
+                    for past in valid_range.clone() {
+                        let dot = kv_layer
+                            .dot_q_k_head(past, 1, &q_head, &mut scratch, isa)
+                            .unwrap();
+                        let dist = pos - past;
+                        let rel_bias = if dist < n_extent {
+                            let row = &attn_rel_bias[dist * n_rel..(dist + 1) * n_rel];
+                            dot_f32_slice(row, &r_head, isa)
+                        } else {
+                            0.0
+                        };
+                        let s = dot * attn_scale + rel_bias;
+                        scores.push(s);
+                        if s > max_score {
+                            max_score = s;
+                        }
+                    }
+                    let mut exp_sum = (sink_logit - max_score).exp();
+                    for s in &mut scores {
+                        let e = (*s - max_score).exp();
+                        *s = e;
+                        exp_sum += e;
+                    }
+                    let inv_sum = 1.0 / exp_sum;
+                    let mut ref_out = vec![0.0f32; head_dim];
+                    for (idx, past) in valid_range.clone().enumerate() {
+                        kv_layer
+                            .axpy_v_head(past, 1, scores[idx] * inv_sum, &mut ref_out, &mut scratch)
+                            .unwrap();
+                    }
+
+                    // FlashAttention-2 single-pass (O(1) memory + O(1) FWHT for RotatedQ4_0).
+                    let mut flash_out = vec![0.0f32; head_dim];
+                    inkling2_flash_attention_head(
+                        kv_layer,
+                        valid_range.clone(),
+                        pos,
+                        1,
+                        &q_head,
+                        &r_head,
+                        &attn_rel_bias,
+                        n_rel,
+                        n_extent,
+                        attn_scale,
+                        sink_logit,
+                        &mut flash_out,
+                        &mut scratch,
+                        isa,
+                    )
+                    .unwrap();
+
+                    let max_diff = ref_out
+                        .iter()
+                        .zip(flash_out.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < 2e-5,
+                        "inkling2_flash_attention_head diverged for precision={precision}, head_dim={head_dim}, sink={sink_logit}: max_diff={max_diff:.6e}"
+                    );
+                }
+            }
         }
     }
 }

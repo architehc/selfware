@@ -13,9 +13,15 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::compute_backend::{
+    probe_all_compute_backends, select_best_backend, ComputeBackendKind, ComputeBackendReport,
+    ComputeDevicePreference,
+};
+use super::kv_cache::KvPrecision;
 use super::quant_kernels::{detect_cpu_isa, CpuIsa};
 use crate::boot::model::{
-    find_boot_model_spec, required_ram_mb_for_spec, BONSAI_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID,
+    find_boot_model_spec, required_ram_mb_for_spec, resolve_boot_model_context,
+    BONSAI_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID,
 };
 
 fn default_true() -> bool {
@@ -699,6 +705,254 @@ pub fn probe_hardware() -> HardwareProfile {
     }
 }
 
+/// Map a recommended local cohort model id (from
+/// [`HardwareProfile::recommended_cohort_model_id`]) to the exact verified
+/// recipe card name in [`crate::boot::cards::CARDS`].
+pub fn recommended_card_name_for_model_id(model_id: &str) -> &'static str {
+    match model_id.trim() {
+        INKLING_2_MINI_MODEL_ID => "local-inkling-2-mini",
+        BONSAI_27B_MODEL_ID => "local-bonsai-27b",
+        "lfm3-1.7b-gsq-slq" => "local-lfm3-slq",
+        "lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-64k" => "local-lfm3-64k",
+        "lfm3-1.7b-gsq-128k" => "local-lfm3-128k",
+        "lfm3-1.7b-gsq-256k" => "local-lfm3-256k",
+        "boot-assistant" => "local-bundled",
+        "openrouter-free" => "openrouter-free",
+        _ => "local-bundled",
+    }
+}
+
+/// Derive an honest recommended KV-cache storage precision from measured usable
+/// RAM/VRAM, GPU offload status, and context length for `recommended_model_id`
+/// (`AGENTS.md` Rules 3–4):
+/// - [`KvPrecision::RotatedQ4_0`]:
+///   - CPU-only / `cpu-simd` execution (`!gpu_offload`), where 4-bit rotated KV
+///     is both faster (+1.9% to +10.4% across Apple NEON and x86 AVX-512F) and
+///     ~1.89x smaller than `Q8_0`;
+///   - Unmeasured memory (`budget_mb == 0`), `<= 16 GiB` (`<= 16_384 MiB`)
+///     accelerator budgets, tight headroom above model weights (`< 2_048 MiB`),
+///     long contexts (`>= 131_072` tokens), or mid-tier `16–24 GiB` GPUs at
+///     `>= 32_768`-token contexts.
+/// - [`KvPrecision::F16`]: when a GPU or unified-memory accelerator exposes ample
+///   usable memory (`>= 24_576 MiB` total budget and `>= 8_192 MiB` headroom above
+///   weights) at standard contexts (`<= 65_536` tokens).
+/// - [`KvPrecision::Q8_0`]: balanced fallback for mid-tier `16–24 GiB` GPUs with
+///   ample headroom (`>= 2_048 MiB`) at shorter contexts (`< 32_768` tokens).
+pub fn recommend_pc_kv_precision(
+    hw: &HardwareProfile,
+    recommended_model_id: &str,
+    context_length: usize,
+) -> KvPrecision {
+    if context_length >= 131_072 {
+        return KvPrecision::RotatedQ4_0;
+    }
+    let spec = find_boot_model_spec(recommended_model_id);
+    let weight_mb = spec
+        .map(|s| s.size_bytes.div_ceil(1024 * 1024))
+        .unwrap_or(0);
+    let req_mb = spec
+        .map(|s| required_ram_mb_for_spec(s, context_length))
+        .unwrap_or(0);
+
+    let gpu_offload = hw.can_offload_gpu_memory(req_mb);
+    if !gpu_offload {
+        return KvPrecision::RotatedQ4_0;
+    }
+
+    let budget_mb = hw.effective_accelerator_memory_mb();
+    if budget_mb == 0 || budget_mb <= 16_384 {
+        return KvPrecision::RotatedQ4_0;
+    }
+
+    let headroom_mb = budget_mb.saturating_sub(weight_mb);
+    if headroom_mb < 2_048 {
+        return KvPrecision::RotatedQ4_0;
+    }
+
+    if budget_mb >= 24_576 && headroom_mb >= 8_192 && context_length <= 65_536 {
+        return KvPrecision::F16;
+    }
+
+    if context_length >= 32_768 {
+        return KvPrecision::RotatedQ4_0;
+    }
+
+    KvPrecision::Q8_0
+}
+
+/// Synthesize deterministic pure-Rust [`ComputeBackendReport`] entries for an
+/// explicitly simulated [`HardwareProfile`] (`hw.simulated == true`), tagged
+/// honestly with `[SIMULATED]` (`AGENTS.md` Rule 3).
+pub fn synthetic_compute_backends_for_profile(hw: &HardwareProfile) -> Vec<ComputeBackendReport> {
+    let preferred = hw.preferred_backend();
+    let primary_gpu = hw.primary_gpu();
+    let metal_avail = preferred == AcceleratorBackend::AppleMetal;
+    let cuda_avail = preferred == AcceleratorBackend::NvidiaCuda;
+    let amd_avail = preferred == AcceleratorBackend::AmdRocmHip;
+    let gpu_mem_bytes = hw
+        .effective_accelerator_memory_mb()
+        .saturating_mul(1024 * 1024);
+
+    let simd_width = match hw.cpu_isa {
+        CpuIsa::X86Avx512Vnni => 16,
+        CpuIsa::X86Avx2Fma => 8,
+        CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm => 4,
+        CpuIsa::Scalar => 1,
+    };
+
+    vec![
+        ComputeBackendReport {
+            kind: ComputeBackendKind::AppleMetal,
+            available: metal_avail,
+            device_name: if metal_avail {
+                primary_gpu
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| "Apple Silicon Metal".to_string())
+            } else {
+                "unavailable".to_string()
+            },
+            compiler_pipeline: "runtime-msl-jit".to_string(),
+            unified_memory: metal_avail,
+            memory_bytes: if metal_avail { gpu_mem_bytes } else { 0 },
+            simd_width: if metal_avail { 32 } else { 0 },
+            detail: if metal_avail {
+                "[SIMULATED] Apple Metal pure-Rust UMA backend".to_string()
+            } else {
+                "[SIMULATED] Apple Metal unavailable on simulated host".to_string()
+            },
+        },
+        ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: cuda_avail,
+            device_name: if cuda_avail {
+                primary_gpu
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| "NVIDIA CUDA GPU".to_string())
+            } else {
+                "unavailable".to_string()
+            },
+            compiler_pipeline: "ptx-7.8-emitter+nvrtc".to_string(),
+            unified_memory: false,
+            memory_bytes: if cuda_avail { gpu_mem_bytes } else { 0 },
+            simd_width: 32,
+            detail: if cuda_avail {
+                "[SIMULATED] NVIDIA CUDA pure-Rust driver backend".to_string()
+            } else {
+                "[SIMULATED] NVIDIA CUDA unavailable on simulated host".to_string()
+            },
+        },
+        ComputeBackendReport {
+            kind: ComputeBackendKind::AmdMlirHip,
+            available: amd_avail,
+            device_name: if amd_avail {
+                primary_gpu
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| "AMD ROCm GPU".to_string())
+            } else {
+                "unavailable".to_string()
+            },
+            compiler_pipeline: "mlir-amdgcn+hiprtc".to_string(),
+            unified_memory: amd_avail && primary_gpu.is_some_and(|g| g.unified_memory),
+            memory_bytes: if amd_avail { gpu_mem_bytes } else { 0 },
+            simd_width: 32,
+            detail: if amd_avail {
+                "[SIMULATED] AMD MLIR/HIP pure-Rust backend".to_string()
+            } else {
+                "[SIMULATED] AMD ROCm/HIP unavailable on simulated host".to_string()
+            },
+        },
+        ComputeBackendReport {
+            kind: ComputeBackendKind::CpuSimd,
+            available: true,
+            device_name: hw.cpu_brand.clone(),
+            compiler_pipeline: hw.cpu_isa.label().to_string(),
+            unified_memory: true,
+            memory_bytes: hw.ram_available_mb.saturating_mul(1024 * 1024),
+            simd_width,
+            detail: format!(
+                "[SIMULATED] CPU SIMD ({}, {} cores)",
+                hw.cpu_isa.label(),
+                hw.cpu_cores
+            ),
+        },
+    ]
+}
+
+/// Complete PC capability auto-discovery report combining measured host hardware,
+/// available pure-Rust compute backends, recommended KV-cache precision, and the
+/// exact verified local cohort recipe card (`AGENTS.md` Rules 3–4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcCapabilityReport {
+    pub hardware: HardwareProfile,
+    pub compute_backends: Vec<ComputeBackendReport>,
+    pub selected_compute_backend: ComputeBackendKind,
+    pub recommended_kv_precision: KvPrecision,
+    pub recommended_model_id: String,
+    pub recommended_card_name: String,
+    pub rationale: String,
+}
+
+impl PcCapabilityReport {
+    /// Assemble a [`PcCapabilityReport`] deterministically from an explicit
+    /// [`HardwareProfile`] and probed [`ComputeBackendReport`] slice.
+    pub fn from_hardware_and_backends(
+        hardware: HardwareProfile,
+        compute_backends: Vec<ComputeBackendReport>,
+    ) -> Self {
+        let selected_compute_backend =
+            select_best_backend(ComputeDevicePreference::Auto, &compute_backends)
+                .unwrap_or(ComputeBackendKind::CpuSimd);
+        let recommended_model_id = hardware.recommended_cohort_model_id().to_string();
+        let ctx = resolve_boot_model_context(Some(&recommended_model_id), None);
+        let recommended_kv_precision =
+            recommend_pc_kv_precision(&hardware, &recommended_model_id, ctx);
+        let recommended_card_name =
+            recommended_card_name_for_model_id(&recommended_model_id).to_string();
+        let rationale = hardware.recommendation_rationale();
+
+        Self {
+            hardware,
+            compute_backends,
+            selected_compute_backend,
+            recommended_kv_precision,
+            recommended_model_id,
+            recommended_card_name,
+            rationale,
+        }
+    }
+
+    /// Build a [`PcCapabilityReport`] from an explicit [`HardwareProfile`], using
+    /// deterministic simulated compute backends when `hardware.simulated` is true
+    /// and live pure-Rust backend probing otherwise.
+    pub fn from_hardware_profile(hardware: HardwareProfile) -> Self {
+        let compute_backends = if hardware.simulated {
+            synthetic_compute_backends_for_profile(&hardware)
+        } else {
+            probe_all_compute_backends()
+        };
+        Self::from_hardware_and_backends(hardware, compute_backends)
+    }
+
+    /// Concise single-line summary of measured PC capabilities and recommendation.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} | pure-Rust compute: {} | KV: {} | card: {} ({})",
+            self.hardware.summary_line(),
+            self.selected_compute_backend.as_str(),
+            self.recommended_kv_precision.as_str(),
+            self.recommended_card_name,
+            self.recommended_model_id,
+        )
+    }
+}
+
+/// Auto-discover host PC hardware, pure-Rust compute backends, recommended KV
+/// cache precision, and verified local cohort recipe card.
+pub fn probe_pc_capabilities() -> PcCapabilityReport {
+    let hardware = probe_hardware();
+    PcCapabilityReport::from_hardware_profile(hardware)
+}
+
 /// Classify a GPU marketing name into a [`GpuVendor`].
 pub fn classify_gpu_vendor(name: &str) -> GpuVendor {
     let lower = name.to_ascii_lowercase();
@@ -1370,5 +1624,137 @@ mod tests {
 
         assert_eq!(hw.best_single_nvidia_gpu_for(7_600), Some(1));
         assert_eq!(hw.best_single_nvidia_gpu_for(24_000), None);
+    }
+
+    #[test]
+    fn pc_capability_report_maps_simulated_profiles_and_kv_precision_deterministically() {
+        // 1. Low-RAM 4 GiB CPU host -> CpuSimd, RotatedQ4_0, local-lfm3-64k
+        let low_ram = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Intel i3","cpu_cores":4,"cpu_isa":"X86Avx2Fma","ram_total_mb":4096,"ram_available_mb":2800,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        let low_rep = PcCapabilityReport::from_hardware_profile(low_ram);
+        assert_eq!(
+            low_rep.selected_compute_backend,
+            ComputeBackendKind::CpuSimd
+        );
+        assert_eq!(low_rep.recommended_kv_precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(low_rep.recommended_model_id, "lfm3-1.7b-gsq-1gb");
+        assert_eq!(low_rep.recommended_card_name, "local-lfm3-64k");
+
+        // 2. 8 GiB laptop (CPU-only) -> CpuSimd, RotatedQ4_0, local-lfm3-64k
+        let laptop_8gb = HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"Core Ultra 5","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":6000,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        let laptop_rep = PcCapabilityReport::from_hardware_profile(laptop_8gb);
+        assert_eq!(
+            laptop_rep.selected_compute_backend,
+            ComputeBackendKind::CpuSimd
+        );
+        assert_eq!(
+            laptop_rep.recommended_kv_precision,
+            KvPrecision::RotatedQ4_0
+        );
+        assert_eq!(laptop_rep.recommended_card_name, "local-lfm3-64k");
+
+        // 3. 16 GiB Apple Silicon Metal -> AppleMetal, RotatedQ4_0, local-inkling-2-mini
+        let mac_16gb = HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3","cpu_cores":8,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":14000,"ram_available_measured":true,"metal_working_set_mb":12288,"gpus":[{"vendor":"Apple","name":"Apple M3 (Apple Metal)","vram_total_mb":16384,"vram_free_mb":12288,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-m3"}]}"#,
+        )
+        .unwrap();
+        let mac16_rep = PcCapabilityReport::from_hardware_profile(mac_16gb);
+        assert_eq!(
+            mac16_rep.selected_compute_backend,
+            ComputeBackendKind::AppleMetal
+        );
+        assert_eq!(mac16_rep.recommended_kv_precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(mac16_rep.recommended_model_id, INKLING_2_MINI_MODEL_ID);
+        assert_eq!(mac16_rep.recommended_card_name, "local-inkling-2-mini");
+
+        // 4. 64 GiB Apple Silicon Metal -> AppleMetal, F16, local-inkling-2-mini
+        //    (but RotatedQ4_0 at >= 128k ctx)
+        let mac_64gb = HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3 Max","cpu_cores":14,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":56000,"ram_available_measured":true,"metal_working_set_mb":49152,"gpus":[{"vendor":"Apple","name":"Apple M3 Max (Apple Metal)","vram_total_mb":65536,"vram_free_mb":49152,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-m3-max"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            recommend_pc_kv_precision(&mac_64gb, "lfm3-1.7b-gsq-1gb", 131_072),
+            KvPrecision::RotatedQ4_0
+        );
+        assert_eq!(
+            recommend_pc_kv_precision(&mac_64gb, "lfm3-1.7b-gsq-1gb", 262_144),
+            KvPrecision::RotatedQ4_0
+        );
+        let mac64_rep = PcCapabilityReport::from_hardware_profile(mac_64gb);
+        assert_eq!(
+            mac64_rep.selected_compute_backend,
+            ComputeBackendKind::AppleMetal
+        );
+        assert_eq!(mac64_rep.recommended_kv_precision, KvPrecision::F16);
+        assert_eq!(mac64_rep.recommended_card_name, "local-inkling-2-mini");
+
+        // 5. Discrete 8 GiB NVIDIA GPU -> NvidiaCuda, RotatedQ4_0, local-bonsai-27b
+        let gpu_8gb = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 5","cpu_cores":6,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":10000,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX 4060","vram_total_mb":8192,"vram_free_mb":7800,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_89"}]}"#,
+        )
+        .unwrap();
+        let gpu8_rep = PcCapabilityReport::from_hardware_profile(gpu_8gb);
+        assert_eq!(
+            gpu8_rep.selected_compute_backend,
+            ComputeBackendKind::NvidiaCuda
+        );
+        assert_eq!(gpu8_rep.recommended_kv_precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(gpu8_rep.recommended_model_id, BONSAI_27B_MODEL_ID);
+        assert_eq!(gpu8_rep.recommended_card_name, "local-bonsai-27b");
+
+        // 6. Discrete 32 GiB NVIDIA GPU -> NvidiaCuda, F16, local-inkling-2-mini
+        let gpu_32gb = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX 5090","vram_total_mb":32768,"vram_free_mb":30000,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_120"}]}"#,
+        )
+        .unwrap();
+        let gpu32_rep = PcCapabilityReport::from_hardware_profile(gpu_32gb);
+        assert_eq!(
+            gpu32_rep.selected_compute_backend,
+            ComputeBackendKind::NvidiaCuda
+        );
+        assert_eq!(gpu32_rep.recommended_kv_precision, KvPrecision::F16);
+        assert_eq!(gpu32_rep.recommended_card_name, "local-inkling-2-mini");
+
+        // 7. Ample-RAM CPU-only host (EPYC AVX-512F) -> CpuSimd, RotatedQ4_0
+        let epyc_cpu = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC 9454P","cpu_cores":48,"cpu_isa":"X86Avx512Vnni","ram_total_mb":131072,"ram_available_mb":98304,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        let epyc_rep = PcCapabilityReport::from_hardware_profile(epyc_cpu);
+        assert_eq!(
+            epyc_rep.selected_compute_backend,
+            ComputeBackendKind::CpuSimd
+        );
+        assert_eq!(epyc_rep.recommended_kv_precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(epyc_rep.recommended_card_name, "local-inkling-2-mini");
+
+        // 8. Mid-tier 20 GiB discrete GPU (16-24 GiB with ample headroom):
+        //    Q8_0 at short contexts (< 32k), RotatedQ4_0 at >= 32k contexts.
+        let gpu_20gb = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 9","cpu_cores":12,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[{"vendor":"Amd","name":"AMD Radeon RX 7900 XT","vram_total_mb":20480,"vram_free_mb":19456,"vram_free_measured":true,"unified_memory":false,"arch_tag":"gfx1100"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            recommend_pc_kv_precision(&gpu_20gb, "boot-assistant", 8_192),
+            KvPrecision::Q8_0
+        );
+        assert_eq!(
+            recommend_pc_kv_precision(&gpu_20gb, INKLING_2_MINI_MODEL_ID, 32_768),
+            KvPrecision::RotatedQ4_0
+        );
+
+        // 9. Serialization round-trip preserves every field identically.
+        let json = serde_json::to_string(&gpu32_rep).expect("serialize PcCapabilityReport");
+        let parsed: PcCapabilityReport =
+            serde_json::from_str(&json).expect("deserialize PcCapabilityReport");
+        assert_eq!(parsed, gpu32_rep);
+        assert!(parsed.summary_line().contains("nvidia-cuda"));
+        assert!(parsed.summary_line().contains("local-inkling-2-mini"));
     }
 }

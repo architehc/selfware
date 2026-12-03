@@ -833,47 +833,163 @@ unsafe fn vec_dot_q8_0_f32_avx512(weights: &[u8], activations: &[f32], n_blocks:
     _mm512_reduce_add_ps(vtotal)
 }
 
-/// Dot product between a packed `Q4_0` row and an `f32` activation vector.
-pub fn vec_dot_q4_0_f32(weights: &[u8], activations: &[f32], isa: CpuIsa) -> Result<f32> {
+/// Dot product between a packed `Q4_0` row (`n_blocks * 18` bytes) and an
+/// `f32` vector `x` (`n_blocks * 32` elements) using runtime-dispatched fused
+/// SIMD (`isa`) with zero intermediate dequantization buffer.
+pub fn vec_dot_q4_0_f32(q4_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
     ensure!(
-        weights.len().is_multiple_of(BYTES_Q4_0),
+        q4_bytes.len().is_multiple_of(BYTES_Q4_0),
         "Q4_0 weight buffer length {} is not a multiple of {BYTES_Q4_0}",
-        weights.len()
+        q4_bytes.len()
     );
-    let n_blocks = weights.len() / BYTES_Q4_0;
+    let n_blocks = q4_bytes.len() / BYTES_Q4_0;
     ensure!(
-        activations.len() == n_blocks * QK_Q4_0,
+        x.len() == n_blocks * QK_Q4_0,
         "activation length {} does not match {} Q4_0 blocks ({})",
-        activations.len(),
+        x.len(),
         n_blocks,
         n_blocks * QK_Q4_0
     );
     #[cfg(target_arch = "x86_64")]
     {
-        if isa == CpuIsa::X86Avx512Vnni && host_has_avx512_vnni() {
-            // SAFETY: AVX-512F/BW/VL/VNNI checked immediately above and buffer lengths validated.
-            return Ok(unsafe { vec_dot_q4_0_f32_avx512(weights, activations, n_blocks) });
+        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F checked immediately above and buffer lengths validated.
+            return Ok(unsafe { vec_dot_q4_0_f32_avx512(q4_bytes, x, n_blocks) });
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA checked immediately above and buffer lengths validated.
+            return Ok(unsafe { vec_dot_q4_0_f32_avx2_fma(q4_bytes, x, n_blocks) });
         }
     }
-    let mut total = 0.0f32;
-    let mut deq = [0.0f32; QK_Q4_0];
-    for b in 0..n_blocks {
-        let block: &[u8; BYTES_Q4_0] = weights[b * BYTES_Q4_0..(b + 1) * BYTES_Q4_0]
-            .try_into()
-            .expect("exact Q4_0 block slice");
-        dequantize_q4_0_block(block, &mut deq);
-        total += dot_f32_slice(&deq, &activations[b * QK_Q4_0..(b + 1) * QK_Q4_0], isa);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked immediately above and buffer lengths validated.
+            return Ok(unsafe { vec_dot_q4_0_f32_neon(q4_bytes, x, n_blocks) });
+        }
     }
-    Ok(total)
+    let _ = isa;
+    Ok(vec_dot_q4_0_f32_scalar(q4_bytes, x, n_blocks))
+}
+
+#[inline]
+fn vec_dot_q4_0_f32_scalar(q4_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    let mut total = 0.0f32;
+    for b in 0..n_blocks {
+        let blk = &q4_bytes[b * BYTES_Q4_0..(b + 1) * BYTES_Q4_0];
+        let act = &x[b * QK_Q4_0..(b + 1) * QK_Q4_0];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let mut block_sum = 0.0f32;
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            let lo = ((byte & 0x0f) as i32 - 8) as f32;
+            let hi = ((byte >> 4) as i32 - 8) as f32;
+            block_sum += lo * act[j] + hi * act[j + 16];
+        }
+        total += block_sum * d;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q4_0_f32_neon(q4_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let mut vtotal = vdupq_n_f32(0.0);
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight_s8 = vdupq_n_s8(8);
+    let mut w_ptr = q4_bytes.as_ptr();
+    let mut a_ptr = x.as_ptr();
+    for _ in 0..n_blocks {
+        let d = f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let raw = vld1q_u8(w_ptr.add(2));
+        let lo_s8 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), eight_s8);
+        let hi_s8 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight_s8);
+
+        let lo_01 = vmovl_s8(vget_low_s8(lo_s8));
+        let lo_23 = vmovl_s8(vget_high_s8(lo_s8));
+        let hi_01 = vmovl_s8(vget_low_s8(hi_s8));
+        let hi_23 = vmovl_s8(vget_high_s8(hi_s8));
+
+        let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_01)));
+        let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_01)));
+        let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_23)));
+        let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_23)));
+        let f4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_01)));
+        let f5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_01)));
+        let f6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_23)));
+        let f7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_23)));
+
+        let mut acc0 = vmulq_f32(f0, vld1q_f32(a_ptr));
+        let mut acc1 = vmulq_f32(f1, vld1q_f32(a_ptr.add(4)));
+        let mut acc2 = vmulq_f32(f2, vld1q_f32(a_ptr.add(8)));
+        let mut acc3 = vmulq_f32(f3, vld1q_f32(a_ptr.add(12)));
+        acc0 = vfmaq_f32(acc0, f4, vld1q_f32(a_ptr.add(16)));
+        acc1 = vfmaq_f32(acc1, f5, vld1q_f32(a_ptr.add(20)));
+        acc2 = vfmaq_f32(acc2, f6, vld1q_f32(a_ptr.add(24)));
+        acc3 = vfmaq_f32(acc3, f7, vld1q_f32(a_ptr.add(28)));
+
+        let sum_vec = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+        vtotal = vfmaq_f32(vtotal, sum_vec, vdupq_n_f32(d));
+
+        w_ptr = w_ptr.add(BYTES_Q4_0);
+        a_ptr = a_ptr.add(QK_Q4_0);
+    }
+    vaddvq_f32(vtotal)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn vec_dot_q4_0_f32_avx512(weights: &[u8], activations: &[f32], n_blocks: usize) -> f32 {
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q4_0_f32_avx2_fma(q4_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut vtotal = _mm256_setzero_ps();
+    let mask0f_128 = _mm_set1_epi8(0x0f);
+    let eight_128 = _mm_set1_epi8(8);
+    let mut w_ptr = q4_bytes.as_ptr();
+    let mut a_ptr = x.as_ptr();
+    for _ in 0..n_blocks {
+        let d = f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let raw128 = _mm_loadu_si128(w_ptr.add(2) as *const __m128i);
+        let lo_s8 = _mm_sub_epi8(_mm_and_si128(raw128, mask0f_128), eight_128);
+        let hi_s8 = _mm_sub_epi8(
+            _mm_and_si128(_mm_srli_epi16::<4>(raw128), mask0f_128),
+            eight_128,
+        );
+        let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_s8));
+        let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_s8)));
+        let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_s8));
+        let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_s8)));
+
+        let mut acc0 = _mm256_mul_ps(q0, _mm256_loadu_ps(a_ptr));
+        let mut acc1 = _mm256_mul_ps(q1, _mm256_loadu_ps(a_ptr.add(8)));
+        acc0 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(a_ptr.add(16)), acc0);
+        acc1 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(a_ptr.add(24)), acc1);
+        vtotal = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_add_ps(acc0, acc1), vtotal);
+
+        w_ptr = w_ptr.add(BYTES_Q4_0);
+        a_ptr = a_ptr.add(QK_Q4_0);
+    }
+    let hi128 = _mm256_extractf128_ps::<1>(vtotal);
+    let lo128 = _mm256_castps256_ps128(vtotal);
+    let s4 = _mm_add_ps(lo128, hi128);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn vec_dot_q4_0_f32_avx512(q4_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
-    let mut w_ptr = weights.as_ptr();
-    let mut a_ptr = activations.as_ptr();
+    let mut w_ptr = q4_bytes.as_ptr();
+    let mut a_ptr = x.as_ptr();
     let mask0f_128 = _mm_set1_epi8(0x0f);
     let eight512 = _mm512_set1_epi32(8);
 
@@ -899,6 +1015,437 @@ unsafe fn vec_dot_q4_0_f32_avx512(weights: &[u8], activations: &[f32], n_blocks:
         a_ptr = a_ptr.add(QK_Q4_0);
     }
     _mm512_reduce_add_ps(vtotal)
+}
+
+/// Fused scaled accumulation `out[i] += weight * dequant(q4_bytes)[i]` for
+/// `i in 0..out.len()` directly from packed `Q4_0` blocks with zero temporary
+/// dequantization buffer and fused `weight * d` scaling.
+///
+/// Permits `out.len() <= (q4_bytes.len() / BYTES_Q4_0) * QK_Q4_0` so padded
+/// non-32-multiple head dimensions are handled cleanly without extra copies.
+pub fn axpy_q4_0_f32(q4_bytes: &[u8], weight: f32, out: &mut [f32], isa: CpuIsa) -> Result<()> {
+    ensure!(
+        q4_bytes.len().is_multiple_of(BYTES_Q4_0),
+        "Q4_0 buffer length {} is not a multiple of {BYTES_Q4_0}",
+        q4_bytes.len()
+    );
+    let n_blocks = q4_bytes.len() / BYTES_Q4_0;
+    let capacity = n_blocks * QK_Q4_0;
+    ensure!(
+        out.len() <= capacity,
+        "axpy_q4_0_f32 output length {} exceeds {} Q4_0 block capacity ({capacity})",
+        out.len(),
+        n_blocks
+    );
+    if out.is_empty() || weight == 0.0 {
+        return Ok(());
+    }
+
+    let full_blocks = out.len() / QK_Q4_0;
+    let tail_offset = full_blocks * QK_Q4_0;
+    let tail_len = out.len() - tail_offset;
+
+    if full_blocks > 0 {
+        axpy_q4_0_f32_full_blocks(q4_bytes, weight, out, full_blocks, isa);
+    }
+
+    if tail_len > 0 {
+        let blk = &q4_bytes[full_blocks * BYTES_Q4_0..(full_blocks + 1) * BYTES_Q4_0];
+        let wd = weight * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let lo_end = tail_len.min(16);
+        for j in 0..lo_end {
+            let q = ((blk[2 + j] & 0x0f) as i32 - 8) as f32;
+            out[tail_offset + j] += wd * q;
+        }
+        if tail_len > 16 {
+            for j in 0..(tail_len - 16) {
+                let q = ((blk[2 + j] >> 4) as i32 - 8) as f32;
+                out[tail_offset + 16 + j] += wd * q;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn axpy_q4_0_f32_full_blocks(
+    q4_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+    isa: CpuIsa,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F checked immediately above and `full_blocks` bounds verified.
+            unsafe { axpy_q4_0_f32_avx512(q4_bytes, weight, out, full_blocks) };
+            return;
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA checked immediately above and `full_blocks` bounds verified.
+            unsafe { axpy_q4_0_f32_avx2_fma(q4_bytes, weight, out, full_blocks) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked immediately above and `full_blocks` bounds verified.
+            unsafe { axpy_q4_0_f32_neon(q4_bytes, weight, out, full_blocks) };
+            return;
+        }
+    }
+    let _ = isa;
+    axpy_q4_0_f32_scalar(q4_bytes, weight, out, full_blocks);
+}
+
+#[inline]
+fn axpy_q4_0_f32_scalar(q4_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
+    for b in 0..full_blocks {
+        let blk = &q4_bytes[b * BYTES_Q4_0..(b + 1) * BYTES_Q4_0];
+        let dst = &mut out[b * QK_Q4_0..(b + 1) * QK_Q4_0];
+        let wd = weight * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            let lo = ((byte & 0x0f) as i32 - 8) as f32;
+            let hi = ((byte >> 4) as i32 - 8) as f32;
+            dst[j] += wd * lo;
+            dst[j + 16] += wd * hi;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_q4_0_f32_neon(q4_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
+    use std::arch::aarch64::*;
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight_s8 = vdupq_n_s8(8);
+    let mut w_ptr = q4_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    for _ in 0..full_blocks {
+        let wd = vdupq_n_f32(weight * f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
+        let raw = vld1q_u8(w_ptr.add(2));
+        let lo_s8 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), eight_s8);
+        let hi_s8 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight_s8);
+
+        let lo_01 = vmovl_s8(vget_low_s8(lo_s8));
+        let lo_23 = vmovl_s8(vget_high_s8(lo_s8));
+        let hi_01 = vmovl_s8(vget_low_s8(hi_s8));
+        let hi_23 = vmovl_s8(vget_high_s8(hi_s8));
+
+        let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_01)));
+        let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_01)));
+        let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_23)));
+        let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_23)));
+        let f4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_01)));
+        let f5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_01)));
+        let f6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_23)));
+        let f7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_23)));
+
+        vst1q_f32(o_ptr, vfmaq_f32(vld1q_f32(o_ptr), f0, wd));
+        vst1q_f32(o_ptr.add(4), vfmaq_f32(vld1q_f32(o_ptr.add(4)), f1, wd));
+        vst1q_f32(o_ptr.add(8), vfmaq_f32(vld1q_f32(o_ptr.add(8)), f2, wd));
+        vst1q_f32(o_ptr.add(12), vfmaq_f32(vld1q_f32(o_ptr.add(12)), f3, wd));
+        vst1q_f32(o_ptr.add(16), vfmaq_f32(vld1q_f32(o_ptr.add(16)), f4, wd));
+        vst1q_f32(o_ptr.add(20), vfmaq_f32(vld1q_f32(o_ptr.add(20)), f5, wd));
+        vst1q_f32(o_ptr.add(24), vfmaq_f32(vld1q_f32(o_ptr.add(24)), f6, wd));
+        vst1q_f32(o_ptr.add(28), vfmaq_f32(vld1q_f32(o_ptr.add(28)), f7, wd));
+
+        w_ptr = w_ptr.add(BYTES_Q4_0);
+        o_ptr = o_ptr.add(QK_Q4_0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_q4_0_f32_avx2_fma(
+    q4_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let mask0f_128 = _mm_set1_epi8(0x0f);
+    let eight_128 = _mm_set1_epi8(8);
+    let mut w_ptr = q4_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    for _ in 0..full_blocks {
+        let wd = _mm256_set1_ps(weight * f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
+        let raw128 = _mm_loadu_si128(w_ptr.add(2) as *const __m128i);
+        let lo_s8 = _mm_sub_epi8(_mm_and_si128(raw128, mask0f_128), eight_128);
+        let hi_s8 = _mm_sub_epi8(
+            _mm_and_si128(_mm_srli_epi16::<4>(raw128), mask0f_128),
+            eight_128,
+        );
+        let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_s8));
+        let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_s8)));
+        let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_s8));
+        let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_s8)));
+
+        _mm256_storeu_ps(o_ptr, _mm256_fmadd_ps(q0, wd, _mm256_loadu_ps(o_ptr)));
+        _mm256_storeu_ps(
+            o_ptr.add(8),
+            _mm256_fmadd_ps(q1, wd, _mm256_loadu_ps(o_ptr.add(8))),
+        );
+        _mm256_storeu_ps(
+            o_ptr.add(16),
+            _mm256_fmadd_ps(q2, wd, _mm256_loadu_ps(o_ptr.add(16))),
+        );
+        _mm256_storeu_ps(
+            o_ptr.add(24),
+            _mm256_fmadd_ps(q3, wd, _mm256_loadu_ps(o_ptr.add(24))),
+        );
+
+        w_ptr = w_ptr.add(BYTES_Q4_0);
+        o_ptr = o_ptr.add(QK_Q4_0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_q4_0_f32_avx512(q4_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
+    use std::arch::x86_64::*;
+    let mask0f_128 = _mm_set1_epi8(0x0f);
+    let eight512 = _mm512_set1_epi32(8);
+    let mut w_ptr = q4_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    for b in 0..full_blocks {
+        if b + 4 < full_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_ptr.add(4 * BYTES_Q4_0) as *const i8);
+        }
+        let wd =
+            _mm512_set1_ps(weight * f16_to_f32_avx512(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
+        let raw128 = _mm_loadu_si128(w_ptr.add(2) as *const __m128i);
+        let lo128 = _mm_and_si128(raw128, mask0f_128);
+        let hi128 = _mm_and_si128(_mm_srli_epi16::<4>(raw128), mask0f_128);
+        let q0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(lo128), eight512));
+        let q1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(hi128), eight512));
+
+        _mm512_storeu_ps(o_ptr, _mm512_fmadd_ps(q0, wd, _mm512_loadu_ps(o_ptr)));
+        _mm512_storeu_ps(
+            o_ptr.add(16),
+            _mm512_fmadd_ps(q1, wd, _mm512_loadu_ps(o_ptr.add(16))),
+        );
+
+        w_ptr = w_ptr.add(BYTES_Q4_0);
+        o_ptr = o_ptr.add(QK_Q4_0);
+    }
+}
+
+/// Fused scaled accumulation `out[i] += weight * dequant(q8_bytes)[i]` for
+/// `i in 0..out.len()` directly from packed `Q8_0` blocks with zero temporary
+/// dequantization buffer and fused `weight * d` scaling.
+///
+/// Permits `out.len() <= (q8_bytes.len() / BYTES_Q8_0) * QK_Q8_0` so padded
+/// non-32-multiple head dimensions are handled cleanly without extra copies.
+pub fn axpy_q8_0_f32(q8_bytes: &[u8], weight: f32, out: &mut [f32], isa: CpuIsa) -> Result<()> {
+    ensure!(
+        q8_bytes.len().is_multiple_of(BYTES_Q8_0),
+        "Q8_0 buffer length {} is not a multiple of {BYTES_Q8_0}",
+        q8_bytes.len()
+    );
+    let n_blocks = q8_bytes.len() / BYTES_Q8_0;
+    let capacity = n_blocks * QK_Q8_0;
+    ensure!(
+        out.len() <= capacity,
+        "axpy_q8_0_f32 output length {} exceeds {} Q8_0 block capacity ({capacity})",
+        out.len(),
+        n_blocks
+    );
+    if out.is_empty() || weight == 0.0 {
+        return Ok(());
+    }
+
+    let full_blocks = out.len() / QK_Q8_0;
+    let tail_offset = full_blocks * QK_Q8_0;
+    let tail_len = out.len() - tail_offset;
+
+    if full_blocks > 0 {
+        axpy_q8_0_f32_full_blocks(q8_bytes, weight, out, full_blocks, isa);
+    }
+
+    if tail_len > 0 {
+        let blk = &q8_bytes[full_blocks * BYTES_Q8_0..(full_blocks + 1) * BYTES_Q8_0];
+        let wd = weight * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for i in 0..tail_len {
+            out[tail_offset + i] += wd * f32::from(blk[2 + i] as i8);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn axpy_q8_0_f32_full_blocks(
+    q8_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+    isa: CpuIsa,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F checked immediately above and `full_blocks` bounds verified.
+            unsafe { axpy_q8_0_f32_avx512(q8_bytes, weight, out, full_blocks) };
+            return;
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA checked immediately above and `full_blocks` bounds verified.
+            unsafe { axpy_q8_0_f32_avx2_fma(q8_bytes, weight, out, full_blocks) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked immediately above and `full_blocks` bounds verified.
+            unsafe { axpy_q8_0_f32_neon(q8_bytes, weight, out, full_blocks) };
+            return;
+        }
+    }
+    let _ = isa;
+    axpy_q8_0_f32_scalar(q8_bytes, weight, out, full_blocks);
+}
+
+#[inline]
+fn axpy_q8_0_f32_scalar(q8_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
+    for b in 0..full_blocks {
+        let blk = &q8_bytes[b * BYTES_Q8_0..(b + 1) * BYTES_Q8_0];
+        let dst = &mut out[b * QK_Q8_0..(b + 1) * QK_Q8_0];
+        let wd = weight * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for (o, &q) in dst.iter_mut().zip(blk[2..].iter()) {
+            *o += wd * f32::from(q as i8);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_q8_0_f32_neon(q8_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
+    use std::arch::aarch64::*;
+    let mut w_ptr = q8_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    for _ in 0..full_blocks {
+        let wd = vdupq_n_f32(weight * f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
+        let qs = w_ptr.add(2) as *const i8;
+        let q0 = vld1q_s8(qs);
+        let q1 = vld1q_s8(qs.add(16));
+
+        let q0_lo = vmovl_s8(vget_low_s8(q0));
+        let q0_hi = vmovl_s8(vget_high_s8(q0));
+        let q1_lo = vmovl_s8(vget_low_s8(q1));
+        let q1_hi = vmovl_s8(vget_high_s8(q1));
+
+        let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_lo)));
+        let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_lo)));
+        let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_hi)));
+        let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_hi)));
+        let f4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_lo)));
+        let f5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_lo)));
+        let f6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_hi)));
+        let f7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_hi)));
+
+        vst1q_f32(o_ptr, vfmaq_f32(vld1q_f32(o_ptr), f0, wd));
+        vst1q_f32(o_ptr.add(4), vfmaq_f32(vld1q_f32(o_ptr.add(4)), f1, wd));
+        vst1q_f32(o_ptr.add(8), vfmaq_f32(vld1q_f32(o_ptr.add(8)), f2, wd));
+        vst1q_f32(o_ptr.add(12), vfmaq_f32(vld1q_f32(o_ptr.add(12)), f3, wd));
+        vst1q_f32(o_ptr.add(16), vfmaq_f32(vld1q_f32(o_ptr.add(16)), f4, wd));
+        vst1q_f32(o_ptr.add(20), vfmaq_f32(vld1q_f32(o_ptr.add(20)), f5, wd));
+        vst1q_f32(o_ptr.add(24), vfmaq_f32(vld1q_f32(o_ptr.add(24)), f6, wd));
+        vst1q_f32(o_ptr.add(28), vfmaq_f32(vld1q_f32(o_ptr.add(28)), f7, wd));
+
+        w_ptr = w_ptr.add(BYTES_Q8_0);
+        o_ptr = o_ptr.add(QK_Q8_0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_q8_0_f32_avx2_fma(
+    q8_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut w_ptr = q8_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    for _ in 0..full_blocks {
+        let wd = _mm256_set1_ps(weight * f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
+        let qs = w_ptr.add(2);
+        let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qs as *const __m128i)));
+        let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            qs.add(8) as *const __m128i
+        )));
+        let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            qs.add(16) as *const __m128i
+        )));
+        let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            qs.add(24) as *const __m128i
+        )));
+
+        _mm256_storeu_ps(o_ptr, _mm256_fmadd_ps(q0, wd, _mm256_loadu_ps(o_ptr)));
+        _mm256_storeu_ps(
+            o_ptr.add(8),
+            _mm256_fmadd_ps(q1, wd, _mm256_loadu_ps(o_ptr.add(8))),
+        );
+        _mm256_storeu_ps(
+            o_ptr.add(16),
+            _mm256_fmadd_ps(q2, wd, _mm256_loadu_ps(o_ptr.add(16))),
+        );
+        _mm256_storeu_ps(
+            o_ptr.add(24),
+            _mm256_fmadd_ps(q3, wd, _mm256_loadu_ps(o_ptr.add(24))),
+        );
+
+        w_ptr = w_ptr.add(BYTES_Q8_0);
+        o_ptr = o_ptr.add(QK_Q8_0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_q8_0_f32_avx512(q8_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
+    use std::arch::x86_64::*;
+    let mut w_ptr = q8_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    for b in 0..full_blocks {
+        if b + 4 < full_blocks {
+            _mm_prefetch::<_MM_HINT_T0>(w_ptr.add(4 * BYTES_Q8_0) as *const i8);
+        }
+        let wd =
+            _mm512_set1_ps(weight * f16_to_f32_avx512(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
+        let qs = w_ptr.add(2);
+        let q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(qs as *const __m128i)));
+        let q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+            qs.add(16) as *const __m128i
+        )));
+
+        _mm512_storeu_ps(o_ptr, _mm512_fmadd_ps(q0, wd, _mm512_loadu_ps(o_ptr)));
+        _mm512_storeu_ps(
+            o_ptr.add(16),
+            _mm512_fmadd_ps(q1, wd, _mm512_loadu_ps(o_ptr.add(16))),
+        );
+
+        w_ptr = w_ptr.add(BYTES_Q8_0);
+        o_ptr = o_ptr.add(QK_Q8_0);
+    }
 }
 
 // ============================================================================
@@ -1435,6 +1982,393 @@ unsafe fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Runtime-dispatched `f32` AXPY (`dst[i] += scale * src[i]`) across Scalar,
+/// x86_64 AVX2+FMA, x86_64 AVX-512F, and aarch64 NEON. Panics if
+/// `dst.len() != src.len()`.
+#[inline]
+pub fn axpy_f32_slice(dst: &mut [f32], src: &[f32], scale: f32, isa: CpuIsa) {
+    assert_eq!(
+        dst.len(),
+        src.len(),
+        "axpy_f32_slice length mismatch: {} != {}",
+        dst.len(),
+        src.len()
+    );
+    if dst.is_empty() || scale == 0.0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F checked immediately above and slice lengths match.
+            unsafe { axpy_f32_avx512(dst, src, scale) };
+            return;
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA checked immediately above and slice lengths match.
+            unsafe { axpy_f32_avx2_fma(dst, src, scale) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked immediately above and slice lengths match.
+            unsafe { axpy_f32_neon(dst, src, scale) };
+            return;
+        }
+    }
+    let _ = isa;
+    axpy_f32_scalar(dst, src, scale);
+}
+
+#[inline]
+fn axpy_f32_scalar(dst: &mut [f32], src: &[f32], scale: f32) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += scale * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_f32_avx512(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let vscale = _mm512_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm512_loadu_ps(d_ptr.add(i));
+        let s0 = _mm512_loadu_ps(s_ptr.add(i));
+        let d1 = _mm512_loadu_ps(d_ptr.add(i + 16));
+        let s1 = _mm512_loadu_ps(s_ptr.add(i + 16));
+        _mm512_storeu_ps(d_ptr.add(i), _mm512_fmadd_ps(s0, vscale, d0));
+        _mm512_storeu_ps(d_ptr.add(i + 16), _mm512_fmadd_ps(s1, vscale, d1));
+        i += 32;
+    }
+    while i + 16 <= n {
+        let d0 = _mm512_loadu_ps(d_ptr.add(i));
+        let s0 = _mm512_loadu_ps(s_ptr.add(i));
+        _mm512_storeu_ps(d_ptr.add(i), _mm512_fmadd_ps(s0, vscale, d0));
+        i += 16;
+    }
+    while i < n {
+        *d_ptr.add(i) += scale * *s_ptr.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2_fma(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let vscale = _mm256_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let d0 = _mm256_loadu_ps(d_ptr.add(i));
+        let s0 = _mm256_loadu_ps(s_ptr.add(i));
+        let d1 = _mm256_loadu_ps(d_ptr.add(i + 8));
+        let s1 = _mm256_loadu_ps(s_ptr.add(i + 8));
+        _mm256_storeu_ps(d_ptr.add(i), _mm256_fmadd_ps(s0, vscale, d0));
+        _mm256_storeu_ps(d_ptr.add(i + 8), _mm256_fmadd_ps(s1, vscale, d1));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let d0 = _mm256_loadu_ps(d_ptr.add(i));
+        let s0 = _mm256_loadu_ps(s_ptr.add(i));
+        _mm256_storeu_ps(d_ptr.add(i), _mm256_fmadd_ps(s0, vscale, d0));
+        i += 8;
+    }
+    while i < n {
+        *d_ptr.add(i) += scale * *s_ptr.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_f32_neon(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let vscale = vdupq_n_f32(scale);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d0 = vld1q_f32(d_ptr.add(i));
+        let s0 = vld1q_f32(s_ptr.add(i));
+        let d1 = vld1q_f32(d_ptr.add(i + 4));
+        let s1 = vld1q_f32(s_ptr.add(i + 4));
+        vst1q_f32(d_ptr.add(i), vfmaq_f32(d0, s0, vscale));
+        vst1q_f32(d_ptr.add(i + 4), vfmaq_f32(d1, s1, vscale));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let d0 = vld1q_f32(d_ptr.add(i));
+        let s0 = vld1q_f32(s_ptr.add(i));
+        vst1q_f32(d_ptr.add(i), vfmaq_f32(d0, s0, vscale));
+        i += 4;
+    }
+    while i < n {
+        *d_ptr.add(i) += scale * *s_ptr.add(i);
+        i += 1;
+    }
+}
+
+/// Runtime-dispatched in-place `f32` vector scale (`dst[i] *= scale`) across
+/// Scalar, x86_64 AVX2, x86_64 AVX-512F, and aarch64 NEON.
+#[inline]
+pub fn scale_f32_slice(dst: &mut [f32], scale: f32, isa: CpuIsa) {
+    if dst.is_empty() || scale == 1.0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F checked immediately above.
+            unsafe { scale_f32_avx512(dst, scale) };
+            return;
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: AVX2 checked immediately above.
+            unsafe { scale_f32_avx2(dst, scale) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked immediately above.
+            unsafe { scale_f32_neon(dst, scale) };
+            return;
+        }
+    }
+    let _ = isa;
+    for d in dst.iter_mut() {
+        *d *= scale;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn scale_f32_avx512(dst: &mut [f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let vscale = _mm512_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm512_loadu_ps(d_ptr.add(i));
+        let d1 = _mm512_loadu_ps(d_ptr.add(i + 16));
+        _mm512_storeu_ps(d_ptr.add(i), _mm512_mul_ps(d0, vscale));
+        _mm512_storeu_ps(d_ptr.add(i + 16), _mm512_mul_ps(d1, vscale));
+        i += 32;
+    }
+    while i + 16 <= n {
+        let d0 = _mm512_loadu_ps(d_ptr.add(i));
+        _mm512_storeu_ps(d_ptr.add(i), _mm512_mul_ps(d0, vscale));
+        i += 16;
+    }
+    while i < n {
+        *d_ptr.add(i) *= scale;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_f32_avx2(dst: &mut [f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let vscale = _mm256_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let d0 = _mm256_loadu_ps(d_ptr.add(i));
+        let d1 = _mm256_loadu_ps(d_ptr.add(i + 8));
+        _mm256_storeu_ps(d_ptr.add(i), _mm256_mul_ps(d0, vscale));
+        _mm256_storeu_ps(d_ptr.add(i + 8), _mm256_mul_ps(d1, vscale));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let d0 = _mm256_loadu_ps(d_ptr.add(i));
+        _mm256_storeu_ps(d_ptr.add(i), _mm256_mul_ps(d0, vscale));
+        i += 8;
+    }
+    while i < n {
+        *d_ptr.add(i) *= scale;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scale_f32_neon(dst: &mut [f32], scale: f32) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let vscale = vdupq_n_f32(scale);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d0 = vld1q_f32(d_ptr.add(i));
+        let d1 = vld1q_f32(d_ptr.add(i + 4));
+        vst1q_f32(d_ptr.add(i), vmulq_f32(d0, vscale));
+        vst1q_f32(d_ptr.add(i + 4), vmulq_f32(d1, vscale));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let d0 = vld1q_f32(d_ptr.add(i));
+        vst1q_f32(d_ptr.add(i), vmulq_f32(d0, vscale));
+        i += 4;
+    }
+    while i < n {
+        *d_ptr.add(i) *= scale;
+        i += 1;
+    }
+}
+
+/// Runtime-dispatched fused scale-and-AXPY (`dst[i] = dst[i] * alpha + beta * src[i]`)
+/// for single-pass FlashAttention-2 online-softmax rescaling across Scalar,
+/// x86_64 AVX2+FMA, x86_64 AVX-512F, and aarch64 NEON. Panics if
+/// `dst.len() != src.len()`.
+#[inline]
+pub fn axpby_f32_slice(dst: &mut [f32], alpha: f32, src: &[f32], beta: f32, isa: CpuIsa) {
+    assert_eq!(
+        dst.len(),
+        src.len(),
+        "axpby_f32_slice length mismatch: {} != {}",
+        dst.len(),
+        src.len()
+    );
+    if dst.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F checked immediately above and slice lengths match.
+            unsafe { axpby_f32_avx512(dst, alpha, src, beta) };
+            return;
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA checked immediately above and slice lengths match.
+            unsafe { axpby_f32_avx2_fma(dst, alpha, src, beta) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked immediately above and slice lengths match.
+            unsafe { axpby_f32_neon(dst, alpha, src, beta) };
+            return;
+        }
+    }
+    let _ = isa;
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = (*d) * alpha + beta * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpby_f32_avx512(dst: &mut [f32], alpha: f32, src: &[f32], beta: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let valpha = _mm512_set1_ps(alpha);
+    let vbeta = _mm512_set1_ps(beta);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let d0 = _mm512_mul_ps(_mm512_loadu_ps(d_ptr.add(i)), valpha);
+        let s0 = _mm512_loadu_ps(s_ptr.add(i));
+        _mm512_storeu_ps(d_ptr.add(i), _mm512_fmadd_ps(s0, vbeta, d0));
+        i += 16;
+    }
+    while i < n {
+        *d_ptr.add(i) = (*d_ptr.add(i)) * alpha + beta * *s_ptr.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpby_f32_avx2_fma(dst: &mut [f32], alpha: f32, src: &[f32], beta: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let valpha = _mm256_set1_ps(alpha);
+    let vbeta = _mm256_set1_ps(beta);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d0 = _mm256_mul_ps(_mm256_loadu_ps(d_ptr.add(i)), valpha);
+        let s0 = _mm256_loadu_ps(s_ptr.add(i));
+        _mm256_storeu_ps(d_ptr.add(i), _mm256_fmadd_ps(s0, vbeta, d0));
+        i += 8;
+    }
+    while i < n {
+        *d_ptr.add(i) = (*d_ptr.add(i)) * alpha + beta * *s_ptr.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpby_f32_neon(dst: &mut [f32], alpha: f32, src: &[f32], beta: f32) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let valpha = vdupq_n_f32(alpha);
+    let vbeta = vdupq_n_f32(beta);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d0 = vmulq_f32(vld1q_f32(d_ptr.add(i)), valpha);
+        let s0 = vld1q_f32(s_ptr.add(i));
+        let d1 = vmulq_f32(vld1q_f32(d_ptr.add(i + 4)), valpha);
+        let s1 = vld1q_f32(s_ptr.add(i + 4));
+        vst1q_f32(d_ptr.add(i), vfmaq_f32(d0, s0, vbeta));
+        vst1q_f32(d_ptr.add(i + 4), vfmaq_f32(d1, s1, vbeta));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let d0 = vmulq_f32(vld1q_f32(d_ptr.add(i)), valpha);
+        let s0 = vld1q_f32(s_ptr.add(i));
+        vst1q_f32(d_ptr.add(i), vfmaq_f32(d0, s0, vbeta));
+        i += 4;
+    }
+    while i < n {
+        *d_ptr.add(i) = (*d_ptr.add(i)) * alpha + beta * *s_ptr.add(i);
+        i += 1;
+    }
+}
+
 // ============================================================================
 // PrismML Sylvester Walsh-Hadamard Transform & Strata Rotated KV Quantization
 // Supports arbitrary widths divisible by block_size (including Bonsai 27B's
@@ -1773,6 +2707,216 @@ mod tests {
                 sw.to_bits(),
                 "f16_to_f32_avx512 mismatch for bits={bits:#06x}: hw={hw} sw={sw}"
             );
+        }
+    }
+
+    #[test]
+    fn vec_dot_q4_0_f32_exact_dequant_and_simd_parity_across_head_dims() {
+        let mut rng = Rng::new(0x0004_0D07);
+        let isas = host_test_isas();
+
+        for &dim in &[0usize, 32, 64, 96, 128, 256, 384, 512] {
+            let n_blocks = dim / QK_Q4_0;
+            let mut q4_raw = Vec::with_capacity(n_blocks * BYTES_Q4_0);
+            let mut deq_full = vec![0.0f32; dim];
+            for b in 0..n_blocks {
+                let chunk: [f32; QK_Q4_0] = core::array::from_fn(|_| rng.next_f32(-3.0, 3.0));
+                let blk = quantize_q4_0_block(&chunk);
+                let mut deq_blk = [0.0f32; QK_Q4_0];
+                dequantize_q4_0_block(&blk, &mut deq_blk);
+                deq_full[b * QK_Q4_0..(b + 1) * QK_Q4_0].copy_from_slice(&deq_blk);
+                q4_raw.extend_from_slice(&blk);
+            }
+            let x: Vec<f32> = (0..dim).map(|_| rng.next_f32(-2.0, 2.0)).collect();
+            let deq_ref = dot_f32_slice(&deq_full, &x, CpuIsa::Scalar);
+            let scalar_got = vec_dot_q4_0_f32(&q4_raw, &x, CpuIsa::Scalar).unwrap();
+            let tol = deq_ref.abs() * 1e-5 + 1e-5;
+            assert!(
+                (scalar_got - deq_ref).abs() <= tol,
+                "vec_dot_q4_0_f32 scalar vs dequant dim={dim}: got={scalar_got} ref={deq_ref}"
+            );
+
+            for &isa in &isas {
+                let got = vec_dot_q4_0_f32(&q4_raw, &x, isa).unwrap();
+                assert!(
+                    (got - deq_ref).abs() <= tol,
+                    "vec_dot_q4_0_f32 {isa:?} vs dequant dim={dim}: got={got} ref={deq_ref}"
+                );
+                assert!(
+                    (got - scalar_got).abs() <= tol,
+                    "vec_dot_q4_0_f32 {isa:?} vs scalar dim={dim}: got={got} scalar={scalar_got}"
+                );
+            }
+        }
+
+        // Validation errors on misaligned byte slices or mismatched x length.
+        assert!(vec_dot_q4_0_f32(&[0u8; BYTES_Q4_0 - 1], &[0.0; 32], CpuIsa::Scalar).is_err());
+        assert!(vec_dot_q4_0_f32(&[0u8; BYTES_Q4_0], &[0.0; 31], CpuIsa::Scalar).is_err());
+        assert!(vec_dot_q4_0_f32(&[0u8; BYTES_Q4_0], &[0.0; 64], CpuIsa::Scalar).is_err());
+    }
+
+    #[test]
+    fn axpy_q4_0_f32_simd_and_tail_parity_across_head_dims() {
+        let mut rng = Rng::new(0x0004_0A49);
+        let isas = host_test_isas();
+
+        for &dim in &[
+            0usize, 1, 7, 15, 16, 17, 31, 32, 40, 64, 80, 96, 128, 256, 384, 512,
+        ] {
+            let n_blocks = dim.div_ceil(QK_Q4_0);
+            let mut q4_raw = Vec::with_capacity(n_blocks * BYTES_Q4_0);
+            let mut deq_full = vec![0.0f32; n_blocks * QK_Q4_0];
+            for b in 0..n_blocks {
+                let chunk: [f32; QK_Q4_0] = core::array::from_fn(|_| rng.next_f32(-2.5, 2.5));
+                let blk = quantize_q4_0_block(&chunk);
+                let mut deq_blk = [0.0f32; QK_Q4_0];
+                dequantize_q4_0_block(&blk, &mut deq_blk);
+                deq_full[b * QK_Q4_0..(b + 1) * QK_Q4_0].copy_from_slice(&deq_blk);
+                q4_raw.extend_from_slice(&blk);
+            }
+            let init: Vec<f32> = (0..dim).map(|_| rng.next_f32(-1.5, 1.5)).collect();
+
+            for &weight in &[0.0f32, 1.0, -0.375, 0.0125] {
+                let mut deq_ref = init.clone();
+                for (o, &v) in deq_ref.iter_mut().zip(deq_full[..dim].iter()) {
+                    *o += weight * v;
+                }
+
+                let mut scalar_out = init.clone();
+                axpy_q4_0_f32(&q4_raw, weight, &mut scalar_out, CpuIsa::Scalar).unwrap();
+
+                for &isa in &isas {
+                    let mut got = init.clone();
+                    axpy_q4_0_f32(&q4_raw, weight, &mut got, isa).unwrap();
+                    for i in 0..dim {
+                        let tol = deq_ref[i].abs() * 1e-5 + 1e-5;
+                        assert!(
+                            (got[i] - deq_ref[i]).abs() <= tol,
+                            "axpy_q4_0_f32 {isa:?} dim={dim} w={weight} idx={i}: got={} ref={}",
+                            got[i],
+                            deq_ref[i]
+                        );
+                        assert!(
+                            (got[i] - scalar_out[i]).abs() <= tol,
+                            "axpy_q4_0_f32 {isa:?} vs scalar dim={dim} w={weight} idx={i}: got={} scalar={}",
+                            got[i],
+                            scalar_out[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Validation errors on misaligned byte slices or output exceeding block capacity.
+        let mut out = [0.0f32; 33];
+        assert!(
+            axpy_q4_0_f32(&[0u8; BYTES_Q4_0 - 1], 1.0, &mut out[..16], CpuIsa::Scalar).is_err()
+        );
+        assert!(axpy_q4_0_f32(&[0u8; BYTES_Q4_0], 1.0, &mut out, CpuIsa::Scalar).is_err());
+        assert!(axpy_q4_0_f32(&[0u8; BYTES_Q4_0], 0.0, &mut out, CpuIsa::Scalar).is_err());
+    }
+
+    #[test]
+    fn axpy_q8_0_f32_simd_and_tail_parity_across_head_dims() {
+        let mut rng = Rng::new(0x0008_0A49);
+        let isas = host_test_isas();
+
+        for &dim in &[0usize, 1, 15, 31, 32, 40, 64, 80, 128, 256, 384, 512] {
+            let n_blocks = dim.div_ceil(QK_Q8_0);
+            let mut q8_raw = Vec::with_capacity(n_blocks * BYTES_Q8_0);
+            let mut deq_full = vec![0.0f32; n_blocks * QK_Q8_0];
+            for b in 0..n_blocks {
+                let chunk: [f32; QK_Q8_0] = core::array::from_fn(|_| rng.next_f32(-2.5, 2.5));
+                let blk = quantize_q8_0_block(&chunk);
+                let mut deq_blk = [0.0f32; QK_Q8_0];
+                dequantize_q8_0_block(&blk, &mut deq_blk);
+                deq_full[b * QK_Q8_0..(b + 1) * QK_Q8_0].copy_from_slice(&deq_blk);
+                q8_raw.extend_from_slice(&blk);
+            }
+            let init: Vec<f32> = (0..dim).map(|_| rng.next_f32(-1.5, 1.5)).collect();
+            let weight = 0.625f32;
+            let mut deq_ref = init.clone();
+            for (o, &v) in deq_ref.iter_mut().zip(deq_full[..dim].iter()) {
+                *o += weight * v;
+            }
+
+            for &isa in &isas {
+                let mut got = init.clone();
+                axpy_q8_0_f32(&q8_raw, weight, &mut got, isa).unwrap();
+                for i in 0..dim {
+                    let tol = deq_ref[i].abs() * 1e-5 + 1e-5;
+                    assert!(
+                        (got[i] - deq_ref[i]).abs() <= tol,
+                        "axpy_q8_0_f32 {isa:?} dim={dim} idx={i}: got={} ref={}",
+                        got[i],
+                        deq_ref[i]
+                    );
+                }
+            }
+        }
+
+        let mut out = [0.0f32; 33];
+        assert!(
+            axpy_q8_0_f32(&[0u8; BYTES_Q8_0 - 1], 1.0, &mut out[..16], CpuIsa::Scalar).is_err()
+        );
+        assert!(axpy_q8_0_f32(&[0u8; BYTES_Q8_0], 1.0, &mut out, CpuIsa::Scalar).is_err());
+    }
+
+    #[test]
+    fn f32_slice_axpy_scale_axpby_simd_parity() {
+        let mut rng = Rng::new(0xF32A_49B1);
+        let isas = host_test_isas();
+        for &len in &[
+            0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 80, 128, 256, 513,
+        ] {
+            let init: Vec<f32> = (0..len).map(|_| rng.next_f32(-2.0, 2.0)).collect();
+            let src: Vec<f32> = (0..len).map(|_| rng.next_f32(-2.0, 2.0)).collect();
+            let alpha = 0.73f32;
+            let beta = -0.41f32;
+
+            let mut ref_axpy = init.clone();
+            axpy_f32_slice(&mut ref_axpy, &src, beta, CpuIsa::Scalar);
+
+            let mut ref_scale = init.clone();
+            scale_f32_slice(&mut ref_scale, alpha, CpuIsa::Scalar);
+
+            let mut ref_axpby = init.clone();
+            axpby_f32_slice(&mut ref_axpby, alpha, &src, beta, CpuIsa::Scalar);
+
+            for &isa in &isas {
+                let mut got_axpy = init.clone();
+                axpy_f32_slice(&mut got_axpy, &src, beta, isa);
+
+                let mut got_scale = init.clone();
+                scale_f32_slice(&mut got_scale, alpha, isa);
+
+                let mut got_axpby = init.clone();
+                axpby_f32_slice(&mut got_axpby, alpha, &src, beta, isa);
+
+                for i in 0..len {
+                    let tol_a = ref_axpy[i].abs() * 1e-5 + 1e-6;
+                    assert!(
+                        (got_axpy[i] - ref_axpy[i]).abs() <= tol_a,
+                        "axpy_f32_slice {isa:?} len={len} idx={i}: got={} ref={}",
+                        got_axpy[i],
+                        ref_axpy[i]
+                    );
+                    let tol_s = ref_scale[i].abs() * 1e-5 + 1e-6;
+                    assert!(
+                        (got_scale[i] - ref_scale[i]).abs() <= tol_s,
+                        "scale_f32_slice {isa:?} len={len} idx={i}: got={} ref={}",
+                        got_scale[i],
+                        ref_scale[i]
+                    );
+                    let tol_ab = ref_axpby[i].abs() * 1e-5 + 1e-6;
+                    assert!(
+                        (got_axpby[i] - ref_axpby[i]).abs() <= tol_ab,
+                        "axpby_f32_slice {isa:?} len={len} idx={i}: got={} ref={}",
+                        got_axpby[i],
+                        ref_axpby[i]
+                    );
+                }
+            }
         }
     }
 }

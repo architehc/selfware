@@ -35,13 +35,14 @@ use super::compute_backend::{
 };
 use super::gguf_loader::{GgufModelFile, GgufTokenizer};
 use super::gguf_preflight::GgmlType;
-use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
+use super::gpu_metal::{kv_q4_rot_head_bytes, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
     dequantize_row, matvec_batch_q8_0, uses_q8_0_activation, vec_dot_row_q8_0, Q8_0Activation,
 };
 use super::kv_cache::{
     resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
+    DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_server::{
     format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
@@ -372,33 +373,66 @@ impl MatrixRef {
     }
 }
 
-fn load_norm_vector(gguf: &GgufModelFile, name: &str, expected_len: usize) -> Result<Vec<f32>> {
-    let (info, raw) = gguf.tensor_bytes(name)?;
+/// Zero-copy descriptor for a dense 1D norm tensor (`F32`, `F16`, or `BF16`)
+/// read directly from a registered [`MetalWeightRegion`] without duplicating
+/// weights.
+#[derive(Debug, Clone, Copy)]
+struct DenseTensorRef {
+    byte_offset: usize,
+    byte_len: usize,
+    qtype: GgmlType,
+}
+
+impl DenseTensorRef {
+    #[inline]
+    fn is_metal_dense_eligible(&self) -> bool {
+        matches!(self.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+    }
+}
+
+fn load_norm_vector_with_ref(
+    gguf: &GgufModelFile,
+    name: &str,
+    expected_len: usize,
+) -> Result<(Vec<f32>, DenseTensorRef)> {
+    let (info, range) = gguf.tensor_range(name)?;
     ensure!(
         info.dims.len() == 1 && info.dims[0] == expected_len as u64,
         "norm tensor `{name}` has dims {:?}, expected [{expected_len}]",
         info.dims
     );
+    let raw = &gguf.raw_bytes()[range.clone()];
     let mut out = vec![0.0f32; expected_len];
     dequantize_row(info.qtype, raw, &mut out)
         .with_context(|| format!("dequantizing norm vector `{name}`"))?;
-    Ok(out)
+    let tensor_ref = DenseTensorRef {
+        byte_offset: range.start,
+        byte_len: range.len(),
+        qtype: info.qtype,
+    };
+    Ok((out, tensor_ref))
 }
 
 struct Gemma3LayerWeights {
     attn_norm: Vec<f32>,
+    attn_norm_ref: DenseTensorRef,
     attn_q: MatrixRef,
     attn_k: MatrixRef,
     attn_v: MatrixRef,
     attn_q_norm: Vec<f32>,
+    attn_q_norm_ref: DenseTensorRef,
     attn_k_norm: Vec<f32>,
+    attn_k_norm_ref: DenseTensorRef,
     attn_output: MatrixRef,
     post_attention_norm: Vec<f32>,
+    post_attention_norm_ref: DenseTensorRef,
     ffn_norm: Vec<f32>,
+    ffn_norm_ref: DenseTensorRef,
     ffn_gate: MatrixRef,
     ffn_up: MatrixRef,
     ffn_down: MatrixRef,
     post_ffw_norm: Vec<f32>,
+    post_ffw_norm_ref: DenseTensorRef,
 }
 
 // ============================================================================
@@ -693,7 +727,6 @@ struct ScratchBuffers {
     k: Vec<f32>,
     v: Vec<f32>,
     attn_ctx: Vec<f32>,
-    attn_scores: Vec<f32>,
     kv_head_scratch: Vec<f32>,
     proj: Vec<f32>,
     gate: Vec<f32>,
@@ -708,7 +741,10 @@ struct ScratchBuffers {
 impl ScratchBuffers {
     fn new(cfg: &Gemma3Config, kv_scratch_len: usize) -> Self {
         let half_rope = cfg.rope_dim / 2;
-        let head_scratch = kv_scratch_len.max(cfg.head_dim_k).max(cfg.head_dim_v);
+        let head_scratch = kv_scratch_len
+            .saturating_mul(2)
+            .max(cfg.head_dim_k)
+            .max(cfg.head_dim_v);
         Self {
             x: vec![0.0f32; cfg.n_embd],
             normed: vec![0.0f32; cfg.n_embd],
@@ -717,7 +753,6 @@ impl ScratchBuffers {
             k: vec![0.0f32; cfg.n_head_kv * cfg.head_dim_k],
             v: vec![0.0f32; cfg.n_head_kv * cfg.head_dim_v],
             attn_ctx: vec![0.0f32; cfg.n_head * cfg.head_dim_v],
-            attn_scores: vec![0.0f32; cfg.max_context],
             kv_head_scratch: vec![0.0f32; head_scratch],
             proj: vec![0.0f32; cfg.n_embd],
             gate: vec![0.0f32; cfg.n_ff],
@@ -1804,8 +1839,10 @@ fn gpu_geglu_ffn_batch(
     Ok(())
 }
 
-/// Exact causal (full or SWA) GQA attention for one token at `pos`, shared
-/// identically between single-token `forward_step` and batched prefill.
+/// Exact causal (full or SWA) GQA attention for one token at `pos`, backed by
+/// [`crate::engine::kv_cache::PagedKvLayer::flash_attention_head`] with O(1)
+/// working memory and shared identically between single-token `forward_step`
+/// and batched prefill.
 #[allow(clippy::too_many_arguments)]
 fn compute_causal_attention_token(
     kv_cache: &mut KvCache,
@@ -1821,7 +1858,6 @@ fn compute_causal_attention_token(
     q: &[f32],
     k: &[f32],
     v: &[f32],
-    attn_scores: &mut [f32],
     kv_head_scratch: &mut [f32],
     attn_ctx: &mut [f32],
 ) -> Result<()> {
@@ -1829,44 +1865,23 @@ fn compute_causal_attention_token(
     kv_cache.append_kv(layer_idx, pos, k, v)?;
 
     let valid_range = kv_cache.valid_range(layer_idx, pos + 1);
-    let kv_len = valid_range.len();
     let kv_layer = kv_cache.attention_layer(layer_idx)?;
+    let attn_logit_softcap = (attn_cap > 0.0).then_some(attn_cap);
 
     for h in 0..n_head {
         let kv_h = h / gqa_group;
         let q_head = &q[h * head_dim_k..(h + 1) * head_dim_k];
-        let scores = &mut attn_scores[..kv_len];
-
-        let mut max_score = f32::NEG_INFINITY;
-        for (idx, t) in valid_range.clone().enumerate() {
-            let dot = kv_layer.dot_q_k_head(t, kv_h, q_head, kv_head_scratch, isa)?;
-            let mut s = dot * attn_scale;
-            if attn_cap > 0.0 {
-                s = attn_cap * (s / attn_cap).tanh();
-            }
-            scores[idx] = s;
-            if s > max_score {
-                max_score = s;
-            }
-        }
-
-        let mut exp_sum = 0.0f32;
-        for s in scores.iter_mut() {
-            let e = (*s - max_score).exp();
-            *s = e;
-            exp_sum += e;
-        }
-        let inv_sum = 1.0 / exp_sum;
-        for s in scores.iter_mut() {
-            *s *= inv_sum;
-        }
-
         let out_head = &mut attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
-        out_head.fill(0.0);
-        for (idx, t) in valid_range.clone().enumerate() {
-            let weight = scores[idx];
-            kv_layer.axpy_v_head(t, kv_h, weight, out_head, kv_head_scratch)?;
-        }
+        kv_layer.flash_attention_head(
+            valid_range.clone(),
+            kv_h,
+            q_head,
+            attn_scale,
+            attn_logit_softcap,
+            out_head,
+            kv_head_scratch,
+            isa,
+        )?;
     }
     Ok(())
 }
@@ -1883,17 +1898,663 @@ fn resolve_metal_min_batch_ops() -> usize {
 }
 
 // ============================================================================
+// Single-Command-Buffer Apple Metal GPU Decode & Prefill State (F16 & RotatedQ4_0)
+// ============================================================================
+
+/// Returns `true` when `SELFWARE_GEMMA3_METAL_SINGLE_CB` is not explicitly
+/// disabled (`"0"`, `"false"`, `"off"`, `"no"`). Defaults to `true`.
+fn gemma3_metal_single_cb_enabled() -> bool {
+    match std::env::var("SELFWARE_GEMMA3_METAL_SINGLE_CB") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+#[inline]
+fn metal_range_within_single_chunk(
+    metal: &MetalComputeBackend,
+    region: &MetalWeightRegion,
+    byte_offset: usize,
+    byte_len: usize,
+) -> bool {
+    let Some(end) = byte_offset.checked_add(byte_len) else {
+        return false;
+    };
+    let page_size = region.page_size().max(1);
+    let max_buf = (metal.device_info().max_buffer_length as usize).max(page_size);
+    let chunk_cap = (max_buf / page_size)
+        .saturating_mul(page_size)
+        .max(page_size);
+    matrix_slice_fits_single_chunk(
+        byte_offset,
+        end,
+        region.byte_len(),
+        region.chunk_count(),
+        chunk_cap,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gemma3MetalKvPrecision {
+    F16,
+    RotatedQ4_0,
+}
+
+impl Gemma3MetalKvPrecision {
+    #[inline]
+    fn from_kv_precision(precision: KvPrecision) -> Self {
+        match precision {
+            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
+        }
+    }
+
+    #[inline]
+    fn as_kv_precision(self) -> KvPrecision {
+        match self {
+            Self::F16 => KvPrecision::F16,
+            Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+        }
+    }
+
+    #[inline]
+    fn use_q4_rot(self) -> bool {
+        matches!(self, Self::RotatedQ4_0)
+    }
+
+    #[inline]
+    fn bytes_per_head(self, head_dim: usize) -> usize {
+        match self {
+            Self::F16 => head_dim.saturating_mul(std::mem::size_of::<u16>()),
+            Self::RotatedQ4_0 => kv_q4_rot_head_bytes(head_dim),
+        }
+    }
+}
+
+struct Gemma3MetalLayerKv {
+    is_global: bool,
+    kv_capacity: usize,
+    buf_bytes: usize,
+    k_cache: Option<MetalBuffer>,
+    v_cache: Option<MetalBuffer>,
+}
+
+struct Gemma3MetalPrefillScratch {
+    capacity_tokens: usize,
+    x: MetalBuffer,
+    norm: MetalBuffer,
+    q: MetalBuffer,
+    k: MetalBuffer,
+    v: MetalBuffer,
+    attn_out: MetalBuffer,
+    proj: MetalBuffer,
+    ffn_gate: MetalBuffer,
+    ffn_up: MetalBuffer,
+    ffn_hidden: MetalBuffer,
+}
+
+impl Gemma3MetalPrefillScratch {
+    fn allocate(
+        metal: &MetalComputeBackend,
+        cfg: &Gemma3Config,
+        capacity_tokens: usize,
+    ) -> Result<Self> {
+        let q_len = cfg.n_head * cfg.head_dim_k;
+        let kv_len = cfg.n_head_kv * cfg.head_dim_k;
+        Ok(Self {
+            capacity_tokens,
+            x: metal.alloc_shared_f32(capacity_tokens * cfg.n_embd)?,
+            norm: metal.alloc_shared_f32(capacity_tokens * cfg.n_embd)?,
+            q: metal.alloc_shared_f32(capacity_tokens * q_len)?,
+            k: metal.alloc_shared_f32(capacity_tokens * kv_len)?,
+            v: metal.alloc_shared_f32(capacity_tokens * kv_len)?,
+            attn_out: metal.alloc_shared_f32(capacity_tokens * q_len)?,
+            proj: metal.alloc_shared_f32(capacity_tokens * cfg.n_embd)?,
+            ffn_gate: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
+            ffn_up: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
+            ffn_hidden: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
+        })
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.x.byte_len()
+            + self.norm.byte_len()
+            + self.q.byte_len()
+            + self.k.byte_len()
+            + self.v.byte_len()
+            + self.attn_out.byte_len()
+            + self.proj.byte_len()
+            + self.ffn_gate.byte_len()
+            + self.ffn_up.byte_len()
+            + self.ffn_hidden.byte_len()
+    }
+}
+
+#[derive(Clone)]
+struct Gemma3MetalSwaCheckpoint {
+    seq_len: usize,
+    token_hash: u64,
+    had_swa_eviction: bool,
+    /// Snapshotted raw bytes `(layer_idx, k_bytes, v_bytes)` ONLY for local SWA
+    /// layers (global layers are strictly append-only and never duplicated).
+    swa_layers: Vec<(usize, Vec<u8>, Vec<u8>)>,
+}
+
+#[derive(Clone)]
+enum Gemma3PrefixCheckpoint {
+    Cpu(KvPrefixCheckpoint),
+    Metal(Gemma3MetalSwaCheckpoint),
+}
+
+impl Gemma3PrefixCheckpoint {
+    #[inline]
+    fn seq_len(&self) -> usize {
+        match self {
+            Self::Cpu(c) => c.seq_len(),
+            Self::Metal(c) => c.seq_len,
+        }
+    }
+
+    #[inline]
+    fn token_hash(&self) -> u64 {
+        match self {
+            Self::Cpu(c) => c.token_hash(),
+            Self::Metal(c) => c.token_hash,
+        }
+    }
+}
+
+/// Persistent single-command-buffer Apple Metal GPU decode & batched prefill
+/// state for Gemma 3 / FunctionGemma with lazy per-layer SWA-capped `F16` or
+/// 4-bit `RotatedQ4_0` GPU KV buffers.
+///
+/// **CRITICAL DROP ORDER**: `metal_decode: Option<Gemma3MetalDecodeState>`
+/// MUST be declared strictly BEFORE `gpu: Option<GpuComputeExecutor>` AND
+/// strictly BEFORE `gguf: GgufModelFile` on [`NativeGemma3Engine`] so every
+/// owned `MTLBuffer` releases prior to `MTLCommandQueue`/`MTLDevice` teardown
+/// and prior to `mmap` unmap.
+struct Gemma3MetalDecodeState {
+    kv_precision: Gemma3MetalKvPrecision,
+    layers: Vec<Gemma3MetalLayerKv>,
+    x: MetalBuffer,
+    norm: MetalBuffer,
+    q: MetalBuffer,
+    k: MetalBuffer,
+    v: MetalBuffer,
+    attn_out: MetalBuffer,
+    proj: MetalBuffer,
+    ffn_gate: MetalBuffer,
+    ffn_up: MetalBuffer,
+    ffn_hidden: MetalBuffer,
+    logits: MetalBuffer,
+    prefill: Option<Gemma3MetalPrefillScratch>,
+    gpu_seq_len: usize,
+    had_swa_eviction: bool,
+    n_head_kv: usize,
+    head_dim: usize,
+}
+
+impl Gemma3MetalDecodeState {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        metal: &MetalComputeBackend,
+        weight_region: &MetalWeightRegion,
+        config: &Gemma3Config,
+        chosen_precision: KvPrecision,
+        output_weight: &MatrixRef,
+        output_norm_ref: DenseTensorRef,
+        layers: &[Gemma3LayerWeights],
+    ) -> Result<Option<Self>> {
+        // 1. Validate architectural kernel bounds.
+        if config.head_dim_k == 0
+            || config.head_dim_k > 512
+            || !config.head_dim_k.is_multiple_of(2)
+            || config.head_dim_k != config.head_dim_v
+        {
+            tracing::debug!(
+                head_dim_k = config.head_dim_k,
+                head_dim_v = config.head_dim_v,
+                "Gemma3 Metal single-CB disabled: head_dim outside GPU kernel bounds"
+            );
+            return Ok(None);
+        }
+        if config.rope_dim == 0
+            || config.rope_dim > config.head_dim_k
+            || !config.rope_dim.is_multiple_of(2)
+        {
+            tracing::debug!(
+                rope_dim = config.rope_dim,
+                head_dim = config.head_dim_k,
+                "Gemma3 Metal single-CB disabled: invalid rope_dim"
+            );
+            return Ok(None);
+        }
+        if !config.query_pre_attn_scalar.is_finite()
+            || config.query_pre_attn_scalar <= 0.0
+            || !config.rms_eps.is_finite()
+            || config.rms_eps <= 0.0
+            || !config.rope_freq_base_global.is_finite()
+            || config.rope_freq_base_global <= 0.0
+            || !config.rope_freq_base_local.is_finite()
+            || config.rope_freq_base_local <= 0.0
+            || !config.rope_scaling_factor.is_finite()
+            || config.rope_scaling_factor <= 0.0
+            || !config.attn_logit_softcapping.is_finite()
+            || !config.final_logit_softcapping.is_finite()
+        {
+            tracing::debug!(
+                "Gemma3 Metal single-CB disabled: non-finite or non-positive Gemma3 scalar parameter"
+            );
+            return Ok(None);
+        }
+
+        // 2. Verify EVERY matrix & dense norm tensor resolves cleanly inside a
+        //    single MetalWeightRegion chunk and uses a supported GPU format.
+        let check_mat = |mat: &MatrixRef| -> bool {
+            MetalComputeBackend::supports_qtype(mat.qtype)
+                && !mat.range.is_empty()
+                && u32::try_from(mat.in_cols).is_ok()
+                && u32::try_from(mat.out_rows).is_ok()
+                && metal_range_within_single_chunk(
+                    metal,
+                    weight_region,
+                    mat.range.start,
+                    mat.range.len(),
+                )
+        };
+        let check_dense = |dref: DenseTensorRef| -> bool {
+            dref.is_metal_dense_eligible()
+                && metal_range_within_single_chunk(
+                    metal,
+                    weight_region,
+                    dref.byte_offset,
+                    dref.byte_len,
+                )
+        };
+
+        if !check_mat(output_weight) || !check_dense(output_norm_ref) {
+            tracing::debug!(
+                "Gemma3 Metal single-CB disabled: output_weight or output_norm not single-chunk GPU eligible"
+            );
+            return Ok(None);
+        }
+        for (l, layer) in layers.iter().enumerate() {
+            let ok = check_dense(layer.attn_norm_ref)
+                && check_dense(layer.attn_q_norm_ref)
+                && check_dense(layer.attn_k_norm_ref)
+                && check_dense(layer.post_attention_norm_ref)
+                && check_dense(layer.ffn_norm_ref)
+                && check_dense(layer.post_ffw_norm_ref)
+                && check_mat(&layer.attn_q)
+                && check_mat(&layer.attn_k)
+                && check_mat(&layer.attn_v)
+                && check_mat(&layer.attn_output)
+                && check_mat(&layer.ffn_gate)
+                && check_mat(&layer.ffn_up)
+                && check_mat(&layer.ffn_down);
+            if !ok {
+                tracing::debug!(
+                    layer = l,
+                    "Gemma3 Metal single-CB disabled: layer tensor not single-chunk GPU eligible"
+                );
+                return Ok(None);
+            }
+        }
+
+        // 3. Measured per-layer GPU KV capacity & working-set check (AGENTS.md Rule 4).
+        let kv_precision = Gemma3MetalKvPrecision::from_kv_precision(chosen_precision);
+        let bytes_per_head = kv_precision.bytes_per_head(config.head_dim_k);
+        let info = metal.device_info();
+        let mut gpu_layers = Vec::with_capacity(config.n_layers);
+        let mut total_kv_bytes = 0u64;
+
+        for l in 0..config.n_layers {
+            let is_global = config.is_global_layer(l);
+            let kv_capacity = if is_global {
+                config.max_context
+            } else {
+                config.sliding_window.min(config.max_context)
+            };
+            let buf_bytes = kv_capacity
+                .checked_mul(config.n_head_kv)
+                .and_then(|n| n.checked_mul(bytes_per_head))
+                .ok_or_else(|| anyhow::anyhow!("Gemma3 GPU KV buffer byte size overflow"))?;
+            if info.max_buffer_length > 0 && (buf_bytes as u64) > info.max_buffer_length {
+                tracing::debug!(
+                    layer = l,
+                    buf_bytes,
+                    max_buffer_length = info.max_buffer_length,
+                    "Gemma3 Metal single-CB disabled: per-layer GPU KV buffer exceeds maxBufferLength"
+                );
+                return Ok(None);
+            }
+            total_kv_bytes = total_kv_bytes.saturating_add((buf_bytes as u64).saturating_mul(2));
+            gpu_layers.push(Gemma3MetalLayerKv {
+                is_global,
+                kv_capacity,
+                buf_bytes,
+                k_cache: None,
+                v_cache: None,
+            });
+        }
+
+        let max_state_budget = if info.recommended_max_working_set_bytes > 0 {
+            let remaining = info
+                .recommended_max_working_set_bytes
+                .saturating_sub(weight_region.byte_len() as u64);
+            (remaining.saturating_mul(7) / 10).max(64 * 1024 * 1024)
+        } else {
+            4u64 * 1024 * 1024 * 1024
+        };
+        if total_kv_bytes > max_state_budget {
+            tracing::debug!(
+                total_kv_bytes,
+                max_state_budget,
+                max_context = config.max_context,
+                kv_precision = %kv_precision.as_kv_precision(),
+                "Gemma3 Metal single-CB disabled: GPU KV footprint exceeds working-set budget"
+            );
+            return Ok(None);
+        }
+
+        let q_len = config.n_head * config.head_dim_k;
+        let kv_len = config.n_head_kv * config.head_dim_k;
+
+        tracing::info!(
+            gpu = %info.name,
+            zero_copy = weight_region.is_zero_copy(),
+            n_layers = config.n_layers,
+            kv_precision = %kv_precision.as_kv_precision(),
+            max_kv_mib = total_kv_bytes as f64 / (1024.0 * 1024.0),
+            "NativeGemma3Engine activated single-command-buffer Metal GPU decode"
+        );
+
+        Ok(Some(Self {
+            kv_precision,
+            layers: gpu_layers,
+            x: metal.alloc_shared_f32(config.n_embd)?,
+            norm: metal.alloc_shared_f32(config.n_embd)?,
+            q: metal.alloc_shared_f32(q_len)?,
+            k: metal.alloc_shared_f32(kv_len)?,
+            v: metal.alloc_shared_f32(kv_len)?,
+            attn_out: metal.alloc_shared_f32(q_len)?,
+            proj: metal.alloc_shared_f32(config.n_embd)?,
+            ffn_gate: metal.alloc_shared_f32(config.n_ff)?,
+            ffn_up: metal.alloc_shared_f32(config.n_ff)?,
+            ffn_hidden: metal.alloc_shared_f32(config.n_ff)?,
+            logits: metal.alloc_shared_f32(config.vocab_size)?,
+            prefill: None,
+            gpu_seq_len: 0,
+            had_swa_eviction: false,
+            n_head_kv: config.n_head_kv,
+            head_dim: config.head_dim_k,
+        }))
+    }
+
+    fn ensure_kv_allocated(&mut self, metal: &MetalComputeBackend) -> Result<()> {
+        for layer in &mut self.layers {
+            if layer.k_cache.is_none() {
+                layer.k_cache = Some(match self.kv_precision {
+                    Gemma3MetalKvPrecision::F16 => metal
+                        .alloc_shared_f16(layer.kv_capacity * self.n_head_kv * self.head_dim)?,
+                    Gemma3MetalKvPrecision::RotatedQ4_0 => {
+                        metal.alloc_shared_bytes(layer.buf_bytes)?
+                    }
+                });
+            }
+            if layer.v_cache.is_none() {
+                layer.v_cache = Some(match self.kv_precision {
+                    Gemma3MetalKvPrecision::F16 => metal
+                        .alloc_shared_f16(layer.kv_capacity * self.n_head_kv * self.head_dim)?,
+                    Gemma3MetalKvPrecision::RotatedQ4_0 => {
+                        metal.alloc_shared_bytes(layer.buf_bytes)?
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_prefill_scratch(
+        &mut self,
+        metal: &MetalComputeBackend,
+        cfg: &Gemma3Config,
+        min_tokens: usize,
+    ) -> Result<()> {
+        let need_alloc = match &self.prefill {
+            Some(pf) => pf.capacity_tokens < min_tokens,
+            None => true,
+        };
+        if need_alloc {
+            let cap = min_tokens.max(METAL_PREFILL_BATCH_SIZE);
+            self.prefill = Some(Gemma3MetalPrefillScratch::allocate(metal, cfg, cap)?);
+        }
+        Ok(())
+    }
+
+    /// Release all lazy GPU KV buffers back to Metal UMA (reclaiming to 0 bytes)
+    /// and reset sequence tracking.
+    fn reset_state(&mut self) {
+        for layer in &mut self.layers {
+            layer.k_cache = None;
+            layer.v_cache = None;
+        }
+        self.gpu_seq_len = 0;
+        self.had_swa_eviction = false;
+    }
+
+    /// Reset logical sequence counters without releasing warm GPU KV buffers.
+    fn clear_seq(&mut self) {
+        self.gpu_seq_len = 0;
+        self.had_swa_eviction = false;
+    }
+
+    fn record_written_pos(&mut self, max_pos: usize) {
+        self.gpu_seq_len = self.gpu_seq_len.max(max_pos + 1);
+        for layer in &self.layers {
+            if !layer.is_global && max_pos >= layer.kv_capacity {
+                self.had_swa_eviction = true;
+                break;
+            }
+        }
+    }
+
+    fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
+        if target_seq_len > self.gpu_seq_len {
+            return false;
+        }
+        if target_seq_len > 0
+            && self
+                .layers
+                .iter()
+                .any(|l| l.k_cache.is_none() || l.v_cache.is_none())
+        {
+            return false;
+        }
+        if target_seq_len == self.gpu_seq_len {
+            return true;
+        }
+        if self.had_swa_eviction {
+            return false;
+        }
+        for layer in &self.layers {
+            if !layer.is_global && self.gpu_seq_len > layer.kv_capacity {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len == 0 {
+            self.reset_state();
+            return;
+        }
+        self.gpu_seq_len = self.gpu_seq_len.min(new_seq_len);
+    }
+
+    fn capture_swa_checkpoint(&self, token_hash: u64) -> Result<Gemma3MetalSwaCheckpoint> {
+        let mut swa_layers = Vec::new();
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if !layer.is_global {
+                if let (Some(k_buf), Some(v_buf)) = (&layer.k_cache, &layer.v_cache) {
+                    swa_layers.push((
+                        idx,
+                        k_buf.as_slice::<u8>()?.to_vec(),
+                        v_buf.as_slice::<u8>()?.to_vec(),
+                    ));
+                } else if self.gpu_seq_len > 0 {
+                    bail!("cannot capture Gemma3 Metal SWA checkpoint: layer {idx} KV unallocated");
+                }
+            }
+        }
+        Ok(Gemma3MetalSwaCheckpoint {
+            seq_len: self.gpu_seq_len,
+            token_hash,
+            had_swa_eviction: self.had_swa_eviction,
+            swa_layers,
+        })
+    }
+
+    fn restore_swa_checkpoint(&mut self, ckpt: &Gemma3MetalSwaCheckpoint) -> Result<()> {
+        ensure!(
+            ckpt.seq_len <= self.gpu_seq_len,
+            "cannot restore Gemma3 Metal SWA checkpoint at seq_len={} past current gpu_seq_len={}",
+            ckpt.seq_len,
+            self.gpu_seq_len
+        );
+        if ckpt.seq_len > 0 {
+            for (idx, layer) in self.layers.iter().enumerate() {
+                ensure!(
+                    layer.k_cache.is_some() && layer.v_cache.is_some(),
+                    "cannot restore Gemma3 Metal SWA checkpoint: layer {idx} KV buffer was cleared"
+                );
+            }
+        }
+        let expected_swa_count = self.layers.iter().filter(|l| !l.is_global).count();
+        ensure!(
+            ckpt.swa_layers.len() == expected_swa_count,
+            "Gemma3 Metal SWA checkpoint layer count {} != expected {expected_swa_count}",
+            ckpt.swa_layers.len()
+        );
+        for (idx, k_snap, v_snap) in &ckpt.swa_layers {
+            let layer = self.layers.get(*idx).ok_or_else(|| {
+                anyhow::anyhow!("Gemma3 Metal SWA checkpoint layer {idx} out of bounds")
+            })?;
+            ensure!(
+                !layer.is_global,
+                "Gemma3 Metal SWA checkpoint references global layer {idx}"
+            );
+            let k_buf = layer
+                .k_cache
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("layer {idx} k_cache unallocated"))?;
+            let v_buf = layer
+                .v_cache
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("layer {idx} v_cache unallocated"))?;
+            ensure!(
+                k_buf.byte_len() == k_snap.len() && v_buf.byte_len() == v_snap.len(),
+                "Gemma3 Metal SWA checkpoint byte length mismatch at layer {idx}"
+            );
+        }
+        for (idx, k_snap, v_snap) in &ckpt.swa_layers {
+            let layer = &mut self.layers[*idx];
+            layer
+                .k_cache
+                .as_mut()
+                .expect("validated allocated")
+                .as_mut_slice::<u8>()?
+                .copy_from_slice(k_snap);
+            layer
+                .v_cache
+                .as_mut()
+                .expect("validated allocated")
+                .as_mut_slice::<u8>()?
+                .copy_from_slice(v_snap);
+        }
+        self.gpu_seq_len = ckpt.seq_len;
+        self.had_swa_eviction = ckpt.had_swa_eviction;
+        Ok(())
+    }
+
+    fn kv_stats(&self, config: &Gemma3Config) -> KvCacheStats {
+        let precision = self.kv_precision.as_kv_precision();
+        let bytes_per_head = self.kv_precision.bytes_per_head(config.head_dim_k);
+        let mut allocated_bytes = 0usize;
+        let mut logical_f32_bytes = 0usize;
+        let mut swa_saved_bytes = 0usize;
+        let mut pages_allocated = 0usize;
+
+        for layer in &self.layers {
+            let layer_alloc = layer
+                .k_cache
+                .as_ref()
+                .map_or(0, MetalBuffer::byte_len)
+                .saturating_add(layer.v_cache.as_ref().map_or(0, MetalBuffer::byte_len));
+            allocated_bytes = allocated_bytes.saturating_add(layer_alloc);
+
+            if layer_alloc > 0 && self.gpu_seq_len > 0 {
+                let stored_slots = self.gpu_seq_len.min(layer.kv_capacity);
+                pages_allocated =
+                    pages_allocated.saturating_add(stored_slots.div_ceil(DEFAULT_KV_PAGE_TOKENS));
+            }
+
+            let layer_logical_f32 = self
+                .gpu_seq_len
+                .saturating_mul(2)
+                .saturating_mul(config.n_head_kv)
+                .saturating_mul(config.head_dim_k)
+                .saturating_mul(std::mem::size_of::<f32>());
+            logical_f32_bytes = logical_f32_bytes.saturating_add(layer_logical_f32);
+
+            if !layer.is_global {
+                let evicted = self.gpu_seq_len.saturating_sub(layer.kv_capacity);
+                let saved = evicted
+                    .saturating_mul(2)
+                    .saturating_mul(config.n_head_kv)
+                    .saturating_mul(bytes_per_head);
+                swa_saved_bytes = swa_saved_bytes.saturating_add(saved);
+            }
+        }
+
+        let compression_ratio = if allocated_bytes == 0 {
+            1.0
+        } else {
+            (logical_f32_bytes as f64) / (allocated_bytes as f64)
+        };
+
+        KvCacheStats {
+            precision,
+            seq_len: self.gpu_seq_len,
+            max_context: config.max_context,
+            allocated_bytes,
+            logical_f32_bytes,
+            swa_saved_bytes,
+            compression_ratio,
+            pages_allocated,
+            recurrent_state_bytes: 0,
+        }
+    }
+}
+
+// ============================================================================
 // Pure-Rust Gemma 3 Neural Inference Engine
 // ============================================================================
 
 /// Pure-Rust in-process Gemma 3 neural inference engine (`EngineKind::InProcessRust`).
 pub struct NativeGemma3Engine {
     // SAFETY: Rust drops struct fields strictly top-to-bottom:
-    // 1. `metal_scratch` drops its shared `MTLBuffer` handles BEFORE `gpu`
-    //    releases `MetalComputeBackend`'s `MTLCommandQueue` / `MTLDevice`.
+    // 1. `metal_decode` and `metal_scratch` drop all owned `MTLBuffer` handles
+    //    BEFORE `gpu` releases `MetalComputeBackend`'s `MTLCommandQueue` / `MTLDevice`.
     // 2. `gpu` MUST be declared BEFORE `gguf` so `GpuComputeExecutor`'s
     //    zero-copy weight mapping (`MetalWeightRegion` / `AmdWeightBacking::Uma`)
     //    is released BEFORE `GgufModelFile` unmaps the backing `mmap`.
+    metal_decode: Option<Gemma3MetalDecodeState>,
     metal_scratch: Option<MetalScratchBuffers>,
     gpu: Option<GpuComputeExecutor>,
     gguf: GgufModelFile,
@@ -1907,10 +2568,11 @@ pub struct NativeGemma3Engine {
     token_embd: MatrixRef,
     output_weight: MatrixRef,
     output_norm: Vec<f32>,
+    output_norm_ref: DenseTensorRef,
     layers: Vec<Gemma3LayerWeights>,
     kv_cache: KvCache,
     cached_prompt_tokens: Vec<u32>,
-    cached_prefix_checkpoint: Option<KvPrefixCheckpoint>,
+    cached_prefix_checkpoint: Option<Gemma3PrefixCheckpoint>,
     inv_freq_global: Vec<f64>,
     inv_freq_local: Vec<f64>,
     scratch: ScratchBuffers,
@@ -1978,6 +2640,24 @@ impl NativeGemma3Engine {
         device_pref: ComputeDevicePreference,
         gpu_min_batch_ops: usize,
     ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_inner(
+            gguf,
+            max_context,
+            kv_precision,
+            device_pref,
+            gpu_min_batch_ops,
+            gemma3_metal_single_cb_enabled(),
+        )
+    }
+
+    fn from_gguf_with_kv_and_device_inner(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        device_pref: ComputeDevicePreference,
+        gpu_min_batch_ops: usize,
+        enable_metal_single_cb: bool,
+    ) -> Result<Self> {
         let mut config = Gemma3Config::from_gguf(&gguf, max_context)?;
         ensure!(
             config.head_dim_k == config.head_dim_v,
@@ -1995,7 +2675,8 @@ impl NativeGemma3Engine {
         } else {
             token_embd.clone()
         };
-        let output_norm = load_norm_vector(&gguf, "output_norm.weight", config.n_embd)?;
+        let (output_norm, output_norm_ref) =
+            load_norm_vector_with_ref(&gguf, "output_norm.weight", config.n_embd)?;
 
         let q_out = config.n_head * config.head_dim_k;
         let k_out = config.n_head_kv * config.head_dim_k;
@@ -2006,8 +2687,11 @@ impl NativeGemma3Engine {
         let mut layer_specs = Vec::with_capacity(config.n_layers);
 
         for l in 0..config.n_layers {
-            let attn_norm =
-                load_norm_vector(&gguf, &format!("blk.{l}.attn_norm.weight"), config.n_embd)?;
+            let (attn_norm, attn_norm_ref) = load_norm_vector_with_ref(
+                &gguf,
+                &format!("blk.{l}.attn_norm.weight"),
+                config.n_embd,
+            )?;
             let attn_q = MatrixRef::resolve(
                 &gguf,
                 &format!("blk.{l}.attn_q.weight"),
@@ -2026,12 +2710,12 @@ impl NativeGemma3Engine {
                 config.n_embd,
                 v_out,
             )?;
-            let attn_q_norm = load_norm_vector(
+            let (attn_q_norm, attn_q_norm_ref) = load_norm_vector_with_ref(
                 &gguf,
                 &format!("blk.{l}.attn_q_norm.weight"),
                 config.head_dim_k,
             )?;
-            let attn_k_norm = load_norm_vector(
+            let (attn_k_norm, attn_k_norm_ref) = load_norm_vector_with_ref(
                 &gguf,
                 &format!("blk.{l}.attn_k_norm.weight"),
                 config.head_dim_k,
@@ -2042,13 +2726,16 @@ impl NativeGemma3Engine {
                 o_in,
                 config.n_embd,
             )?;
-            let post_attention_norm = load_norm_vector(
+            let (post_attention_norm, post_attention_norm_ref) = load_norm_vector_with_ref(
                 &gguf,
                 &format!("blk.{l}.post_attention_norm.weight"),
                 config.n_embd,
             )?;
-            let ffn_norm =
-                load_norm_vector(&gguf, &format!("blk.{l}.ffn_norm.weight"), config.n_embd)?;
+            let (ffn_norm, ffn_norm_ref) = load_norm_vector_with_ref(
+                &gguf,
+                &format!("blk.{l}.ffn_norm.weight"),
+                config.n_embd,
+            )?;
             let ffn_gate = MatrixRef::resolve(
                 &gguf,
                 &format!("blk.{l}.ffn_gate.weight"),
@@ -2067,7 +2754,7 @@ impl NativeGemma3Engine {
                 config.n_ff,
                 config.n_embd,
             )?;
-            let post_ffw_norm = load_norm_vector(
+            let (post_ffw_norm, post_ffw_norm_ref) = load_norm_vector_with_ref(
                 &gguf,
                 &format!("blk.{l}.post_ffw_norm.weight"),
                 config.n_embd,
@@ -2075,18 +2762,24 @@ impl NativeGemma3Engine {
 
             layers.push(Gemma3LayerWeights {
                 attn_norm,
+                attn_norm_ref,
                 attn_q,
                 attn_k,
                 attn_v,
                 attn_q_norm,
+                attn_q_norm_ref,
                 attn_k_norm,
+                attn_k_norm_ref,
                 attn_output,
                 post_attention_norm,
+                post_attention_norm_ref,
                 ffn_norm,
+                ffn_norm_ref,
                 ffn_gate,
                 ffn_up,
                 ffn_down,
                 post_ffw_norm,
+                post_ffw_norm_ref,
             });
 
             if config.is_global_layer(l) {
@@ -2159,16 +2852,17 @@ impl NativeGemma3Engine {
             .to_string();
 
         // Initialize unified GPU executor last so earlier validation failures
-        // avoid device/shader setup and drop order (`metal_scratch` -> `gpu` ->
-        // `gguf`) is guaranteed.
+        // avoid device/shader setup and drop order (`metal_decode` ->
+        // `metal_scratch` -> `gpu` -> `gguf`) is guaranteed.
         //
         // Explicit Metal / CUDA / AmdMlir propagate errors fail-closed (`?`);
         // Auto tries Metal -> CUDA -> AMD -> CPU; Cpu returns Ok(None).
         //
-        // SAFETY: `gpu` is stored strictly BEFORE `gguf` in `NativeGemma3Engine`,
-        // so any zero-copy UMA mapping over `gguf.raw_bytes()` drops before
-        // `gguf` unmaps the backing `mmap`. Any early `?` error below drops
-        // `gpu` while `gguf` is still live.
+        // SAFETY: `metal_decode`, `metal_scratch`, and `gpu` are stored strictly
+        // BEFORE `gguf` in `NativeGemma3Engine`, so all owned `MTLBuffer`s and
+        // zero-copy UMA mappings over `gguf.raw_bytes()` drop before `gguf`
+        // unmaps the backing `mmap`. Any early `?` error below drops `gpu`
+        // while `gguf` is still live.
         let gpu = unsafe {
             GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())?
         };
@@ -2193,7 +2887,36 @@ impl NativeGemma3Engine {
             any_layer || can_dispatch_gpu_group(exec, gpu_min_batch_ops, 1, &[&output_weight])
         });
 
-        let metal_scratch = if gpu_dispatches_any {
+        let metal_decode = if enable_metal_single_cb && gpu_dispatches_any {
+            if let Some((backend, weight_region)) =
+                gpu.as_ref().and_then(GpuComputeExecutor::as_metal)
+            {
+                match Gemma3MetalDecodeState::try_new(
+                    backend,
+                    weight_region,
+                    &config,
+                    chosen_precision,
+                    &output_weight,
+                    output_norm_ref,
+                    &layers,
+                ) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "NativeGemma3Engine single-CB Metal decode init failed; falling back to per-op GPU/CPU path"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let metal_scratch = if gpu_dispatches_any && metal_decode.is_none() {
             if let Some((backend, _)) = gpu.as_ref().and_then(GpuComputeExecutor::as_metal) {
                 match MetalScratchBuffers::new(backend, &config) {
                     Ok(ms) => Some(ms),
@@ -2224,11 +2947,13 @@ impl NativeGemma3Engine {
                 zero_copy = exec.is_zero_copy(),
                 min_batch_ops = gpu_min_batch_ops,
                 dispatches_any = gpu_dispatches_any,
+                metal_single_cb = metal_decode.is_some(),
                 "initialized GPU compute executor for NativeGemma3Engine"
             );
         }
 
         Ok(Self {
+            metal_decode,
             metal_scratch,
             gpu,
             gguf,
@@ -2242,6 +2967,7 @@ impl NativeGemma3Engine {
             token_embd,
             output_weight,
             output_norm,
+            output_norm_ref,
             layers,
             kv_cache,
             cached_prompt_tokens: Vec::new(),
@@ -2273,12 +2999,18 @@ impl NativeGemma3Engine {
     /// otherwise honestly reports [`ComputeBackendKind::CpuSimd`]
     /// (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
-        if self.gpu_dispatches_any {
+        if self.metal_decode.is_some() || self.gpu_dispatches_any {
             if let Some(gpu) = &self.gpu {
                 return gpu.kind();
             }
         }
         ComputeBackendKind::CpuSimd
+    }
+
+    /// Returns `true` when the single-command-buffer full-GPU Metal decode and
+    /// batched prefill pipeline is active.
+    pub fn uses_metal_single_cb(&self) -> bool {
+        self.metal_decode.is_some()
     }
 
     /// Model display/catalog identifier parsed from `general.name` (or file stem).
@@ -2291,14 +3023,19 @@ impl NativeGemma3Engine {
         self.config.max_context
     }
 
-    /// Measured runtime telemetry for the paged, quantized KV cache.
+    /// Measured runtime telemetry for the paged, quantized KV cache (or live
+    /// GPU `F16` / `RotatedQ4_0` KV buffers when Metal single-CB is active).
     pub fn kv_stats(&self) -> KvCacheStats {
-        self.kv_cache.stats()
+        if let Some(md) = &self.metal_decode {
+            md.kv_stats(&self.config)
+        } else {
+            self.kv_cache.stats()
+        }
     }
 
-    /// Total heap bytes currently allocated for KV-cache pages across all layers.
+    /// Total heap/UMA bytes currently allocated for KV-cache storage across all layers.
     pub fn kv_cache_bytes(&self) -> usize {
-        self.kv_cache.stats().allocated_bytes
+        self.kv_stats().allocated_bytes
     }
 
     /// Whether this engine supports multi-turn KV prefix reuse across requests.
@@ -2306,10 +3043,19 @@ impl NativeGemma3Engine {
         true
     }
 
+    #[inline]
+    fn live_seq_len(&self) -> usize {
+        if let Some(md) = &self.metal_decode {
+            md.gpu_seq_len
+        } else {
+            self.kv_cache.seq_len()
+        }
+    }
+
     /// Number of tokens currently retained in the live KV prefix cache
     /// (always matching `kv_stats().seq_len` when synchronized).
     pub fn cached_prefix_len(&self) -> usize {
-        if self.cached_prompt_tokens.len() == self.kv_cache.seq_len() {
+        if self.cached_prompt_tokens.len() == self.live_seq_len() {
             self.cached_prompt_tokens.len()
         } else {
             0
@@ -2317,10 +3063,13 @@ impl NativeGemma3Engine {
     }
 
     /// Clear all KV-cache state, invalidate any prefix checkpoint, and reclaim
-    /// allocated pages back to the allocator.
+    /// allocated CPU pages and Metal GPU UMA KV buffers back to 0 bytes.
     pub fn reset_kv(&mut self) {
         self.kv_cache.clear();
         self.kv_cache.shrink_to_fit();
+        if let Some(md) = &mut self.metal_decode {
+            md.reset_state();
+        }
         self.cached_prompt_tokens.clear();
         self.cached_prefix_checkpoint = None;
     }
@@ -2330,9 +3079,56 @@ impl NativeGemma3Engine {
         self.reset_kv();
     }
 
+    fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
+        if let Some(md) = &self.metal_decode {
+            md.can_truncate_prefix_losslessly(target_seq_len)
+        } else {
+            self.kv_cache.can_truncate_prefix_losslessly(target_seq_len)
+        }
+    }
+
+    fn truncate_prefix(&mut self, new_seq_len: usize) {
+        if let Some(md) = &mut self.metal_decode {
+            md.truncate(new_seq_len);
+        } else {
+            self.kv_cache.truncate(new_seq_len);
+        }
+    }
+
+    fn capture_prefix_checkpoint(&self, token_hash: u64) -> Option<Gemma3PrefixCheckpoint> {
+        if let Some(md) = &self.metal_decode {
+            md.capture_swa_checkpoint(token_hash)
+                .ok()
+                .map(Gemma3PrefixCheckpoint::Metal)
+        } else {
+            Some(Gemma3PrefixCheckpoint::Cpu(
+                self.kv_cache
+                    .capture_prefix_checkpoint_with_hash(token_hash),
+            ))
+        }
+    }
+
+    fn restore_prefix_checkpoint(&mut self, ckpt: &Gemma3PrefixCheckpoint) -> Result<()> {
+        match (&mut self.metal_decode, ckpt) {
+            (Some(md), Gemma3PrefixCheckpoint::Metal(mckpt)) => md.restore_swa_checkpoint(mckpt),
+            (None, Gemma3PrefixCheckpoint::Cpu(cckpt)) => {
+                self.kv_cache.restore_prefix_checkpoint(cckpt)
+            }
+            _ => bail!("Gemma 3 prefix checkpoint backend mismatch"),
+        }
+    }
+
     /// Run one autoregressive forward step for `token_id` at sequence position
     /// `pos` and return the final vocabulary logits slice.
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
+        self.cached_prompt_tokens.clear();
+        self.cached_prefix_checkpoint = None;
+        if pos == 0 {
+            self.kv_cache.clear();
+            if let Some(md) = &mut self.metal_decode {
+                md.clear_seq();
+            }
+        }
         self.forward_step(token_id, pos, true)?;
         Ok(&self.scratch.logits)
     }
@@ -2409,6 +3205,16 @@ impl NativeGemma3Engine {
             "sequence position {pos} reached max_context {}",
             self.config.max_context
         );
+
+        if self.metal_decode.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .is_some()
+        {
+            return self.forward_step_metal_single_cb(token_id, pos, compute_logits);
+        }
 
         let raw_file = self.gguf.raw_bytes();
         let n_embd = self.config.n_embd;
@@ -2563,7 +3369,6 @@ impl NativeGemma3Engine {
                 &self.scratch.q,
                 &self.scratch.k,
                 &self.scratch.v,
-                &mut self.scratch.attn_scores,
                 &mut self.scratch.kv_head_scratch,
                 &mut self.scratch.attn_ctx,
             )?;
@@ -2712,6 +3517,836 @@ impl NativeGemma3Engine {
         Ok(())
     }
 
+    /// Full-layer single-command-buffer Apple Metal GPU decode step for Gemma 3:
+    /// looks up `token_embd[token_id] * sqrt(n_embd)` into UMA `md.x`, encodes
+    /// ALL transformer layers (`attn_norm`, concurrent `Q/K/V`, fused QK-norm +
+    /// dual-theta NeoX RoPE + SWA/Global `F16`/`RotatedQ4_0` GPU KV write, GPU
+    /// FlashAttention-2 decode, `attn_output` + `post_attention_norm` + residual,
+    /// `ffn_norm` + concurrent `gate/up` + `geglu_mul` + `ffn_down` +
+    /// `post_ffw_norm` + residual) and optional `output_norm` + LM head +
+    /// `final_logit_softcapping` inside ONE `MetalBatchEncoder`, synchronizing
+    /// ONCE via `commit_and_wait()`.
+    fn forward_step_metal_single_cb(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        compute_logits: bool,
+    ) -> Result<()> {
+        let (metal, weight_region) = self
+            .gpu
+            .as_ref()
+            .and_then(GpuComputeExecutor::as_metal)
+            .ok_or_else(|| anyhow::anyhow!("Metal executor unavailable for Gemma3 single-CB"))?;
+        let md = self
+            .metal_decode
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Gemma3MetalDecodeState not initialized"))?;
+
+        md.ensure_kv_allocated(metal)?;
+
+        let n_embd = self.config.n_embd;
+        let n_ff = self.config.n_ff;
+        let n_head = self.config.n_head;
+        let n_head_kv = self.config.n_head_kv;
+        let head_dim_k = self.config.head_dim_k;
+        let rope_dim = self.config.rope_dim;
+        let rms_eps = self.config.rms_eps;
+        let attn_scale = 1.0f32 / self.config.query_pre_attn_scalar.sqrt();
+        let attn_cap = self.config.attn_logit_softcapping;
+        let use_q4_rot = md.kv_precision.use_q4_rot();
+
+        // 1. Dequantize token embedding directly into shared UMA `md.x` + Gemma 3 sqrt(n_embd) scale.
+        let tok_idx = token_id as usize;
+        let raw_file = self.gguf.raw_bytes();
+        let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+        let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
+        {
+            let x_host = &mut md.x.as_mut_slice::<f32>()?[..n_embd];
+            dequantize_row(self.token_embd.qtype, emb_row, x_host)?;
+            let emb_scale = (n_embd as f32).sqrt();
+            for v in x_host.iter_mut() {
+                *v *= emb_scale;
+            }
+        }
+
+        // 2. Encode ALL transformer blocks + optional LM head in ONE concurrent Metal command buffer.
+        let mut batch = metal.begin_concurrent_batch()?;
+        let end_pos = pos + 1;
+        for (layer, gpu_layer) in self.layers.iter().zip(md.layers.iter()) {
+            let k_cache = gpu_layer.k_cache.as_ref().expect("GPU k_cache allocated");
+            let v_cache = gpu_layer.v_cache.as_ref().expect("GPU v_cache allocated");
+
+            // 2a. Pre-attention RMSNorm (GGUF Gemma 3 weights already have +1.0 baked in).
+            batch.encode_rmsnorm_region(
+                &md.x,
+                0,
+                weight_region,
+                layer.attn_norm_ref.byte_offset,
+                layer.attn_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+
+            // 2b. Concurrent Q/K/V projections.
+            batch.encode_matvec_quant(
+                layer.attn_q.qtype,
+                weight_region,
+                layer.attn_q.range.start,
+                layer.attn_q.out_rows,
+                layer.attn_q.in_cols,
+                &md.norm,
+                0,
+                &md.q,
+                0,
+            )?;
+            batch.encode_matvec_quant(
+                layer.attn_k.qtype,
+                weight_region,
+                layer.attn_k.range.start,
+                layer.attn_k.out_rows,
+                layer.attn_k.in_cols,
+                &md.norm,
+                0,
+                &md.k,
+                0,
+            )?;
+            batch.encode_matvec_quant(
+                layer.attn_v.qtype,
+                weight_region,
+                layer.attn_v.range.start,
+                layer.attn_v.out_rows,
+                layer.attn_v.in_cols,
+                &md.norm,
+                0,
+                &md.v,
+                0,
+            )?;
+            batch.memory_barrier()?;
+
+            // 2c. Per-head Q/K RMSNorm + dual-theta NeoX RoPE + SWA/Global GPU KV write.
+            let (rope_theta, rope_scaling_factor) = if gpu_layer.is_global {
+                (
+                    self.config.rope_freq_base_global,
+                    self.config.rope_scaling_factor,
+                )
+            } else {
+                (self.config.rope_freq_base_local, 1.0f32)
+            };
+            batch.encode_gemma3_qkv_prep_and_kv_write(
+                &md.q,
+                0,
+                &md.k,
+                0,
+                &md.v,
+                0,
+                weight_region,
+                layer.attn_q_norm_ref.byte_offset,
+                layer.attn_q_norm_ref.qtype,
+                layer.attn_k_norm_ref.byte_offset,
+                layer.attn_k_norm_ref.qtype,
+                k_cache,
+                0,
+                v_cache,
+                0,
+                n_head,
+                n_head_kv,
+                head_dim_k,
+                rope_dim,
+                rope_theta,
+                rope_scaling_factor,
+                pos,
+                gpu_layer.kv_capacity,
+                rms_eps,
+                false,
+                use_q4_rot,
+            )?;
+            batch.memory_barrier()?;
+
+            // 2d. GPU FlashAttention-2 decode (F16 or 4-bit RotatedQ4_0).
+            let start_pos = if gpu_layer.is_global {
+                0
+            } else {
+                end_pos.saturating_sub(gpu_layer.kv_capacity)
+            };
+            if use_q4_rot {
+                batch.encode_flash_attn_decode_q4_rot(
+                    &md.q,
+                    0,
+                    k_cache,
+                    0,
+                    v_cache,
+                    0,
+                    &md.attn_out,
+                    0,
+                    n_head,
+                    n_head_kv,
+                    head_dim_k,
+                    start_pos,
+                    end_pos,
+                    gpu_layer.kv_capacity,
+                    attn_scale,
+                    attn_cap,
+                    false,
+                )?;
+            } else {
+                batch.encode_flash_attn_decode_f16(
+                    &md.q,
+                    0,
+                    k_cache,
+                    0,
+                    v_cache,
+                    0,
+                    &md.attn_out,
+                    0,
+                    n_head,
+                    n_head_kv,
+                    head_dim_k,
+                    start_pos,
+                    end_pos,
+                    gpu_layer.kv_capacity,
+                    attn_scale,
+                    attn_cap,
+                    false,
+                )?;
+            }
+            batch.memory_barrier()?;
+
+            // 2e. Output projection -> post_attention_norm -> residual add.
+            batch.encode_matvec_quant(
+                layer.attn_output.qtype,
+                weight_region,
+                layer.attn_output.range.start,
+                layer.attn_output.out_rows,
+                layer.attn_output.in_cols,
+                &md.attn_out,
+                0,
+                &md.proj,
+                0,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_rmsnorm_region(
+                &md.proj,
+                0,
+                weight_region,
+                layer.post_attention_norm_ref.byte_offset,
+                layer.post_attention_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_vec_add(&md.x, 0, &md.norm, 0, n_embd)?;
+            batch.memory_barrier()?;
+
+            // 2f. Pre-FFN RMSNorm -> concurrent gate & up -> GEGLU -> down -> post_ffw_norm -> residual.
+            batch.encode_rmsnorm_region(
+                &md.x,
+                0,
+                weight_region,
+                layer.ffn_norm_ref.byte_offset,
+                layer.ffn_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_matvec_quant(
+                layer.ffn_gate.qtype,
+                weight_region,
+                layer.ffn_gate.range.start,
+                layer.ffn_gate.out_rows,
+                layer.ffn_gate.in_cols,
+                &md.norm,
+                0,
+                &md.ffn_gate,
+                0,
+            )?;
+            batch.encode_matvec_quant(
+                layer.ffn_up.qtype,
+                weight_region,
+                layer.ffn_up.range.start,
+                layer.ffn_up.out_rows,
+                layer.ffn_up.in_cols,
+                &md.norm,
+                0,
+                &md.ffn_up,
+                0,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_geglu_mul(&md.ffn_gate, 0, &md.ffn_up, 0, &md.ffn_hidden, 0, n_ff)?;
+            batch.memory_barrier()?;
+            batch.encode_matvec_quant(
+                layer.ffn_down.qtype,
+                weight_region,
+                layer.ffn_down.range.start,
+                layer.ffn_down.out_rows,
+                layer.ffn_down.in_cols,
+                &md.ffn_hidden,
+                0,
+                &md.proj,
+                0,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_rmsnorm_region(
+                &md.proj,
+                0,
+                weight_region,
+                layer.post_ffw_norm_ref.byte_offset,
+                layer.post_ffw_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_vec_add(&md.x, 0, &md.norm, 0, n_embd)?;
+            batch.memory_barrier()?;
+        }
+
+        // 3. Final RMSNorm + output_weight (or tied token_embd) + optional final logit softcapping.
+        if compute_logits {
+            batch.encode_rmsnorm_region(
+                &md.x,
+                0,
+                weight_region,
+                self.output_norm_ref.byte_offset,
+                self.output_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_matvec_quant(
+                self.output_weight.qtype,
+                weight_region,
+                self.output_weight.range.start,
+                self.output_weight.out_rows,
+                self.output_weight.in_cols,
+                &md.norm,
+                0,
+                &md.logits,
+                0,
+            )?;
+            if self.config.final_logit_softcapping > 0.0 {
+                batch.memory_barrier()?;
+                batch.encode_logit_softcap(
+                    &md.logits,
+                    0,
+                    self.config.vocab_size,
+                    self.config.final_logit_softcapping,
+                )?;
+            }
+        }
+
+        // 4. ONE GPU synchronization for the entire forward pass.
+        batch.commit_and_wait()?;
+        md.record_written_pos(pos);
+
+        if compute_logits {
+            let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
+            self.scratch.logits.copy_from_slice(gpu_logits);
+        }
+
+        Ok(())
+    }
+
+    /// Batched multi-token (`B = 2..=16`) single-command-buffer Apple Metal
+    /// prompt prefill chunk for Gemma 3, keeping `metal_decode` GPU KV buffers
+    /// 100% synchronized across both global and SWA layers (including exact
+    /// causal ring ordering whenever a local SWA window wraps mid-chunk).
+    fn forward_prefill_chunk_metal_single_cb(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        let batch_size = token_ids.len();
+        if batch_size == 0 {
+            return Ok(());
+        }
+        if batch_size == 1 {
+            return self.forward_step_metal_single_cb(token_ids[0], start_pos, compute_last_logits);
+        }
+        if batch_size > METAL_PREFILL_BATCH_SIZE {
+            let mut offset = 0usize;
+            while offset < batch_size {
+                let chunk_len = (batch_size - offset).min(METAL_PREFILL_BATCH_SIZE);
+                let is_last = offset + chunk_len == batch_size;
+                self.forward_prefill_chunk_metal_single_cb(
+                    &token_ids[offset..offset + chunk_len],
+                    start_pos + offset,
+                    compute_last_logits && is_last,
+                )?;
+                offset += chunk_len;
+            }
+            return Ok(());
+        }
+
+        let (metal, weight_region) = self
+            .gpu
+            .as_ref()
+            .and_then(GpuComputeExecutor::as_metal)
+            .ok_or_else(|| anyhow::anyhow!("Metal executor unavailable for Gemma3 prefill"))?;
+        let md = self
+            .metal_decode
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Gemma3MetalDecodeState not initialized"))?;
+
+        md.ensure_kv_allocated(metal)?;
+        md.ensure_prefill_scratch(metal, &self.config, batch_size)?;
+
+        let n_embd = self.config.n_embd;
+        let n_ff = self.config.n_ff;
+        let n_head = self.config.n_head;
+        let n_head_kv = self.config.n_head_kv;
+        let head_dim_k = self.config.head_dim_k;
+        let q_dim = n_head * head_dim_k;
+        let kv_dim = n_head_kv * head_dim_k;
+        let rope_dim = self.config.rope_dim;
+        let rms_eps = self.config.rms_eps;
+        let attn_scale = 1.0f32 / self.config.query_pre_attn_scalar.sqrt();
+        let attn_cap = self.config.attn_logit_softcapping;
+        let use_q4_rot = md.kv_precision.use_q4_rot();
+        let f32_bytes = std::mem::size_of::<f32>();
+
+        // 1. Dequantize all B token embeddings directly into UMA `pf.x` + sqrt(n_embd) scale.
+        let raw_file = self.gguf.raw_bytes();
+        let emb_scale = (n_embd as f32).sqrt();
+        {
+            let pf = md.prefill.as_mut().expect("prefill scratch allocated");
+            let x_host = pf.x.as_mut_slice::<f32>()?;
+            for (t, &tok) in token_ids.iter().enumerate() {
+                let tok_idx = tok as usize;
+                let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+                let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
+                let dst = &mut x_host[t * n_embd..(t + 1) * n_embd];
+                dequantize_row(self.token_embd.qtype, emb_row, dst)?;
+                for v in dst.iter_mut() {
+                    *v *= emb_scale;
+                }
+            }
+        }
+
+        let pf = md.prefill.as_ref().expect("prefill scratch allocated");
+
+        // 2. Encode ALL transformer blocks for the entire B-token chunk in ONE command buffer.
+        let mut batch = metal.begin_concurrent_batch()?;
+        let n_layers = self.layers.len();
+        for (layer_idx, (layer, gpu_layer)) in self.layers.iter().zip(md.layers.iter()).enumerate()
+        {
+            let k_cache = gpu_layer.k_cache.as_ref().expect("GPU k_cache allocated");
+            let v_cache = gpu_layer.v_cache.as_ref().expect("GPU v_cache allocated");
+
+            // 2a. Concurrent pre-attention RMSNorm across all B tokens.
+            for t in 0..batch_size {
+                let off = t * n_embd * f32_bytes;
+                batch.encode_rmsnorm_region(
+                    &pf.x,
+                    off,
+                    weight_region,
+                    layer.attn_norm_ref.byte_offset,
+                    layer.attn_norm_ref.qtype,
+                    &pf.norm,
+                    off,
+                    n_embd,
+                    rms_eps,
+                )?;
+            }
+            batch.memory_barrier()?;
+
+            // 2b. Concurrent multi-token Q/K/V GEMM.
+            batch.encode_matvec_multi_token(
+                layer.attn_q.qtype,
+                weight_region,
+                layer.attn_q.range.start,
+                layer.attn_q.out_rows,
+                layer.attn_q.in_cols,
+                batch_size,
+                &pf.norm,
+                0,
+                &pf.q,
+                0,
+            )?;
+            batch.encode_matvec_multi_token(
+                layer.attn_k.qtype,
+                weight_region,
+                layer.attn_k.range.start,
+                layer.attn_k.out_rows,
+                layer.attn_k.in_cols,
+                batch_size,
+                &pf.norm,
+                0,
+                &pf.k,
+                0,
+            )?;
+            batch.encode_matvec_multi_token(
+                layer.attn_v.qtype,
+                weight_region,
+                layer.attn_v.range.start,
+                layer.attn_v.out_rows,
+                layer.attn_v.in_cols,
+                batch_size,
+                &pf.norm,
+                0,
+                &pf.v,
+                0,
+            )?;
+            batch.memory_barrier()?;
+
+            // 2c & 2d. QK-norm + RoPE + KV write + causal FlashAttention-2.
+            //
+            // On global layers (or local SWA layers before the ring wraps), all
+            // B tokens write strictly disjoint never-read slots so Stage 1
+            // (writes) and Stage 2 (attentions) execute fully concurrently.
+            // Once an SWA ring wraps (`start_pos + batch_size > kv_capacity`),
+            // step strictly per token (`write -> barrier -> attend -> barrier`)
+            // so token `t` never overwrites a ring slot still needed by `t - 1`.
+            let (rope_theta, rope_scaling_factor) = if gpu_layer.is_global {
+                (
+                    self.config.rope_freq_base_global,
+                    self.config.rope_scaling_factor,
+                )
+            } else {
+                (self.config.rope_freq_base_local, 1.0f32)
+            };
+            let can_batch_kv = gpu_layer.is_global
+                || (start_pos.saturating_add(batch_size) <= gpu_layer.kv_capacity);
+
+            if can_batch_kv {
+                for t in 0..batch_size {
+                    let pos = start_pos + t;
+                    batch.encode_gemma3_qkv_prep_and_kv_write(
+                        &pf.q,
+                        t * q_dim * f32_bytes,
+                        &pf.k,
+                        t * kv_dim * f32_bytes,
+                        &pf.v,
+                        t * kv_dim * f32_bytes,
+                        weight_region,
+                        layer.attn_q_norm_ref.byte_offset,
+                        layer.attn_q_norm_ref.qtype,
+                        layer.attn_k_norm_ref.byte_offset,
+                        layer.attn_k_norm_ref.qtype,
+                        k_cache,
+                        0,
+                        v_cache,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim_k,
+                        rope_dim,
+                        rope_theta,
+                        rope_scaling_factor,
+                        pos,
+                        gpu_layer.kv_capacity,
+                        rms_eps,
+                        false,
+                        use_q4_rot,
+                    )?;
+                }
+                batch.memory_barrier()?;
+
+                for t in 0..batch_size {
+                    let end_pos = start_pos + t + 1;
+                    let attn_start = if gpu_layer.is_global {
+                        0
+                    } else {
+                        end_pos.saturating_sub(gpu_layer.kv_capacity)
+                    };
+                    if use_q4_rot {
+                        batch.encode_flash_attn_decode_q4_rot(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &pf.attn_out,
+                            t * q_dim * f32_bytes,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            attn_start,
+                            end_pos,
+                            gpu_layer.kv_capacity,
+                            attn_scale,
+                            attn_cap,
+                            false,
+                        )?;
+                    } else {
+                        batch.encode_flash_attn_decode_f16(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &pf.attn_out,
+                            t * q_dim * f32_bytes,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            attn_start,
+                            end_pos,
+                            gpu_layer.kv_capacity,
+                            attn_scale,
+                            attn_cap,
+                            false,
+                        )?;
+                    }
+                }
+                batch.memory_barrier()?;
+            } else {
+                for t in 0..batch_size {
+                    let pos = start_pos + t;
+                    let end_pos = pos + 1;
+                    let attn_start = end_pos.saturating_sub(gpu_layer.kv_capacity);
+                    batch.encode_gemma3_qkv_prep_and_kv_write(
+                        &pf.q,
+                        t * q_dim * f32_bytes,
+                        &pf.k,
+                        t * kv_dim * f32_bytes,
+                        &pf.v,
+                        t * kv_dim * f32_bytes,
+                        weight_region,
+                        layer.attn_q_norm_ref.byte_offset,
+                        layer.attn_q_norm_ref.qtype,
+                        layer.attn_k_norm_ref.byte_offset,
+                        layer.attn_k_norm_ref.qtype,
+                        k_cache,
+                        0,
+                        v_cache,
+                        0,
+                        n_head,
+                        n_head_kv,
+                        head_dim_k,
+                        rope_dim,
+                        rope_theta,
+                        rope_scaling_factor,
+                        pos,
+                        gpu_layer.kv_capacity,
+                        rms_eps,
+                        false,
+                        use_q4_rot,
+                    )?;
+                    batch.memory_barrier()?;
+                    if use_q4_rot {
+                        batch.encode_flash_attn_decode_q4_rot(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &pf.attn_out,
+                            t * q_dim * f32_bytes,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            attn_start,
+                            end_pos,
+                            gpu_layer.kv_capacity,
+                            attn_scale,
+                            attn_cap,
+                            false,
+                        )?;
+                    } else {
+                        batch.encode_flash_attn_decode_f16(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &pf.attn_out,
+                            t * q_dim * f32_bytes,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            attn_start,
+                            end_pos,
+                            gpu_layer.kv_capacity,
+                            attn_scale,
+                            attn_cap,
+                            false,
+                        )?;
+                    }
+                    batch.memory_barrier()?;
+                }
+            }
+
+            // 2e. Batched attn_output -> concurrent post_attention_norm -> batched residual add.
+            batch.encode_matvec_multi_token(
+                layer.attn_output.qtype,
+                weight_region,
+                layer.attn_output.range.start,
+                layer.attn_output.out_rows,
+                layer.attn_output.in_cols,
+                batch_size,
+                &pf.attn_out,
+                0,
+                &pf.proj,
+                0,
+            )?;
+            batch.memory_barrier()?;
+            for t in 0..batch_size {
+                let off = t * n_embd * f32_bytes;
+                batch.encode_rmsnorm_region(
+                    &pf.proj,
+                    off,
+                    weight_region,
+                    layer.post_attention_norm_ref.byte_offset,
+                    layer.post_attention_norm_ref.qtype,
+                    &pf.norm,
+                    off,
+                    n_embd,
+                    rms_eps,
+                )?;
+            }
+            batch.memory_barrier()?;
+            batch.encode_vec_add(&pf.x, 0, &pf.norm, 0, batch_size * n_embd)?;
+            batch.memory_barrier()?;
+
+            // 2f. Batched GEGLU FFN -> concurrent post_ffw_norm -> batched residual add.
+            for t in 0..batch_size {
+                let off = t * n_embd * f32_bytes;
+                batch.encode_rmsnorm_region(
+                    &pf.x,
+                    off,
+                    weight_region,
+                    layer.ffn_norm_ref.byte_offset,
+                    layer.ffn_norm_ref.qtype,
+                    &pf.norm,
+                    off,
+                    n_embd,
+                    rms_eps,
+                )?;
+            }
+            batch.memory_barrier()?;
+            batch.encode_matvec_multi_token(
+                layer.ffn_gate.qtype,
+                weight_region,
+                layer.ffn_gate.range.start,
+                layer.ffn_gate.out_rows,
+                layer.ffn_gate.in_cols,
+                batch_size,
+                &pf.norm,
+                0,
+                &pf.ffn_gate,
+                0,
+            )?;
+            batch.encode_matvec_multi_token(
+                layer.ffn_up.qtype,
+                weight_region,
+                layer.ffn_up.range.start,
+                layer.ffn_up.out_rows,
+                layer.ffn_up.in_cols,
+                batch_size,
+                &pf.norm,
+                0,
+                &pf.ffn_up,
+                0,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_geglu_mul(
+                &pf.ffn_gate,
+                0,
+                &pf.ffn_up,
+                0,
+                &pf.ffn_hidden,
+                0,
+                batch_size * n_ff,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_matvec_multi_token(
+                layer.ffn_down.qtype,
+                weight_region,
+                layer.ffn_down.range.start,
+                layer.ffn_down.out_rows,
+                layer.ffn_down.in_cols,
+                batch_size,
+                &pf.ffn_hidden,
+                0,
+                &pf.proj,
+                0,
+            )?;
+            batch.memory_barrier()?;
+            for t in 0..batch_size {
+                let off = t * n_embd * f32_bytes;
+                batch.encode_rmsnorm_region(
+                    &pf.proj,
+                    off,
+                    weight_region,
+                    layer.post_ffw_norm_ref.byte_offset,
+                    layer.post_ffw_norm_ref.qtype,
+                    &pf.norm,
+                    off,
+                    n_embd,
+                    rms_eps,
+                )?;
+            }
+            batch.memory_barrier()?;
+            batch.encode_vec_add(&pf.x, 0, &pf.norm, 0, batch_size * n_embd)?;
+            if layer_idx + 1 < n_layers || compute_last_logits {
+                batch.memory_barrier()?;
+            }
+        }
+
+        // 3. Final RMSNorm + vocabulary projection ONLY for the last token in the batch.
+        if compute_last_logits {
+            let last_x_off = (batch_size - 1) * n_embd * f32_bytes;
+            batch.encode_rmsnorm_region(
+                &pf.x,
+                last_x_off,
+                weight_region,
+                self.output_norm_ref.byte_offset,
+                self.output_norm_ref.qtype,
+                &md.norm,
+                0,
+                n_embd,
+                rms_eps,
+            )?;
+            batch.memory_barrier()?;
+            batch.encode_matvec_quant(
+                self.output_weight.qtype,
+                weight_region,
+                self.output_weight.range.start,
+                self.output_weight.out_rows,
+                self.output_weight.in_cols,
+                &md.norm,
+                0,
+                &md.logits,
+                0,
+            )?;
+            if self.config.final_logit_softcapping > 0.0 {
+                batch.memory_barrier()?;
+                batch.encode_logit_softcap(
+                    &md.logits,
+                    0,
+                    self.config.vocab_size,
+                    self.config.final_logit_softcapping,
+                )?;
+            }
+        }
+
+        // 4. ONE GPU synchronization for the entire B-token prefill chunk.
+        batch.commit_and_wait()?;
+        md.record_written_pos(start_pos + batch_size - 1);
+
+        if compute_last_logits {
+            let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
+            self.scratch.logits.copy_from_slice(gpu_logits);
+        }
+
+        Ok(())
+    }
+
     /// Micro-batched multi-token prompt prefill (`B >= 2`) over consecutive
     /// positions `start_pos .. start_pos + token_ids.len()`.
     ///
@@ -2747,6 +4382,20 @@ impl NativeGemma3Engine {
                 (tok as usize) < self.config.vocab_size,
                 "token_id {tok} out of range for vocab_size {}",
                 self.config.vocab_size
+            );
+        }
+
+        if self.metal_decode.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .is_some()
+        {
+            return self.forward_prefill_chunk_metal_single_cb(
+                token_ids,
+                start_pos,
+                compute_last_logits,
             );
         }
 
@@ -2922,7 +4571,6 @@ impl NativeGemma3Engine {
                     q_t,
                     k_t,
                     v_t,
-                    &mut self.scratch.attn_scores,
                     &mut self.scratch.kv_head_scratch,
                     ctx_t,
                 )?;
@@ -3094,11 +4742,12 @@ impl NativeGemma3Engine {
         if token_ids.is_empty() {
             return Ok(());
         }
-        let max_batch = if self.gpu_dispatches_any
-            && self
-                .gpu
-                .as_ref()
-                .is_some_and(|exec| exec.as_metal().is_some())
+        let max_batch = if self.metal_decode.is_some()
+            || (self.gpu_dispatches_any
+                && self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|exec| exec.as_metal().is_some()))
         {
             METAL_PREFILL_BATCH_SIZE
         } else {
@@ -3183,9 +4832,7 @@ impl NativeGemma3Engine {
         );
 
         let prompt_tokens = prompt_ids.len();
-        let reuse_len = if reuse_prefix
-            && self.cached_prompt_tokens.len() == self.kv_cache.seq_len()
-        {
+        let reuse_len = if reuse_prefix && self.cached_prompt_tokens.len() == self.live_seq_len() {
             let lcp = self
                 .cached_prompt_tokens
                 .iter()
@@ -3194,8 +4841,8 @@ impl NativeGemma3Engine {
                 .count();
             // Always forward at least the final prompt token to compute fresh logits.
             let max_reuse = lcp.min(prompt_tokens.saturating_sub(1));
-            if max_reuse > 0 && self.kv_cache.can_truncate_prefix_losslessly(max_reuse) {
-                self.kv_cache.truncate(max_reuse);
+            if max_reuse > 0 && self.can_truncate_prefix_losslessly(max_reuse) {
+                self.truncate_prefix(max_reuse);
                 self.cached_prompt_tokens.truncate(max_reuse);
                 if self
                     .cached_prefix_checkpoint
@@ -3219,7 +4866,7 @@ impl NativeGemma3Engine {
                     }
                 });
                 if let Some(ckpt) = matching_ckpt {
-                    match self.kv_cache.restore_prefix_checkpoint(&ckpt) {
+                    match self.restore_prefix_checkpoint(&ckpt) {
                         Ok(()) => {
                             let restored = ckpt.seq_len();
                             self.cached_prompt_tokens.truncate(restored);
@@ -3254,22 +4901,20 @@ impl NativeGemma3Engine {
         let prefill_tokens_run = prompt_tokens - reuse_len;
         let prefill_start = Instant::now();
         if let Err(err) = self.prefill_tokens(&prompt_ids[reuse_len..], reuse_len, true) {
-            self.cached_prompt_tokens.clear();
-            self.cached_prefix_checkpoint = None;
+            self.reset_kv();
             return Err(err);
         }
         self.cached_prompt_tokens
             .extend_from_slice(&prompt_ids[reuse_len..]);
         debug_assert_eq!(self.cached_prompt_tokens.len(), prompt_tokens);
-        debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
+        debug_assert_eq!(self.cached_prompt_tokens.len(), self.live_seq_len());
 
         // Capture a compact SWA-ring checkpoint right after prompt prefill so
         // subsequent turns branching from this prompt can restore SWA rings
         // bit-exact even after autoregressive decode wraps past `sliding_window`.
         if reuse_prefix && self.kv_cache.min_swa_window().is_some() {
             let hash = KvPrefixCheckpoint::hash_token_ids(&self.cached_prompt_tokens);
-            self.cached_prefix_checkpoint =
-                Some(self.kv_cache.capture_prefix_checkpoint_with_hash(hash));
+            self.cached_prefix_checkpoint = self.capture_prefix_checkpoint(hash);
         }
 
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
@@ -3281,7 +4926,7 @@ impl NativeGemma3Engine {
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(opts.max_tokens);
         if opts.max_tokens == 0 {
-            let kv_stats = self.kv_cache.stats();
+            let kv_stats = self.kv_stats();
             return Ok((
                 NativeGenResult {
                     text: String::new(),
@@ -3333,18 +4978,17 @@ impl NativeGemma3Engine {
                 break;
             }
             if let Err(err) = self.forward_step(next_tok, pos, true) {
-                self.cached_prompt_tokens.clear();
-                self.cached_prefix_checkpoint = None;
+                self.reset_kv();
                 return Err(err);
             }
-            // Only record tokens actually forwarded into `kv_cache`, keeping
-            // `cached_prompt_tokens.len() == kv_cache.seq_len()` exact.
+            // Only record tokens actually forwarded into the live KV cache,
+            // keeping `cached_prompt_tokens.len() == live_seq_len()` exact.
             self.cached_prompt_tokens.push(next_tok);
             decode_steps += 1;
             pos += 1;
             next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
         }
-        debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
+        debug_assert_eq!(self.cached_prompt_tokens.len(), self.live_seq_len());
 
         if !callback_stopped
             && emitted_bytes < decoded_bytes.len()
@@ -3369,7 +5013,7 @@ impl NativeGemma3Engine {
         };
 
         let text = String::from_utf8_lossy(&decoded_bytes).into_owned();
-        let kv_stats = self.kv_cache.stats();
+        let kv_stats = self.kv_stats();
 
         Ok((
             NativeGenResult {
@@ -3845,6 +5489,14 @@ mod tests {
     }
 
     fn build_micro_gemma3_bytes() -> Vec<u8> {
+        build_micro_gemma3_bytes_with_options(0.0, 0.0, 1.0)
+    }
+
+    fn build_micro_gemma3_bytes_with_options(
+        attn_logit_softcapping: f32,
+        final_logit_softcapping: f32,
+        rope_linear_scale: f32,
+    ) -> Vec<u8> {
         const ALIGN: usize = 32;
         let n_layers = 2usize;
         let n_embd = 64usize;
@@ -3915,6 +5567,28 @@ mod tests {
         kv_count += 1;
         push_kv_f32(&mut kv_buf, "gemma3.rope.freq_base_swa", 10_000.0);
         kv_count += 1;
+        if rope_linear_scale > 1.0 {
+            push_kv_str(&mut kv_buf, "gemma3.rope.scaling.type", "linear");
+            kv_count += 1;
+            push_kv_f32(&mut kv_buf, "gemma3.rope.scaling.factor", rope_linear_scale);
+            kv_count += 1;
+        }
+        if attn_logit_softcapping > 0.0 {
+            push_kv_f32(
+                &mut kv_buf,
+                "gemma3.attn_logit_softcapping",
+                attn_logit_softcapping,
+            );
+            kv_count += 1;
+        }
+        if final_logit_softcapping > 0.0 {
+            push_kv_f32(
+                &mut kv_buf,
+                "gemma3.final_logit_softcapping",
+                final_logit_softcapping,
+            );
+            kv_count += 1;
+        }
         push_kv_f32(&mut kv_buf, "gemma3.attention.layer_norm_rms_epsilon", 1e-6);
         kv_count += 1;
         push_kv_str(&mut kv_buf, "tokenizer.ggml.model", "llama");
@@ -4618,5 +6292,602 @@ mod tests {
         assert_eq!(gpu_qtype_offset_alignment(GgmlType::Q4_0), 2);
         assert_eq!(gpu_qtype_offset_alignment(GgmlType::Ptq1_0), 2);
         assert_eq!(gpu_qtype_offset_alignment(GgmlType::Q4K), 1);
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        if na == 0.0 || nb == 0.0 {
+            0.0
+        } else {
+            (dot / (na.sqrt() * nb.sqrt())) as f32
+        }
+    }
+
+    #[test]
+    fn micro_gemma3_single_cb_metal_f16_and_q4_rot_match_cpu() {
+        let raw = build_micro_gemma3_bytes();
+        let tmp = tempfile::NamedTempFile::new().expect("temp micro gemma3 gguf");
+        std::fs::write(tmp.path(), &raw).expect("write micro gemma3 gguf");
+
+        let opts = NativeGenOptions {
+            max_tokens: 6,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+
+        // 1. CPU references (F32 exact + RotatedQ4_0 FlashAttention-2).
+        let mut cpu_f32 = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::open(tmp.path()).expect("open cpu f32 gguf"),
+            64,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init CPU F32 micro-Gemma3");
+        assert!(!cpu_f32.uses_metal_single_cb());
+        assert_eq!(cpu_f32.compute_backend(), ComputeBackendKind::CpuSimd);
+
+        let mut cpu_q4 = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::open(tmp.path()).expect("open cpu q4 gguf"),
+            64,
+            Some(KvPrecision::RotatedQ4_0),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init CPU RotatedQ4_0 micro-Gemma3");
+        assert!(!cpu_q4.uses_metal_single_cb());
+
+        // Prompt length = 14 (> sliding_window 8, > CPU_PREFILL_BATCH_SIZE 8) so
+        // prefill + 6 decode tokens exercise SWA wrap-around and full attention.
+        let wrap_prompt = "abcdefghijklm";
+        let wrap_ids = cpu_f32.tokenizer().encode(wrap_prompt);
+        assert!(wrap_ids.len() > cpu_f32.config().sliding_window);
+
+        let cpu_f32_gen = cpu_f32
+            .generate(wrap_prompt, &opts)
+            .expect("CPU F32 generate");
+        let cpu_f32_final_logits = cpu_f32.scratch.logits.clone();
+        assert_eq!(cpu_f32.kv_stats().precision, KvPrecision::F32);
+        assert!(cpu_f32.kv_stats().swa_saved_bytes > 0);
+
+        let cpu_q4_gen = cpu_q4
+            .generate(wrap_prompt, &opts)
+            .expect("CPU Q4 generate");
+        let cpu_q4_final_logits = cpu_q4.scratch.logits.clone();
+        assert_eq!(cpu_q4.kv_stats().precision, KvPrecision::RotatedQ4_0);
+        assert!(cpu_q4.kv_stats().swa_saved_bytes > 0);
+        assert!(
+            cosine_sim(&cpu_f32_final_logits, &cpu_q4_final_logits) > 0.99,
+            "CPU FlashAttention-2 RotatedQ4_0 must track F32 reference closely"
+        );
+
+        if !MetalComputeBackend::is_available() {
+            return;
+        }
+
+        // 2. Verify single-CB toggle: disabled when `enable_metal_single_cb = false`.
+        let metal_legacy = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+            GgufModelFile::open(tmp.path()).expect("open metal legacy gguf"),
+            64,
+            Some(KvPrecision::F16),
+            ComputeDevicePreference::Metal,
+            0,
+            false,
+        )
+        .expect("init legacy Metal engine");
+        assert!(!metal_legacy.uses_metal_single_cb());
+        drop(metal_legacy);
+
+        // 3. Single-CB Metal in F16 GPU KV mode (threshold = 0).
+        let mut metal_f16 = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+            GgufModelFile::open(tmp.path()).expect("open metal f16 gguf"),
+            64,
+            Some(KvPrecision::F16),
+            ComputeDevicePreference::Metal,
+            0,
+            true,
+        )
+        .expect("init Metal single-CB F16");
+        assert!(
+            metal_f16.uses_metal_single_cb(),
+            "Metal single-CB must activate on macOS with threshold=0"
+        );
+        assert_eq!(metal_f16.compute_backend(), ComputeBackendKind::AppleMetal);
+        assert_eq!(
+            metal_f16.kv_stats().allocated_bytes,
+            0,
+            "GPU KV buffers must allocate lazily on first use"
+        );
+
+        let metal_f16_gen = metal_f16
+            .generate(wrap_prompt, &opts)
+            .expect("Metal F16 generate");
+        let metal_f16_final_logits = metal_f16.scratch.logits.clone();
+        let f16_stats = metal_f16.kv_stats();
+        assert_eq!(f16_stats.precision, KvPrecision::F16);
+        assert_eq!(metal_f16_gen.kv_stats.precision, KvPrecision::F16);
+        assert!(f16_stats.allocated_bytes > 0);
+        assert!(
+            f16_stats.swa_saved_bytes > 0,
+            "SWA wrap-around must report positive swa_saved_bytes on Metal F16"
+        );
+        assert_eq!(
+            metal_f16_gen.token_ids, cpu_f32_gen.token_ids,
+            "Metal single-CB F16 greedy tokens must match CPU F32 across SWA wrap"
+        );
+        let f16_max_diff = cpu_f32_final_logits
+            .iter()
+            .zip(metal_f16_final_logits.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            f16_max_diff < 5e-2,
+            "Metal single-CB F16 vs CPU F32 logit max_abs_diff={f16_max_diff:.6e}"
+        );
+
+        // 4. Single-CB Metal in 4-bit `RotatedQ4_0` GPU KV mode (threshold = 0).
+        let mut metal_q4 = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+            GgufModelFile::open(tmp.path()).expect("open metal q4 gguf"),
+            64,
+            Some(KvPrecision::RotatedQ4_0),
+            ComputeDevicePreference::Metal,
+            0,
+            true,
+        )
+        .expect("init Metal single-CB RotatedQ4_0");
+        assert!(
+            metal_q4.uses_metal_single_cb(),
+            "Metal single-CB 4-bit RotatedQ4_0 must activate on macOS with threshold=0"
+        );
+        assert_eq!(metal_q4.kv_stats().allocated_bytes, 0);
+
+        let metal_q4_gen = metal_q4
+            .generate(wrap_prompt, &opts)
+            .expect("Metal RotatedQ4_0 generate");
+        let metal_q4_final_logits = metal_q4.scratch.logits.clone();
+        let q4_stats = metal_q4.kv_stats();
+        assert_eq!(q4_stats.precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(metal_q4_gen.kv_stats.precision, KvPrecision::RotatedQ4_0);
+        assert!(q4_stats.allocated_bytes > 0);
+        assert!(
+            q4_stats.allocated_bytes < f16_stats.allocated_bytes,
+            "4-bit RotatedQ4_0 GPU KV ({}) must be strictly smaller than F16 GPU KV ({})",
+            q4_stats.allocated_bytes,
+            f16_stats.allocated_bytes
+        );
+        assert!(
+            q4_stats.swa_saved_bytes > 0,
+            "SWA wrap-around must report positive swa_saved_bytes on Metal RotatedQ4_0"
+        );
+
+        let q4_vs_cpu_q4_max_diff = cpu_q4_final_logits
+            .iter()
+            .zip(metal_q4_final_logits.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let q4_vs_cpu_q4_cos = cosine_sim(&cpu_q4_final_logits, &metal_q4_final_logits);
+        let q4_vs_cpu_f32_cos = cosine_sim(&cpu_f32_final_logits, &metal_q4_final_logits);
+        assert!(
+            q4_vs_cpu_q4_cos > 0.999,
+            "Metal single-CB RotatedQ4_0 vs CPU RotatedQ4_0 cosine={q4_vs_cpu_q4_cos:.6}, max_diff={q4_vs_cpu_q4_max_diff:.6e}"
+        );
+        assert!(
+            q4_vs_cpu_q4_max_diff < 5e-2,
+            "Metal single-CB RotatedQ4_0 vs CPU RotatedQ4_0 logit max_abs_diff={q4_vs_cpu_q4_max_diff:.6e}"
+        );
+        assert!(
+            q4_vs_cpu_f32_cos > 0.99,
+            "Metal single-CB RotatedQ4_0 vs CPU F32 cosine={q4_vs_cpu_f32_cos:.6}"
+        );
+        assert_eq!(
+            metal_q4_gen.token_ids, cpu_q4_gen.token_ids,
+            "Metal single-CB RotatedQ4_0 greedy tokens must match CPU RotatedQ4_0 across SWA wrap"
+        );
+
+        // 5. Multi-turn prefix reuse (within SWA window + across SWA wrap via GPU SWA checkpoint)
+        //    AND idle-eviction UMA reclamation (`reset_kv()` -> 0 bytes) for BOTH F16 and RotatedQ4_0!
+        for (label, engine) in [
+            ("Metal F16", &mut metal_f16),
+            ("Metal RotatedQ4_0", &mut metal_q4),
+        ] {
+            engine.reset_kv();
+            assert_eq!(
+                engine.kv_stats().allocated_bytes,
+                0,
+                "{label}: reset_kv() must reclaim GPU KV UMA buffers to 0 bytes"
+            );
+            assert_eq!(engine.cached_prefix_len(), 0);
+
+            // 5a. Within SWA window (window = 8): lossless GPU truncation.
+            let mut nop = |_: &str| true;
+            let (_, r1) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                engine, "abcd", 2, 0.0, 40, 0.95, 42, &mut nop,
+            )
+            .expect("Turn 1 within SWA");
+            assert_eq!(r1, 0);
+            assert_eq!(engine.cached_prefix_len(), engine.kv_stats().seq_len);
+
+            let (warm_short, reuse_short) =
+                NativeCausalModel::generate_streaming_with_prefix_reuse(
+                    engine, "abcdef", 6, 0.0, 40, 0.95, 42, &mut nop,
+                )
+                .expect("Warm Turn 2 within SWA");
+            assert!(
+                reuse_short >= 5,
+                "{label}: expected >= 5 reused prefix tokens within SWA, got {reuse_short}"
+            );
+
+            engine.reset_kv();
+            assert_eq!(engine.kv_stats().allocated_bytes, 0);
+            let (cold_short, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                engine, "abcdef", 6, 0.0, 40, 0.95, 42, &mut nop,
+            )
+            .expect("Cold Turn 2 within SWA");
+            assert_eq!(
+                warm_short.token_ids, cold_short.token_ids,
+                "{label}: warm Turn 2 within SWA must match cold Turn 2 bit-exact"
+            );
+
+            // 5b. Across SWA wrap-around (13 prompt tokens + 5 decode tokens -> seq_len=17 > 8):
+            //     restores GPU SWA checkpoint bit-exact!
+            engine.reset_kv();
+            let turn1_prompt = "abcdefghijkl";
+            let (t1_wrap, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                engine,
+                turn1_prompt,
+                5,
+                0.0,
+                40,
+                0.95,
+                42,
+                &mut nop,
+            )
+            .expect("Turn 1 SWA wrap");
+            assert_eq!(t1_wrap.prompt_tokens, 13);
+            assert!(engine.kv_stats().seq_len > engine.config().sliding_window);
+            assert!(!engine.can_truncate_prefix_losslessly(13));
+
+            let turn2_branch = "abcdefghijklmno";
+            let (warm_wrap, reuse_wrap) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                engine,
+                turn2_branch,
+                6,
+                0.0,
+                40,
+                0.95,
+                42,
+                &mut nop,
+            )
+            .expect("Warm Turn 2 across SWA wrap");
+            assert_eq!(
+                reuse_wrap, 13,
+                "{label}: Warm Turn 2 must restore 13 prompt prefix tokens across SWA wrap"
+            );
+
+            engine.reset_kv();
+            assert_eq!(engine.kv_stats().allocated_bytes, 0);
+            let (cold_wrap, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                engine,
+                turn2_branch,
+                6,
+                0.0,
+                40,
+                0.95,
+                42,
+                &mut nop,
+            )
+            .expect("Cold Turn 2 across SWA wrap");
+            assert_eq!(
+                warm_wrap.token_ids, cold_wrap.token_ids,
+                "{label}: Warm Turn 2 across SWA wrap must match cold Turn 2 bit-exact"
+            );
+            assert_eq!(warm_wrap.text, cold_wrap.text);
+
+            engine.reset_kv();
+            assert_eq!(engine.kv_stats().allocated_bytes, 0);
+        }
+
+        // 6. Verify attn_logit_softcapping + final_logit_softcapping + linear RoPE scaling parity.
+        let cap_raw = build_micro_gemma3_bytes_with_options(50.0, 30.0, 2.0);
+        let cap_tmp = tempfile::NamedTempFile::new().expect("temp softcap gemma3 gguf");
+        std::fs::write(cap_tmp.path(), &cap_raw).expect("write softcap gemma3 gguf");
+
+        let mut cap_cpu = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::open(cap_tmp.path()).expect("open cap cpu"),
+            64,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init cap CPU");
+        let mut cap_metal_f16 = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+            GgufModelFile::open(cap_tmp.path()).expect("open cap metal f16"),
+            64,
+            Some(KvPrecision::F16),
+            ComputeDevicePreference::Metal,
+            0,
+            true,
+        )
+        .expect("init cap Metal F16");
+        let mut cap_metal_q4 = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+            GgufModelFile::open(cap_tmp.path()).expect("open cap metal q4"),
+            64,
+            Some(KvPrecision::RotatedQ4_0),
+            ComputeDevicePreference::Metal,
+            0,
+            true,
+        )
+        .expect("init cap Metal Q4");
+        assert!(cap_metal_f16.uses_metal_single_cb());
+        assert!(cap_metal_q4.uses_metal_single_cb());
+
+        let cap_cpu_gen = cap_cpu.generate(wrap_prompt, &opts).expect("cap CPU gen");
+        let cap_f16_gen = cap_metal_f16
+            .generate(wrap_prompt, &opts)
+            .expect("cap Metal F16 gen");
+        let _cap_q4_gen = cap_metal_q4
+            .generate(wrap_prompt, &opts)
+            .expect("cap Metal Q4 gen");
+        assert_eq!(cap_f16_gen.token_ids, cap_cpu_gen.token_ids);
+        let cap_f16_diff = cap_cpu
+            .scratch
+            .logits
+            .iter()
+            .zip(cap_metal_f16.scratch.logits.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cap_f16_diff < 5e-2,
+            "Softcap + linear RoPE Metal F16 vs CPU max_diff={cap_f16_diff:.6e}"
+        );
+        assert!(
+            cosine_sim(&cap_cpu.scratch.logits, &cap_metal_q4.scratch.logits) > 0.99,
+            "Softcap + linear RoPE Metal RotatedQ4_0 must match CPU F32 closely"
+        );
+
+        // Explicitly drop all Metal engines to exercise `metal_decode` -> `gpu` -> `gguf` drop order.
+        drop(cap_metal_q4);
+        drop(cap_metal_f16);
+        drop(metal_q4);
+        drop(metal_f16);
+    }
+
+    #[test]
+    fn micro_gemma3_metal_single_cb_24tok_prefill_f16_and_q4_rot_parity() {
+        if !MetalComputeBackend::is_available() {
+            return;
+        }
+
+        let raw = build_micro_gemma3_bytes();
+        let tmp = tempfile::NamedTempFile::new().expect("temp micro gemma3 gguf");
+        std::fs::write(tmp.path(), &raw).expect("write micro gemma3 gguf");
+
+        let opts = NativeGenOptions {
+            max_tokens: 6,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+
+        // 24 tokens = chunk 16 + chunk 8 (crossing METAL_PREFILL_BATCH_SIZE=16
+        // AND wrapping sliding_window=8 three full times), plus a 19-token prompt
+        // (16 + 3) exercising tail chunks < 4.
+        let prompt_24 = "abcdefghijklmnopqrstuvw";
+        let prompt_19 = "abcdefghijklmnopqr";
+
+        for (label, metal_kv, cpu_kv) in [
+            ("F16", KvPrecision::F16, KvPrecision::F16),
+            (
+                "RotatedQ4_0",
+                KvPrecision::RotatedQ4_0,
+                KvPrecision::RotatedQ4_0,
+            ),
+        ] {
+            let mut cpu_eng = NativeGemma3Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::open(tmp.path()).expect("open cpu gguf"),
+                64,
+                Some(cpu_kv),
+                ComputeDevicePreference::Cpu,
+                DEFAULT_METAL_MIN_BATCH_OPS,
+            )
+            .expect("init CPU reference engine");
+
+            let mut metal_eng = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+                GgufModelFile::open(tmp.path()).expect("open metal gguf"),
+                64,
+                Some(metal_kv),
+                ComputeDevicePreference::Metal,
+                0,
+                true,
+            )
+            .expect("init Metal single-CB engine");
+            assert!(
+                metal_eng.uses_metal_single_cb(),
+                "{label}: Metal single-CB must be active"
+            );
+            assert!(
+                metal_eng
+                    .metal_decode
+                    .as_ref()
+                    .expect("metal_decode present")
+                    .prefill
+                    .is_none(),
+                "{label}: prefill scratch must allocate lazily on first multi-token prefill"
+            );
+
+            for &(prompt, expected_len) in &[(prompt_24, 24usize), (prompt_19, 19usize)] {
+                let prompt_ids = metal_eng.tokenizer().encode(prompt);
+                assert_eq!(
+                    prompt_ids.len(),
+                    expected_len,
+                    "prompt `{prompt}` must encode to exactly {expected_len} tokens"
+                );
+
+                // 1. CPU reference prefill + greedy decode.
+                cpu_eng.reset_kv();
+                cpu_eng
+                    .prefill_tokens(&prompt_ids, 0, true)
+                    .expect("CPU prefill");
+                let cpu_logits = cpu_eng.scratch.logits.clone();
+                let cpu_argmax = sample_logits(&cpu_logits, &opts, &mut SplitMix64::new(opts.seed));
+                let cpu_gen = cpu_eng.generate(prompt, &opts).expect("CPU generate");
+
+                // 2. Single-token Metal single-CB prefill (`forward_step` loop) + greedy decode.
+                metal_eng.reset_kv();
+                for (pos, &tok) in prompt_ids.iter().enumerate() {
+                    metal_eng
+                        .forward_step(tok, pos, pos + 1 == prompt_ids.len())
+                        .expect("single-token Metal prefill");
+                }
+                let single_logits = metal_eng.scratch.logits.clone();
+                let single_argmax =
+                    sample_logits(&single_logits, &opts, &mut SplitMix64::new(opts.seed));
+                let mut single_tokens = Vec::with_capacity(opts.max_tokens);
+                let mut rng = SplitMix64::new(opts.seed);
+                let mut next = sample_logits(&metal_eng.scratch.logits, &opts, &mut rng);
+                let mut pos = prompt_ids.len();
+                while single_tokens.len() < opts.max_tokens && !metal_eng.tokenizer().is_eog(next) {
+                    single_tokens.push(next);
+                    if single_tokens.len() >= opts.max_tokens {
+                        break;
+                    }
+                    metal_eng
+                        .forward_step(next, pos, true)
+                        .expect("single-token Metal decode");
+                    pos += 1;
+                    next = sample_logits(&metal_eng.scratch.logits, &opts, &mut rng);
+                }
+
+                // 3. Multi-token tiled Metal single-CB prefill (`16 + 8` / `16 + 3`) + greedy decode.
+                metal_eng.reset_kv();
+                metal_eng
+                    .prefill_tokens(&prompt_ids, 0, true)
+                    .expect("multi-token Metal prefill");
+                let batch_logits = metal_eng.scratch.logits.clone();
+                let batch_argmax =
+                    sample_logits(&batch_logits, &opts, &mut SplitMix64::new(opts.seed));
+
+                let pf = metal_eng
+                    .metal_decode
+                    .as_ref()
+                    .and_then(|md| md.prefill.as_ref())
+                    .expect("prefill scratch lazily allocated");
+                assert_eq!(pf.capacity_tokens, METAL_PREFILL_BATCH_SIZE);
+                assert!(
+                    pf.allocated_bytes() < 2 * 1024 * 1024,
+                    "{label}: prefill scratch UMA footprint {} bytes must stay < 2 MiB",
+                    pf.allocated_bytes()
+                );
+
+                // Compare multi-token Metal vs single-token Metal (< 5e-3, identical argmax + sequence).
+                let diff_vs_single = single_logits
+                    .iter()
+                    .zip(batch_logits.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff_vs_single < 5e-3,
+                    "{label} ({expected_len} tok): multi-token vs single-token Metal max_logit_diff={diff_vs_single:.6e} >= 5e-3"
+                );
+                assert_eq!(
+                    batch_argmax, single_argmax,
+                    "{label} ({expected_len} tok): multi-token Metal argmax must match single-token Metal"
+                );
+
+                // Compare multi-token Metal vs CPU (`Q8_0Activation` on CPU vs `F32` activations
+                // on Metal => `< 5e-2` max logit diff, `> 0.999` cosine similarity, identical argmax + sequence).
+                let diff_vs_cpu = cpu_logits
+                    .iter()
+                    .zip(batch_logits.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let cos_vs_cpu = cosine_sim(&cpu_logits, &batch_logits);
+                assert!(
+                    diff_vs_cpu < 5e-2,
+                    "{label} ({expected_len} tok): multi-token Metal vs CPU max_logit_diff={diff_vs_cpu:.6e} >= 5e-2"
+                );
+                assert!(
+                    cos_vs_cpu > 0.999,
+                    "{label} ({expected_len} tok): multi-token Metal vs CPU cosine={cos_vs_cpu:.6} <= 0.999"
+                );
+                assert_eq!(
+                    batch_argmax, cpu_argmax,
+                    "{label} ({expected_len} tok): multi-token Metal argmax must match CPU"
+                );
+
+                let batch_gen = metal_eng.generate(prompt, &opts).expect("Metal generate");
+                assert_eq!(
+                    batch_gen.token_ids, single_tokens,
+                    "{label} ({expected_len} tok): multi-token Metal greedy tokens must match single-token Metal"
+                );
+                assert_eq!(
+                    batch_gen.token_ids, cpu_gen.token_ids,
+                    "{label} ({expected_len} tok): multi-token Metal greedy tokens must match CPU"
+                );
+            }
+
+            // 4. Verify prefix-cache save/restore after 24-token multi-chunk prefill across SWA wrap!
+            metal_eng.reset_kv();
+            let mut nop = |_: &str| true;
+            let (t1, r1) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                &mut metal_eng,
+                prompt_24,
+                4,
+                0.0,
+                40,
+                0.95,
+                42,
+                &mut nop,
+            )
+            .expect("Turn 1 24-tok multi-chunk prefill");
+            assert_eq!(r1, 0);
+            assert_eq!(t1.prompt_tokens, 24);
+
+            let extended = "abcdefghijklmnopqrstuvwxyz";
+            let (warm_t2, reuse_t2) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                &mut metal_eng,
+                extended,
+                6,
+                0.0,
+                40,
+                0.95,
+                42,
+                &mut nop,
+            )
+            .expect("Warm Turn 2 after 24-tok SWA checkpoint restore");
+            assert_eq!(
+                reuse_t2, 24,
+                "{label}: Turn 2 must restore all 24 prompt tokens from GPU SWA checkpoint"
+            );
+
+            metal_eng.reset_kv();
+            let (cold_t2, cold_r2) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+                &mut metal_eng,
+                extended,
+                6,
+                0.0,
+                40,
+                0.95,
+                42,
+                &mut nop,
+            )
+            .expect("Cold Turn 2 reference");
+            assert_eq!(cold_r2, 0);
+            assert_eq!(
+                warm_t2.token_ids, cold_t2.token_ids,
+                "{label}: Warm Turn 2 after 24-tok SWA checkpoint restore must be bit-exact vs cold run"
+            );
+            assert_eq!(warm_t2.text, cold_t2.text);
+
+            drop(metal_eng);
+        }
     }
 }

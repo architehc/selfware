@@ -33,6 +33,7 @@
 //!     [`crate::tool_parser::parse_tool_calls`] and real token-by-token SSE
 //!     streaming ending with `data: [DONE]`).
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,6 +186,22 @@ impl NativeChatMessage {
     }
 }
 
+/// Parsed OpenAI `tool_choice` directive controlling tool declaration visibility
+/// and constrained decoding behavior during native inference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NativeToolChoice {
+    /// Model decides whether to reply with prose or call a declared tool (`"auto"` or omitted).
+    #[default]
+    Auto,
+    /// Suppress tool declarations and skip tool-call parsing (`"none"`).
+    None,
+    /// Require the model to invoke at least one declared tool (`"required"`).
+    Required,
+    /// Force the model to invoke a specific declared tool by name
+    /// (`{"type":"function","function":{"name":"..."}}`).
+    Function(String),
+}
+
 /// Measured output and telemetry returned by
 /// [`NativeCausalModel::generate_streaming`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +325,14 @@ pub trait NativeCausalModel: Send + 'static {
 // Architecture-Specific Chat Prompt Formatting
 // ============================================================================
 
+/// Returns `true` when `arch` identifies a Gemma 3 / FunctionGemma model family.
+fn is_gemma3_arch(arch: &str) -> bool {
+    matches!(
+        arch.trim().to_ascii_lowercase().as_str(),
+        "gemma3" | "gemma" | "functiongemma"
+    )
+}
+
 /// Format a chat conversation and optional OpenAI `tools` specification into a
 /// prompt string for the given model architecture.
 ///
@@ -320,8 +345,14 @@ pub trait NativeCausalModel: Send + 'static {
 /// - `"lfm3"` (also `"lfm2"` / `"lfm"`): ChatML prefixed with
 ///   `` `<|startoftext|>` `` and `` `<|im_start|>` `` / `` `<|im_end|>` ``
 ///   delimiters, embedding tool specifications inside the `system` message.
-/// - `"qwen35"` / `"bonsai"` / default: standard ChatML using
-///   `` `<|im_start|>` `` / `` `<|im_end|>` `` delimiters with `` `<tools>` ``
+/// - `"inkling2_loop"` / `"inkling2"`: Inkling-2 message framing.
+/// - `"llama"` / `"llama3"`: Llama-3 chat format starting with
+///   `` `<|begin_of_text|>` `` and `` `<|start_header_id|>` `` /
+///   `` `<|end_header_id|>` `` / `` `<|eot_id|>` `` delimiters.
+/// - `"mistral"` / `"mixtral"`: Mistral Instruct `` `<s>[INST] ... [/INST]` ``
+///   framing with `` `[AVAILABLE_TOOLS]` `` declarations when tools are supplied.
+/// - `"qwen2"` / `"qwen3"` / `"qwen35"` / `"bonsai"` / default: standard ChatML
+///   using `` `<|im_start|>` `` / `` `<|im_end|>` `` delimiters with `` `<tools>` ``
 ///   XML declarations when tools are supplied.
 pub fn format_chat_prompt_for_arch(
     arch: &str,
@@ -334,6 +365,9 @@ pub fn format_chat_prompt_for_arch(
         "inkling2_loop" | "inkling2" => {
             super::native_inkling2::format_inkling2_chat_prompt(messages, tools)
         }
+        "llama" | "llama3" => format_llama3_prompt(messages, tools),
+        "mistral" | "mixtral" => format_mistral_prompt(messages, tools),
+        "qwen2" | "qwen3" | "qwen35" | "bonsai" => format_chatml_prompt(messages, tools),
         _ => format_chatml_prompt(messages, tools),
     }
 }
@@ -586,6 +620,130 @@ fn format_lfm3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -> 
     out
 }
 
+fn write_chatml_tool_declarations(out: &mut String, tool_items: &[&Value]) {
+    out.push_str("# Tools\n\n");
+    out.push_str("You may call one or more functions to assist with the user query.\n\n");
+    out.push_str(
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for tool in tool_items {
+        if let Ok(line) = serde_json::to_string(tool) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out.push_str("</tools>\n\n");
+    out.push_str("For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+}
+
+fn format_llama3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
+    let mut out = String::from("<|begin_of_text|>");
+    let (system_text, rest) = split_leading_system_messages(messages);
+    let tool_items = collect_tool_items(tools);
+
+    if !system_text.is_empty() || !tool_items.is_empty() {
+        out.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
+        if !system_text.is_empty() {
+            out.push_str(&system_text);
+        }
+        if !tool_items.is_empty() {
+            if !system_text.is_empty() {
+                out.push_str("\n\n");
+            }
+            write_chatml_tool_declarations(&mut out, &tool_items);
+        }
+        out.push_str("<|eot_id|>");
+    }
+
+    for msg in rest {
+        let role = msg.role.trim().to_ascii_lowercase();
+        let canonical = match role.as_str() {
+            "system" | "developer" => "system",
+            "user" => "user",
+            "assistant" | "model" => "assistant",
+            "tool" => "ipython",
+            other => other,
+        };
+        out.push_str("<|start_header_id|>");
+        out.push_str(canonical);
+        out.push_str("<|end_header_id|>\n\n");
+        out.push_str(&msg.content);
+        out.push_str("<|eot_id|>");
+    }
+
+    out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    out
+}
+
+fn format_mistral_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
+    let mut out = String::from("<s>");
+    let (system_text, rest) = split_leading_system_messages(messages);
+    let tool_items = collect_tool_items(tools);
+
+    if !tool_items.is_empty() {
+        let serialized = serde_json::to_string(&tool_items).unwrap_or_else(|_| "[]".into());
+        out.push_str("[AVAILABLE_TOOLS] ");
+        out.push_str(&serialized);
+        out.push_str(" [/AVAILABLE_TOOLS]");
+    }
+
+    let mut pending_system = system_text;
+    let mut emitted_any_inst = false;
+
+    for msg in rest {
+        let role = msg.role.trim().to_ascii_lowercase();
+        match role.as_str() {
+            "system" | "developer" => {
+                if !msg.content.is_empty() {
+                    if !pending_system.is_empty() {
+                        pending_system.push_str("\n\n");
+                    }
+                    pending_system.push_str(&msg.content);
+                }
+            }
+            "user" => {
+                out.push_str("[INST] ");
+                if !pending_system.is_empty() {
+                    out.push_str(&pending_system);
+                    out.push_str("\n\n");
+                    pending_system.clear();
+                }
+                out.push_str(&msg.content);
+                out.push_str(" [/INST]");
+                emitted_any_inst = true;
+            }
+            "assistant" | "model" => {
+                out.push_str(&msg.content);
+                out.push_str("</s>");
+            }
+            "tool" => {
+                out.push_str("[TOOL_RESULTS] ");
+                out.push_str(&msg.content);
+                out.push_str(" [/TOOL_RESULTS]");
+            }
+            _ => {
+                out.push_str("[INST] ");
+                if !pending_system.is_empty() {
+                    out.push_str(&pending_system);
+                    out.push_str("\n\n");
+                    pending_system.clear();
+                }
+                out.push_str(&msg.content);
+                out.push_str(" [/INST]");
+                emitted_any_inst = true;
+            }
+        }
+    }
+
+    if !pending_system.is_empty() || !emitted_any_inst {
+        out.push_str("[INST] ");
+        out.push_str(&pending_system);
+        out.push_str(" [/INST]");
+    }
+
+    out
+}
+
 fn format_chatml_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
     let mut out = String::new();
     let (system_text, rest) = split_leading_system_messages(messages);
@@ -600,17 +758,7 @@ fn format_chatml_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
             if !system_text.is_empty() {
                 out.push_str("\n\n");
             }
-            out.push_str("# Tools\n\n");
-            out.push_str("You may call one or more functions to assist with the user query.\n\n");
-            out.push_str("You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
-            for tool in &tool_items {
-                if let Ok(line) = serde_json::to_string(tool) {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-            }
-            out.push_str("</tools>\n\n");
-            out.push_str("For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+            write_chatml_tool_declarations(&mut out, &tool_items);
         }
         out.push_str("<|im_end|>\n");
     }
@@ -684,6 +832,7 @@ enum JobSink {
 struct InferenceJob {
     messages: Vec<NativeChatMessage>,
     tools: Option<Value>,
+    tool_choice: NativeToolChoice,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -691,6 +840,74 @@ struct InferenceJob {
     seed: u64,
     cancel: Arc<AtomicBool>,
     sink: JobSink,
+}
+
+/// Format the prompt for `job`, applying [`NativeToolChoice`] rules:
+/// - [`NativeToolChoice::None`]: omits `tools` from prompt formatting.
+/// - [`NativeToolChoice::Required`] / [`NativeToolChoice::Function`] on `gemma3`:
+///   primes the model turn right after `<start_of_turn>model\n` with
+///   `<start_function_call>call:` or `<start_function_call>call:{fn_name}{` and
+///   returns the primed prefix so it can be prepended back onto generated output.
+/// - [`NativeToolChoice::Required`] / [`NativeToolChoice::Function`] on other
+///   architectures: appends an explicit tool-choice directive message.
+fn build_prompt_for_job(
+    model: &dyn NativeCausalModel,
+    job: &InferenceJob,
+) -> (String, Option<String>) {
+    match &job.tool_choice {
+        NativeToolChoice::None => (model.format_chat_prompt(&job.messages, None), None),
+        NativeToolChoice::Auto => (
+            model.format_chat_prompt(&job.messages, job.tools.as_ref()),
+            None,
+        ),
+        NativeToolChoice::Required => {
+            if is_gemma3_arch(model.architecture()) && has_non_empty_tools(job.tools.as_ref()) {
+                let mut prompt = model.format_chat_prompt(&job.messages, job.tools.as_ref());
+                let prefix = "<start_function_call>call:".to_string();
+                prompt.push_str(&prefix);
+                (prompt, Some(prefix))
+            } else {
+                let mut messages = job.messages.clone();
+                messages.push(NativeChatMessage::new(
+                    "system",
+                    "Tool choice requirement: You MUST invoke one of the declared tools in this turn. Do not answer with plain text alone.",
+                ));
+                (
+                    model.format_chat_prompt(&messages, job.tools.as_ref()),
+                    None,
+                )
+            }
+        }
+        NativeToolChoice::Function(fn_name) => {
+            if is_gemma3_arch(model.architecture()) && has_non_empty_tools(job.tools.as_ref()) {
+                let mut prompt = model.format_chat_prompt(&job.messages, job.tools.as_ref());
+                let prefix = format!("<start_function_call>call:{fn_name}{{");
+                prompt.push_str(&prefix);
+                (prompt, Some(prefix))
+            } else {
+                let mut messages = job.messages.clone();
+                messages.push(NativeChatMessage::new(
+                    "system",
+                    format!(
+                        "Tool choice requirement: You MUST invoke the declared tool `{fn_name}` in this turn with valid arguments. Do not invoke any other tool or answer with plain text alone."
+                    ),
+                ));
+                (
+                    model.format_chat_prompt(&messages, job.tools.as_ref()),
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn prepend_primed_prefix(
+    outcome: &mut Result<(NativeStreamResult, usize)>,
+    primed_prefix: Option<&str>,
+) {
+    if let (Ok((res, _)), Some(prefix)) = (outcome.as_mut(), primed_prefix) {
+        res.text = format!("{prefix}{}", res.text);
+    }
 }
 
 fn refresh_health_telemetry(
@@ -832,7 +1049,11 @@ fn run_inference_worker(
             continue;
         }
 
-        let prompt = model.format_chat_prompt(&job.messages, job.tools.as_ref());
+        let (prompt, primed_prefix) = build_prompt_for_job(model.as_ref(), &job);
+        let buffer_for_tool_extraction = matches!(
+            job.tool_choice,
+            NativeToolChoice::Required | NativeToolChoice::Function(_)
+        );
         let job_cancel = Arc::clone(&job.cancel);
         let shutdown_flag = Arc::clone(&global_shutdown);
 
@@ -846,7 +1067,7 @@ fn run_inference_worker(
                     }
                     true
                 };
-                let outcome = if prefix_cache_active {
+                let mut outcome = if prefix_cache_active {
                     model.generate_streaming_with_prefix_reuse(
                         &prompt,
                         job.max_tokens,
@@ -887,26 +1108,31 @@ fn run_inference_worker(
                     &mut last_activity,
                 );
 
+                prepend_primed_prefix(&mut outcome, primed_prefix.as_deref());
                 let payload = outcome.map_err(|err| err.to_string());
                 let _ = reply_tx.send(payload);
             }
             JobSink::Stream(event_tx) => {
                 let mut aborted = false;
                 let mut on_piece = |piece: &str| {
-                    if job_cancel.load(Ordering::Acquire) || shutdown_flag.load(Ordering::Acquire) {
+                    if job_cancel.load(Ordering::Acquire)
+                        || shutdown_flag.load(Ordering::Acquire)
+                        || event_tx.is_closed()
+                    {
                         aborted = true;
                         return false;
                     }
-                    if event_tx
-                        .send(StreamTokenEvent::Piece(piece.to_owned()))
-                        .is_err()
+                    if !buffer_for_tool_extraction
+                        && event_tx
+                            .send(StreamTokenEvent::Piece(piece.to_owned()))
+                            .is_err()
                     {
                         aborted = true;
                         return false;
                     }
                     true
                 };
-                let outcome = if prefix_cache_active {
+                let mut outcome = if prefix_cache_active {
                     model.generate_streaming_with_prefix_reuse(
                         &prompt,
                         job.max_tokens,
@@ -947,6 +1173,7 @@ fn run_inference_worker(
                     &mut last_activity,
                 );
 
+                prepend_primed_prefix(&mut outcome, primed_prefix.as_deref());
                 match outcome {
                     Ok((res, hit_tokens)) => {
                         let _ = event_tx.send(StreamTokenEvent::Finished(res, hit_tokens));
@@ -992,6 +1219,8 @@ struct ChatCompletionRequest {
     messages: Vec<OpenAiInputMessage>,
     #[serde(default)]
     tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -1045,6 +1274,7 @@ struct ModelCard {
     object: &'static str,
     created: u64,
     owned_by: &'static str,
+    max_model_len: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -1197,10 +1427,7 @@ fn extract_content_text(content: &Value) -> String {
 }
 
 fn format_historical_tool_calls(arch: &str, tool_calls: &[Value]) -> String {
-    let is_gemma = matches!(
-        arch.trim().to_ascii_lowercase().as_str(),
-        "gemma3" | "gemma" | "functiongemma"
-    );
+    let is_gemma = is_gemma3_arch(arch);
     let mut out = String::new();
     for call in tool_calls {
         let func = call.get("function").unwrap_or(call);
@@ -1269,6 +1496,77 @@ fn contains_tool_call_marker(text: &str) -> bool {
 
 fn has_non_empty_tools(tools: Option<&Value>) -> bool {
     !collect_tool_items(tools).is_empty()
+}
+
+fn collect_declared_tool_names(tools: Option<&Value>) -> Vec<String> {
+    collect_tool_items(tools)
+        .into_iter()
+        .filter_map(|tool| {
+            let func = tool.get("function").unwrap_or(tool);
+            func.get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn parse_tool_choice(
+    raw: Option<&Value>,
+    tools: Option<&Value>,
+) -> std::result::Result<NativeToolChoice, String> {
+    let declared_names = collect_declared_tool_names(tools);
+    match raw {
+        None | Some(Value::Null) => Ok(NativeToolChoice::Auto),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(NativeToolChoice::Auto),
+            "none" => Ok(NativeToolChoice::None),
+            "required" => {
+                if declared_names.is_empty() {
+                    Err(
+                        "tool_choice \"required\" requires a non-empty tools array with declared functions"
+                            .to_string(),
+                    )
+                } else {
+                    Ok(NativeToolChoice::Required)
+                }
+            }
+            other => Err(format!(
+                "unsupported tool_choice `{other}`; expected \"auto\", \"none\", \"required\", or {{\"type\":\"function\",\"function\":{{\"name\":\"...\"}}}}"
+            )),
+        },
+        Some(Value::Object(map)) => {
+            let kind = map.get("type").and_then(Value::as_str).map(str::trim);
+            if kind != Some("function") {
+                return Err(
+                    "malformed tool_choice object: expected \"type\":\"function\"".to_string(),
+                );
+            }
+            let Some(fn_name) = map
+                .get("function")
+                .and_then(Value::as_object)
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(
+                    "malformed tool_choice object: expected non-empty function.name".to_string(),
+                );
+            };
+            if !declared_names.iter().any(|n| n == fn_name) {
+                return Err(format!(
+                    "tool_choice function `{fn_name}` is not present in the supplied tools array"
+                ));
+            }
+            Ok(NativeToolChoice::Function(fn_name.to_string()))
+        }
+        Some(_) => Err(
+            "malformed tool_choice: expected \"auto\", \"none\", \"required\", or {\"type\":\"function\",\"function\":{\"name\":\"...\"}}"
+                .to_string(),
+        ),
+    }
 }
 
 fn extract_openai_tool_calls(
@@ -1343,6 +1641,7 @@ async fn models_handler(State(state): State<ServerState>) -> impl IntoResponse {
             object: "model",
             created: state.meta.created_ts,
             owned_by: NATIVE_ENGINE_LABEL,
+            max_model_len: state.meta.max_context,
         }],
     };
     (StatusCode::OK, Json(payload))
@@ -1374,8 +1673,25 @@ async fn chat_completions_handler(
         );
     }
 
+    let tool_choice = match parse_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+        Ok(choice) => choice,
+        Err(msg) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &msg,
+                "invalid_request_error",
+                Some("invalid_tool_choice"),
+            );
+        }
+    };
+
     let messages = normalize_input_messages(&state.meta.architecture, &req.messages);
-    let tools_supplied = has_non_empty_tools(req.tools.as_ref());
+    let tools_supplied =
+        !matches!(tool_choice, NativeToolChoice::None) && has_non_empty_tools(req.tools.as_ref());
+    let buffer_for_tool_extraction = matches!(
+        tool_choice,
+        NativeToolChoice::Required | NativeToolChoice::Function(_)
+    );
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
@@ -1410,6 +1726,7 @@ async fn chat_completions_handler(
         let job = InferenceJob {
             messages,
             tools: req.tools,
+            tool_choice,
             max_tokens,
             temperature,
             top_k,
@@ -1445,6 +1762,7 @@ async fn chat_completions_handler(
             completion_id,
             created,
             response_model,
+            buffer_for_tool_extraction,
         );
         return Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
@@ -1452,9 +1770,11 @@ async fn chat_completions_handler(
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
+    let skip_tool_extraction = matches!(tool_choice, NativeToolChoice::None);
     let job = InferenceJob {
         messages,
         tools: req.tools,
+        tool_choice,
         max_tokens,
         temperature,
         top_k,
@@ -1514,7 +1834,11 @@ async fn chat_completions_handler(
         }
     };
 
-    let (content, tool_calls) = extract_openai_tool_calls(&result.text, tools_supplied);
+    let (content, tool_calls) = if skip_tool_extraction {
+        (result.text.clone(), None)
+    } else {
+        extract_openai_tool_calls(&result.text, tools_supplied)
+    };
     let finish_reason = if tool_calls.is_some() {
         "tool_calls".to_string()
     } else if result.finish_reason.trim().is_empty() {
@@ -1550,8 +1874,9 @@ struct SseStreamState {
     id: String,
     created: u64,
     model: String,
+    buffer_for_tool_extraction: bool,
     sent_role: bool,
-    pending_done_marker: bool,
+    pending_events: VecDeque<Event>,
     finished: bool,
 }
 
@@ -1561,6 +1886,7 @@ fn build_sse_stream(
     id: String,
     created: u64,
     model: String,
+    buffer_for_tool_extraction: bool,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
     let initial = SseStreamState {
         rx,
@@ -1568,12 +1894,17 @@ fn build_sse_stream(
         id,
         created,
         model,
+        buffer_for_tool_extraction,
         sent_role: false,
-        pending_done_marker: false,
+        pending_events: VecDeque::new(),
         finished: false,
     };
 
     stream::unfold(initial, |mut st| async move {
+        if let Some(ev) = st.pending_events.pop_front() {
+            return Some((Ok(ev), st));
+        }
+
         if st.finished {
             return None;
         }
@@ -1594,11 +1925,6 @@ fn build_sse_stream(
             return Some((Ok(Event::default().data(role_chunk.to_string())), st));
         }
 
-        if st.pending_done_marker {
-            st.finished = true;
-            return Some((Ok(Event::default().data("[DONE]")), st));
-        }
-
         match st.rx.recv().await {
             Some(StreamTokenEvent::Piece(piece)) => {
                 let chunk = json!({
@@ -1615,11 +1941,62 @@ fn build_sse_stream(
                 Some((Ok(Event::default().data(chunk.to_string())), st))
             }
             Some(StreamTokenEvent::Finished(res, prefix_cache_hit_tokens)) => {
-                let finish_reason = if res.finish_reason.trim().is_empty() {
+                let mut finish_reason = if res.finish_reason.trim().is_empty() {
                     "stop".to_string()
                 } else {
                     res.finish_reason.clone()
                 };
+
+                if st.buffer_for_tool_extraction {
+                    let (content, tool_calls) = extract_openai_tool_calls(&res.text, true);
+                    if !content.is_empty() {
+                        let content_chunk = json!({
+                            "id": st.id,
+                            "object": "chat.completion.chunk",
+                            "created": st.created,
+                            "model": st.model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": content },
+                                "finish_reason": Value::Null,
+                            }],
+                        });
+                        st.pending_events
+                            .push_back(Event::default().data(content_chunk.to_string()));
+                    }
+                    if let Some(calls) = tool_calls {
+                        finish_reason = "tool_calls".to_string();
+                        let delta_calls: Vec<Value> = calls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, call)| {
+                                json!({
+                                    "index": idx,
+                                    "id": call.id,
+                                    "type": call.call_type,
+                                    "function": {
+                                        "name": call.function.name,
+                                        "arguments": call.function.arguments,
+                                    }
+                                })
+                            })
+                            .collect();
+                        let tool_chunk = json!({
+                            "id": st.id,
+                            "object": "chat.completion.chunk",
+                            "created": st.created,
+                            "model": st.model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "tool_calls": delta_calls },
+                                "finish_reason": Value::Null,
+                            }],
+                        });
+                        st.pending_events
+                            .push_back(Event::default().data(tool_chunk.to_string()));
+                    }
+                }
+
                 let final_chunk = json!({
                     "id": st.id,
                     "object": "chat.completion.chunk",
@@ -1633,8 +2010,12 @@ fn build_sse_stream(
                     "usage": build_usage(&res),
                     "timings": build_timings(&res, prefix_cache_hit_tokens),
                 });
-                st.pending_done_marker = true;
-                Some((Ok(Event::default().data(final_chunk.to_string())), st))
+                st.pending_events
+                    .push_back(Event::default().data(final_chunk.to_string()));
+                st.pending_events.push_back(Event::default().data("[DONE]"));
+                st.finished = true;
+                let first = st.pending_events.pop_front().expect("queued SSE event");
+                Some((Ok(first), st))
             }
             Some(StreamTokenEvent::Error(err_msg)) => {
                 let err_chunk = json!({
@@ -1644,7 +2025,8 @@ fn build_sse_stream(
                         "code": "inference_error",
                     }
                 });
-                st.pending_done_marker = true;
+                st.pending_events.push_back(Event::default().data("[DONE]"));
+                st.finished = true;
                 Some((Ok(Event::default().data(err_chunk.to_string())), st))
             }
             None => {
@@ -3134,6 +3516,465 @@ mod tests {
             .expect("parse health JSON");
         assert_eq!(health["prefix_cache"]["enabled"], false);
         assert_eq!(health["prefix_cache"]["cached_tokens"], 0);
+
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn format_chat_prompt_for_arch_renders_llama_qwen2_qwen3_and_mistral() {
+        let messages = vec![
+            NativeChatMessage::new("system", "You are concise."),
+            NativeChatMessage::new("user", "Read Cargo.toml"),
+        ];
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }]);
+
+        let llama = format_chat_prompt_for_arch("llama", &messages, Some(&tools));
+        assert!(llama.starts_with(
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are concise."
+        ));
+        assert!(llama.contains("<tools>\n"));
+        assert!(llama.contains("\"file_read\""));
+        assert!(llama.contains(
+            "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nRead Cargo.toml<|eot_id|>"
+        ));
+        assert!(llama.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
+
+        let llama_plain = format_chat_prompt_for_arch("llama", &messages, None);
+        assert_eq!(
+            llama_plain,
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are concise.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nRead Cargo.toml<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+
+        let qwen2 = format_chat_prompt_for_arch("qwen2", &messages, Some(&tools));
+        let qwen3 = format_chat_prompt_for_arch("qwen3", &messages, Some(&tools));
+        let qwen35 = format_chat_prompt_for_arch("qwen35", &messages, Some(&tools));
+        assert_eq!(qwen2, qwen35);
+        assert_eq!(qwen3, qwen35);
+        assert!(qwen2.starts_with("<|im_start|>system\nYou are concise."));
+        assert!(qwen3.contains("<tools>\n"));
+        assert!(
+            qwen3.ends_with("<|im_start|>user\nRead Cargo.toml<|im_end|>\n<|im_start|>assistant\n")
+        );
+
+        let mistral = format_chat_prompt_for_arch("mistral", &messages, Some(&tools));
+        assert!(mistral.starts_with("<s>[AVAILABLE_TOOLS] "));
+        assert!(mistral.contains("\"file_read\""));
+        assert!(mistral
+            .contains("[/AVAILABLE_TOOLS][INST] You are concise.\n\nRead Cargo.toml [/INST]"));
+
+        let mistral_multi = format_chat_prompt_for_arch(
+            "mistral",
+            &[
+                NativeChatMessage::new("system", "Sys"),
+                NativeChatMessage::new("user", "U1"),
+                NativeChatMessage::new("assistant", "A1"),
+                NativeChatMessage::new("user", "U2"),
+            ],
+            None,
+        );
+        assert_eq!(
+            mistral_multi,
+            "<s>[INST] Sys\n\nU1 [/INST]A1</s>[INST] U2 [/INST]"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_choice_none_suppresses_tool_declarations_and_skips_parsing() {
+        // Even if the model emits raw FunctionGemma tool syntax, `tool_choice: "none"`
+        // MUST suppress tool declarations in the prompt AND skip tool-call extraction.
+        let model = MockNativeModel::new(vec![
+            "<start_function_call>call:file_read{path:<escape>Cargo.toml<escape>}<end_function_call>",
+        ]);
+        let last_prompt = Arc::clone(&model.last_prompt);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn native server");
+        let client = test_http_client();
+
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Explain Cargo.toml without calling tools"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "file_read",
+                        "description": "Read a file",
+                        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                    }
+                }],
+                "tool_choice": "none",
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST tool_choice=none");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let body: Value = resp.json().await.expect("parse JSON");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert!(
+            body["choices"][0]["message"].get("tool_calls").is_none(),
+            "tool_choice=none must never populate message.tool_calls: {body}"
+        );
+        assert!(body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("call:file_read"));
+
+        let captured = last_prompt.lock().unwrap().clone().unwrap();
+        assert!(
+            !captured.contains("<start_function_declaration>"),
+            "tool_choice=none must suppress tool declarations from prompt: {captured}"
+        );
+        assert!(
+            !captured.contains("<start_function_call>"),
+            "tool_choice=none must not prime a function call: {captured}"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tool_choice_required_on_gemma3_primes_unary_sse_and_preserves_prefix_cache() {
+        // Model outputs only the continuation AFTER `<start_function_call>call:`.
+        let mut model = MockNativeModel::new(vec![
+            "file_read",
+            "{path:<escape>Cargo.toml<escape>}",
+            "<end_function_call>",
+        ]);
+        model.supports_prefix = true;
+        let last_prompt = Arc::clone(&model.last_prompt);
+        let handle = spawn_native_openai_server_with_config(
+            Box::new(model),
+            "127.0.0.1",
+            0,
+            NativeServerConfig {
+                prefix_cache: true,
+                prefix_cache_idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .await
+        .expect("spawn native server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file from disk",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        }]);
+
+        // 1. Unary JSON request with `tool_choice: "required"`.
+        let unary_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "Always use declared tools."},
+                    {"role": "user", "content": "Read Cargo.toml"}
+                ],
+                "tools": tools,
+                "tool_choice": "required",
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST unary tool_choice=required");
+        assert_eq!(unary_resp.status(), reqwest::StatusCode::OK);
+        let unary_json: Value = unary_resp.json().await.expect("parse unary JSON");
+        assert_eq!(unary_json["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(unary_json["choices"][0]["message"]["content"], "");
+        let unary_calls = unary_json["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("structured tool_calls array");
+        assert_eq!(unary_calls.len(), 1);
+        assert_eq!(unary_calls[0]["type"], "function");
+        assert_eq!(unary_calls[0]["function"]["name"], "file_read");
+        let unary_args: Value =
+            serde_json::from_str(unary_calls[0]["function"]["arguments"].as_str().unwrap())
+                .expect("valid args JSON");
+        assert_eq!(unary_args["path"], "Cargo.toml");
+
+        let captured = last_prompt.lock().unwrap().clone().unwrap();
+        assert!(
+            captured.ends_with("<start_of_turn>model\n<start_function_call>call:"),
+            "expected gemma3 prompt to be primed with <start_function_call>call:, got: {captured}"
+        );
+
+        // 2. SSE streaming follow-up sharing the tool-declaration prefix:
+        //    verifies BOTH structured `delta.tool_calls` AND prefix-cache hit!
+        let sse_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "Always use declared tools."},
+                    {"role": "user", "content": "Read Cargo.toml again"}
+                ],
+                "tools": tools,
+                "tool_choice": "required",
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("POST SSE tool_choice=required");
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+        let raw_sse = sse_resp.text().await.expect("read SSE stream");
+        let data_lines: Vec<&str> = raw_sse
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("data:")
+                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+            })
+            .collect();
+        assert_eq!(*data_lines.last().unwrap(), "[DONE]");
+
+        let mut saw_tool_call = false;
+        let mut saw_finish_tool_calls = false;
+        let mut sse_prefix_hit = 0u64;
+        for line in &data_lines[..data_lines.len() - 1] {
+            let chunk: Value = serde_json::from_str(line).expect("SSE JSON chunk");
+            let delta = &chunk["choices"][0]["delta"];
+            assert!(
+                delta.get("content").is_none(),
+                "primed SSE tool call must not leak raw markup in delta.content: {chunk}"
+            );
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                saw_tool_call = true;
+                assert_eq!(tcs.len(), 1);
+                assert_eq!(tcs[0]["index"], 0);
+                assert_eq!(tcs[0]["type"], "function");
+                assert_eq!(tcs[0]["function"]["name"], "file_read");
+                let parsed: Value =
+                    serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap())
+                        .expect("valid SSE tool args JSON");
+                assert_eq!(parsed["path"], "Cargo.toml");
+            }
+            if chunk["choices"][0]["finish_reason"] == "tool_calls" {
+                saw_finish_tool_calls = true;
+                sse_prefix_hit = chunk["timings"]["prefix_cache_hit_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+            }
+        }
+        assert!(
+            saw_tool_call,
+            "expected structured delta.tool_calls in SSE: {raw_sse}"
+        );
+        assert!(
+            saw_finish_tool_calls,
+            "expected finish_reason=tool_calls in SSE: {raw_sse}"
+        );
+        assert!(
+            sse_prefix_hit > 0,
+            "expected primed turn 2 to reuse shared tool-declaration prefix cache, got hit={sse_prefix_hit}"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tool_choice_function_primes_exact_name_and_rejects_invalid_requests_with_400() {
+        // Model outputs only the arguments and closing tag AFTER `<start_function_call>call:file_read{`.
+        let model = MockNativeModel::new(vec![
+            "path:<escape>src/lib.rs<escape>}",
+            "<end_function_call>",
+        ]);
+        let last_prompt = Arc::clone(&model.last_prompt);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn native server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        }]);
+
+        // 1. Valid forced function call primes exact `<start_function_call>call:file_read{`.
+        let ok_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Inspect lib.rs"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "file_read"}},
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST forced function");
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let ok_json: Value = ok_resp.json().await.expect("parse forced function JSON");
+        assert_eq!(ok_json["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            ok_json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "file_read"
+        );
+        let args: Value = serde_json::from_str(
+            ok_json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .expect("parse args");
+        assert_eq!(args["path"], "src/lib.rs");
+
+        let captured = last_prompt.lock().unwrap().clone().unwrap();
+        assert!(
+            captured.ends_with("<start_of_turn>model\n<start_function_call>call:file_read{"),
+            "expected gemma3 prompt primed with exact function name, got: {captured}"
+        );
+
+        // 2. Forced function name NOT in tools -> HTTP 400 Bad Request.
+        let missing_fn_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Inspect lib.rs"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "undeclared_tool"}}
+            }))
+            .send()
+            .await
+            .expect("POST undeclared forced function");
+        assert_eq!(missing_fn_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let missing_json: Value = missing_fn_resp.json().await.expect("400 JSON");
+        assert_eq!(missing_json["error"]["code"], "invalid_tool_choice");
+
+        // 3. `tool_choice: "required"` with missing or empty `tools` -> HTTP 400 Bad Request.
+        for bad_req in [
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tool_choice": "required"
+            }),
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [],
+                "tool_choice": "required"
+            }),
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": tools,
+                "tool_choice": "invalid_mode"
+            }),
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": tools,
+                "tool_choice": {"type": "tool", "function": {"name": "file_read"}}
+            }),
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {}}
+            }),
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": tools,
+                "tool_choice": 42
+            }),
+        ] {
+            let resp = client
+                .post(&url)
+                .json(&bad_req)
+                .send()
+                .await
+                .expect("POST invalid tool_choice");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "expected 400 for payload {bad_req}"
+            );
+        }
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tool_choice_required_and_function_on_non_gemma3_appends_directive() {
+        let mut model = MockNativeModel::new(vec![
+            "<tool_call>\n{\"name\":\"file_read\",\"arguments\":{\"path\":\"README.md\"}}\n</tool_call>",
+        ]);
+        model.architecture = "qwen3".to_string();
+        model.model_id = "mock-qwen3".to_string();
+        let last_prompt = Arc::clone(&model.last_prompt);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn qwen3 native server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        }]);
+
+        let req_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Read README.md"}],
+                "tools": tools,
+                "tool_choice": "required"
+            }))
+            .send()
+            .await
+            .expect("POST qwen3 required");
+        assert_eq!(req_resp.status(), reqwest::StatusCode::OK);
+        let req_json: Value = req_resp.json().await.expect("parse qwen3 JSON");
+        assert_eq!(req_json["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            req_json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "file_read"
+        );
+        let prompt_req = last_prompt.lock().unwrap().clone().unwrap();
+        assert!(
+            prompt_req.contains("You MUST invoke one of the declared tools"),
+            "expected explicit tool_choice directive for non-gemma3: {prompt_req}"
+        );
+        assert!(!prompt_req.contains("<start_function_call>"));
+
+        let fn_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Read README.md"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "file_read"}}
+            }))
+            .send()
+            .await
+            .expect("POST qwen3 forced function");
+        assert_eq!(fn_resp.status(), reqwest::StatusCode::OK);
+        let prompt_fn = last_prompt.lock().unwrap().clone().unwrap();
+        assert!(
+            prompt_fn.contains("You MUST invoke the declared tool `file_read`"),
+            "expected explicit forced-function directive for non-gemma3: {prompt_fn}"
+        );
 
         handle.shutdown().await;
     }

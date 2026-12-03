@@ -43,7 +43,9 @@ use super::compute_backend::{
 };
 use super::gguf_loader::{GgufArray, GgufModelFile, GgufTokenizer, GgufValue};
 use super::gguf_preflight::GgmlType;
-use super::gpu_metal::{MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
+use super::gpu_metal::{
+    kv_q4_rot_head_bytes, MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalWeightRegion,
+};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{dequantize_row, matvec_batch_q8_0, matvec_parallel, row_byte_size};
 use super::kv_cache::{
@@ -859,7 +861,6 @@ struct ScratchBuffers {
     v: Vec<f32>,
     attn_ctx: Vec<f32>,
     attn_ctx_rot: Vec<f32>,
-    attn_scores: Vec<f32>,
     kv_head_scratch: Vec<f32>,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
@@ -876,7 +877,9 @@ impl ScratchBuffers {
         let half_rope = cfg.rope_dim / 2;
         let q_total = cfg.n_head * cfg.head_dim_k;
         let kv_total = cfg.n_head_kv * cfg.head_dim_k;
-        let head_scratch = kv_scratch_len.max(cfg.head_dim_k).max(cfg.head_dim_v);
+        let head_scratch = (kv_scratch_len.saturating_mul(2))
+            .max(cfg.head_dim_k)
+            .max(cfg.head_dim_v);
 
         Self {
             x: vec![0.0f32; cfg.n_embd],
@@ -896,7 +899,6 @@ impl ScratchBuffers {
             v: vec![0.0f32; kv_total],
             attn_ctx: vec![0.0f32; q_total],
             attn_ctx_rot: vec![0.0f32; q_total],
-            attn_scores: vec![0.0f32; cfg.max_context],
             kv_head_scratch: vec![0.0f32; head_scratch],
             rope_cos: vec![0.0f32; half_rope],
             rope_sin: vec![0.0f32; half_rope],
@@ -1148,9 +1150,37 @@ impl BonsaiMetalPrefillScratch {
     }
 }
 
+/// GPU KV-cache storage format for Bonsai single-command-buffer Apple Metal
+/// full-attention layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BonsaiMetalKvPrecision {
+    /// IEEE 754 `half` (`F16`, 2 bytes / element) with FlashAttention-2 decode.
+    F16,
+    /// True 4-bit Sylvester-FWHT `RotatedQ4_0` (`18 B / 32`, ~3.56x smaller
+    /// than `F16`) with direct 4-bit GPU FlashAttention-2 decode.
+    RotatedQ4_0,
+}
+
+impl BonsaiMetalKvPrecision {
+    fn from_kv_precision(precision: KvPrecision) -> Self {
+        match precision {
+            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
+        }
+    }
+
+    fn as_kv_precision(self) -> KvPrecision {
+        match self {
+            Self::F16 => KvPrecision::F16,
+            Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+        }
+    }
+}
+
 /// Persistent single-command-buffer Apple Metal GPU decode & batched prefill
-/// state (48-layer GDN conv/SSM states, lazy 16-layer GPU F16 KV buffers, and
-/// reusable UMA scratch buffers).
+/// state (48-layer GDN conv/SSM states, lazy 16-layer GPU `F16` or 4-bit
+/// `RotatedQ4_0` KV buffers with FlashAttention-2, and reusable UMA scratch
+/// buffers).
 ///
 /// **CRITICAL DROP ORDER**: `metal_decode: Option<BonsaiMetalDecodeState>`
 /// MUST be declared BEFORE `gpu: Option<GpuComputeExecutor>` AND BEFORE
@@ -1180,7 +1210,10 @@ struct BonsaiMetalDecodeState {
     prefill: Option<BonsaiMetalPrefillScratch>,
     gpu_seq_len: usize,
     gdn_state_bytes: usize,
+    kv_precision: BonsaiMetalKvPrecision,
     kv_buf_elems_per_layer: usize,
+    kv_buf_bytes_per_layer: usize,
+    kv_bytes_per_token_per_layer: usize,
     num_full_attn_layers: usize,
 }
 
@@ -1194,6 +1227,7 @@ impl BonsaiMetalDecodeState {
         output_weight: &MatrixRef,
         output_norm_ref: DenseTensorRef,
         layers: &[BonsaiLayerWeights],
+        chosen_precision: KvPrecision,
     ) -> Result<Option<Self>> {
         // 1. Validate architectural kernel constraints.
         if config.head_dim_k == 0 || config.head_dim_k > 512 || !config.head_dim_k.is_multiple_of(2)
@@ -1322,15 +1356,30 @@ impl BonsaiMetalDecodeState {
         }
 
         // 3. Measured GPU working-set budget check (AGENTS.md Rule 4).
+        let kv_precision = BonsaiMetalKvPrecision::from_kv_precision(chosen_precision);
         let num_full_attn_layers = config.num_full_attention_layers();
         let kv_buf_elems_per_layer = config
             .max_context
             .checked_mul(config.n_head_kv)
             .and_then(|n| n.checked_mul(config.head_dim_k))
-            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU F16 KV buffer element count overflow"))?;
-        let kv_buf_bytes_per_layer = kv_buf_elems_per_layer
-            .checked_mul(std::mem::size_of::<u16>())
-            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU F16 KV buffer byte size overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU KV buffer element count overflow"))?;
+        let kv_bytes_per_token_per_layer = match kv_precision {
+            BonsaiMetalKvPrecision::F16 => config
+                .n_head_kv
+                .checked_mul(config.head_dim_k)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+                .ok_or_else(|| anyhow::anyhow!("Bonsai GPU F16 KV per-token byte size overflow"))?,
+            BonsaiMetalKvPrecision::RotatedQ4_0 => config
+                .n_head_kv
+                .checked_mul(kv_q4_rot_head_bytes(config.head_dim_k))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Bonsai GPU RotatedQ4_0 KV per-token byte size overflow")
+                })?,
+        };
+        let kv_buf_bytes_per_layer = config
+            .max_context
+            .checked_mul(kv_bytes_per_token_per_layer)
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU KV buffer byte size overflow"))?;
 
         let info = metal.device_info();
         if num_full_attn_layers > 0
@@ -1338,9 +1387,10 @@ impl BonsaiMetalDecodeState {
             && (kv_buf_bytes_per_layer as u64) > info.max_buffer_length
         {
             tracing::debug!(
+                kv_precision = %kv_precision.as_kv_precision(),
                 kv_buf_bytes_per_layer,
                 max_buffer_length = info.max_buffer_length,
-                "Bonsai Metal single-CB disabled: per-layer F16 KV cache exceeds maxBufferLength"
+                "Bonsai Metal single-CB disabled: per-layer GPU KV cache exceeds maxBufferLength"
             );
             return Ok(None);
         }
@@ -1375,10 +1425,11 @@ impl BonsaiMetalDecodeState {
         };
         if total_decode_state_bytes > max_state_budget {
             tracing::debug!(
+                kv_precision = %kv_precision.as_kv_precision(),
                 total_decode_state_bytes,
                 max_state_budget,
                 max_context = config.max_context,
-                "Bonsai Metal single-CB disabled: GPU F16 KV + GDN state exceeds working-set budget"
+                "Bonsai Metal single-CB disabled: GPU KV + GDN state exceeds working-set budget"
             );
             return Ok(None);
         }
@@ -1427,8 +1478,9 @@ impl BonsaiMetalDecodeState {
             gpu = %info.name,
             zero_copy = weight_region.is_zero_copy(),
             n_layers = config.n_layers,
+            kv_precision = %kv_precision.as_kv_precision(),
             gdn_state_mib = gdn_state_bytes as f64 / (1024.0 * 1024.0),
-            max_kv_f16_mib = total_kv_bytes as f64 / (1024.0 * 1024.0),
+            max_kv_mib = total_kv_bytes as f64 / (1024.0 * 1024.0),
             "NativeBonsaiEngine activated single-command-buffer Metal GPU decode"
         );
 
@@ -1496,7 +1548,10 @@ impl BonsaiMetalDecodeState {
             prefill: None,
             gpu_seq_len: 0,
             gdn_state_bytes,
+            kv_precision,
             kv_buf_elems_per_layer,
+            kv_buf_bytes_per_layer,
+            kv_bytes_per_token_per_layer,
             num_full_attn_layers,
         }))
     }
@@ -1505,10 +1560,24 @@ impl BonsaiMetalDecodeState {
         for layer in &mut self.layers {
             if let BonsaiMetalLayerState::FullAttention(fa) = layer {
                 if fa.k_cache.is_none() {
-                    fa.k_cache = Some(metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?);
+                    fa.k_cache = Some(match self.kv_precision {
+                        BonsaiMetalKvPrecision::F16 => {
+                            metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?
+                        }
+                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
+                            metal.alloc_shared_bytes(self.kv_buf_bytes_per_layer)?
+                        }
+                    });
                 }
                 if fa.v_cache.is_none() {
-                    fa.v_cache = Some(metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?);
+                    fa.v_cache = Some(match self.kv_precision {
+                        BonsaiMetalKvPrecision::F16 => {
+                            metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?
+                        }
+                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
+                            metal.alloc_shared_bytes(self.kv_buf_bytes_per_layer)?
+                        }
+                    });
                 }
             }
         }
@@ -1567,17 +1636,28 @@ impl BonsaiMetalDecodeState {
         Ok(BonsaiMetalGdnCheckpoint {
             seq_len: self.gpu_seq_len,
             token_hash,
+            kv_precision: self.kv_precision,
             gdn_layers,
         })
     }
 
     fn restore_gdn_checkpoint(&mut self, ckpt: &BonsaiMetalGdnCheckpoint) -> Result<()> {
         ensure!(
+            ckpt.kv_precision == self.kv_precision,
+            "cannot restore Metal prefix checkpoint: precision mismatch ({} != {})",
+            ckpt.kv_precision.as_kv_precision(),
+            self.kv_precision.as_kv_precision()
+        );
+        ensure!(
             ckpt.seq_len <= self.gpu_seq_len,
             "cannot restore Metal GDN checkpoint at seq_len={} past current gpu_seq_len={}",
             ckpt.seq_len,
             self.gpu_seq_len
         );
+        let min_kv_bytes = ckpt
+            .seq_len
+            .checked_mul(self.kv_bytes_per_token_per_layer)
+            .ok_or_else(|| anyhow::anyhow!("Metal checkpoint KV byte length overflow"))?;
         let mut gdn_idx = 0usize;
         for layer in &self.layers {
             match layer {
@@ -1595,9 +1675,25 @@ impl BonsaiMetalDecodeState {
                 }
                 BonsaiMetalLayerState::FullAttention(fa) => {
                     if ckpt.seq_len > 0 {
+                        let k_buf = fa.k_cache.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "cannot restore Metal prefix checkpoint: GPU {} KV K buffer was cleared",
+                                self.kv_precision.as_kv_precision()
+                            )
+                        })?;
+                        let v_buf = fa.v_cache.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "cannot restore Metal prefix checkpoint: GPU {} KV V buffer was cleared",
+                                self.kv_precision.as_kv_precision()
+                            )
+                        })?;
                         ensure!(
-                            fa.k_cache.is_some() && fa.v_cache.is_some(),
-                            "cannot restore Metal prefix checkpoint: GPU F16 KV buffers were cleared"
+                            k_buf.byte_len() >= min_kv_bytes && v_buf.byte_len() >= min_kv_bytes,
+                            "cannot restore Metal prefix checkpoint: GPU {} KV buffers ({} / {} B) smaller than required {} B",
+                            self.kv_precision.as_kv_precision(),
+                            k_buf.byte_len(),
+                            v_buf.byte_len(),
+                            min_kv_bytes
                         );
                     }
                 }
@@ -1661,7 +1757,7 @@ impl BonsaiMetalDecodeState {
             (logical_f32_bytes as f64) / (allocated_bytes as f64)
         };
         KvCacheStats {
-            precision: KvPrecision::F16,
+            precision: self.kv_precision.as_kv_precision(),
             seq_len: self.gpu_seq_len,
             max_context: config.max_context,
             allocated_bytes,
@@ -1681,8 +1777,10 @@ impl BonsaiMetalDecodeState {
 struct BonsaiMetalGdnCheckpoint {
     seq_len: usize,
     token_hash: u64,
+    kv_precision: BonsaiMetalKvPrecision,
     /// Per-GDN-layer `(conv_cursor, conv_state_f32, ssm_state_f32)` snapshot.
-    /// FullAttention GPU F16 KV slabs are strictly append-only (0 bytes copied).
+    /// FullAttention GPU KV slabs (`F16` or 4-bit `RotatedQ4_0`) are strictly
+    /// linearly indexed (`0..max_context`) and append-only (0 bytes copied).
     gdn_layers: Vec<(u32, Vec<f32>, Vec<f32>)>,
 }
 
@@ -1724,8 +1822,9 @@ impl PrefixCacheState {
 ///
 /// Runs 48 fixed-memory Gated DeltaNet recurrent layers interleaved with 16
 /// lazy paged quantized Full Attention layers (or a single-command-buffer
-/// Apple Metal GPU pipeline with GPU F16 KV cache) directly over memory-mapped
-/// `PTQ1_0` / GGUF weights with zero external processes.
+/// Apple Metal GPU pipeline with `F16` or true 4-bit `RotatedQ4_0` GPU KV
+/// cache and FlashAttention-2 decode) directly over memory-mapped `PTQ1_0` /
+/// GGUF weights with zero external processes.
 pub struct NativeBonsaiEngine {
     /// Optional persistent single-command-buffer Apple Metal decode/prefill GPU
     /// state. MUST be declared BEFORE `gpu` and `gguf` so all owned `MTLBuffer`s
@@ -2165,6 +2264,7 @@ impl NativeBonsaiEngine {
                     &output_weight,
                     output_norm_ref,
                     &layers,
+                    chosen_precision,
                 ) {
                     Ok(state) => state,
                     Err(err) => {
@@ -2309,9 +2409,9 @@ impl NativeBonsaiEngine {
     /// Full 64-layer single-command-buffer Apple Metal GPU decode step:
     /// writes the token embedding into shared UMA memory, encodes ALL layers
     /// (`rmsnorm`, optional Prism Hadamard, GDN `conv1d_silu` + `gdn_recurrent_step`,
-    /// FullAttn Q/K norm + partial RoPE + F16 KV write + FlashDecoding, SwiGLU FFN,
-    /// and optional final RMSNorm + LM head) into ONE concurrent `MTLCommandBuffer`,
-    /// and synchronizes ONCE via `commit_and_wait()`.
+    /// FullAttn Q/K norm + partial RoPE + `F16` / 4-bit `RotatedQ4_0` KV write +
+    /// FlashAttention-2, SwiGLU FFN, and optional final RMSNorm + LM head) into
+    /// ONE concurrent `MTLCommandBuffer`, and synchronizes ONCE via `commit_and_wait()`.
     fn forward_step_metal_single_cb(
         &mut self,
         token_id: u32,
@@ -2335,6 +2435,8 @@ impl NativeBonsaiEngine {
         let n_head = self.config.n_head;
         let n_head_kv = self.config.n_head_kv;
         let head_dim_k = self.config.head_dim_k;
+        let max_context = self.config.max_context;
+        let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let rope_dim = self.config.rope_dim;
         let rope_freq_base = self.config.rope_freq_base;
         let rms_eps = self.config.rms_eps;
@@ -2650,34 +2752,86 @@ impl NativeBonsaiEngine {
                     )?;
                     batch.memory_barrier()?;
 
-                    // 2c. Full Attention step: Q/K RMSNorm + partial NeoX RoPE + GPU F16 KV write
-                    //     + barrier + causal GQA FlashDecoding + sigmoid(q_gate).
-                    batch.encode_bonsai_full_attn_step(
-                        q_full_buf,
-                        0,
-                        k_buf,
-                        0,
-                        v_buf,
-                        0,
-                        weight_region,
-                        lw.attn_q_norm_ref.byte_offset,
-                        lw.attn_q_norm_ref.qtype,
-                        lw.attn_k_norm_ref.byte_offset,
-                        lw.attn_k_norm_ref.qtype,
-                        k_cache,
-                        0,
-                        v_cache,
-                        0,
-                        attn_out_buf,
-                        0,
-                        n_head,
-                        n_head_kv,
-                        head_dim_k,
-                        rope_dim,
-                        rope_freq_base,
-                        pos,
-                        rms_eps,
-                    )?;
+                    // 2c. Full Attention step: Q/K RMSNorm + partial NeoX RoPE + GPU KV write
+                    //     (`F16` or true 4-bit `RotatedQ4_0`) + barrier + FlashAttention-2
+                    //     online-softmax decode + `sigmoid(q_gate)` output gating.
+                    match md.kv_precision {
+                        BonsaiMetalKvPrecision::F16 => {
+                            batch.encode_bonsai_qkv_prep_and_kv_write(
+                                q_full_buf,
+                                0,
+                                k_buf,
+                                0,
+                                v_buf,
+                                0,
+                                weight_region,
+                                lw.attn_q_norm_ref.byte_offset,
+                                lw.attn_q_norm_ref.qtype,
+                                lw.attn_k_norm_ref.byte_offset,
+                                lw.attn_k_norm_ref.qtype,
+                                k_cache,
+                                0,
+                                v_cache,
+                                0,
+                                n_head,
+                                n_head_kv,
+                                head_dim_k,
+                                rope_dim,
+                                rope_freq_base,
+                                pos,
+                                rms_eps,
+                            )?;
+                            batch.memory_barrier()?;
+                            batch.encode_flash_attn_decode_f16(
+                                q_full_buf,
+                                0,
+                                k_cache,
+                                0,
+                                v_cache,
+                                0,
+                                attn_out_buf,
+                                0,
+                                n_head,
+                                n_head_kv,
+                                head_dim_k,
+                                0,
+                                pos + 1,
+                                max_context,
+                                attn_scale,
+                                0.0,
+                                true,
+                            )?;
+                        }
+                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
+                            batch.encode_bonsai_full_attn_step_q4_rot(
+                                q_full_buf,
+                                0,
+                                k_buf,
+                                0,
+                                v_buf,
+                                0,
+                                weight_region,
+                                lw.attn_q_norm_ref.byte_offset,
+                                lw.attn_q_norm_ref.qtype,
+                                lw.attn_k_norm_ref.byte_offset,
+                                lw.attn_k_norm_ref.qtype,
+                                k_cache,
+                                0,
+                                v_cache,
+                                0,
+                                attn_out_buf,
+                                0,
+                                n_head,
+                                n_head_kv,
+                                head_dim_k,
+                                rope_dim,
+                                rope_freq_base,
+                                pos,
+                                max_context,
+                                rms_eps,
+                            )?;
+                        }
+                    }
                     batch.memory_barrier()?;
 
                     // 2d. Optional Prism Hadamard + `attn_output` + residual add.
@@ -2826,6 +2980,8 @@ impl NativeBonsaiEngine {
         let n_head = self.config.n_head;
         let n_head_kv = self.config.n_head_kv;
         let head_dim_k = self.config.head_dim_k;
+        let max_context = self.config.max_context;
+        let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let rope_dim = self.config.rope_dim;
         let rope_freq_base = self.config.rope_freq_base;
         let rms_eps = self.config.rms_eps;
@@ -3174,53 +3330,117 @@ impl NativeBonsaiEngine {
                     )?;
                     batch.memory_barrier()?;
 
-                    // 2c. Stage 1: Q/K norm + partial RoPE + F16 KV write for all B tokens
-                    //     CONCURRENTLY (disjoint `pos0 + t` KV slots and disjoint Q/K/V slices).
-                    for t in 0..batch_len {
-                        batch.encode_bonsai_qkv_prep_and_kv_write(
-                            q_full_buf,
-                            t * q_full_out * f32_bytes,
-                            k_buf,
-                            t * kv_out * f32_bytes,
-                            v_buf,
-                            t * kv_out * f32_bytes,
-                            weight_region,
-                            lw.attn_q_norm_ref.byte_offset,
-                            lw.attn_q_norm_ref.qtype,
-                            lw.attn_k_norm_ref.byte_offset,
-                            lw.attn_k_norm_ref.qtype,
-                            k_cache,
-                            0,
-                            v_cache,
-                            0,
-                            n_head,
-                            n_head_kv,
-                            head_dim_k,
-                            rope_dim,
-                            rope_freq_base,
-                            pos0 + t,
-                            rms_eps,
-                        )?;
-                    }
-                    batch.memory_barrier()?;
+                    // 2c. Stage 1: Q/K norm + partial RoPE + GPU KV write (`F16` or 4-bit
+                    //     `RotatedQ4_0`) for all B tokens CONCURRENTLY (disjoint `pos0 + t`
+                    //     KV slots and disjoint Q/K/V slices).
+                    match md.kv_precision {
+                        BonsaiMetalKvPrecision::F16 => {
+                            for t in 0..batch_len {
+                                batch.encode_bonsai_qkv_prep_and_kv_write(
+                                    q_full_buf,
+                                    t * q_full_out * f32_bytes,
+                                    k_buf,
+                                    t * kv_out * f32_bytes,
+                                    v_buf,
+                                    t * kv_out * f32_bytes,
+                                    weight_region,
+                                    lw.attn_q_norm_ref.byte_offset,
+                                    lw.attn_q_norm_ref.qtype,
+                                    lw.attn_k_norm_ref.byte_offset,
+                                    lw.attn_k_norm_ref.qtype,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    n_head,
+                                    n_head_kv,
+                                    head_dim_k,
+                                    rope_dim,
+                                    rope_freq_base,
+                                    pos0 + t,
+                                    rms_eps,
+                                )?;
+                            }
+                            batch.memory_barrier()?;
 
-                    // 2d. Stage 2: Causal FlashDecoding + sigmoid(q_gate) for all B tokens
-                    //     CONCURRENTLY (each attends strictly over `0..=(pos0 + t)`).
-                    for t in 0..batch_len {
-                        batch.encode_bonsai_full_attn_decode(
-                            q_full_buf,
-                            t * q_full_out * f32_bytes,
-                            k_cache,
-                            0,
-                            v_cache,
-                            0,
-                            attn_out_buf,
-                            t * q_total * f32_bytes,
-                            n_head,
-                            n_head_kv,
-                            head_dim_k,
-                            pos0 + t,
-                        )?;
+                            // 2d. Stage 2: Causal FlashAttention-2 + sigmoid(q_gate) for all B
+                            //     tokens CONCURRENTLY (each attends strictly over `0..(pos0 + t + 1)`).
+                            for t in 0..batch_len {
+                                batch.encode_flash_attn_decode_f16(
+                                    q_full_buf,
+                                    t * q_full_out * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    attn_out_buf,
+                                    t * q_total * f32_bytes,
+                                    n_head,
+                                    n_head_kv,
+                                    head_dim_k,
+                                    0,
+                                    pos0 + t + 1,
+                                    max_context,
+                                    attn_scale,
+                                    0.0,
+                                    true,
+                                )?;
+                            }
+                        }
+                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
+                            for t in 0..batch_len {
+                                batch.encode_bonsai_qkv_prep_and_kv_write_q4_rot(
+                                    q_full_buf,
+                                    t * q_full_out * f32_bytes,
+                                    k_buf,
+                                    t * kv_out * f32_bytes,
+                                    v_buf,
+                                    t * kv_out * f32_bytes,
+                                    weight_region,
+                                    lw.attn_q_norm_ref.byte_offset,
+                                    lw.attn_q_norm_ref.qtype,
+                                    lw.attn_k_norm_ref.byte_offset,
+                                    lw.attn_k_norm_ref.qtype,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    n_head,
+                                    n_head_kv,
+                                    head_dim_k,
+                                    rope_dim,
+                                    rope_freq_base,
+                                    pos0 + t,
+                                    max_context,
+                                    rms_eps,
+                                )?;
+                            }
+                            batch.memory_barrier()?;
+
+                            // 2d. Stage 2: True 4-bit GPU FlashAttention-2 + sigmoid(q_gate) for
+                            //     all B tokens CONCURRENTLY over `0..(pos0 + t + 1)`.
+                            for t in 0..batch_len {
+                                batch.encode_flash_attn_decode_q4_rot(
+                                    q_full_buf,
+                                    t * q_full_out * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    attn_out_buf,
+                                    t * q_total * f32_bytes,
+                                    n_head,
+                                    n_head_kv,
+                                    head_dim_k,
+                                    0,
+                                    pos0 + t + 1,
+                                    max_context,
+                                    attn_scale,
+                                    0.0,
+                                    true,
+                                )?;
+                            }
+                        }
                     }
                     batch.memory_barrier()?;
 
@@ -3635,59 +3855,29 @@ impl NativeBonsaiEngine {
                         );
                     }
 
-                    // 2c. Append (K, V) into lazy paged quantized KV cache and run causal GQA.
+                    // 2c. Append (K, V) into lazy paged quantized KV cache and run
+                    //     FlashAttention-2 streaming online-softmax causal GQA.
                     self.kv_cache
                         .append_kv(l, pos, &self.scratch.k, &self.scratch.v)?;
 
                     let valid_range = self.kv_cache.valid_range(l, pos + 1);
-                    let kv_len = valid_range.len();
                     let kv_layer = self.kv_cache.attention_layer(l)?;
 
                     for h in 0..n_head {
                         let kv_h = h / gqa_group;
                         let q_head = &self.scratch.q[h * head_dim_k..(h + 1) * head_dim_k];
-                        let scores = &mut self.scratch.attn_scores[..kv_len];
-
-                        let mut max_score = f32::NEG_INFINITY;
-                        for (idx, t) in valid_range.clone().enumerate() {
-                            let dot = kv_layer.dot_q_k_head(
-                                t,
-                                kv_h,
-                                q_head,
-                                &mut self.scratch.kv_head_scratch,
-                                isa,
-                            )?;
-                            let s = dot * attn_scale;
-                            scores[idx] = s;
-                            if s > max_score {
-                                max_score = s;
-                            }
-                        }
-
-                        let mut exp_sum = 0.0f32;
-                        for s in scores.iter_mut() {
-                            let e = (*s - max_score).exp();
-                            *s = e;
-                            exp_sum += e;
-                        }
-                        let inv_sum = 1.0 / exp_sum;
-                        for s in scores.iter_mut() {
-                            *s *= inv_sum;
-                        }
-
                         let out_head =
                             &mut self.scratch.attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
-                        out_head.fill(0.0);
-                        for (idx, t) in valid_range.clone().enumerate() {
-                            let weight = scores[idx];
-                            kv_layer.axpy_v_head(
-                                t,
-                                kv_h,
-                                weight,
-                                out_head,
-                                &mut self.scratch.kv_head_scratch,
-                            )?;
-                        }
+                        kv_layer.flash_attention_head(
+                            valid_range.clone(),
+                            kv_h,
+                            q_head,
+                            attn_scale,
+                            None,
+                            out_head,
+                            &mut self.scratch.kv_head_scratch,
+                            self.cpu_isa,
+                        )?;
                     }
 
                     // 2d. Apply sigmoid query output gate (`attn_ctx *= sigmoid(q_gate)`).
@@ -4216,50 +4406,23 @@ impl NativeBonsaiEngine {
 
                         self.kv_cache.append_kv(l, pos, &k_batch[t], &v_batch[t])?;
                         let valid_range = self.kv_cache.valid_range(l, pos + 1);
-                        let kv_len = valid_range.len();
                         let kv_layer = self.kv_cache.attention_layer(l)?;
 
                         for h in 0..n_head {
                             let kv_h = h / gqa_group;
                             let q_head = &self.scratch.q[h * head_dim_k..(h + 1) * head_dim_k];
-                            let scores = &mut self.scratch.attn_scores[..kv_len];
-                            let mut max_score = f32::NEG_INFINITY;
-                            for (idx, kv_t) in valid_range.clone().enumerate() {
-                                let dot = kv_layer.dot_q_k_head(
-                                    kv_t,
-                                    kv_h,
-                                    q_head,
-                                    &mut self.scratch.kv_head_scratch,
-                                    isa,
-                                )?;
-                                let s = dot * attn_scale;
-                                scores[idx] = s;
-                                if s > max_score {
-                                    max_score = s;
-                                }
-                            }
-                            let mut exp_sum = 0.0f32;
-                            for s in scores.iter_mut() {
-                                let e = (*s - max_score).exp();
-                                *s = e;
-                                exp_sum += e;
-                            }
-                            let inv_sum = 1.0 / exp_sum;
-                            for s in scores.iter_mut() {
-                                *s *= inv_sum;
-                            }
                             let out_head =
                                 &mut self.scratch.attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
-                            out_head.fill(0.0);
-                            for (idx, kv_t) in valid_range.clone().enumerate() {
-                                kv_layer.axpy_v_head(
-                                    kv_t,
-                                    kv_h,
-                                    scores[idx],
-                                    out_head,
-                                    &mut self.scratch.kv_head_scratch,
-                                )?;
-                            }
+                            kv_layer.flash_attention_head(
+                                valid_range.clone(),
+                                kv_h,
+                                q_head,
+                                attn_scale,
+                                None,
+                                out_head,
+                                &mut self.scratch.kv_head_scratch,
+                                self.cpu_isa,
+                            )?;
                         }
 
                         for (dst, &g) in self
@@ -6971,5 +7134,268 @@ mod tests {
         if MetalComputeBackend::is_available() {
             run_prefix_suite(ComputeDevicePreference::Metal, "Metal single-CB");
         }
+    }
+
+    #[test]
+    fn micro_bonsai_metal_single_cb_rotated_q4_gpu_kv_matches_cpu_and_saves_memory() {
+        let max_ctx = 128usize;
+        let prompt =
+            "<|im_start|>user\nCompute 6*7+13-5 step by step!<|im_end|>\n<|im_start|>assistant\n";
+        let opts = NativeGenOptions {
+            max_tokens: 6,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+
+        let mut cpu_q4 = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+            build_micro_bonsai_gguf(),
+            max_ctx,
+            Some(KvPrecision::RotatedQ4_0),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .expect("CPU RotatedQ4_0 Bonsai load");
+        assert_eq!(cpu_q4.kv_stats().precision, KvPrecision::RotatedQ4_0);
+        assert!(!cpu_q4.uses_metal_single_cb());
+
+        let prompt_ids = cpu_q4.tokenizer().encode(prompt);
+        assert!(
+            prompt_ids.len() >= 20,
+            "prompt should exercise multi-chunk prefill, got {} tokens",
+            prompt_ids.len()
+        );
+
+        let mut cpu_logits = Vec::new();
+        for (pos, &tok) in prompt_ids.iter().enumerate() {
+            cpu_logits = cpu_q4.forward_logits(tok, pos).unwrap().to_vec();
+        }
+        let cpu_gen = cpu_q4.generate(prompt, &opts).expect("CPU RotatedQ4_0 gen");
+        assert_eq!(cpu_gen.kv_stats.precision, KvPrecision::RotatedQ4_0);
+
+        if !MetalComputeBackend::is_available() {
+            return;
+        }
+
+        let mut metal_q4 = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+            build_micro_bonsai_gguf(),
+            max_ctx,
+            Some(KvPrecision::RotatedQ4_0),
+            Some(ComputeDevicePreference::Metal),
+            true,
+        )
+        .expect("Metal single-CB RotatedQ4_0 Bonsai load");
+        assert!(
+            metal_q4.uses_metal_single_cb(),
+            "expected single-CB Metal decode with RotatedQ4_0 GPU KV"
+        );
+        assert_eq!(metal_q4.kv_stats().precision, KvPrecision::RotatedQ4_0);
+
+        let mut metal_f16 = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+            build_micro_bonsai_gguf(),
+            max_ctx,
+            Some(KvPrecision::F16),
+            Some(ComputeDevicePreference::Metal),
+            true,
+        )
+        .expect("Metal single-CB F16 Bonsai load");
+        assert!(metal_f16.uses_metal_single_cb());
+        assert_eq!(metal_f16.kv_stats().precision, KvPrecision::F16);
+
+        // 1. Single-token prefill parity: Metal RotatedQ4_0 vs CPU RotatedQ4_0.
+        let mut metal_q4_single_logits = Vec::new();
+        for (pos, &tok) in prompt_ids.iter().enumerate() {
+            metal_q4_single_logits = metal_q4.forward_logits(tok, pos).unwrap().to_vec();
+        }
+        let _ = metal_f16.forward_logits(prompt_ids[0], 0).unwrap();
+
+        let q4_stats = metal_q4.kv_stats();
+        let f16_stats = metal_f16.kv_stats();
+        assert_eq!(q4_stats.precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(f16_stats.precision, KvPrecision::F16);
+
+        // 2. Exact GPU KV buffer memory savings (~3.56x smaller than F16).
+        let q4_gpu_kv_bytes = q4_stats
+            .allocated_bytes
+            .saturating_sub(q4_stats.recurrent_state_bytes);
+        let f16_gpu_kv_bytes = f16_stats
+            .allocated_bytes
+            .saturating_sub(f16_stats.recurrent_state_bytes);
+        let cfg = metal_q4.config();
+        let expected_q4_kv_bytes = cfg.num_full_attention_layers()
+            * 2
+            * max_ctx
+            * cfg.n_head_kv
+            * kv_q4_rot_head_bytes(cfg.head_dim_k);
+        let expected_f16_kv_bytes = cfg.num_full_attention_layers()
+            * 2
+            * max_ctx
+            * cfg.n_head_kv
+            * cfg.head_dim_k
+            * std::mem::size_of::<u16>();
+        assert_eq!(q4_gpu_kv_bytes, expected_q4_kv_bytes);
+        assert_eq!(f16_gpu_kv_bytes, expected_f16_kv_bytes);
+        assert!(
+            q4_gpu_kv_bytes < f16_gpu_kv_bytes,
+            "RotatedQ4_0 GPU KV ({q4_gpu_kv_bytes} B) must be strictly smaller than F16 ({f16_gpu_kv_bytes} B)"
+        );
+        let savings_ratio = (f16_gpu_kv_bytes as f64) / (q4_gpu_kv_bytes as f64);
+        assert!(
+            savings_ratio > 3.5,
+            "expected ~3.56x GPU KV compression over F16, got {savings_ratio:.3}x"
+        );
+        assert!(
+            q4_stats.allocated_bytes < f16_stats.allocated_bytes,
+            "total allocated_bytes must reflect 4-bit GPU KV savings"
+        );
+
+        let cpu_vs_metal_diff = cpu_logits
+            .iter()
+            .zip(metal_q4_single_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cpu_vs_metal_diff < 5e-2,
+            "CPU vs Metal single-CB RotatedQ4_0 logits diverged: max_diff={cpu_vs_metal_diff:.6e}"
+        );
+
+        // 3. Batched prefill (B=16 + tail) vs single-token prefill parity on Metal RotatedQ4_0.
+        let mut metal_q4_batch = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+            build_micro_bonsai_gguf(),
+            max_ctx,
+            Some(KvPrecision::RotatedQ4_0),
+            Some(ComputeDevicePreference::Metal),
+            true,
+        )
+        .expect("Metal single-CB RotatedQ4_0 batch engine");
+        metal_q4_batch
+            .forward_prefill_tokens(&prompt_ids, 0, true)
+            .unwrap();
+        let batch_vs_single_diff = metal_q4_single_logits
+            .iter()
+            .zip(metal_q4_batch.scratch.logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            batch_vs_single_diff < 1e-3,
+            "Metal RotatedQ4_0 batched vs single-token prefill diverged: max_diff={batch_vs_single_diff:.6e}"
+        );
+
+        // 4. End-to-end greedy decode parity: Metal RotatedQ4_0 matches CPU RotatedQ4_0.
+        let metal_gen = metal_q4
+            .generate(prompt, &opts)
+            .expect("Metal RotatedQ4_0 gen");
+        assert_eq!(metal_gen.kv_stats.precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(
+            cpu_gen.token_ids, metal_gen.token_ids,
+            "CPU vs Metal single-CB RotatedQ4_0 greedy token mismatch"
+        );
+
+        // 5. Multi-turn prefix reuse + checkpoint restore on Metal RotatedQ4_0 (bit-exact vs cold).
+        let mut cached = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+            build_micro_bonsai_gguf(),
+            256,
+            Some(KvPrecision::RotatedQ4_0),
+            Some(ComputeDevicePreference::Metal),
+            true,
+        )
+        .expect("Metal RotatedQ4_0 cached engine");
+        let mut cold = NativeBonsaiEngine::from_gguf_with_kv_and_device_inner(
+            build_micro_bonsai_gguf(),
+            256,
+            Some(KvPrecision::RotatedQ4_0),
+            Some(ComputeDevicePreference::Metal),
+            true,
+        )
+        .expect("Metal RotatedQ4_0 cold engine");
+
+        let p1 = "<|im_start|>user\n6*7?<|im_end|>\n<|im_start|>assistant\n";
+        let p1_ids = cached.tokenizer().encode(p1);
+        let (t1_cached, reuse1) = cached
+            .generate_streaming_with_prefix_reuse(p1, 4, 0.0, 20, 0.95, 42, &mut |_| true)
+            .expect("q4 turn 1");
+        let t1_cold = cold
+            .generate_streaming(
+                p1,
+                &NativeGenOptions {
+                    max_tokens: 4,
+                    temperature: 0.0,
+                    top_k: 20,
+                    top_p: 0.95,
+                    seed: 42,
+                    ..NativeGenOptions::default()
+                },
+                |_| true,
+            )
+            .expect("q4 turn 1 cold");
+        assert_eq!(reuse1, 0);
+        assert_eq!(t1_cached.token_ids, t1_cold.token_ids);
+        assert_eq!(t1_cached.kv_stats.precision, KvPrecision::RotatedQ4_0);
+
+        // Exact-length continuation.
+        let cached_after_t1 = cached.cached_prefix_len();
+        let fed_tokens = cached.prefix_cache.cached_tokens[p1_ids.len()..].to_vec();
+        let mut fed_bytes = Vec::new();
+        for &id in &fed_tokens {
+            cached
+                .tokenizer()
+                .decode_token_bytes(id, false, &mut fed_bytes);
+        }
+        let fed_str = String::from_utf8(fed_bytes).expect("ASCII test vocab");
+        let p2 = format!(
+            "{p1}{fed_str}<|im_end|>\n<|im_start|>user\nnext?<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let p2_ids = cached.tokenizer().encode(&p2);
+        let (t2_cached, reuse2) = cached
+            .generate_streaming_with_prefix_reuse(&p2, 5, 0.0, 20, 0.95, 42, &mut |_| true)
+            .expect("q4 turn 2");
+        let t2_cold = cold
+            .generate_streaming(
+                &p2,
+                &NativeGenOptions {
+                    max_tokens: 5,
+                    temperature: 0.0,
+                    top_k: 20,
+                    top_p: 0.95,
+                    seed: 42,
+                    ..NativeGenOptions::default()
+                },
+                |_| true,
+            )
+            .expect("q4 turn 2 cold");
+        assert_eq!(reuse2, cached_after_t1);
+        assert_eq!(t2_cached.token_ids, t2_cold.token_ids);
+        assert_eq!(t2_cached.kv_stats.precision, KvPrecision::RotatedQ4_0);
+
+        // Checkpoint restore branch from Turn 2 prompt end.
+        let p3 = format!("{p2}alt!");
+        let (t3_cached, reuse3) = cached
+            .generate_streaming_with_prefix_reuse(&p3, 5, 0.0, 20, 0.95, 42, &mut |_| true)
+            .expect("q4 turn 3 checkpoint restore");
+        let t3_cold = cold
+            .generate_streaming(
+                &p3,
+                &NativeGenOptions {
+                    max_tokens: 5,
+                    temperature: 0.0,
+                    top_k: 20,
+                    top_p: 0.95,
+                    seed: 42,
+                    ..NativeGenOptions::default()
+                },
+                |_| true,
+            )
+            .expect("q4 turn 3 cold");
+        assert_eq!(reuse3, p2_ids.len());
+        assert_eq!(t3_cached.token_ids, t3_cold.token_ids);
+        assert_eq!(t3_cached.kv_stats.precision, KvPrecision::RotatedQ4_0);
+
+        // Reset reclaims 4-bit GPU KV buffers cleanly.
+        cached.reset_kv();
+        assert_eq!(cached.kv_stats().seq_len, 0);
+        assert_eq!(cached.kv_stats().pages_allocated, 0);
+        assert_eq!(cached.kv_stats().precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(
+            cached.kv_stats().allocated_bytes,
+            cached.kv_stats().recurrent_state_bytes
+        );
     }
 }

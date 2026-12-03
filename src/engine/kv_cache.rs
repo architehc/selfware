@@ -32,9 +32,10 @@ use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::quant_kernels::{
-    dequantize_q4_0_block, dequantize_q8_0_block, dot_f32_slice, f16_to_f32, f32_to_f16,
-    fwht_normalized_inplace, quantize_q4_0_block, quantize_q8_0_block, vec_dot_q8_0_f32, CpuIsa,
-    BYTES_Q4_0, BYTES_Q8_0, QK_Q4_0, QK_Q8_0,
+    axpby_f32_slice, axpy_f32_slice, axpy_q4_0_f32, axpy_q8_0_f32, dequantize_q4_0_block,
+    dequantize_q8_0_block, dot_f32_slice, f16_to_f32, f32_to_f16, fwht_normalized_inplace,
+    quantize_q4_0_block, quantize_q8_0_block, scale_f32_slice, vec_dot_q4_0_f32, vec_dot_q8_0_f32,
+    CpuIsa, BYTES_Q4_0, BYTES_Q8_0, QK_Q4_0, QK_Q8_0,
 };
 
 /// Default number of token slots allocated per lazy KV-cache page.
@@ -844,6 +845,12 @@ impl PagedKvLayer {
         self.padded_head_dim
     }
 
+    /// Normalized Sylvester FWHT rotation block size used when
+    /// `self.precision() == KvPrecision::RotatedQ4_0`.
+    pub fn rot_block_size(&self) -> usize {
+        self.rot_block_size
+    }
+
     /// Configured maximum context length.
     pub fn max_context(&self) -> usize {
         self.max_context
@@ -1184,6 +1191,602 @@ impl PagedKvLayer {
         }
     }
 
+    /// Direct rotated-domain dot product `<q_rot, k_rot>` for
+    /// [`KvPrecision::RotatedQ4_0`], executed directly on packed `Q4_0` bytes
+    /// via [`vec_dot_q4_0_f32`] with zero inverse FWHT and zero intermediate
+    /// dequantization buffer.
+    ///
+    /// Callers must zero-pad `q_head` to [`Self::padded_head_dim`] and apply
+    /// [`fwht_normalized_inplace`] once with [`Self::rot_block_size`] before
+    /// reusing `q_rot_padded` across cached token positions.
+    pub fn dot_q_k_rotated_head(
+        &self,
+        pos: usize,
+        kv_head: usize,
+        q_rot_padded: &[f32],
+        isa: CpuIsa,
+    ) -> Result<f32> {
+        ensure!(
+            self.precision == KvPrecision::RotatedQ4_0,
+            "dot_q_k_rotated_head requires KvPrecision::RotatedQ4_0, got {}",
+            self.precision
+        );
+        ensure!(
+            q_rot_padded.len() == self.padded_head_dim,
+            "q_rot_padded length {} does not match padded_head_dim {}",
+            q_rot_padded.len(),
+            self.padded_head_dim
+        );
+        let (page, range) = self.locate_head(pos, kv_head)?;
+        match &page.data {
+            KvPageData::Bytes { k, .. } => vec_dot_q4_0_f32(&k[range], q_rot_padded, isa),
+            KvPageData::F32 { .. } | KvPageData::F16 { .. } => {
+                unreachable!("typed page storage matches precision")
+            }
+        }
+    }
+
+    /// Direct rotated-domain weighted Value accumulation
+    /// (`out_rot_padded[i] += weight * v_rot[i]`) for
+    /// [`KvPrecision::RotatedQ4_0`], executed directly from packed `Q4_0` bytes
+    /// via [`axpy_q4_0_f32`] with zero per-token inverse FWHT.
+    pub fn axpy_v_rotated_head(
+        &self,
+        pos: usize,
+        kv_head: usize,
+        weight: f32,
+        out_rot_padded: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        ensure!(
+            self.precision == KvPrecision::RotatedQ4_0,
+            "axpy_v_rotated_head requires KvPrecision::RotatedQ4_0, got {}",
+            self.precision
+        );
+        ensure!(
+            out_rot_padded.len() == self.padded_head_dim,
+            "out_rot_padded length {} does not match padded_head_dim {}",
+            out_rot_padded.len(),
+            self.padded_head_dim
+        );
+        let (page, range) = self.locate_head(pos, kv_head)?;
+        if weight == 0.0 {
+            return Ok(());
+        }
+        match &page.data {
+            KvPageData::Bytes { v, .. } => axpy_q4_0_f32(&v[range], weight, out_rot_padded, isa),
+            KvPageData::F32 { .. } | KvPageData::F16 { .. } => {
+                unreachable!("typed page storage matches precision")
+            }
+        }
+    }
+
+    /// True FlashAttention-2 streaming online-softmax attention across
+    /// `valid_range` with `O(1)` working memory (zero `O(seq_len)` score
+    /// allocation) and `O(1)` FWHT rotations for [`KvPrecision::RotatedQ4_0`].
+    ///
+    /// - Supports optional Gemma3-style logit soft-capping via
+    ///   `attn_logit_softcap` (`Some(cap)` with `cap > 0.0` computes
+    ///   `(s / cap).tanh() * cap`).
+    /// - For [`KvPrecision::RotatedQ4_0`], pads and rotates `q_head` **once**
+    ///   before the token loop, runs fused SIMD [`vec_dot_q4_0_f32`] and
+    ///   [`axpy_q4_0_f32`] directly on packed `Q4_0` bytes in the rotated
+    ///   domain, and applies **one** single inverse FWHT after normalizing.
+    /// - Zero heap allocation for all head dimensions with
+    ///   `padded_head_dim <= 512` (and for larger head dimensions when
+    ///   `scratch.len() >= 2 * padded_head_dim`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_head(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        attn_logit_softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        ensure!(
+            kv_head < self.n_kv_heads,
+            "kv_head {kv_head} out of bounds (n_kv_heads = {})",
+            self.n_kv_heads
+        );
+        ensure!(
+            q_head.len() == self.head_dim,
+            "q_head length {} does not match head_dim {}",
+            q_head.len(),
+            self.head_dim
+        );
+        ensure!(
+            out_head.len() == self.head_dim,
+            "out_head length {} does not match head_dim {}",
+            out_head.len(),
+            self.head_dim
+        );
+        if valid_range.is_empty() {
+            out_head.fill(0.0);
+            return Ok(());
+        }
+        let cached_valid = self.valid_range(self.tokens_written);
+        ensure!(
+            valid_range.start >= cached_valid.start && valid_range.end <= cached_valid.end,
+            "flash_attention_head range {}..{} outside valid range {}..{}",
+            valid_range.start,
+            valid_range.end,
+            cached_valid.start,
+            cached_valid.end
+        );
+
+        let softcap = attn_logit_softcap.filter(|&cap| cap > 0.0);
+        match self.precision {
+            KvPrecision::F32 => self.flash_attention_f32(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                isa,
+            ),
+            KvPrecision::F16 => self.flash_attention_f16(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                isa,
+            ),
+            KvPrecision::Q8_0 => self.flash_attention_q8_0(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                scratch,
+                isa,
+            ),
+            KvPrecision::RotatedQ4_0 => self.flash_attention_rotated_q4_0(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                scratch,
+                isa,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_f32(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        out_head.fill(0.0);
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::F32 { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let head_stride = page.head_stride;
+            let tok_stride = page.n_kv_heads * head_stride;
+            let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+
+            for _ in 0..run_len {
+                let k_slice = &k[off..off + head_stride];
+                let v_slice = &v[off..off + head_stride];
+                let s = apply_logit_softcap(dot_f32_slice(q_head, k_slice, isa) * scale, softcap);
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_head.copy_from_slice(v_slice);
+                        } else {
+                            axpby_f32_slice(out_head, alpha, v_slice, 1.0, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        out_head.copy_from_slice(v_slice);
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        axpy_f32_slice(out_head, v_slice, w, isa);
+                    }
+                }
+                off += tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            scale_f32_slice(out_head, 1.0 / l_sum, isa);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_f16(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        out_head.fill(0.0);
+        let head_dim = self.head_dim;
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut chunk_buf = [0.0f32; 64];
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::F16 { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let head_stride = page.head_stride;
+            let tok_stride = page.n_kv_heads * head_stride;
+            let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+
+            for _ in 0..run_len {
+                let k_u16 = &k[off..off + head_stride];
+                let v_u16 = &v[off..off + head_stride];
+
+                let mut dot = 0.0f32;
+                let mut i = 0usize;
+                while i < head_dim {
+                    let n = (head_dim - i).min(chunk_buf.len());
+                    for (dst, &bits) in chunk_buf[..n].iter_mut().zip(k_u16[i..i + n].iter()) {
+                        *dst = f16_to_f32(bits);
+                    }
+                    dot += dot_f32_slice(&q_head[i..i + n], &chunk_buf[..n], isa);
+                    i += n;
+                }
+
+                let s = apply_logit_softcap(dot * scale, softcap);
+                let weight = if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_head.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_head, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    1.0
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                    }
+                    w
+                } else {
+                    0.0
+                };
+
+                if weight > 0.0 {
+                    let mut j = 0usize;
+                    while j < head_dim {
+                        let n = (head_dim - j).min(chunk_buf.len());
+                        for (dst, &bits) in chunk_buf[..n].iter_mut().zip(v_u16[j..j + n].iter()) {
+                            *dst = f16_to_f32(bits);
+                        }
+                        axpy_f32_slice(&mut out_head[j..j + n], &chunk_buf[..n], weight, isa);
+                        j += n;
+                    }
+                }
+                off += tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            scale_f32_slice(out_head, 1.0 / l_sum, isa);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_q8_0(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let padded = self.padded_head_dim;
+        if self.head_dim == padded {
+            return self.flash_attention_q8_0_aligned(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                isa,
+            );
+        }
+        if padded <= STACK_HEAD_SCRATCH_CAP {
+            let mut q_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let q_pad = &mut q_stack[..padded];
+            q_pad[..self.head_dim].copy_from_slice(q_head);
+            self.flash_attention_q8_0_aligned(
+                valid_range,
+                kv_head,
+                q_pad,
+                scale,
+                softcap,
+                out_head,
+                isa,
+            )
+        } else if scratch.len() >= padded {
+            let q_pad = &mut scratch[..padded];
+            q_pad[..self.head_dim].copy_from_slice(q_head);
+            q_pad[self.head_dim..].fill(0.0);
+            self.flash_attention_q8_0_aligned(
+                valid_range,
+                kv_head,
+                q_pad,
+                scale,
+                softcap,
+                out_head,
+                isa,
+            )
+        } else {
+            let mut q_heap = vec![0.0f32; padded];
+            q_heap[..self.head_dim].copy_from_slice(q_head);
+            self.flash_attention_q8_0_aligned(
+                valid_range,
+                kv_head,
+                &q_heap,
+                scale,
+                softcap,
+                out_head,
+                isa,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_q8_0_aligned(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_padded: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        out_head.fill(0.0);
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::Bytes { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let head_stride = page.head_stride;
+            let tok_stride = page.n_kv_heads * head_stride;
+            let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+
+            for _ in 0..run_len {
+                let dot = vec_dot_q8_0_f32(&k[off..off + head_stride], q_padded, isa)?;
+                let s = apply_logit_softcap(dot * scale, softcap);
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_head.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_head, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    axpy_q8_0_f32(&v[off..off + head_stride], 1.0, out_head, isa)?;
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        axpy_q8_0_f32(&v[off..off + head_stride], w, out_head, isa)?;
+                    }
+                }
+                off += tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            scale_f32_slice(out_head, 1.0 / l_sum, isa);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_rotated_q4_0(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let padded = self.padded_head_dim;
+        if padded <= STACK_HEAD_SCRATCH_CAP {
+            let mut q_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut o_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            self.flash_attention_rotated_q4_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                &mut q_stack[..padded],
+                &mut o_stack[..padded],
+                isa,
+            )
+        } else if scratch.len() >= 2 * padded {
+            let (q_rot, rest) = scratch.split_at_mut(padded);
+            let out_rot = &mut rest[..padded];
+            q_rot[self.head_dim..].fill(0.0);
+            out_rot.fill(0.0);
+            self.flash_attention_rotated_q4_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q_rot,
+                out_rot,
+                isa,
+            )
+        } else {
+            let mut heap = vec![0.0f32; 2 * padded];
+            let (q_rot, out_rot) = heap.split_at_mut(padded);
+            self.flash_attention_rotated_q4_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q_rot,
+                out_rot,
+                isa,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_rotated_q4_0_with_bufs(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        q_rot: &mut [f32],
+        out_rot: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        // Rotate padded query ONCE before the sequence loop (O(1) FWHT).
+        q_rot[..self.head_dim].copy_from_slice(q_head);
+        fwht_normalized_inplace(q_rot, self.rot_block_size)?;
+
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::Bytes { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let head_stride = page.head_stride;
+            let tok_stride = page.n_kv_heads * head_stride;
+            let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+
+            for _ in 0..run_len {
+                let dot = vec_dot_q4_0_f32(&k[off..off + head_stride], q_rot, isa)?;
+                let s = apply_logit_softcap(dot * scale, softcap);
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_rot.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_rot, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    axpy_q4_0_f32(&v[off..off + head_stride], 1.0, out_rot, isa)?;
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        axpy_q4_0_f32(&v[off..off + head_stride], w, out_rot, isa)?;
+                    }
+                }
+                off += tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+            // Apply ONE single inverse FWHT after normalizing the accumulated rotated output.
+            fwht_normalized_inplace(out_rot, self.rot_block_size)?;
+            out_head.copy_from_slice(&out_rot[..self.head_dim]);
+        } else {
+            out_head.fill(0.0);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn locate_page_run(&self, cur: usize, end: usize) -> Result<(&KvPage, usize, usize)> {
+        let slot = self.physical_slot(cur);
+        let page_idx = slot / self.page_tokens;
+        let tok_in_page = slot % self.page_tokens;
+        let page = self.pages.get(page_idx).ok_or_else(|| {
+            anyhow::anyhow!("KV page {page_idx} not allocated for position {cur}")
+        })?;
+        ensure!(
+            tok_in_page < page.token_capacity(),
+            "token offset {tok_in_page} exceeds page capacity {}",
+            page.token_capacity()
+        );
+        let run_len = (end - cur).min(page.token_capacity() - tok_in_page);
+        Ok((page, tok_in_page, run_len))
+    }
+
     /// Logically truncate this layer to at most `new_seq_len` tokens in `O(1)`
     /// time without freeing resident pages (call [`Self::shrink_to_fit`] to
     /// reclaim unused pages).
@@ -1366,6 +1969,14 @@ impl PagedKvLayer {
             }
             None => 0,
         }
+    }
+}
+
+#[inline]
+fn apply_logit_softcap(score: f32, softcap: Option<f32>) -> f32 {
+    match softcap {
+        Some(cap) => (score / cap).tanh() * cap,
+        None => score,
     }
 }
 
@@ -1748,6 +2359,34 @@ impl KvCache {
     ) -> Result<()> {
         self.attention_layer(layer)?
             .axpy_v_head(pos, kv_head, weight, out, scratch)
+    }
+
+    /// True FlashAttention-2 streaming online-softmax attention for one query
+    /// head on attention `layer_idx` across `valid_range` with `O(1)` working
+    /// memory and `O(1)` FWHT rotations for [`KvPrecision::RotatedQ4_0`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_head(
+        &self,
+        layer_idx: usize,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        attn_logit_softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        self.attention_layer(layer_idx)?.flash_attention_head(
+            valid_range,
+            kv_head,
+            q_head,
+            scale,
+            attn_logit_softcap,
+            out_head,
+            scratch,
+            isa,
+        )
     }
 
     /// Logically truncate all attention layers to `new_seq_len` tokens in
@@ -3671,5 +4310,497 @@ mod tests {
         let ckpt_a = cache_a.capture_prefix_checkpoint();
         assert!(cache_b.restore_prefix_checkpoint(&ckpt_a).is_err());
         assert_eq!(cache_b.seq_len(), 1);
+    }
+
+    /// Reference two-pass attention (`dot_q_k_head` + `softmax` + `axpy_v_head`)
+    /// used to verify FlashAttention-2 streaming online-softmax parity across all
+    /// precisions, softcaps, SWA wrap-arounds, and head dimensions.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_two_pass_attention_head(
+        layer: &PagedKvLayer,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        attn_logit_softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        out_head.fill(0.0);
+        if valid_range.is_empty() {
+            return Ok(());
+        }
+        let mut scores = Vec::with_capacity(valid_range.len());
+        let mut max_score = f32::NEG_INFINITY;
+        for pos in valid_range.clone() {
+            let dot = layer.dot_q_k_head(pos, kv_head, q_head, scratch, isa)?;
+            let mut s = dot * scale;
+            if let Some(cap) = attn_logit_softcap {
+                if cap > 0.0 {
+                    s = (s / cap).tanh() * cap;
+                }
+            }
+            if s > max_score {
+                max_score = s;
+            }
+            scores.push(s);
+        }
+        let mut exp_sum = 0.0f32;
+        for s in scores.iter_mut() {
+            let e = (*s - max_score).exp();
+            *s = e;
+            exp_sum += e;
+        }
+        let inv_sum = 1.0 / exp_sum;
+        for (pos, s) in valid_range.zip(scores) {
+            layer.axpy_v_head(pos, kv_head, s * inv_sum, out_head, scratch)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_q4_0_direct_dot_and_axpy_match_decoded_via_orthogonal_invariance() {
+        let isa = detect_cpu_isa();
+        for &head_dim in &[64usize, 80, 96, 128, 256] {
+            let n_kv_heads = 2usize;
+            let specs = vec![KvLayerSpec::full_attention(0, n_kv_heads, head_dim)];
+            let mut cache = KvCache::new(specs, 64, KvPrecision::RotatedQ4_0).unwrap();
+            for pos in 0..8usize {
+                let k = synthetic_vec(n_kv_heads * head_dim, pos * 13 + 3);
+                let v = synthetic_vec(n_kv_heads * head_dim, pos * 17 + 5);
+                cache.append_kv(0, pos, &k, &v).unwrap();
+            }
+
+            let layer = cache.attention_layer(0).unwrap();
+            let padded = layer.padded_head_dim();
+            let q_head = synthetic_vec(head_dim, 99);
+            let mut q_rot = vec![0.0f32; padded];
+            q_rot[..head_dim].copy_from_slice(&q_head);
+            fwht_normalized_inplace(&mut q_rot, layer.rot_block_size()).unwrap();
+
+            let mut scratch = vec![0.0f32; cache.required_scratch_len().max(padded)];
+            let mut out_rot = vec![0.0f32; padded];
+            let mut out_ref = vec![0.0f32; head_dim];
+
+            for pos in 0..8usize {
+                let weight = 0.05 * (pos as f32 + 1.0);
+                for &test_isa in &[CpuIsa::Scalar, isa] {
+                    let dot_rot = layer
+                        .dot_q_k_rotated_head(pos, 1, &q_rot, test_isa)
+                        .unwrap();
+                    let dot_ref = layer
+                        .dot_q_k_head(pos, 1, &q_head, &mut scratch, test_isa)
+                        .unwrap();
+                    assert!(
+                        (dot_rot - dot_ref).abs() < 1e-4,
+                        "head_dim={head_dim} pos={pos} isa={test_isa:?}: dot_rot={dot_rot} vs dot_ref={dot_ref}"
+                    );
+                }
+                layer
+                    .axpy_v_rotated_head(pos, 1, weight, &mut out_rot, isa)
+                    .unwrap();
+                layer
+                    .axpy_v_head(pos, 1, weight, &mut out_ref, &mut scratch)
+                    .unwrap();
+            }
+
+            fwht_normalized_inplace(&mut out_rot, layer.rot_block_size()).unwrap();
+            for i in 0..head_dim {
+                assert!(
+                    (out_rot[i] - out_ref[i]).abs() < 1e-4,
+                    "head_dim={head_dim} idx={i}: out_rot={} vs out_ref={}",
+                    out_rot[i],
+                    out_ref[i]
+                );
+            }
+
+            // Bad padded length must error cleanly.
+            assert!(layer
+                .dot_q_k_rotated_head(0, 0, &q_rot[..padded - 1], isa)
+                .is_err());
+            assert!(layer
+                .axpy_v_rotated_head(0, 0, 1.0, &mut out_rot[..padded - 1], isa)
+                .is_err());
+        }
+
+        // Calling rotated-domain methods on non-RotatedQ4_0 precisions must fail cleanly.
+        for precision in [KvPrecision::F32, KvPrecision::F16, KvPrecision::Q8_0] {
+            let specs = vec![KvLayerSpec::full_attention(0, 1, 64)];
+            let mut cache = KvCache::new(specs, 16, precision).unwrap();
+            let kv = synthetic_vec(64, 1);
+            cache.append_kv(0, 0, &kv, &kv).unwrap();
+            let layer = cache.attention_layer(0).unwrap();
+            let mut out = vec![0.0f32; 64];
+            assert!(layer.dot_q_k_rotated_head(0, 0, &kv, isa).is_err());
+            assert!(layer.axpy_v_rotated_head(0, 0, 1.0, &mut out, isa).is_err());
+        }
+    }
+
+    #[test]
+    fn flash_attention_head_matches_two_pass_across_all_precisions_softcap_and_non_pow2_dims() {
+        let isa = detect_cpu_isa();
+        let all_precisions = [
+            KvPrecision::F32,
+            KvPrecision::F16,
+            KvPrecision::Q8_0,
+            KvPrecision::RotatedQ4_0,
+        ];
+
+        for &head_dim in &[64usize, 80, 96, 128] {
+            let n_kv_heads = 2usize;
+            let seq_len = 90usize; // spans 2 pages (64 + 26)
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let q_head = synthetic_vec(head_dim, 41);
+
+            for precision in all_precisions {
+                let specs = vec![KvLayerSpec::full_attention(0, n_kv_heads, head_dim)];
+                let mut cache = KvCache::new(specs, 256, precision).unwrap();
+                for pos in 0..seq_len {
+                    let k = synthetic_vec(n_kv_heads * head_dim, pos * 31 + 7);
+                    let v = synthetic_vec(n_kv_heads * head_dim, pos * 37 + 11);
+                    cache.append_kv(0, pos, &k, &v).unwrap();
+                }
+
+                let range = cache.valid_range(0, seq_len);
+                let mut ref_scratch = vec![
+                    0.0f32;
+                    cache
+                        .required_scratch_len()
+                        .max(head_dim.next_multiple_of(32))
+                ];
+                let mut flash_scratch = vec![0.0f32; cache.required_scratch_len()];
+
+                for &softcap in &[None, Some(0.0f32), Some(50.0f32), Some(5.0f32)] {
+                    for &test_isa in &[CpuIsa::Scalar, isa] {
+                        let mut out_ref = vec![0.0f32; head_dim];
+                        let mut out_flash = vec![99.0f32; head_dim];
+
+                        reference_two_pass_attention_head(
+                            cache.attention_layer(0).unwrap(),
+                            range.clone(),
+                            1,
+                            &q_head,
+                            scale,
+                            softcap,
+                            &mut out_ref,
+                            &mut ref_scratch,
+                            test_isa,
+                        )
+                        .unwrap();
+                        cache
+                            .flash_attention_head(
+                                0,
+                                range.clone(),
+                                1,
+                                &q_head,
+                                scale,
+                                softcap,
+                                &mut out_flash,
+                                &mut flash_scratch,
+                                test_isa,
+                            )
+                            .unwrap();
+
+                        let max_diff = out_ref
+                            .iter()
+                            .zip(out_flash.iter())
+                            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                        assert!(
+                            max_diff < 1e-4,
+                            "flash_attention parity mismatch: precision={precision} head_dim={head_dim} softcap={softcap:?} isa={test_isa:?} max_diff={max_diff}"
+                        );
+                    }
+                }
+
+                // Empty valid_range zeroes out_head cleanly.
+                let mut out_empty = vec![123.0f32; head_dim];
+                cache
+                    .flash_attention_head(
+                        0,
+                        0..0,
+                        0,
+                        &q_head,
+                        scale,
+                        None,
+                        &mut out_empty,
+                        &mut flash_scratch,
+                        isa,
+                    )
+                    .unwrap();
+                assert!(out_empty.iter().all(|&x| x == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn flash_attention_head_handles_swa_ring_wraparound_and_large_head_dim() {
+        let isa = detect_cpu_isa();
+
+        // 1) Single-page SWA wrap-around (window=64, seq_len=150) & multi-page SWA (window=100, seq_len=250)
+        //    across all 4 precisions with Gemma3 softcap=Some(50.0).
+        for &(window, seq_len, head_dim) in &[(64usize, 150usize, 80usize), (100, 250, 128)] {
+            let n_kv_heads = 2usize;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let q_head = synthetic_vec(head_dim, 77);
+
+            for precision in [
+                KvPrecision::F32,
+                KvPrecision::F16,
+                KvPrecision::Q8_0,
+                KvPrecision::RotatedQ4_0,
+            ] {
+                let specs = vec![KvLayerSpec::sliding_window(0, n_kv_heads, head_dim, window)];
+                let mut cache = KvCache::new(specs, 512, precision).unwrap();
+                for pos in 0..seq_len {
+                    let k = synthetic_vec(n_kv_heads * head_dim, pos * 23 + 5);
+                    let v = synthetic_vec(n_kv_heads * head_dim, pos * 29 + 13);
+                    cache.append_kv(0, pos, &k, &v).unwrap();
+                }
+
+                let valid = cache.valid_range(0, seq_len);
+                assert_eq!(valid, (seq_len - window)..seq_len);
+
+                let mut ref_scratch = vec![0.0f32; cache.required_scratch_len().max(head_dim)];
+                let mut flash_scratch = vec![0.0f32; cache.required_scratch_len()];
+                let mut out_ref = vec![0.0f32; head_dim];
+                let mut out_flash = vec![0.0f32; head_dim];
+
+                reference_two_pass_attention_head(
+                    cache.attention_layer(0).unwrap(),
+                    valid.clone(),
+                    1,
+                    &q_head,
+                    scale,
+                    Some(50.0),
+                    &mut out_ref,
+                    &mut ref_scratch,
+                    isa,
+                )
+                .unwrap();
+                cache
+                    .flash_attention_head(
+                        0,
+                        valid.clone(),
+                        1,
+                        &q_head,
+                        scale,
+                        Some(50.0),
+                        &mut out_flash,
+                        &mut flash_scratch,
+                        isa,
+                    )
+                    .unwrap();
+
+                let max_diff = out_ref
+                    .iter()
+                    .zip(out_flash.iter())
+                    .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                assert!(
+                    max_diff < 1e-4,
+                    "SWA wrap flash_attention mismatch: precision={precision} window={window} seq={seq_len} dim={head_dim} max_diff={max_diff}"
+                );
+
+                // Evicted SWA prefix range must be rejected cleanly.
+                assert!(cache
+                    .flash_attention_head(
+                        0,
+                        0..seq_len,
+                        0,
+                        &q_head,
+                        scale,
+                        None,
+                        &mut out_flash,
+                        &mut flash_scratch,
+                        isa,
+                    )
+                    .is_err());
+            }
+        }
+
+        // 2) Large head_dim > STACK_HEAD_SCRATCH_CAP (576 > 512) with both
+        //    minimal required_scratch_len() and 2 * padded scratch.
+        let large_dim = 576usize;
+        let specs = vec![KvLayerSpec::full_attention(0, 1, large_dim)];
+        let mut cache = KvCache::new(specs, 64, KvPrecision::RotatedQ4_0).unwrap();
+        for pos in 0..16usize {
+            let k = synthetic_vec(large_dim, pos * 19 + 1);
+            let v = synthetic_vec(large_dim, pos * 23 + 2);
+            cache.append_kv(0, pos, &k, &v).unwrap();
+        }
+        let q = synthetic_vec(large_dim, 55);
+        let scale = 1.0 / (large_dim as f32).sqrt();
+        let mut ref_scratch = vec![0.0f32; cache.required_scratch_len()];
+        let mut out_ref = vec![0.0f32; large_dim];
+        reference_two_pass_attention_head(
+            cache.attention_layer(0).unwrap(),
+            0..16,
+            0,
+            &q,
+            scale,
+            None,
+            &mut out_ref,
+            &mut ref_scratch,
+            isa,
+        )
+        .unwrap();
+
+        for scratch_len in [cache.required_scratch_len(), 2 * large_dim] {
+            let mut scratch = vec![0.0f32; scratch_len];
+            let mut out_flash = vec![0.0f32; large_dim];
+            cache
+                .flash_attention_head(
+                    0,
+                    0..16,
+                    0,
+                    &q,
+                    scale,
+                    None,
+                    &mut out_flash,
+                    &mut scratch,
+                    isa,
+                )
+                .unwrap();
+            let max_diff = out_ref
+                .iter()
+                .zip(out_flash.iter())
+                .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_diff < 1e-4,
+                "large head_dim={large_dim} scratch_len={scratch_len} max_diff={max_diff}"
+            );
+        }
+
+        // 3) Extreme logit dynamic range (alpha & w underflow to 0.0 without NaN).
+        let specs = vec![KvLayerSpec::full_attention(0, 1, 64)];
+        let mut extreme = KvCache::new(specs, 16, KvPrecision::F32).unwrap();
+        extreme
+            .append_kv(0, 0, &vec![-50.0f32; 64], &vec![1.0f32; 64])
+            .unwrap();
+        extreme
+            .append_kv(0, 1, &vec![50.0f32; 64], &vec![7.5f32; 64])
+            .unwrap();
+        extreme
+            .append_kv(0, 2, &vec![-50.0f32; 64], &vec![-9.0f32; 64])
+            .unwrap();
+        let mut out_ext = vec![0.0f32; 64];
+        extreme
+            .flash_attention_head(
+                0,
+                0..3,
+                0,
+                &vec![1.0f32; 64],
+                1.0,
+                None,
+                &mut out_ext,
+                &mut [],
+                isa,
+            )
+            .unwrap();
+        assert!(out_ext.iter().all(|&x| (x - 7.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn rotated_q4_0_o1_flash_attention_matches_and_outperforms_two_pass_at_1024_tokens() {
+        let isa = detect_cpu_isa();
+        let head_dim = 128usize;
+        let seq_len = 1024usize;
+        let specs = vec![KvLayerSpec::full_attention(0, 1, head_dim)];
+        let mut cache = KvCache::new(specs, 2048, KvPrecision::RotatedQ4_0).unwrap();
+        for pos in 0..seq_len {
+            let k = synthetic_vec(head_dim, pos * 17 + 3);
+            let v = synthetic_vec(head_dim, pos * 29 + 7);
+            cache.append_kv(0, pos, &k, &v).unwrap();
+        }
+        let layer = cache.attention_layer(0).unwrap();
+        let q_head = synthetic_vec(head_dim, 123);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        let mut scratch = vec![0.0f32; cache.required_scratch_len()];
+        let mut out_two_pass = vec![0.0f32; head_dim];
+        let mut out_flash = vec![0.0f32; head_dim];
+
+        // Warmup both paths once to verify exact orthogonal-invariance parity.
+        reference_two_pass_attention_head(
+            layer,
+            0..seq_len,
+            0,
+            &q_head,
+            scale,
+            Some(50.0),
+            &mut out_two_pass,
+            &mut scratch,
+            isa,
+        )
+        .unwrap();
+        layer
+            .flash_attention_head(
+                0..seq_len,
+                0,
+                &q_head,
+                scale,
+                Some(50.0),
+                &mut out_flash,
+                &mut scratch,
+                isa,
+            )
+            .unwrap();
+
+        let max_diff = out_two_pass
+            .iter()
+            .zip(out_flash.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff < 1e-4,
+            "1024-token RotatedQ4_0 FlashAttention vs two-pass max_diff={max_diff} >= 1e-4"
+        );
+
+        // Benchmark 8 repetitions on 1024-token sequence: O(1) FWHT FlashAttention
+        // (2 FWHTs total) must cleanly beat two-pass decode (2048 FWHTs).
+        let iters = 8usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            reference_two_pass_attention_head(
+                layer,
+                0..seq_len,
+                0,
+                &q_head,
+                scale,
+                Some(50.0),
+                &mut out_two_pass,
+                &mut scratch,
+                isa,
+            )
+            .unwrap();
+        }
+        let two_pass_elapsed = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            layer
+                .flash_attention_head(
+                    0..seq_len,
+                    0,
+                    &q_head,
+                    scale,
+                    Some(50.0),
+                    &mut out_flash,
+                    &mut scratch,
+                    isa,
+                )
+                .unwrap();
+        }
+        let flash_elapsed = t1.elapsed();
+
+        eprintln!(
+            "RotatedQ4_0 1024-token ({iters}x, head_dim={head_dim}, isa={}): two_pass={two_pass_elapsed:?}, flash_o1={flash_elapsed:?}, speedup={:.2}x, max_diff={max_diff:.2e}",
+            isa.label(),
+            two_pass_elapsed.as_secs_f64() / flash_elapsed.as_secs_f64().max(1e-12),
+        );
+
+        assert!(
+            flash_elapsed < two_pass_elapsed,
+            "expected O(1) RotatedQ4_0 flash_attention ({flash_elapsed:?}) < two-pass ({two_pass_elapsed:?}) at seq_len={seq_len}"
+        );
     }
 }
