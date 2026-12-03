@@ -102,6 +102,9 @@ pub struct MicroAppBundle {
     pub version: u64,
     /// Concise description of what this personal Micro-App tracks or automates.
     pub description: String,
+    /// Optional accent color hex string (`#RRGGBB`) applied to native theme highlights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_hex: Option<String>,
     /// Declarative SWL triggers, local-only actions, and deterministic guardrails.
     pub swl_workflow: SwlMobileWorkflow,
     /// Root declarative native widget tree (SwiftUI / Jetpack Compose).
@@ -119,6 +122,28 @@ pub struct TableColumn {
     pub key: String,
     /// Column header label rendered in the native table.
     pub label: String,
+}
+
+/// Single tab entry inside a [`UiNode::TabGroup`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabItem {
+    /// Unique tab identifier within the parent [`UiNode::TabGroup`].
+    pub id: String,
+    /// Tab title rendered in the native tab bar.
+    pub title: String,
+    /// Optional semantic native SF Symbol / Material icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Declarative widget subtree displayed when this tab is active.
+    pub content: Box<UiNode>,
+}
+
+const fn default_slider_step() -> f64 {
+    1.0
+}
+
+const fn default_max_bars() -> usize {
+    14
 }
 
 /// Strict closed enum of 120 Hz native SwiftUI / Jetpack Compose declarative widgets.
@@ -199,6 +224,7 @@ pub enum UiNode {
         /// Chart title.
         title: String,
         /// Local collection name supplying data points.
+        #[serde(alias = "collection", alias = "collection_key")]
         series_key: String,
         /// Record field plotted on the X axis.
         x_field: String,
@@ -216,6 +242,7 @@ pub enum UiNode {
         #[serde(default)]
         title: Option<String>,
         /// Local collection name supplying items.
+        #[serde(alias = "collection")]
         collection_key: String,
         /// Declarative item template rendered per record.
         item_template: Box<UiNode>,
@@ -228,6 +255,7 @@ pub enum UiNode {
         #[serde(default)]
         title: Option<String>,
         /// Local collection name supplying rows.
+        #[serde(alias = "collection")]
         collection_key: String,
         /// Ordered columns displayed in the table.
         columns: Vec<TableColumn>,
@@ -240,6 +268,7 @@ pub enum UiNode {
         #[serde(default)]
         title: Option<String>,
         /// Declared [`SwlAction`] ID executed on submission.
+        #[serde(alias = "action_id")]
         submit_action_id: String,
         /// Input fields and form controls.
         #[serde(default)]
@@ -250,6 +279,7 @@ pub enum UiNode {
         /// Unique node identifier within the bundle.
         id: String,
         /// Field key written to the submitted record.
+        #[serde(alias = "field")]
         field_key: String,
         /// Accessible input label.
         label: String,
@@ -265,6 +295,7 @@ pub enum UiNode {
         /// Unique node identifier within the bundle.
         id: String,
         /// Field key written to the submitted record.
+        #[serde(alias = "field")]
         field_key: String,
         /// Accessible toggle label.
         label: String,
@@ -308,6 +339,156 @@ pub enum UiNode {
         /// Declared [`SwlAction`] ID triggered with transcribed input.
         action_id: String,
     },
+    /// Multi-tab navigation container grouping declarative sub-views.
+    TabGroup {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Ordered tabs rendered in the native segmented/bottom tab bar.
+        tabs: Vec<TabItem>,
+        /// Optional initially selected tab identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_tab_id: Option<String>,
+    },
+    /// Native tactile range slider bound to a numeric field (e.g., pain 1–10).
+    Slider {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Accessible slider label.
+        label: String,
+        /// Record/input field key updated by this slider.
+        field: String,
+        /// Inclusive lower bound.
+        min: f64,
+        /// Inclusive upper bound.
+        max: f64,
+        /// Increment step size (`> 0.0`).
+        #[serde(default = "default_slider_step")]
+        step: f64,
+        /// Initial/default numeric value within `[min, max]`.
+        #[serde(default)]
+        value: f64,
+        /// Optional display unit suffix (e.g., `/10`, `min`, `mg`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+        /// Optional declared [`SwlAction`] ID dispatched on value change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+    },
+    /// Native horizontal goal progress indicator bound to a metric/KV value key.
+    ProgressBar {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Accessible progress label.
+        label: String,
+        /// Local metric or state key supplying the current value.
+        value_key: String,
+        /// Positive target goal value (`> 0.0`).
+        goal: f64,
+        /// Optional unit suffix (e.g., `ml`, `min`, `USD`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+        /// Optional hex accent color (`#RRGGBB`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accent_hex: Option<String>,
+    },
+    /// Native 120 Hz bar chart bound to a local collection.
+    BarChart {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Chart title.
+        title: String,
+        /// Local collection name supplying bars.
+        collection: String,
+        /// Record field plotted along the category/X axis.
+        x_field: String,
+        /// Record field plotted as the bar height/Y value.
+        y_field: String,
+        /// Maximum number of recent bars rendered (`1..=128`).
+        #[serde(default = "default_max_bars")]
+        max_bars: usize,
+    },
+    /// Interactive native checklist bound to a local collection with toggle & optional add actions.
+    Checklist {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Checklist header title.
+        title: String,
+        /// Local collection name storing checklist items.
+        collection: String,
+        /// Record field containing the item label.
+        label_field: String,
+        /// Record field storing the boolean completion flag.
+        checked_field: String,
+        /// Declared [`SwlAction`] ID invoked when tapping an item checkbox.
+        toggle_action_id: String,
+        /// Optional declared [`SwlAction`] ID invoked to append a new checklist item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add_action_id: Option<String>,
+    },
+    /// Native numeric stepper / decimal input bound to a record field.
+    NumberInput {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Accessible input label.
+        label: String,
+        /// Field key written to the submitted record.
+        field: String,
+        /// Optional placeholder hint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        /// Optional inclusive minimum bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
+        /// Optional inclusive maximum bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+        /// Optional step increment (`> 0.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<f64>,
+        /// Optional unit suffix (e.g., `USD`, `g`, `km`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// Native segmented picker selecting one option from a fixed list.
+    SegmentedControl {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Accessible picker label.
+        label: String,
+        /// Field key updated with the chosen option.
+        field: String,
+        /// Non-empty list of selectable options (`1..=12`).
+        options: Vec<String>,
+        /// Optional default selected option (must be present in `options`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+        /// Optional declared [`SwlAction`] ID dispatched when selection changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+    },
+    /// Native date (and optional time) picker bound to an ISO-8601 field.
+    DatePicker {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Accessible date picker label.
+        label: String,
+        /// Field key updated with the selected date/timestamp string.
+        field: String,
+        /// Whether to include time-of-day selection.
+        #[serde(default)]
+        include_time: bool,
+    },
+    /// Native live search bar filtering a local collection across declared fields.
+    SearchBar {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Search placeholder text.
+        placeholder: String,
+        /// Local collection filtered by the query.
+        target_collection: String,
+        /// Record fields matched case-insensitively by the search query.
+        filter_fields: Vec<String>,
+    },
 }
 
 impl UiNode {
@@ -328,7 +509,16 @@ impl UiNode {
             | Self::Toggle { id, .. }
             | Self::Button { id, .. }
             | Self::Timer { id, .. }
-            | Self::VoicePromptButton { id, .. } => id,
+            | Self::VoicePromptButton { id, .. }
+            | Self::TabGroup { id, .. }
+            | Self::Slider { id, .. }
+            | Self::ProgressBar { id, .. }
+            | Self::BarChart { id, .. }
+            | Self::Checklist { id, .. }
+            | Self::NumberInput { id, .. }
+            | Self::SegmentedControl { id, .. }
+            | Self::DatePicker { id, .. }
+            | Self::SearchBar { id, .. } => id,
         }
     }
 }
@@ -380,7 +570,7 @@ pub enum SwlTrigger {
 }
 
 /// Aggregation operator for [`SwlAction::ComputeSummary`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryOp {
     /// Count of records in the collection.
@@ -395,6 +585,13 @@ pub enum SummaryOp {
     Max,
     /// Most recent record value.
     Latest,
+    /// Count of consecutive trailing completed/active records.
+    Streak,
+    /// Percentage of a numeric goal achieved (`(sum / goal) * 100.0`).
+    PercentOfGoal {
+        /// Positive target goal value (`> 0.0`).
+        goal: f64,
+    },
 }
 
 /// Local export format for [`SwlAction::ExportLocalFile`].
@@ -410,7 +607,7 @@ pub enum ExportFormat {
 }
 
 /// Closed set of strictly local, guarded SWL actions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum SwlAction {
     /// Append a new record into an encrypted local collection.
@@ -448,7 +645,7 @@ pub enum SwlAction {
     SpeakText {
         /// Unique action identifier.
         id: String,
-        /// Plaintext speech template.
+        /// Plaintext speech template (supports safe `{{key}}` interpolation).
         template: String,
     },
     /// Export local collection records to a user-controlled local file only.
@@ -460,6 +657,48 @@ pub enum SwlAction {
         /// Export file format.
         format: ExportFormat,
     },
+    /// Delete a matching record from an encrypted local collection.
+    DeleteRecord {
+        /// Unique action identifier.
+        id: String,
+        /// Local collection name inside `data.enc`.
+        collection: String,
+        /// Primary key field identifying the record to delete.
+        key_field: String,
+    },
+    /// Toggle a boolean field on a matching record in an encrypted local collection.
+    ToggleRecordField {
+        /// Unique action identifier.
+        id: String,
+        /// Local collection name inside `data.enc`.
+        collection: String,
+        /// Primary key field identifying the target record.
+        key_field: String,
+        /// Boolean field name to invert.
+        field: String,
+    },
+    /// Increment (or decrement) a numeric field on a matching record by `delta`.
+    IncrementField {
+        /// Unique action identifier.
+        id: String,
+        /// Local collection name inside `data.enc`.
+        collection: String,
+        /// Primary key field identifying the target record.
+        key_field: String,
+        /// Numeric field name to adjust.
+        field: String,
+        /// Finite delta added to the existing field value.
+        delta: f64,
+    },
+    /// Persist a single reactive key-value state entry inside `data.enc`.
+    SetStateValue {
+        /// Unique action identifier.
+        id: String,
+        /// Destination key in `MicroAppDataStore::kv`.
+        key: String,
+        /// Input field name carrying the new value.
+        value_field: String,
+    },
 }
 
 impl SwlAction {
@@ -470,7 +709,11 @@ impl SwlAction {
             | Self::UpdateRecord { id, .. }
             | Self::ComputeSummary { id, .. }
             | Self::SpeakText { id, .. }
-            | Self::ExportLocalFile { id, .. } => id,
+            | Self::ExportLocalFile { id, .. }
+            | Self::DeleteRecord { id, .. }
+            | Self::ToggleRecordField { id, .. }
+            | Self::IncrementField { id, .. }
+            | Self::SetStateValue { id, .. } => id,
         }
     }
 }
@@ -556,6 +799,9 @@ pub fn validate_micro_app_bundle(
 
     check_non_empty_and_safe("title", &bundle.title, privacy_mode)?;
     check_non_empty_and_safe("description", &bundle.description, privacy_mode)?;
+    if let Some(hex_color) = &bundle.accent_hex {
+        check_hex_color("accent_hex", hex_color)?;
+    }
     check_non_empty_and_safe("created_by_model", &bundle.created_by_model, privacy_mode)?;
     check_non_empty_and_safe("kv_precision", &bundle.kv_precision, privacy_mode)?;
     check_non_empty_and_safe("swl_workflow.name", &bundle.swl_workflow.name, privacy_mode)?;
@@ -615,16 +861,66 @@ pub fn validate_micro_app_bundle(
             SwlAction::ComputeSummary {
                 source_collection,
                 target_metric,
+                operation,
                 ..
             } => {
                 check_identifier_field(&format!("{prefix}.source_collection"), source_collection)?;
                 check_identifier_field(&format!("{prefix}.target_metric"), target_metric)?;
+                if let SummaryOp::PercentOfGoal { goal } = operation {
+                    if !goal.is_finite() || *goal <= 0.0 {
+                        return Err(MicroAppError::InvalidField {
+                            field: format!("{prefix}.operation.goal"),
+                            reason: "PercentOfGoal requires a finite goal > 0".to_string(),
+                        });
+                    }
+                }
             }
             SwlAction::SpeakText { template, .. } => {
                 check_non_empty_and_safe(&format!("{prefix}.template"), template, privacy_mode)?;
             }
             SwlAction::ExportLocalFile { collection, .. } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
+            }
+            SwlAction::DeleteRecord {
+                collection,
+                key_field,
+                ..
+            } => {
+                check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                check_identifier_field(&format!("{prefix}.key_field"), key_field)?;
+            }
+            SwlAction::ToggleRecordField {
+                collection,
+                key_field,
+                field,
+                ..
+            } => {
+                check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                check_identifier_field(&format!("{prefix}.key_field"), key_field)?;
+                check_identifier_field(&format!("{prefix}.field"), field)?;
+            }
+            SwlAction::IncrementField {
+                collection,
+                key_field,
+                field,
+                delta,
+                ..
+            } => {
+                check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                check_identifier_field(&format!("{prefix}.key_field"), key_field)?;
+                check_identifier_field(&format!("{prefix}.field"), field)?;
+                if !delta.is_finite() {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{prefix}.delta"),
+                        reason: "IncrementField delta must be finite".to_string(),
+                    });
+                }
+            }
+            SwlAction::SetStateValue {
+                key, value_field, ..
+            } => {
+                check_identifier_field(&format!("{prefix}.key"), key)?;
+                check_identifier_field(&format!("{prefix}.value_field"), value_field)?;
             }
         }
     }
@@ -816,6 +1112,11 @@ pub fn evaluate_guardrails(
     Ok(())
 }
 
+/// Alias for [`serialize_swl_manifest`] rendering a deterministic `manifest.swl`.
+pub fn to_manifest_swl(bundle: &MicroAppBundle) -> String {
+    serialize_swl_manifest(bundle)
+}
+
 /// Render a deterministic human-readable `manifest.swl` representation of a validated bundle.
 pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
     let mut out = String::new();
@@ -827,6 +1128,9 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
         bundle.created_by_model,
         bundle.kv_precision
     ));
+    if let Some(accent) = &bundle.accent_hex {
+        out.push_str(&format!("  accent_hex: \"{accent}\"\n"));
+    }
 
     out.push_str("  triggers: [\n");
     for trigger in &bundle.swl_workflow.triggers {
@@ -900,6 +1204,45 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                     "    {id}: export_local_file({collection}, {format:?})\n"
                 ));
             }
+            SwlAction::DeleteRecord {
+                id,
+                collection,
+                key_field,
+            } => {
+                out.push_str(&format!(
+                    "    {id}: delete_record({collection}, key={key_field})\n"
+                ));
+            }
+            SwlAction::ToggleRecordField {
+                id,
+                collection,
+                key_field,
+                field,
+            } => {
+                out.push_str(&format!(
+                    "    {id}: toggle_record_field({collection}, key={key_field}, field={field})\n"
+                ));
+            }
+            SwlAction::IncrementField {
+                id,
+                collection,
+                key_field,
+                field,
+                delta,
+            } => {
+                out.push_str(&format!(
+                    "    {id}: increment_field({collection}, key={key_field}, field={field}, delta={delta})\n"
+                ));
+            }
+            SwlAction::SetStateValue {
+                id,
+                key,
+                value_field,
+            } => {
+                out.push_str(&format!(
+                    "    {id}: set_state_value({key} <- {value_field})\n"
+                ));
+            }
         }
     }
     out.push_str("  ]\n");
@@ -921,6 +1264,36 @@ pub fn compute_local_summary(
     if op == SummaryOp::Count {
         return records.len() as f64;
     }
+    if op == SummaryOp::Streak {
+        let mut streak = 0usize;
+        for rec in records.iter().rev() {
+            let Some(obj) = rec.as_object() else {
+                break;
+            };
+            let active = if let Some(field) = numeric_field {
+                match obj.get(field) {
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v > 0.0),
+                    Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                    _ => false,
+                }
+            } else {
+                obj.get("completed")
+                    .or_else(|| obj.get("checked"))
+                    .or_else(|| obj.get("done"))
+                    .or_else(|| obj.get("taken"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true)
+            };
+            if active {
+                streak += 1;
+            } else {
+                break;
+            }
+        }
+        return streak as f64;
+    }
+
     let values: Vec<f64> = records
         .iter()
         .filter_map(|rec| {
@@ -928,7 +1301,13 @@ pub fn compute_local_summary(
             if let Some(field) = numeric_field {
                 obj.get(field)?.as_f64()
             } else {
-                obj.values().find_map(serde_json::Value::as_f64)
+                obj.iter()
+                    .find(|(k, v)| {
+                        !matches!(k.as_str(), "timestamp_unix" | "id" | "version")
+                            && v.as_f64().is_some()
+                    })
+                    .and_then(|(_, v)| v.as_f64())
+                    .or_else(|| obj.values().find_map(serde_json::Value::as_f64))
             }
         })
         .filter(|v| v.is_finite())
@@ -945,6 +1324,15 @@ pub fn compute_local_summary(
         SummaryOp::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
         SummaryOp::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         SummaryOp::Latest => *values.last().unwrap_or(&0.0),
+        SummaryOp::Streak => 0.0,
+        SummaryOp::PercentOfGoal { goal } => {
+            if !goal.is_finite() || goal <= 0.0 {
+                0.0
+            } else {
+                let total: f64 = values.iter().sum();
+                ((total / goal) * 100.0).clamp(0.0, 10_000.0)
+            }
+        }
     }
 }
 
@@ -966,6 +1354,11 @@ pub fn measure_ui_tree(node: &UiNode) -> (usize, usize) {
             }
             UiNode::List { item_template, .. } => {
                 walk(item_template, depth + 1, count, max_depth);
+            }
+            UiNode::TabGroup { tabs, .. } => {
+                for tab in tabs {
+                    walk(&tab.content, depth + 1, count, max_depth);
+                }
             }
             _ => {}
         }
@@ -1236,8 +1629,277 @@ fn validate_ui_node(
             }
             require_action(action_ids, action_id, &format!("{path}.action_id"))?;
         }
+        UiNode::TabGroup {
+            tabs,
+            active_tab_id,
+            ..
+        } => {
+            if tabs.is_empty() {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.tabs"),
+                    reason: "TabGroup must declare at least one tab".to_string(),
+                });
+            }
+            let mut tab_ids = HashSet::new();
+            for (idx, tab) in tabs.iter().enumerate() {
+                let tab_path = format!("{path}.tabs[{idx}]");
+                check_non_empty_and_safe(&format!("{tab_path}.id"), &tab.id, privacy_mode)?;
+                if !tab_ids.insert(tab.id.clone()) {
+                    return Err(MicroAppError::DuplicateId {
+                        kind: "node",
+                        id: tab.id.clone(),
+                    });
+                }
+                check_non_empty_and_safe(&format!("{tab_path}.title"), &tab.title, privacy_mode)?;
+                if let Some(icon) = &tab.icon {
+                    check_safe_text(&format!("{tab_path}.icon"), icon, privacy_mode)?;
+                }
+                validate_ui_node(
+                    &tab.content,
+                    depth + 1,
+                    &format!("{tab_path}.content"),
+                    privacy_mode,
+                    action_ids,
+                    node_ids,
+                    button_ids,
+                    total_nodes,
+                )?;
+            }
+            if let Some(active) = active_tab_id {
+                if !tab_ids.contains(active) {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.active_tab_id"),
+                        reason: format!("active_tab_id '{active}' does not match any declared tab"),
+                    });
+                }
+            }
+        }
+        UiNode::Slider {
+            label,
+            field,
+            min,
+            max,
+            step,
+            value,
+            unit,
+            action_id,
+            ..
+        } => {
+            check_non_empty_and_safe(&format!("{path}.label"), label, privacy_mode)?;
+            check_identifier_field(&format!("{path}.field"), field)?;
+            if !min.is_finite() || !max.is_finite() || min >= max {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.min"),
+                    reason: "Slider requires finite bounds with min < max".to_string(),
+                });
+            }
+            if !step.is_finite() || *step <= 0.0 {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.step"),
+                    reason: "Slider step must be finite and > 0".to_string(),
+                });
+            }
+            if !value.is_finite() || *value < *min || *value > *max {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.value"),
+                    reason: format!("Slider value {value} must lie within [{min}, {max}]"),
+                });
+            }
+            if let Some(u) = unit {
+                check_safe_text(&format!("{path}.unit"), u, privacy_mode)?;
+            }
+            if let Some(aid) = action_id {
+                require_action(action_ids, aid, &format!("{path}.action_id"))?;
+            }
+        }
+        UiNode::ProgressBar {
+            label,
+            value_key,
+            goal,
+            unit,
+            accent_hex,
+            ..
+        } => {
+            check_non_empty_and_safe(&format!("{path}.label"), label, privacy_mode)?;
+            check_non_empty_and_safe(&format!("{path}.value_key"), value_key, privacy_mode)?;
+            if !goal.is_finite() || *goal <= 0.0 {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.goal"),
+                    reason: "ProgressBar goal must be finite and > 0".to_string(),
+                });
+            }
+            if let Some(u) = unit {
+                check_safe_text(&format!("{path}.unit"), u, privacy_mode)?;
+            }
+            if let Some(hex_color) = accent_hex {
+                check_hex_color(&format!("{path}.accent_hex"), hex_color)?;
+            }
+        }
+        UiNode::BarChart {
+            title,
+            collection,
+            x_field,
+            y_field,
+            max_bars,
+            ..
+        } => {
+            check_non_empty_and_safe(&format!("{path}.title"), title, privacy_mode)?;
+            check_identifier_field(&format!("{path}.collection"), collection)?;
+            check_identifier_field(&format!("{path}.x_field"), x_field)?;
+            check_identifier_field(&format!("{path}.y_field"), y_field)?;
+            if *max_bars == 0 || *max_bars > 128 {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.max_bars"),
+                    reason: "BarChart max_bars must be between 1 and 128".to_string(),
+                });
+            }
+        }
+        UiNode::Checklist {
+            title,
+            collection,
+            label_field,
+            checked_field,
+            toggle_action_id,
+            add_action_id,
+            ..
+        } => {
+            check_non_empty_and_safe(&format!("{path}.title"), title, privacy_mode)?;
+            check_identifier_field(&format!("{path}.collection"), collection)?;
+            check_identifier_field(&format!("{path}.label_field"), label_field)?;
+            check_identifier_field(&format!("{path}.checked_field"), checked_field)?;
+            require_action(
+                action_ids,
+                toggle_action_id,
+                &format!("{path}.toggle_action_id"),
+            )?;
+            if let Some(add_aid) = add_action_id {
+                require_action(action_ids, add_aid, &format!("{path}.add_action_id"))?;
+            }
+        }
+        UiNode::NumberInput {
+            label,
+            field,
+            placeholder,
+            min,
+            max,
+            step,
+            unit,
+            ..
+        } => {
+            check_non_empty_and_safe(&format!("{path}.label"), label, privacy_mode)?;
+            check_identifier_field(&format!("{path}.field"), field)?;
+            if let Some(ph) = placeholder {
+                check_safe_text(&format!("{path}.placeholder"), ph, privacy_mode)?;
+            }
+            if let Some(u) = unit {
+                check_safe_text(&format!("{path}.unit"), u, privacy_mode)?;
+            }
+            if let Some(lo) = min {
+                if !lo.is_finite() {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.min"),
+                        reason: "NumberInput min must be finite".to_string(),
+                    });
+                }
+            }
+            if let Some(hi) = max {
+                if !hi.is_finite() {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.max"),
+                        reason: "NumberInput max must be finite".to_string(),
+                    });
+                }
+            }
+            if let (Some(lo), Some(hi)) = (min, max) {
+                if lo > hi {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.min"),
+                        reason: "NumberInput min must be <= max".to_string(),
+                    });
+                }
+            }
+            if let Some(st) = step {
+                if !st.is_finite() || *st <= 0.0 {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.step"),
+                        reason: "NumberInput step must be finite and > 0".to_string(),
+                    });
+                }
+            }
+        }
+        UiNode::SegmentedControl {
+            label,
+            field,
+            options,
+            selected,
+            action_id,
+            ..
+        } => {
+            check_non_empty_and_safe(&format!("{path}.label"), label, privacy_mode)?;
+            check_identifier_field(&format!("{path}.field"), field)?;
+            if options.is_empty() || options.len() > 12 {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.options"),
+                    reason: "SegmentedControl must declare between 1 and 12 options".to_string(),
+                });
+            }
+            for (idx, opt) in options.iter().enumerate() {
+                check_non_empty_and_safe(&format!("{path}.options[{idx}]"), opt, privacy_mode)?;
+            }
+            if let Some(sel) = selected {
+                if !options.iter().any(|o| o == sel) {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.selected"),
+                        reason: format!("selected option '{sel}' is not in options"),
+                    });
+                }
+            }
+            if let Some(aid) = action_id {
+                require_action(action_ids, aid, &format!("{path}.action_id"))?;
+            }
+        }
+        UiNode::DatePicker { label, field, .. } => {
+            check_non_empty_and_safe(&format!("{path}.label"), label, privacy_mode)?;
+            check_identifier_field(&format!("{path}.field"), field)?;
+        }
+        UiNode::SearchBar {
+            placeholder,
+            target_collection,
+            filter_fields,
+            ..
+        } => {
+            check_non_empty_and_safe(&format!("{path}.placeholder"), placeholder, privacy_mode)?;
+            check_identifier_field(&format!("{path}.target_collection"), target_collection)?;
+            if filter_fields.is_empty() {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.filter_fields"),
+                    reason: "SearchBar requires at least one filter field".to_string(),
+                });
+            }
+            for (idx, f) in filter_fields.iter().enumerate() {
+                check_identifier_field(&format!("{path}.filter_fields[{idx}]"), f)?;
+            }
+        }
     }
 
+    Ok(())
+}
+
+/// Strictly validate a 6-digit RGB hex color (`#[0-9a-fA-F]{6}`).
+pub fn validate_hex_color(value: &str) -> Result<(), MicroAppError> {
+    check_hex_color("accent_hex", value)
+}
+
+fn check_hex_color(field: &str, value: &str) -> Result<(), MicroAppError> {
+    let bytes = value.as_bytes();
+    let valid =
+        bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit);
+    if !valid {
+        return Err(MicroAppError::InvalidField {
+            field: field.to_string(),
+            reason: format!("invalid hex color '{value}': expected #[0-9a-fA-F]{{6}}"),
+        });
+    }
     Ok(())
 }
 
@@ -1410,6 +2072,9 @@ pub struct MicroAppSummary {
     pub version: u64,
     /// Description.
     pub description: String,
+    /// Optional theme accent hex color (`#RRGGBB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_hex: Option<String>,
     /// Model that created or last edited the bundle.
     pub created_by_model: String,
     /// KV-cache precision recorded on the bundle.

@@ -7,6 +7,7 @@
 //!   [`sw_mobile_free_string`].
 //! - Matches `crates/selfware-mobile/include/selfware_mobile.h` 1:1.
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -17,13 +18,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::micro_app::validate_app_id;
-use crate::privacy::{PrivacyLedger, PrivacyMode};
+use crate::micro_app::{validate_app_id, MicroAppBundle, SwlAction};
+use crate::neural::{
+    neural_runtime_status_json, InferenceMode, MobileNeuralRuntime, NeuralError, NeuralTelemetry,
+};
+use crate::privacy::{EgressPurpose, PrivacyLedger, PrivacyMode};
+use crate::runtime::{execute_action, render_app_state, ActionDispatchRequest};
 use crate::vault::EncryptedVault;
 use crate::voice_router::{
     build_or_edit_with_rollback, functiongemma_tool_request_payload, plan_mobile_runtime,
     probe_host_device_profile, route_voice_intent_deterministic, MobileDeviceProfile,
-    MobileRuntimePlan, ThermalState,
+    MobileRuntimePlan, MobileToolName, ThermalState,
 };
 
 /// C-ABI callback invoked with UTF-8 token chunks during Micro-App synthesis.
@@ -35,9 +40,9 @@ pub type SwMobileTokenCallback = Option<unsafe extern "C" fn(*const c_char, *mut
 pub enum LifecycleEvent {
     /// `0` — App entered foreground and is interactive.
     Foreground,
-    /// `1` — App moved to background; flush transient KV state.
+    /// `1` — App moved to background; pause Metal GPU and release mmap weight pages.
     Background,
-    /// `2` — OS memory pressure warning; unload heavy builder weights and shrink budget.
+    /// `2` — OS memory pressure warning; evict heavy builder weights and trim router KV.
     MemoryWarning,
     /// `3` — OS thermal posture escalated; throttle threads / context or fall back to Tier 1.
     ThermalChange,
@@ -72,6 +77,7 @@ struct MobileRuntimeState {
     ledger: PrivacyLedger,
     device_profile: MobileDeviceProfile,
     runtime_plan: MobileRuntimePlan,
+    neural: MobileNeuralRuntime,
     last_event: LifecycleEvent,
     kv_cache_warm: bool,
     active_model_loaded: bool,
@@ -127,6 +133,7 @@ pub unsafe extern "C" fn sw_mobile_init(
         let ledger = PrivacyLedger::new(mode);
         let device_profile = probe_host_device_profile(mode);
         let runtime_plan = plan_mobile_runtime(&device_profile);
+        let neural = MobileNeuralRuntime::new(mode);
 
         let handle = Box::new(SwMobileHandle {
             state: Mutex::new(MobileRuntimeState {
@@ -134,6 +141,7 @@ pub unsafe extern "C" fn sw_mobile_init(
                 ledger,
                 device_profile,
                 runtime_plan,
+                neural,
                 last_event: LifecycleEvent::Foreground,
                 kv_cache_warm: false,
                 active_model_loaded: true,
@@ -146,7 +154,7 @@ pub unsafe extern "C" fn sw_mobile_init(
 }
 
 /// Probe host device capabilities, recommended mobile model tier, 4-bit `RotatedQ4_0` KV
-/// context cap, compute backend, and lifecycle posture as a JSON string.
+/// context cap, compute backend, live neural residency, and lifecycle posture as JSON.
 ///
 /// # Safety
 /// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
@@ -159,11 +167,51 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "ok": true,
             "profile": state.device_profile,
             "plan": state.runtime_plan,
+            "neural": neural_runtime_status_json(&state.neural),
             "lifecycle": LifecycleSnapshot {
                 last_event: state.last_event,
                 kv_cache_warm: state.kv_cache_warm,
                 active_model_loaded: state.active_model_loaded,
             }
+        }))
+    })
+}
+
+/// Scan `models_dir_utf8` for pinned mobile GGUF weights (`functiongemma-270m-it-UD-Q6_K_XL.gguf`,
+/// `LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`, or `LFM3-1.7B-GSQ-Q6_K_SLQ.gguf`), verify SHA-256
+/// integrity, register badges into the [`PrivacyLedger`], and load engines according to
+/// the host device's RAM residency policy.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `models_dir_utf8` must be a valid NUL-terminated UTF-8 C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_load_models(
+    handle: *mut SwMobileHandle,
+    models_dir_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let dir_str = read_c_str(models_dir_utf8)?;
+        if dir_str.trim().is_empty() {
+            return Err("models_dir_utf8 must not be empty".to_string());
+        }
+        let device = state.device_profile.clone();
+        let MobileRuntimeState {
+            ref mut neural,
+            ref mut ledger,
+            ref mut active_model_loaded,
+            ..
+        } = *state;
+        let report = neural
+            .load_models_from_dir(Path::new(dir_str), ledger, &device)
+            .map_err(|e| e.to_string())?;
+        *active_model_loaded = report.router_loaded || report.builder_loaded;
+        Ok(json!({
+            "ok": true,
+            "report": report,
+            "verified_models": state.ledger.verified_models,
         }))
     })
 }
@@ -200,12 +248,360 @@ pub unsafe extern "C" fn sw_mobile_route_voice_intent(
     })
 }
 
+/// Execute a full on-device "Become Anything on Voice Command" turn:
+/// 1. Routes `transcript_utf8` via live FunctionGemma 270M IT (or honest deterministic
+///    fallback when router weights are absent/backgrounded/unparseable).
+/// 2. Executes the routed tool (`create_micro_app`, `edit_micro_app`, `run_micro_app_action`,
+///    `rollback_micro_app`, `check_privacy_ledger`, `switch_model_tier`, or `pair_lan_node`)
+///    using live LFM3-1.7B GSQ-RCO synthesis (streaming tokens via `on_token`), reactive
+///    action dispatch, or atomic encrypted vault rollback.
+/// 3. Returns honest `inference_mode` (`"neural_live"` ONLY when real GGUF weights ran),
+///    full router/builder telemetry, updated `bundle`, and live `rendered_state`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - Non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+/// - If `on_token` is non-null, it must be safe to invoke synchronously on the calling
+///   thread with a temporary NUL-terminated UTF-8 `const char *` and `user_data`.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_voice_command(
+    handle: *mut SwMobileHandle,
+    transcript_utf8: *const c_char,
+    active_app_id_utf8: *const c_char,
+    on_token: SwMobileTokenCallback,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let transcript = read_c_str(transcript_utf8)?;
+        if transcript.trim().is_empty() {
+            return Err("transcript_utf8 must not be empty".to_string());
+        }
+        let active_app_id = read_optional_c_str(active_app_id_utf8)?;
+        if let Some(aid) = active_app_id {
+            validate_app_id(aid).map_err(|e| e.to_string())?;
+        }
+
+        let existing_ids = state
+            .vault
+            .list_app_ids()
+            .map_err(|e| format!("failed to list installed micro-apps: {e}"))?;
+
+        let route_outcome = state
+            .neural
+            .route_voice_with_functiongemma(transcript, active_app_id, &existing_ids)
+            .map_err(|e| e.to_string())?;
+
+        if route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive {
+            state.kv_cache_warm = true;
+        }
+
+        let tool = route_outcome.command.tool;
+        let args = route_outcome.command.arguments.clone();
+
+        match tool {
+            MobileToolName::CreateMicroApp => {
+                let prompt = args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.trim().len() >= transcript.trim().len())
+                    .unwrap_or(transcript);
+
+                let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
+                    &mut state, prompt, None, on_token, user_data,
+                )?;
+                let envelope = state
+                    .vault
+                    .load_bundle_envelope(&bundle.id)
+                    .map_err(|e| e.to_string())?;
+                let data = state
+                    .vault
+                    .load_data(&bundle.id)
+                    .map_err(|e| e.to_string())?;
+                let snapshot_versions = state
+                    .vault
+                    .list_snapshot_versions(&bundle.id)
+                    .map_err(|e| e.to_string())?;
+                let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
+
+                let overall_mode = if builder_telemetry.inference_mode == InferenceMode::NeuralLive
+                {
+                    InferenceMode::NeuralLive
+                } else {
+                    InferenceMode::DeterministicFallback
+                };
+
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": overall_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "builder_telemetry": builder_telemetry,
+                    "bundle": envelope.bundle,
+                    "manifest_swl": envelope.manifest_swl,
+                    "snapshot_versions": snapshot_versions,
+                    "rendered_state": rendered_state,
+                }))
+            }
+            MobileToolName::EditMicroApp => {
+                let target_id = resolve_existing_app_id(
+                    args.get("app_id").and_then(Value::as_str),
+                    active_app_id,
+                    &existing_ids,
+                )
+                .ok_or_else(|| "no installed micro-app available to edit".to_string())?;
+                let instruction = args
+                    .get("instruction")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.trim().len() >= transcript.trim().len())
+                    .unwrap_or(transcript);
+                let existing = state
+                    .vault
+                    .load_bundle(&target_id)
+                    .map_err(|e| e.to_string())?;
+
+                let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
+                    &mut state,
+                    instruction,
+                    Some(&existing),
+                    on_token,
+                    user_data,
+                )?;
+                let envelope = state
+                    .vault
+                    .load_bundle_envelope(&bundle.id)
+                    .map_err(|e| e.to_string())?;
+                let data = state
+                    .vault
+                    .load_data(&bundle.id)
+                    .map_err(|e| e.to_string())?;
+                let snapshot_versions = state
+                    .vault
+                    .list_snapshot_versions(&bundle.id)
+                    .map_err(|e| e.to_string())?;
+                let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
+
+                let overall_mode = if builder_telemetry.inference_mode == InferenceMode::NeuralLive
+                {
+                    InferenceMode::NeuralLive
+                } else {
+                    InferenceMode::DeterministicFallback
+                };
+
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": overall_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "builder_telemetry": builder_telemetry,
+                    "bundle": envelope.bundle,
+                    "manifest_swl": envelope.manifest_swl,
+                    "snapshot_versions": snapshot_versions,
+                    "rendered_state": rendered_state,
+                }))
+            }
+            MobileToolName::RunMicroAppAction => {
+                let target_id = resolve_existing_app_id(
+                    args.get("app_id").and_then(Value::as_str),
+                    active_app_id,
+                    &existing_ids,
+                )
+                .ok_or_else(|| "no installed micro-app available for action".to_string())?;
+                let bundle = state
+                    .vault
+                    .load_bundle(&target_id)
+                    .map_err(|e| e.to_string())?;
+                let requested_action = args
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("append_entry");
+                let resolved_action_id = resolve_bundle_action_id(&bundle, requested_action);
+
+                let mut inputs = BTreeMap::new();
+                if let Some(payload) = args.get("payload").and_then(Value::as_object) {
+                    for (k, v) in payload {
+                        inputs.insert(k.clone(), v.clone());
+                    }
+                } else if let Some(obj) = args.as_object() {
+                    for (k, v) in obj {
+                        if !matches!(k.as_str(), "app_id" | "action_id") {
+                            inputs.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                inputs
+                    .entry("note".to_string())
+                    .or_insert_with(|| Value::String(transcript.to_string()));
+
+                let dispatch_req = ActionDispatchRequest {
+                    action_id: resolved_action_id,
+                    inputs,
+                    search_query: None,
+                    active_tab: None,
+                };
+                let action_result = execute_action(&state.vault, &bundle, &dispatch_req)
+                    .map_err(|e| e.to_string())?;
+
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "action_result": action_result,
+                    "rendered_state": action_result.rendered_state,
+                    "spoken_reply": action_result.spoken_reply,
+                }))
+            }
+            MobileToolName::RollbackMicroApp => {
+                let target_id = resolve_existing_app_id(
+                    args.get("app_id").and_then(Value::as_str),
+                    active_app_id,
+                    &existing_ids,
+                )
+                .ok_or_else(|| "no installed micro-app available to roll back".to_string())?;
+                let target_version = args
+                    .get("target_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let restored = if target_version == 0 {
+                    state
+                        .vault
+                        .rollback_latest(&target_id)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    state
+                        .vault
+                        .rollback_to_version(&target_id, target_version)
+                        .map_err(|e| e.to_string())?
+                };
+                let data = state
+                    .vault
+                    .load_data(&target_id)
+                    .map_err(|e| e.to_string())?;
+                let snapshot_versions = state
+                    .vault
+                    .list_snapshot_versions(&target_id)
+                    .map_err(|e| e.to_string())?;
+                let rendered_state = render_app_state(&restored, &data, None, None);
+
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "restored_version": restored.version,
+                    "bundle": restored,
+                    "snapshot_versions": snapshot_versions,
+                    "rendered_state": rendered_state,
+                }))
+            }
+            MobileToolName::CheckPrivacyLedger => Ok(json!({
+                "ok": true,
+                "tool": tool,
+                "inference_mode": route_outcome.telemetry.inference_mode,
+                "command": route_outcome.command,
+                "router_telemetry": route_outcome.telemetry,
+                "airgapped": state.ledger.is_airgapped(),
+                "ledger": state.ledger,
+            })),
+            MobileToolName::SwitchModelTier => {
+                let requested_tier = args
+                    .get("tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tier2_builder_1gb");
+                if requested_tier == "tier1_router_only" {
+                    let _ = state.neural.on_memory_warning();
+                    state.active_model_loaded = state.neural.is_router_loaded();
+                }
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "requested_tier": requested_tier,
+                    "neural": neural_runtime_status_json(&state.neural),
+                }))
+            }
+            MobileToolName::PairLanNode => {
+                let endpoint = args
+                    .get("endpoint_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match state
+                    .ledger
+                    .authorize_network_egress(endpoint, EgressPurpose::LanPairing)
+                {
+                    Ok(()) => Ok(json!({
+                        "ok": true,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "paired_endpoint": endpoint,
+                        "ledger": state.ledger,
+                    })),
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "error": err.to_string(),
+                        "ledger": state.ledger,
+                    })),
+                }
+            }
+        }
+    })
+}
+
+/// Dispatch a declarative UI or workflow action (`ActionDispatchRequest` JSON)
+/// against an installed Micro-App's encrypted `data.enc`, enforcing SWL guardrails
+/// before mutation and returning fresh [`crate::runtime::RenderedAppState`], optional `spoken_reply`,
+/// and optional sandboxed `export_path`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `app_id_utf8` and `action_payload_json_utf8` must be valid NUL-terminated UTF-8 C strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_dispatch_action(
+    handle: *mut SwMobileHandle,
+    app_id_utf8: *const c_char,
+    action_payload_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let app_id = read_c_str(app_id_utf8)?;
+        validate_app_id(app_id).map_err(|e| e.to_string())?;
+        let payload_str = read_c_str(action_payload_json_utf8)?;
+        let req: ActionDispatchRequest = serde_json::from_str(payload_str)
+            .map_err(|e| format!("invalid action payload JSON: {e}"))?;
+        let bundle = state.vault.load_bundle(app_id).map_err(|e| e.to_string())?;
+        let result = execute_action(&state.vault, &bundle, &req).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "result": result,
+            "rendered_state": result.rendered_state,
+            "spoken_reply": result.spoken_reply,
+            "export_path": result.export_path,
+        }))
+    })
+}
+
 /// Build a new declarative Micro-App or edit an existing one (creating an immutable
 /// pre-mutation rollback snapshot), with optional streaming token callbacks.
 ///
 /// - Pass `target_app_id_utf8 = NULL` (or `""`) to create a new Micro-App.
-/// - Pass `neural_bundle_json_utf8 = NULL` (or `""`) to use deterministic local synthesis,
-///   or pass raw JSON emitted by on-device LFM3-1.7B GGUF for strict validation + persistence.
+/// - Pass `neural_bundle_json_utf8 = NULL` (or `""`) to use on-device synthesis (live
+///   LFM3-1.7B when loaded, else deterministic fallback), or pass raw JSON emitted by
+///   on-device LFM3-1.7B GGUF for strict validation + persistence.
 /// - Pass `on_token = NULL` to disable streaming callbacks.
 ///
 /// # Safety
@@ -233,45 +629,64 @@ pub unsafe extern "C" fn sw_mobile_build_or_edit_micro_app(
             return Err("prompt or neural_bundle_json_utf8 must be provided".to_string());
         }
 
-        let mut callback_adapter = |chunk: &str| {
-            if let Some(cb) = on_token {
-                let sanitized = chunk.replace('\0', "");
-                if let Ok(cstr) = CString::new(sanitized) {
-                    // SAFETY: Caller guarantees `cb` is valid for synchronous invocation
-                    // with a valid NUL-terminated UTF-8 pointer and `user_data`.
-                    unsafe {
-                        cb(cstr.as_ptr(), user_data);
+        let (bundle, inference_mode, builder_telemetry) =
+            if neural_override.is_none() && state.neural.has_builder() {
+                let existing = match target_app_id {
+                    Some(id) => {
+                        validate_app_id(id).map_err(|e| e.to_string())?;
+                        Some(state.vault.load_bundle(id).map_err(|e| e.to_string())?)
                     }
-                }
-            }
-        };
-
-        let privacy_mode = state.ledger.privacy_mode;
-        let bundle = build_or_edit_with_rollback(
-            &state.vault,
-            privacy_mode,
-            prompt,
-            target_app_id,
-            neural_override,
-            on_token.map(|_| &mut callback_adapter as &mut dyn FnMut(&str)),
-        )
-        .map_err(|e| e.to_string())?;
+                    None => None,
+                };
+                let (b, telemetry) = synthesize_and_persist_via_runtime(
+                    &mut state,
+                    prompt,
+                    existing.as_ref(),
+                    on_token,
+                    user_data,
+                )?;
+                let mode = telemetry.inference_mode;
+                (b, mode, Some(telemetry))
+            } else {
+                let mut callback_adapter = |chunk: &str| {
+                    invoke_token_cb(on_token, user_data, chunk);
+                };
+                let privacy_mode = state.ledger.privacy_mode;
+                let b = build_or_edit_with_rollback(
+                    &state.vault,
+                    privacy_mode,
+                    prompt,
+                    target_app_id,
+                    neural_override,
+                    on_token.map(|_| &mut callback_adapter as &mut dyn FnMut(&str)),
+                )
+                .map_err(|e| e.to_string())?;
+                (b, InferenceMode::DeterministicFallback, None)
+            };
 
         state.kv_cache_warm = true;
         let envelope = state
             .vault
             .load_bundle_envelope(&bundle.id)
             .map_err(|e| e.to_string())?;
+        let data = state
+            .vault
+            .load_data(&bundle.id)
+            .map_err(|e| e.to_string())?;
         let snapshot_versions = state
             .vault
             .list_snapshot_versions(&bundle.id)
             .map_err(|e| e.to_string())?;
+        let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
 
         Ok(json!({
             "ok": true,
+            "inference_mode": inference_mode,
+            "builder_telemetry": builder_telemetry,
             "bundle": envelope.bundle,
             "manifest_swl": envelope.manifest_swl,
-            "snapshot_versions": snapshot_versions
+            "snapshot_versions": snapshot_versions,
+            "rendered_state": rendered_state
         }))
     })
 }
@@ -296,7 +711,7 @@ pub unsafe extern "C" fn sw_mobile_list_micro_apps_json(
 }
 
 /// Decrypt and retrieve a single Micro-App bundle, its `manifest.swl`, private `data.enc`,
-/// and available rollback snapshot versions as JSON.
+/// available rollback snapshot versions, and freshly resolved `rendered_state` as JSON.
 ///
 /// # Safety
 /// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
@@ -320,12 +735,14 @@ pub unsafe extern "C" fn sw_mobile_get_micro_app_json(
             .vault
             .list_snapshot_versions(app_id)
             .map_err(|e| e.to_string())?;
+        let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
         Ok(json!({
             "ok": true,
             "bundle": envelope.bundle,
             "manifest_swl": envelope.manifest_swl,
             "data": data,
-            "snapshot_versions": snapshot_versions
+            "snapshot_versions": snapshot_versions,
+            "rendered_state": rendered_state
         }))
     })
 }
@@ -358,15 +775,18 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
                 .rollback_to_version(app_id, target_version)
                 .map_err(|e| e.to_string())?
         };
+        let data = state.vault.load_data(app_id).map_err(|e| e.to_string())?;
         let snapshot_versions = state
             .vault
             .list_snapshot_versions(app_id)
             .map_err(|e| e.to_string())?;
+        let rendered_state = render_app_state(&restored, &data, None, None);
         Ok(json!({
             "ok": true,
             "restored_version": restored.version,
             "bundle": restored,
-            "snapshot_versions": snapshot_versions
+            "snapshot_versions": snapshot_versions,
+            "rendered_state": rendered_state
         }))
     })
 }
@@ -389,10 +809,10 @@ pub unsafe extern "C" fn sw_mobile_privacy_ledger_json(handle: *mut SwMobileHand
 }
 
 /// Notify the mobile core of an OS lifecycle transition:
-/// - `0 = Foreground`
-/// - `1 = Background`
-/// - `2 = MemoryWarning`
-/// - `3 = ThermalChange`
+/// - `0 = Foreground` (resumes Metal GPU via `gpu_metal::resume_gpu_from_background`)
+/// - `1 = Background` (pauses Metal GPU + `advise_release_weight_pages()`)
+/// - `2 = MemoryWarning` (evicts LFM3-1.7B builder + resets FunctionGemma KV cache)
+/// - `3 = ThermalChange` (throttles context/threads; evicts builder on `Critical`)
 ///
 /// Returns `0` on success, `-1` on null handle, invalid event code, or internal error.
 ///
@@ -414,6 +834,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
         state.last_event = event;
         match event {
             LifecycleEvent::Foreground => {
+                let _ = state.neural.on_foreground();
                 state.active_model_loaded = true;
                 let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
                 state.device_profile.available_ram_mb = refreshed.available_ram_mb;
@@ -422,9 +843,11 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 }
             }
             LifecycleEvent::Background => {
+                let _ = state.neural.on_background();
                 state.kv_cache_warm = false;
             }
             LifecycleEvent::MemoryWarning => {
+                let _ = state.neural.on_memory_warning();
                 state.kv_cache_warm = false;
                 state.active_model_loaded = false;
                 state.device_profile.available_ram_mb =
@@ -436,6 +859,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                     ThermalState::Serious | ThermalState::Critical => ThermalState::Critical,
                 };
                 if state.device_profile.thermal_state == ThermalState::Critical {
+                    let _ = state.neural.on_memory_warning();
                     state.kv_cache_warm = false;
                     state.active_model_loaded = false;
                 }
@@ -483,6 +907,203 @@ pub unsafe extern "C" fn sw_mobile_destroy(handle: *mut SwMobileHandle) {
             }
         }
     }));
+}
+
+fn synthesize_and_persist_via_runtime(
+    state: &mut MobileRuntimeState,
+    prompt: &str,
+    existing: Option<&MicroAppBundle>,
+    on_token: SwMobileTokenCallback,
+    user_data: *mut c_void,
+) -> Result<(MicroAppBundle, NeuralTelemetry), String> {
+    let privacy_mode = state.ledger.privacy_mode;
+    if state.neural.has_builder() {
+        match state
+            .neural
+            .synthesize_micro_app_with_lfm3(prompt, existing, |chunk| {
+                invoke_token_cb(on_token, user_data, chunk)
+            }) {
+            Ok(outcome) => {
+                let persisted = state
+                    .vault
+                    .put_or_upgrade_bundle(outcome.bundle, privacy_mode)
+                    .map_err(|e| e.to_string())?;
+                state.kv_cache_warm = true;
+                return Ok((persisted, outcome.telemetry));
+            }
+            Err(err) => {
+                let mut cb = |chunk: &str| invoke_token_cb(on_token, user_data, chunk);
+                let target_id = existing.map(|b| b.id.as_str());
+                let bundle = build_or_edit_with_rollback_or_upgrade(
+                    &state.vault,
+                    privacy_mode,
+                    prompt,
+                    target_id,
+                    on_token.map(|_| &mut cb as &mut dyn FnMut(&str)),
+                )?;
+                let telemetry = match err {
+                    NeuralError::ValidationFailed { telemetry, .. } => *telemetry,
+                    other => NeuralTelemetry {
+                        inference_mode: InferenceMode::DeterministicFallback,
+                        model_id: "deterministic-local-builder".to_string(),
+                        compute_backend: "deterministic".to_string(),
+                        kv_precision: "none".to_string(),
+                        prompt_tokens: 0,
+                        reused_prefix_tokens: 0,
+                        generated_tokens: 0,
+                        prefill_ms: 0.0,
+                        decode_ms: 0.0,
+                        prompt_tps: 0.0,
+                        decode_tps: 0.0,
+                        repair_attempts: 0,
+                        fallback_reason: Some(other.to_string()),
+                    },
+                };
+                return Ok((bundle, telemetry));
+            }
+        }
+    }
+
+    let mut cb = |chunk: &str| invoke_token_cb(on_token, user_data, chunk);
+    let target_id = existing.map(|b| b.id.as_str());
+    let bundle = build_or_edit_with_rollback_or_upgrade(
+        &state.vault,
+        privacy_mode,
+        prompt,
+        target_id,
+        on_token.map(|_| &mut cb as &mut dyn FnMut(&str)),
+    )?;
+    let telemetry = NeuralTelemetry {
+        inference_mode: InferenceMode::DeterministicFallback,
+        model_id: "deterministic-local-builder".to_string(),
+        compute_backend: "deterministic".to_string(),
+        kv_precision: "none".to_string(),
+        prompt_tokens: 0,
+        reused_prefix_tokens: 0,
+        generated_tokens: 0,
+        prefill_ms: 0.0,
+        decode_ms: 0.0,
+        prompt_tps: 0.0,
+        decode_tps: 0.0,
+        repair_attempts: 0,
+        fallback_reason: Some("LFM3-1.7B GGUF weights not loaded".to_string()),
+    };
+    Ok((bundle, telemetry))
+}
+
+fn build_or_edit_with_rollback_or_upgrade(
+    vault: &EncryptedVault,
+    privacy_mode: PrivacyMode,
+    prompt: &str,
+    target_id: Option<&str>,
+    on_token: Option<&mut dyn FnMut(&str)>,
+) -> Result<MicroAppBundle, String> {
+    if target_id.is_some() {
+        return build_or_edit_with_rollback(vault, privacy_mode, prompt, target_id, None, on_token)
+            .map_err(|e| e.to_string());
+    }
+    let synthesized = crate::voice_router::synthesize_micro_app(
+        prompt,
+        None,
+        crate::voice_router::TIER2_BUILDER_MODEL_ID,
+    );
+    if let Some(cb) = on_token {
+        cb("{\"status\":\"synthesizing\"}\n");
+        if let Ok(serialized) = serde_json::to_string(&synthesized) {
+            cb(&serialized);
+        }
+    }
+    vault
+        .put_or_upgrade_bundle(synthesized, privacy_mode)
+        .map_err(|e| e.to_string())
+}
+
+fn resolve_existing_app_id(
+    candidate: Option<&str>,
+    active_app_id: Option<&str>,
+    existing_ids: &[String],
+) -> Option<String> {
+    if let Some(c) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+        if existing_ids.iter().any(|id| id == c) {
+            return Some(c.to_string());
+        }
+    }
+    if let Some(active) = active_app_id {
+        if existing_ids.iter().any(|id| id == active) {
+            return Some(active.to_string());
+        }
+    }
+    existing_ids.first().cloned()
+}
+
+fn resolve_bundle_action_id(bundle: &MicroAppBundle, requested: &str) -> String {
+    if bundle
+        .swl_workflow
+        .actions
+        .iter()
+        .any(|a| a.id() == requested)
+    {
+        return requested.to_string();
+    }
+    let lower = requested.to_ascii_lowercase();
+    if lower.contains("export") {
+        if let Some(a) = bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .find(|a| matches!(a, SwlAction::ExportLocalFile { .. }))
+        {
+            return a.id().to_string();
+        }
+    } else if lower.contains("summary") || lower.contains("compute") {
+        if let Some(a) = bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .find(|a| matches!(a, SwlAction::ComputeSummary { .. }))
+        {
+            return a.id().to_string();
+        }
+    } else if lower.contains("toggle") {
+        if let Some(a) = bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .find(|a| matches!(a, SwlAction::ToggleRecordField { .. }))
+        {
+            return a.id().to_string();
+        }
+    } else if lower.contains("delete") {
+        if let Some(a) = bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .find(|a| matches!(a, SwlAction::DeleteRecord { .. }))
+        {
+            return a.id().to_string();
+        }
+    } else if let Some(a) = bundle
+        .swl_workflow
+        .actions
+        .iter()
+        .find(|a| matches!(a, SwlAction::AppendRecord { .. }))
+    {
+        return a.id().to_string();
+    }
+    requested.to_string()
+}
+
+fn invoke_token_cb(on_token: SwMobileTokenCallback, user_data: *mut c_void, chunk: &str) {
+    if let Some(cb) = on_token {
+        let sanitized = chunk.replace('\0', "");
+        if let Ok(cstr) = CString::new(sanitized) {
+            // SAFETY: Caller guarantees `cb` is valid for synchronous invocation
+            // with a valid NUL-terminated UTF-8 pointer and `user_data`.
+            unsafe {
+                cb(cstr.as_ptr(), user_data);
+            }
+        }
+    }
 }
 
 fn lock_handle<'a>(

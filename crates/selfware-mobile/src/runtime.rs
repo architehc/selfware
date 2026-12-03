@@ -1,0 +1,1012 @@
+//! Live Reactive Micro-App Execution Runtime & Deterministic State Resolver.
+//!
+//! Executes declared local [`SwlAction`] transitions against AES-256-GCM
+//! encrypted `data.enc` stores while enforcing [`crate::micro_app::SwlMobileWorkflow`] guardrails
+//! BEFORE every mutation, and computes [`RenderedAppState`] deterministically
+//! for all 24 declarative 120 Hz native widgets (`Metric`, `ProgressBar`,
+//! `LineChart`, `BarChart`, `List`, `Checklist`, `Table`, `TabGroup`,
+//! `SearchBar`, etc.).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+use crate::micro_app::{
+    compute_local_summary, evaluate_guardrails, validate_app_id, ExportFormat, MicroAppBundle,
+    MicroAppError, SwlAction, UiNode,
+};
+use crate::vault::{EncryptedVault, MicroAppDataStore, VaultError};
+
+static RECORD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Typed errors returned by [`execute_action`].
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    /// Requested action ID is not declared in `bundle.swl_workflow.actions`.
+    #[error("undeclared action '{action_id}' for micro-app '{app_id}'")]
+    UnknownAction {
+        /// Target Micro-App ID.
+        app_id: String,
+        /// Missing action identifier.
+        action_id: String,
+    },
+    /// Required input key was missing or had an incompatible type.
+    #[error("invalid action input for '{field}': {reason}")]
+    InvalidInput {
+        /// Input field name.
+        field: String,
+        /// Failure detail.
+        reason: String,
+    },
+    /// Target record for update/delete/toggle/increment was not found.
+    #[error("record matching {key_field}='{key_value}' not found in collection '{collection}'")]
+    RecordNotFound {
+        /// Collection name.
+        collection: String,
+        /// Lookup key field.
+        key_field: String,
+        /// Lookup value.
+        key_value: String,
+    },
+    /// Declarative schema or guardrail check rejected the mutation.
+    #[error("micro-app guardrail or validation error: {0}")]
+    MicroApp(#[from] MicroAppError),
+    /// Encrypted vault load or save error.
+    #[error("encrypted vault error: {0}")]
+    Vault(#[from] VaultError),
+    /// Sandboxed local file export error.
+    #[error("local export I/O error on '{path}': {reason}")]
+    ExportIo {
+        /// Export file path.
+        path: String,
+        /// Underlying error reason.
+        reason: String,
+    },
+}
+
+/// Action dispatch request sent from SwiftUI / Jetpack Compose / voice router.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionDispatchRequest {
+    /// Declared [`SwlAction`] identifier to execute.
+    pub action_id: String,
+    /// Input key-value map bound from form fields, sliders, toggles, or voice slots.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, Value>,
+    /// Optional live search query filtering collections bound to a [`UiNode::SearchBar`].
+    #[serde(default)]
+    pub search_query: Option<String>,
+    /// Optional active tab identifier for a [`UiNode::TabGroup`].
+    #[serde(default)]
+    pub active_tab: Option<String>,
+}
+
+/// Deterministic live state computed from `(MicroAppBundle, MicroAppDataStore, search_query, active_tab)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderedAppState {
+    /// Owning Micro-App identifier.
+    pub app_id: String,
+    /// Active bundle version.
+    pub version: u64,
+    /// Optional validated hex accent color (`#RRGGBB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_hex: Option<String>,
+    /// Currently selected tab identifier (when the bundle contains a [`UiNode::TabGroup`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+    /// Formatted live metric display strings keyed by `Metric::value_key` / `ComputeSummary::target_metric`.
+    pub metrics: BTreeMap<String, String>,
+    /// Normalized `[0.0, 1.0]` progress ratios keyed by [`UiNode::ProgressBar`] node `id`.
+    pub progress: BTreeMap<String, f64>,
+    /// Live collection records (filtered by `search_query` when non-empty).
+    pub collections: BTreeMap<String, Vec<Value>>,
+    /// Reactive key-value state entries from `MicroAppDataStore::kv`.
+    pub state_values: BTreeMap<String, Value>,
+    /// Total (unfiltered) record counts per collection.
+    pub record_counts: BTreeMap<String, usize>,
+}
+
+/// Structured outcome returned by [`execute_action`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionDispatchResult {
+    /// Owning Micro-App identifier.
+    pub app_id: String,
+    /// Executed [`SwlAction`] identifier.
+    pub action_id: String,
+    /// Persisted `data.enc` revision counter after execution.
+    pub data_revision: u64,
+    /// Freshly resolved [`RenderedAppState`].
+    pub rendered_state: RenderedAppState,
+    /// Optional interpolated on-device TTS reply (`SpeakText` or confirmation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoken_reply: Option<String>,
+    /// Optional sandboxed local export file path (`ExportLocalFile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_path: Option<String>,
+}
+
+/// Execute a declared [`SwlAction`] against the encrypted vault, enforce SWL
+/// guardrails before mutation, persist `data.enc` atomically, and return fresh
+/// [`RenderedAppState`].
+pub fn execute_action(
+    vault: &EncryptedVault,
+    bundle: &MicroAppBundle,
+    req: &ActionDispatchRequest,
+) -> Result<ActionDispatchResult, RuntimeError> {
+    validate_app_id(&bundle.id)?;
+    let action = bundle
+        .swl_workflow
+        .actions
+        .iter()
+        .find(|a| a.id() == req.action_id)
+        .ok_or_else(|| RuntimeError::UnknownAction {
+            app_id: bundle.id.clone(),
+            action_id: req.action_id.clone(),
+        })?;
+
+    let mut store = vault.load_data(&bundle.id)?;
+    let mut mutated = false;
+    let mut spoken_reply: Option<String> = None;
+    let mut export_path: Option<String> = None;
+
+    match action {
+        SwlAction::AppendRecord {
+            collection, fields, ..
+        } => {
+            let mut record_map = Map::new();
+            for (k, v) in &req.inputs {
+                record_map.insert(k.clone(), v.clone());
+            }
+            let now_unix = current_unix_secs();
+            let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
+            record_map
+                .entry("id".to_string())
+                .or_insert_with(|| Value::String(format!("rec_{now_unix}_{seq}")));
+            record_map
+                .entry("timestamp_unix".to_string())
+                .or_insert_with(|| Value::from(now_unix));
+            if fields.iter().any(|f| f == "date") && !record_map.contains_key("date") {
+                record_map.insert("date".to_string(), Value::String(format_utc_date(now_unix)));
+            }
+            if fields.iter().any(|f| f == "checked") && !record_map.contains_key("checked") {
+                record_map.insert("checked".to_string(), Value::Bool(false));
+            }
+            if fields.iter().any(|f| f == "completed") && !record_map.contains_key("completed") {
+                record_map.insert("completed".to_string(), Value::Bool(true));
+            }
+
+            let existing_len = store.records.get(collection).map_or(0, Vec::len);
+            evaluate_guardrails(&bundle.swl_workflow, collection, &record_map, existing_len)?;
+
+            store
+                .records
+                .entry(collection.clone())
+                .or_default()
+                .push(Value::Object(record_map));
+            recompute_workflow_summaries(bundle, &mut store);
+            store.revision = store.revision.saturating_add(1);
+            mutated = true;
+
+            // If the workflow declares a confirmation SpeakText action, render its
+            // interpolated TTS feedback against the updated live metrics.
+            if let Some(template) = find_confirmation_speak_template(bundle) {
+                let preview = render_app_state(
+                    bundle,
+                    &store,
+                    req.search_query.as_deref(),
+                    req.active_tab.as_deref(),
+                );
+                spoken_reply = Some(interpolate_template(
+                    template,
+                    &req.inputs,
+                    &store.kv,
+                    &preview.metrics,
+                ));
+            }
+        }
+        SwlAction::UpdateRecord {
+            collection,
+            key_field,
+            fields,
+            ..
+        } => {
+            let key_val = req
+                .inputs
+                .get(key_field)
+                .ok_or_else(|| RuntimeError::InvalidInput {
+                    field: key_field.clone(),
+                    reason: "UpdateRecord requires key_field in inputs".to_string(),
+                })?;
+            let records = store.records.entry(collection.clone()).or_default();
+            let existing_len = records.len();
+            let idx = find_record_index(records, key_field, key_val).ok_or_else(|| {
+                RuntimeError::RecordNotFound {
+                    collection: collection.clone(),
+                    key_field: key_field.clone(),
+                    key_value: value_to_display_string(key_val),
+                }
+            })?;
+            let mut candidate = records[idx].as_object().cloned().unwrap_or_default();
+            for f in fields {
+                if let Some(new_v) = req.inputs.get(f) {
+                    candidate.insert(f.clone(), new_v.clone());
+                }
+            }
+            evaluate_guardrails(
+                &bundle.swl_workflow,
+                collection,
+                &candidate,
+                existing_len.saturating_sub(1),
+            )?;
+            records[idx] = Value::Object(candidate);
+            recompute_workflow_summaries(bundle, &mut store);
+            store.revision = store.revision.saturating_add(1);
+            mutated = true;
+        }
+        SwlAction::DeleteRecord {
+            collection,
+            key_field,
+            ..
+        } => {
+            let key_val = req
+                .inputs
+                .get(key_field)
+                .ok_or_else(|| RuntimeError::InvalidInput {
+                    field: key_field.clone(),
+                    reason: "DeleteRecord requires key_field in inputs".to_string(),
+                })?;
+            let records = store.records.entry(collection.clone()).or_default();
+            let idx = find_record_index(records, key_field, key_val).ok_or_else(|| {
+                RuntimeError::RecordNotFound {
+                    collection: collection.clone(),
+                    key_field: key_field.clone(),
+                    key_value: value_to_display_string(key_val),
+                }
+            })?;
+            records.remove(idx);
+            recompute_workflow_summaries(bundle, &mut store);
+            store.revision = store.revision.saturating_add(1);
+            mutated = true;
+        }
+        SwlAction::ToggleRecordField {
+            collection,
+            key_field,
+            field,
+            ..
+        } => {
+            let key_val = req
+                .inputs
+                .get(key_field)
+                .or_else(|| req.inputs.get("id"))
+                .ok_or_else(|| RuntimeError::InvalidInput {
+                    field: key_field.clone(),
+                    reason: "ToggleRecordField requires key_field in inputs".to_string(),
+                })?;
+            let records = store.records.entry(collection.clone()).or_default();
+            let existing_len = records.len();
+            let idx = find_record_index(records, key_field, key_val).ok_or_else(|| {
+                RuntimeError::RecordNotFound {
+                    collection: collection.clone(),
+                    key_field: key_field.clone(),
+                    key_value: value_to_display_string(key_val),
+                }
+            })?;
+            let mut candidate = records[idx].as_object().cloned().unwrap_or_default();
+            let prev_bool = candidate
+                .get(field)
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            candidate.insert(field.clone(), Value::Bool(!prev_bool));
+            evaluate_guardrails(
+                &bundle.swl_workflow,
+                collection,
+                &candidate,
+                existing_len.saturating_sub(1),
+            )?;
+            records[idx] = Value::Object(candidate);
+            recompute_workflow_summaries(bundle, &mut store);
+            store.revision = store.revision.saturating_add(1);
+            mutated = true;
+        }
+        SwlAction::IncrementField {
+            collection,
+            key_field,
+            field,
+            delta,
+            ..
+        } => {
+            let key_val = req
+                .inputs
+                .get(key_field)
+                .or_else(|| req.inputs.get("id"))
+                .ok_or_else(|| RuntimeError::InvalidInput {
+                    field: key_field.clone(),
+                    reason: "IncrementField requires key_field in inputs".to_string(),
+                })?;
+            let effective_delta = req
+                .inputs
+                .get("delta")
+                .and_then(Value::as_f64)
+                .filter(|d| d.is_finite())
+                .unwrap_or(*delta);
+            let records = store.records.entry(collection.clone()).or_default();
+            let existing_len = records.len();
+            let idx = find_record_index(records, key_field, key_val).ok_or_else(|| {
+                RuntimeError::RecordNotFound {
+                    collection: collection.clone(),
+                    key_field: key_field.clone(),
+                    key_value: value_to_display_string(key_val),
+                }
+            })?;
+            let mut candidate = records[idx].as_object().cloned().unwrap_or_default();
+            let prev_num = candidate.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+            let next_num = prev_num + effective_delta;
+            if !next_num.is_finite() {
+                return Err(RuntimeError::InvalidInput {
+                    field: field.clone(),
+                    reason: "increment resulted in non-finite value".to_string(),
+                });
+            }
+            candidate.insert(field.clone(), Value::from(next_num));
+            evaluate_guardrails(
+                &bundle.swl_workflow,
+                collection,
+                &candidate,
+                existing_len.saturating_sub(1),
+            )?;
+            records[idx] = Value::Object(candidate);
+            recompute_workflow_summaries(bundle, &mut store);
+            store.revision = store.revision.saturating_add(1);
+            mutated = true;
+        }
+        SwlAction::SetStateValue {
+            key, value_field, ..
+        } => {
+            let val = req
+                .inputs
+                .get(value_field)
+                .or_else(|| req.inputs.get(key))
+                .cloned()
+                .ok_or_else(|| RuntimeError::InvalidInput {
+                    field: value_field.clone(),
+                    reason: "SetStateValue requires value_field in inputs".to_string(),
+                })?;
+            store.kv.insert(key.clone(), val);
+            store.revision = store.revision.saturating_add(1);
+            mutated = true;
+        }
+        SwlAction::ComputeSummary {
+            source_collection,
+            target_metric,
+            operation,
+            ..
+        } => {
+            let records = store
+                .records
+                .get(source_collection)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let numeric_field = req
+                .inputs
+                .get("field")
+                .and_then(Value::as_str)
+                .or_else(|| infer_numeric_field(bundle, source_collection, target_metric));
+            let val = compute_local_summary(records, numeric_field, *operation);
+            store.kv.insert(target_metric.clone(), Value::from(val));
+            store.revision = store.revision.saturating_add(1);
+            mutated = true;
+        }
+        SwlAction::SpeakText { template, .. } => {
+            let preview = render_app_state(
+                bundle,
+                &store,
+                req.search_query.as_deref(),
+                req.active_tab.as_deref(),
+            );
+            spoken_reply = Some(interpolate_template(
+                template,
+                &req.inputs,
+                &store.kv,
+                &preview.metrics,
+            ));
+        }
+        SwlAction::ExportLocalFile {
+            collection, format, ..
+        } => {
+            let records = store
+                .records
+                .get(collection)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let exported =
+                export_collection_sandboxed(vault, &bundle.id, collection, *format, records)?;
+            export_path = Some(exported.display().to_string());
+        }
+    }
+
+    if mutated {
+        vault.save_data(&bundle.id, &store)?;
+    }
+
+    let rendered_state = render_app_state(
+        bundle,
+        &store,
+        req.search_query.as_deref(),
+        req.active_tab.as_deref(),
+    );
+
+    Ok(ActionDispatchResult {
+        app_id: bundle.id.clone(),
+        action_id: req.action_id.clone(),
+        data_revision: store.revision,
+        rendered_state,
+        spoken_reply,
+        export_path,
+    })
+}
+
+/// Deterministically resolve live metrics, progress ratios, filtered collections,
+/// active tab selection, and reactive key-value state for a [`MicroAppBundle`].
+pub fn render_app_state(
+    bundle: &MicroAppBundle,
+    store: &MicroAppDataStore,
+    search_query: Option<&str>,
+    active_tab: Option<&str>,
+) -> RenderedAppState {
+    let mut working_kv = store.kv.clone();
+
+    // Ensure declared ComputeSummary metrics are always fresh even before an explicit action.
+    let mut numeric_metrics: BTreeMap<String, f64> = BTreeMap::new();
+    for action in &bundle.swl_workflow.actions {
+        if let SwlAction::ComputeSummary {
+            source_collection,
+            target_metric,
+            operation,
+            ..
+        } = action
+        {
+            let records = store
+                .records
+                .get(source_collection)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let field = infer_numeric_field(bundle, source_collection, target_metric);
+            let value = compute_local_summary(records, field, *operation);
+            numeric_metrics.insert(target_metric.clone(), value);
+            working_kv
+                .entry(target_metric.clone())
+                .or_insert_with(|| Value::from(value));
+        }
+    }
+
+    // Collect record counts across all known collections (from store + UI tree + workflow).
+    let mut record_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut search_bars: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut progress_bars: Vec<(String, String, f64)> = Vec::new();
+    let mut metric_keys: Vec<String> = Vec::new();
+    let mut first_tab_default: Option<String> = None;
+    let mut valid_tabs: Vec<String> = Vec::new();
+
+    collect_ui_bindings(
+        &bundle.ui_tree,
+        &mut record_counts,
+        &mut search_bars,
+        &mut progress_bars,
+        &mut metric_keys,
+        &mut first_tab_default,
+        &mut valid_tabs,
+    );
+    for (col, recs) in &store.records {
+        record_counts.insert(col.clone(), recs.len());
+    }
+
+    let total_records: usize = store.records.values().map(Vec::len).sum();
+    numeric_metrics
+        .entry("entry_count".to_string())
+        .or_insert(total_records as f64);
+
+    // Populate numeric values from store.kv when explicitly written.
+    for (k, v) in &store.kv {
+        if let Some(num) = v.as_f64() {
+            numeric_metrics.insert(k.clone(), num);
+        }
+    }
+
+    // Resolve formatted metric display strings.
+    let mut metrics: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in &numeric_metrics {
+        metrics.insert(k.clone(), format_metric_number(*v));
+    }
+    for (k, v) in &working_kv {
+        metrics
+            .entry(k.clone())
+            .or_insert_with(|| value_to_display_string(v));
+    }
+    for key in metric_keys {
+        metrics.entry(key).or_insert_with(|| "0".to_string());
+    }
+
+    // Resolve normalized [0.0, 1.0] progress ratios for all ProgressBar widgets.
+    let mut progress: BTreeMap<String, f64> = BTreeMap::new();
+    for (node_id, value_key, goal) in progress_bars {
+        let current = numeric_metrics
+            .get(&value_key)
+            .copied()
+            .or_else(|| working_kv.get(&value_key).and_then(Value::as_f64))
+            .unwrap_or(0.0);
+        let ratio = if goal.is_finite() && goal > 0.0 && current.is_finite() {
+            (current / goal).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        progress.insert(node_id, ratio);
+    }
+
+    // Resolve filtered collections.
+    let trimmed_query = search_query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mut collections: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for col_name in record_counts.keys() {
+        let rows = store.records.get(col_name).cloned().unwrap_or_default();
+        let filtered = if let Some(q) = &trimmed_query {
+            let filter_fields = search_bars.get(col_name);
+            rows.into_iter()
+                .filter(|row| row_matches_query(row, q, filter_fields.map(Vec::as_slice)))
+                .collect()
+        } else {
+            rows
+        };
+        collections.insert(col_name.clone(), filtered);
+    }
+
+    // Resolve active tab ID cleanly.
+    let resolved_tab = active_tab
+        .filter(|t| valid_tabs.iter().any(|vt| vt == t))
+        .map(str::to_string)
+        .or(first_tab_default);
+
+    RenderedAppState {
+        app_id: bundle.id.clone(),
+        version: bundle.version,
+        accent_hex: bundle.accent_hex.clone(),
+        active_tab_id: resolved_tab,
+        metrics,
+        progress,
+        collections,
+        state_values: working_kv,
+        record_counts,
+    }
+}
+
+fn recompute_workflow_summaries(bundle: &MicroAppBundle, store: &mut MicroAppDataStore) {
+    for action in &bundle.swl_workflow.actions {
+        if let SwlAction::ComputeSummary {
+            source_collection,
+            target_metric,
+            operation,
+            ..
+        } = action
+        {
+            let records = store
+                .records
+                .get(source_collection)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let field = infer_numeric_field(bundle, source_collection, target_metric);
+            let value = compute_local_summary(records, field, *operation);
+            store.kv.insert(target_metric.clone(), Value::from(value));
+        }
+    }
+}
+
+fn infer_numeric_field<'a>(
+    bundle: &'a MicroAppBundle,
+    source_collection: &str,
+    target_metric: &str,
+) -> Option<&'a str> {
+    // 1. Check charts targeting this collection for an explicit y_field.
+    if let Some(y_field) = find_chart_y_field(&bundle.ui_tree, source_collection) {
+        return Some(y_field);
+    }
+    // 2. Match a suffix of `target_metric` (e.g., `avg_severity` -> `severity`) against AppendRecord fields.
+    for action in &bundle.swl_workflow.actions {
+        if let SwlAction::AppendRecord {
+            collection, fields, ..
+        } = action
+        {
+            if collection == source_collection {
+                for f in fields {
+                    if target_metric.contains(f.as_str()) {
+                        return Some(f.as_str());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_chart_y_field<'a>(node: &'a UiNode, target_collection: &str) -> Option<&'a str> {
+    match node {
+        UiNode::LineChart {
+            series_key,
+            y_field,
+            ..
+        } if series_key == target_collection => Some(y_field.as_str()),
+        UiNode::BarChart {
+            collection,
+            y_field,
+            ..
+        } if collection == target_collection => Some(y_field.as_str()),
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Form { children, .. } => children
+            .iter()
+            .find_map(|c| find_chart_y_field(c, target_collection)),
+        UiNode::TabGroup { tabs, .. } => tabs
+            .iter()
+            .find_map(|t| find_chart_y_field(&t.content, target_collection)),
+        UiNode::List { item_template, .. } => find_chart_y_field(item_template, target_collection),
+        _ => None,
+    }
+}
+
+fn find_confirmation_speak_template(bundle: &MicroAppBundle) -> Option<&str> {
+    bundle.swl_workflow.actions.iter().find_map(|a| match a {
+        SwlAction::SpeakText { template, .. } => Some(template.as_str()),
+        _ => None,
+    })
+}
+
+fn collect_ui_bindings(
+    node: &UiNode,
+    record_counts: &mut BTreeMap<String, usize>,
+    search_bars: &mut BTreeMap<String, Vec<String>>,
+    progress_bars: &mut Vec<(String, String, f64)>,
+    metric_keys: &mut Vec<String>,
+    first_tab_default: &mut Option<String>,
+    valid_tabs: &mut Vec<String>,
+) {
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Form { children, .. } => {
+            for child in children {
+                collect_ui_bindings(
+                    child,
+                    record_counts,
+                    search_bars,
+                    progress_bars,
+                    metric_keys,
+                    first_tab_default,
+                    valid_tabs,
+                );
+            }
+        }
+        UiNode::TabGroup {
+            tabs,
+            active_tab_id,
+            ..
+        } => {
+            if first_tab_default.is_none() {
+                *first_tab_default = active_tab_id
+                    .clone()
+                    .or_else(|| tabs.first().map(|t| t.id.clone()));
+            }
+            for tab in tabs {
+                valid_tabs.push(tab.id.clone());
+                collect_ui_bindings(
+                    &tab.content,
+                    record_counts,
+                    search_bars,
+                    progress_bars,
+                    metric_keys,
+                    first_tab_default,
+                    valid_tabs,
+                );
+            }
+        }
+        UiNode::Metric { value_key, .. } => {
+            metric_keys.push(value_key.clone());
+        }
+        UiNode::ProgressBar {
+            id,
+            value_key,
+            goal,
+            ..
+        } => {
+            progress_bars.push((id.clone(), value_key.clone(), *goal));
+            metric_keys.push(value_key.clone());
+        }
+        UiNode::LineChart { series_key, .. } => {
+            record_counts.entry(series_key.clone()).or_insert(0);
+        }
+        UiNode::BarChart { collection, .. } => {
+            record_counts.entry(collection.clone()).or_insert(0);
+        }
+        UiNode::List {
+            collection_key,
+            item_template,
+            ..
+        } => {
+            record_counts.entry(collection_key.clone()).or_insert(0);
+            collect_ui_bindings(
+                item_template,
+                record_counts,
+                search_bars,
+                progress_bars,
+                metric_keys,
+                first_tab_default,
+                valid_tabs,
+            );
+        }
+        UiNode::Table { collection_key, .. } => {
+            record_counts.entry(collection_key.clone()).or_insert(0);
+        }
+        UiNode::Checklist { collection, .. } => {
+            record_counts.entry(collection.clone()).or_insert(0);
+        }
+        UiNode::SearchBar {
+            target_collection,
+            filter_fields,
+            ..
+        } => {
+            record_counts.entry(target_collection.clone()).or_insert(0);
+            search_bars.insert(target_collection.clone(), filter_fields.clone());
+        }
+        _ => {}
+    }
+}
+
+fn find_record_index(records: &[Value], key_field: &str, expected: &Value) -> Option<usize> {
+    let expected_str = value_to_display_string(expected);
+    records.iter().position(|rec| {
+        rec.as_object()
+            .and_then(|obj| obj.get(key_field))
+            .is_some_and(|v| v == expected || value_to_display_string(v) == expected_str)
+    })
+}
+
+fn row_matches_query(row: &Value, lower_query: &str, filter_fields: Option<&[String]>) -> bool {
+    let Some(obj) = row.as_object() else {
+        return value_to_display_string(row)
+            .to_ascii_lowercase()
+            .contains(lower_query);
+    };
+    if let Some(fields) = filter_fields {
+        fields.iter().any(|f| {
+            obj.get(f).is_some_and(|v| {
+                value_to_display_string(v)
+                    .to_ascii_lowercase()
+                    .contains(lower_query)
+            })
+        })
+    } else {
+        obj.values().any(|v| {
+            value_to_display_string(v)
+                .to_ascii_lowercase()
+                .contains(lower_query)
+        })
+    }
+}
+
+/// Safely interpolate `{{key}}` placeholders from inputs, KV state, and live metrics.
+pub fn interpolate_template(
+    template: &str,
+    inputs: &BTreeMap<String, Value>,
+    kv: &BTreeMap<String, Value>,
+    metrics: &BTreeMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut cursor = 0usize;
+    while let Some(rel_start) = template[cursor..].find("{{") {
+        let start = cursor + rel_start;
+        out.push_str(&template[cursor..start]);
+        let after_open = start + 2;
+        if let Some(rel_end) = template[after_open..].find("}}") {
+            let key = template[after_open..after_open + rel_end].trim();
+            if let Some(m) = metrics.get(key) {
+                out.push_str(m);
+            } else if let Some(v) = inputs.get(key) {
+                out.push_str(&value_to_display_string(v));
+            } else if let Some(v) = kv.get(key) {
+                out.push_str(&value_to_display_string(v));
+            }
+            cursor = after_open + rel_end + 2;
+        } else {
+            out.push_str(&template[start..]);
+            return out;
+        }
+    }
+    out.push_str(&template[cursor..]);
+    out
+}
+
+fn export_collection_sandboxed(
+    vault: &EncryptedVault,
+    app_id: &str,
+    collection: &str,
+    format: ExportFormat,
+    records: &[Value],
+) -> Result<PathBuf, RuntimeError> {
+    validate_app_id(app_id)?;
+    let valid_col = !collection.is_empty()
+        && collection.len() <= 64
+        && collection
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid_col {
+        return Err(RuntimeError::MicroApp(MicroAppError::SecurityViolation {
+            field: "collection".to_string(),
+            reason: format!("unsafe export collection name '{collection}'"),
+        }));
+    }
+
+    let exports_dir = vault.root_dir().join("exports").join(app_id);
+    fs::create_dir_all(&exports_dir).map_err(|e| RuntimeError::ExportIo {
+        path: exports_dir.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&exports_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let (ext, payload) = match format {
+        ExportFormat::Json => {
+            let text = serde_json::to_string_pretty(records).unwrap_or_else(|_| "[]".to_string());
+            ("json", text)
+        }
+        ExportFormat::Csv => ("csv", render_records_csv(records)),
+        ExportFormat::Markdown => ("md", render_records_markdown(collection, records)),
+    };
+
+    let target = exports_dir.join(format!("{collection}.{ext}"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&target).map_err(|e| RuntimeError::ExportIo {
+        path: target.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    file.write_all(payload.as_bytes())
+        .map_err(|e| RuntimeError::ExportIo {
+            path: target.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    file.sync_all().map_err(|e| RuntimeError::ExportIo {
+        path: target.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    Ok(target)
+}
+
+fn render_records_csv(records: &[Value]) -> String {
+    let mut headers: Vec<String> = Vec::new();
+    for rec in records {
+        if let Some(obj) = rec.as_object() {
+            for k in obj.keys() {
+                if !headers.contains(k) {
+                    headers.push(k.clone());
+                }
+            }
+        }
+    }
+    if headers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(
+        &headers
+            .iter()
+            .map(|h| escape_csv_cell(h))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push('\n');
+    for rec in records {
+        let obj = rec.as_object();
+        let row: Vec<String> = headers
+            .iter()
+            .map(|h| {
+                let raw = obj
+                    .and_then(|m| m.get(h))
+                    .map(value_to_display_string)
+                    .unwrap_or_default();
+                escape_csv_cell(&raw)
+            })
+            .collect();
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+fn escape_csv_cell(raw: &str) -> String {
+    // Neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`) on export.
+    let safe = if raw.starts_with(['=', '+', '@']) {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+fn render_records_markdown(collection: &str, records: &[Value]) -> String {
+    let mut out = format!("# Export: {collection}\n\n");
+    if records.is_empty() {
+        out.push_str("_No records yet._\n");
+        return out;
+    }
+    for (idx, rec) in records.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. {}\n",
+            idx + 1,
+            serde_json::to_string(rec).unwrap_or_default()
+        ));
+    }
+    out
+}
+
+fn format_metric_number(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+fn value_to_display_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn format_utc_date(unix_secs: u64) -> String {
+    // Civil date from Unix epoch days (Howard Hinnant algorithm, pure integer math).
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}

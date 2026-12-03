@@ -15,7 +15,9 @@
 //! - Existing files are opened with `O_NOFOLLOW` on Unix to block symlink hijacking.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -451,6 +453,7 @@ impl EncryptedVault {
                 title: bundle.title,
                 version: bundle.version,
                 description: bundle.description,
+                accent_hex: bundle.accent_hex,
                 created_by_model: bundle.created_by_model,
                 kv_precision: bundle.kv_precision,
                 snapshot_versions,

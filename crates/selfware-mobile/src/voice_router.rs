@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::micro_app::{
     validate_app_id, validate_micro_app_bundle, ExportFormat, GuardrailCheck, GuardrailRule,
-    MicroAppBundle, MicroAppError, SummaryOp, SwlAction, SwlMobileWorkflow, SwlTrigger,
+    MicroAppBundle, MicroAppError, SummaryOp, SwlAction, SwlMobileWorkflow, SwlTrigger, TabItem,
     TableColumn, UiNode,
 };
 use crate::privacy::PrivacyMode;
@@ -57,26 +57,25 @@ pub const MAX_COMPACT_BUILDER_PROMPT_TOKENS: usize = 950;
 /// high schema fidelity without wasting prefill latency or mobile KV cache budget.
 pub const COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT: &str = "\
 You are Selfware Mobile Builder running locally on-device (LFM3-1.7B GSQ-RCO, RotatedQ4_0 KV).
-Emit ONLY one valid JSON object matching MicroAppBundle. No prose, no markdown fences.
+Output ONLY one compact minified single-line JSON object matching MicroAppBundle. No prose, no markdown fences, no indentation.
 
 Hard safety & App Store 2.5.2 rules:
 - Declarative JSON only: ZERO JS, ZERO HTML/<script>, ZERO shell commands, ZERO external URLs.
-- id matches ^[a-z0-9_-]{1,48}$; version >= 1; UI tree depth <= 12; total nodes <= 256.
-- Every node id and action id must be non-empty and unique.
-- Every Button/Form/VoicePromptButton/Timer/Trigger action_id must exist in swl_workflow.actions.
+- id matches ^[a-z0-9_-]{1,48}$; version >= 1; optional accent_hex matches ^#[0-9a-fA-F]{6}$; tree depth <= 12; nodes <= 256.
+- Every node id, tab id, guardrail id, and action id must be non-empty and unique.
+- Every Button/Form/VoicePromptButton/Timer/Slider/SegmentedControl/Checklist/Trigger action_id must exist in swl_workflow.actions.
 - Every ButtonTap button_id must match a Button or VoicePromptButton id in ui_tree.
+- swl_workflow.triggers may ONLY contain VoicePhrase, ButtonTap, or DailyReminder (or empty []). NEVER put UiNode widgets in triggers.
 
-Allowed UiNode `type` values (15 native 120 Hz widgets):
-VStack, HStack, Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton.
+Allowed UiNode `type` values (24 native 120 Hz widgets):
+VStack, HStack, Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs:[{id,title,icon?,content}],active_tab_id?), Slider(label,field,min,max,step,value,unit?,action_id?), ProgressBar(label,value_key,goal,unit?,accent_hex?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id,add_action_id?), NumberInput(label,field,placeholder?,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?,action_id?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields).
 
-Allowed SwlAction `type` values (local-only):
-AppendRecord(id,collection,fields), UpdateRecord(id,collection,key_field,fields), ComputeSummary(id,source_collection,target_metric,operation), SpeakText(id,template), ExportLocalFile(id,collection,format).
+Allowed SwlAction `type` values (9 local-only):
+AppendRecord(id,collection,fields), UpdateRecord(id,collection,key_field,fields), DeleteRecord(id,collection,key_field), ToggleRecordField(id,collection,key_field,field), IncrementField(id,collection,key_field,field,delta), SetStateValue(id,key,value_field), ComputeSummary(id,source_collection,target_metric,operation), SpeakText(id,template), ExportLocalFile(id,collection,format).
 
-Allowed SwlTrigger `type` values:
-VoicePhrase(phrase,action_id), ButtonTap(button_id,action_id), DailyReminder(hour,minute,label,action_id).
-
-Always include GuardrailCheck ForbidNetworkEgress and RequireLocalStorageOnly.
-Keep layouts clean, private, accessible, and touch-friendly.";
+SummaryOp: count|sum|average|min|max|latest|streak|{\"percent_of_goal\":{\"goal\":N}}.
+SwlTrigger: VoicePhrase(phrase,action_id), ButtonTap(button_id,action_id), DailyReminder(hour,minute,label,action_id).
+Always include GuardrailCheck ForbidNetworkEgress and RequireLocalStorageOnly.";
 
 /// Typed errors returned by the Dual-Tier Voice Orchestrator.
 #[derive(Debug, Error)]
@@ -149,56 +148,56 @@ pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
     vec![
         tool_decl(
             "create_micro_app",
-            "Synthesize a new local-only declarative Micro-App from a user voice request.",
+            "Create or become a brand-new standalone tracker, timer, budget, or journal app when no existing app is being modified.",
             json!({
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string", "description": "User request describing the Micro-App" },
-                    "suggested_id": { "type": "string", "description": "Lowercase slug [a-z0-9_-]{1,48}" }
+                    "prompt": { "type": "string", "description": "Full user request describing the app to build" },
+                    "suggested_id": { "type": "string", "description": "Short lowercase slug like migraine_tracker" }
                 },
                 "required": ["prompt"]
             }),
         ),
         tool_decl(
             "edit_micro_app",
-            "Edit an existing Micro-App while creating an atomic pre-mutation rollback snapshot.",
+            "Edit or update the active installed app: add a medication checklist, widget, slider, chart, timer, reminder, or switch the theme color.",
             json!({
                 "type": "object",
                 "properties": {
-                    "app_id": { "type": "string", "description": "Existing Micro-App ID" },
-                    "instruction": { "type": "string", "description": "Requested declarative UI/SWL edit" }
+                    "app_id": { "type": "string", "description": "Existing app ID to edit" },
+                    "instruction": { "type": "string", "description": "Requested edit or theme change" }
                 },
                 "required": ["app_id", "instruction"]
             }),
         ),
         tool_decl(
             "run_micro_app_action",
-            "Run a declared local SWL action on an installed Micro-App.",
+            "Log or record a new entry, compute summary metrics, or export CSV/JSON inside an existing app.",
             json!({
                 "type": "object",
                 "properties": {
-                    "app_id": { "type": "string" },
-                    "action_id": { "type": "string" },
-                    "payload": { "type": "object" }
+                    "app_id": { "type": "string", "description": "Existing app ID" },
+                    "action_id": { "type": "string", "description": "Action name such as append_entry or export_local_csv" },
+                    "payload": { "type": "object", "description": "Entry fields and values" }
                 },
                 "required": ["app_id", "action_id"]
             }),
         ),
         tool_decl(
             "rollback_micro_app",
-            "Restore a Micro-App to its previous snapshot or an explicit snapshot version.",
+            "Undo, revert, or roll back an installed app to a previous saved snapshot version.",
             json!({
                 "type": "object",
                 "properties": {
-                    "app_id": { "type": "string" },
-                    "target_version": { "type": "integer", "minimum": 1 }
+                    "app_id": { "type": "string", "description": "App ID to roll back" },
+                    "target_version": { "type": "integer", "minimum": 1, "description": "Optional snapshot version number" }
                 },
                 "required": ["app_id"]
             }),
         ),
         tool_decl(
             "check_privacy_ledger",
-            "Inspect Air-Gap status, cloud_bytes_sent (0), egress blocks, and SHA-256 verified models.",
+            "Show privacy ledger, air-gap status, cloud_bytes_sent count, egress blocks, and SHA-256 verified models.",
             json!({
                 "type": "object",
                 "properties": {}
@@ -206,7 +205,7 @@ pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
         ),
         tool_decl(
             "switch_model_tier",
-            "Switch active local model tier (tier1_router_only, tier2_builder_1gb, tier2_builder_slq).",
+            "Switch the local AI model size or tier (270M router only, 1.7B builder, or SLQ).",
             json!({
                 "type": "object",
                 "properties": {
@@ -220,11 +219,11 @@ pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
         ),
         tool_decl(
             "pair_lan_node",
-            "Validate and pair a private RFC1918 / Tailscale .ts.net Selfware desktop node.",
+            "Connect or pair a local desktop computer over LAN or Tailscale when the user specifies a desktop URL.",
             json!({
                 "type": "object",
                 "properties": {
-                    "endpoint_url": { "type": "string", "description": "Private LAN or .ts.net endpoint URL" }
+                    "endpoint_url": { "type": "string", "description": "Explicit http/https LAN or .ts.net URL from the user" }
                 },
                 "required": ["endpoint_url"]
             }),
@@ -286,16 +285,29 @@ pub struct RoutedVoiceCommand {
     pub transcript: String,
 }
 
-/// Parse a live FunctionGemma 270M IT tool-call JSON response into a validated [`RoutedVoiceCommand`].
+/// Parse a live FunctionGemma 270M IT tool-call response into a validated [`RoutedVoiceCommand`].
 ///
-/// Accepts either OpenAI chat-completion `{"tool_calls":[{"function":{"name":..,"arguments":..}}]}`
-/// or direct `{"name":..,"arguments":..}` JSON objects.
+/// Accepts:
+/// 1. Native FunctionGemma syntax:
+///    `<start_function_call>call:name{key:<escape>val<escape>,num:42}<end_function_call>`
+///    (handling both `<escape>...<escape>` and `<escape>...</escape>`, bare values,
+///    JSON strings, nested objects/arrays, or unprimed `call:name{...}`).
+/// 2. OpenAI chat-completion JSON:
+///    `{"tool_calls":[{"function":{"name":..,"arguments":..}}]}`.
+/// 3. Direct JSON objects: `{"function":{"name":..,"arguments":..}}` or
+///    `{"name":..,"arguments":..}`.
 pub fn parse_functiongemma_tool_call(
-    raw_json: &str,
+    raw_output: &str,
     transcript: &str,
 ) -> Result<RoutedVoiceCommand, VoiceRouterError> {
-    let cleaned = strip_code_fences(raw_json);
-    let root: Value = serde_json::from_str(cleaned)
+    let cleaned = strip_code_fences(raw_output);
+
+    if let Some(parsed) = try_parse_functiongemma_native_call(cleaned, transcript)? {
+        return Ok(parsed);
+    }
+
+    let json_slice = extract_first_json_object(cleaned).unwrap_or(cleaned);
+    let root: Value = serde_json::from_str(json_slice)
         .map_err(|e| VoiceRouterError::InvalidToolCall(format!("invalid JSON: {e}")))?;
 
     let func_obj = if let Some(calls) = root.get("tool_calls").and_then(Value::as_array) {
@@ -349,14 +361,396 @@ pub fn parse_functiongemma_tool_call(
     })
 }
 
+fn try_parse_functiongemma_native_call(
+    raw: &str,
+    transcript: &str,
+) -> Result<Option<RoutedVoiceCommand>, VoiceRouterError> {
+    const START_TAG: &str = "<start_function_call>";
+    const END_TAG: &str = "<end_function_call>";
+
+    let call_start = if let Some(idx) = raw.find(START_TAG) {
+        let after = &raw[idx + START_TAG.len()..];
+        let trimmed = after.trim_start();
+        let Some(rest) = trimmed.strip_prefix("call:") else {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "missing 'call:' after <start_function_call>".to_string(),
+            ));
+        };
+        rest
+    } else if let Some(idx) = raw.find("call:") {
+        &raw[idx + "call:".len()..]
+    } else {
+        return Ok(None);
+    };
+
+    let name_len = call_start
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .count();
+    let name = &call_start[..name_len];
+    if name.is_empty() {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "empty function name after 'call:'".to_string(),
+        ));
+    }
+    let tool = MobileToolName::from_tool_str(name).ok_or_else(|| {
+        VoiceRouterError::InvalidToolCall(format!("unregistered mobile tool '{name}'"))
+    })?;
+
+    let after_name = call_start[name_len..].trim_start();
+    let body_slice = if let Some(end_idx) = after_name.find(END_TAG) {
+        after_name[..end_idx].trim()
+    } else {
+        after_name.trim()
+    };
+
+    let args = if body_slice.is_empty() || body_slice == "{}" {
+        json!({})
+    } else if let Some((inner, _)) = extract_fg_braced_body(body_slice) {
+        let json_str = translate_fg_object_to_json(inner)?;
+        let val: Value = serde_json::from_str(&json_str).map_err(|e| {
+            VoiceRouterError::InvalidToolCall(format!(
+                "failed to decode FunctionGemma args JSON '{json_str}': {e}"
+            ))
+        })?;
+        if !val.is_object() {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "FunctionGemma call arguments must be a JSON object".to_string(),
+            ));
+        }
+        val
+    } else {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "missing balanced '{...}' argument body in FunctionGemma call".to_string(),
+        ));
+    };
+
+    Ok(Some(RoutedVoiceCommand {
+        tool,
+        arguments: args,
+        routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+        confidence: 0.97,
+        transcript: transcript.to_string(),
+    }))
+}
+
+fn find_fg_escape_close(s: &str) -> Option<(usize, usize)> {
+    const ESC_OPEN: &str = "<escape>";
+    const ESC_CLOSE_XML: &str = "</escape>";
+    match (s.find(ESC_OPEN), s.find(ESC_CLOSE_XML)) {
+        (Some(a), Some(b)) if b < a => Some((b, ESC_CLOSE_XML.len())),
+        (Some(a), _) => Some((a, ESC_OPEN.len())),
+        (None, Some(b)) => Some((b, ESC_CLOSE_XML.len())),
+        (None, None) => None,
+    }
+}
+
+fn extract_fg_braced_body(s: &str) -> Option<(&str, usize)> {
+    const ESC_OPEN: &str = "<escape>";
+    if !s.starts_with('{') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_json_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_json_str {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_json_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if s[i..].starts_with(ESC_OPEN) {
+            let after_open = i + ESC_OPEN.len();
+            let (rel_end, close_len) = find_fg_escape_close(&s[after_open..])?;
+            i = after_open + rel_end + close_len;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_json_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[1..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn translate_fg_object_to_json(body: &str) -> Result<String, VoiceRouterError> {
+    const ESC_OPEN: &str = "<escape>";
+    #[derive(Clone, Copy)]
+    enum ObjState {
+        KeyOrEnd,
+        Colon,
+        Value,
+        CommaOrEnd,
+    }
+    #[derive(Clone, Copy)]
+    enum ArrState {
+        ValueOrEnd,
+        CommaOrEnd,
+    }
+    #[derive(Clone, Copy)]
+    enum Container {
+        Obj(ObjState),
+        Arr(ArrState),
+    }
+
+    fn finish_val(stack: &mut [Container]) {
+        if let Some(last) = stack.last_mut() {
+            match last {
+                Container::Obj(s) => *s = ObjState::CommaOrEnd,
+                Container::Arr(s) => *s = ArrState::CommaOrEnd,
+            }
+        }
+    }
+
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok("{}".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    out.push('{');
+    let mut stack = vec![Container::Obj(ObjState::KeyOrEnd)];
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let Some(&top) = stack.last() else {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "unexpected trailing tokens in FunctionGemma arguments".to_string(),
+            ));
+        };
+        match top {
+            Container::Obj(ObjState::KeyOrEnd) => {
+                if bytes[i] == b'}' && stack.len() > 1 {
+                    out.push('}');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else if trimmed[i..].starts_with(ESC_OPEN) {
+                    let start = i + ESC_OPEN.len();
+                    let Some((rel, clen)) = find_fg_escape_close(&trimmed[start..]) else {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "unclosed <escape> in FunctionGemma key".to_string(),
+                        ));
+                    };
+                    let key = &trimmed[start..start + rel];
+                    out.push_str(
+                        &serde_json::to_string(key)
+                            .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
+                    );
+                    i = start + rel + clen;
+                    if let Some(Container::Obj(s)) = stack.last_mut() {
+                        *s = ObjState::Colon;
+                    }
+                } else if bytes[i] == b'"' {
+                    i = copy_json_str(trimmed, i, &mut out)?;
+                    if let Some(Container::Obj(s)) = stack.last_mut() {
+                        *s = ObjState::Colon;
+                    }
+                } else {
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || matches!(bytes[i], b'_' | b'-' | b'.'))
+                    {
+                        i += 1;
+                    }
+                    let key = &trimmed[start..i];
+                    if key.is_empty() {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "expected key in FunctionGemma arguments".to_string(),
+                        ));
+                    }
+                    out.push_str(
+                        &serde_json::to_string(key)
+                            .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
+                    );
+                    if let Some(Container::Obj(s)) = stack.last_mut() {
+                        *s = ObjState::Colon;
+                    }
+                }
+            }
+            Container::Obj(ObjState::Colon) => {
+                if bytes[i] != b':' {
+                    return Err(VoiceRouterError::InvalidToolCall(
+                        "expected ':' after key in FunctionGemma arguments".to_string(),
+                    ));
+                }
+                out.push(':');
+                i += 1;
+                if let Some(Container::Obj(s)) = stack.last_mut() {
+                    *s = ObjState::Value;
+                }
+            }
+            Container::Obj(ObjState::CommaOrEnd) => {
+                if bytes[i] == b',' {
+                    i += 1;
+                    let rem = trimmed[i..].trim_start();
+                    if !rem.is_empty() && !rem.starts_with('}') {
+                        out.push(',');
+                        if let Some(Container::Obj(s)) = stack.last_mut() {
+                            *s = ObjState::KeyOrEnd;
+                        }
+                    }
+                } else if bytes[i] == b'}' && stack.len() > 1 {
+                    out.push('}');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else {
+                    return Err(VoiceRouterError::InvalidToolCall(
+                        "expected ',' or '}' in FunctionGemma arguments".to_string(),
+                    ));
+                }
+            }
+            Container::Arr(ArrState::CommaOrEnd) => {
+                if bytes[i] == b',' {
+                    i += 1;
+                    let rem = trimmed[i..].trim_start();
+                    if !rem.starts_with(']') {
+                        out.push(',');
+                        if let Some(Container::Arr(s)) = stack.last_mut() {
+                            *s = ArrState::ValueOrEnd;
+                        }
+                    }
+                } else if bytes[i] == b']' {
+                    out.push(']');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else {
+                    return Err(VoiceRouterError::InvalidToolCall(
+                        "expected ',' or ']' in FunctionGemma array".to_string(),
+                    ));
+                }
+            }
+            Container::Obj(ObjState::Value) | Container::Arr(ArrState::ValueOrEnd) => {
+                let in_arr = matches!(top, Container::Arr(_));
+                if in_arr && bytes[i] == b']' {
+                    out.push(']');
+                    stack.pop();
+                    finish_val(&mut stack);
+                    i += 1;
+                } else if trimmed[i..].starts_with(ESC_OPEN) {
+                    let start = i + ESC_OPEN.len();
+                    let Some((rel, clen)) = find_fg_escape_close(&trimmed[start..]) else {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "unclosed <escape> in FunctionGemma value".to_string(),
+                        ));
+                    };
+                    let val = &trimmed[start..start + rel];
+                    out.push_str(
+                        &serde_json::to_string(val)
+                            .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
+                    );
+                    i = start + rel + clen;
+                    finish_val(&mut stack);
+                } else if bytes[i] == b'"' {
+                    i = copy_json_str(trimmed, i, &mut out)?;
+                    finish_val(&mut stack);
+                } else if bytes[i] == b'{' {
+                    out.push('{');
+                    stack.push(Container::Obj(ObjState::KeyOrEnd));
+                    i += 1;
+                } else if bytes[i] == b'[' {
+                    out.push('[');
+                    stack.push(Container::Arr(ArrState::ValueOrEnd));
+                    i += 1;
+                } else {
+                    let start = i;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if b == b',' || b == b'}' || (in_arr && b == b']') {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let token = trimmed[start..i].trim();
+                    if token == "true"
+                        || token == "false"
+                        || token == "null"
+                        || token.parse::<i64>().is_ok()
+                        || token.parse::<f64>().is_ok()
+                    {
+                        out.push_str(token);
+                    } else {
+                        out.push_str(
+                            &serde_json::to_string(token)
+                                .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
+                        );
+                    }
+                    finish_val(&mut stack);
+                }
+            }
+        }
+    }
+
+    if stack.len() != 1 || matches!(stack[0], Container::Obj(ObjState::Colon | ObjState::Value)) {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "incomplete FunctionGemma argument object".to_string(),
+        ));
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn copy_json_str(s: &str, start: usize, out: &mut String) -> Result<usize, VoiceRouterError> {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            out.push_str(&s[start..=i]);
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    Err(VoiceRouterError::InvalidToolCall(
+        "unclosed JSON string in FunctionGemma arguments".to_string(),
+    ))
+}
+
 /// Deterministic offline Tier 1 voice intent router (zero network, sub-millisecond).
 pub fn route_voice_intent_deterministic(
     transcript: &str,
     existing_app_ids: &[String],
 ) -> RoutedVoiceCommand {
+    route_voice_intent_deterministic_with_active(transcript, None, existing_app_ids)
+}
+
+/// Deterministic offline Tier 1 voice intent router aware of an optional currently open `active_app_id`.
+pub fn route_voice_intent_deterministic_with_active(
+    transcript: &str,
+    active_app_id: Option<&str>,
+    existing_app_ids: &[String],
+) -> RoutedVoiceCommand {
     let trimmed = transcript.trim();
     let lower = trimmed.to_ascii_lowercase();
     let matched_app = find_mentioned_app_id(&lower, existing_app_ids);
+    let context_app = matched_app
+        .clone()
+        .or_else(|| active_app_id.map(str::to_string));
 
     // 1. Rollback / undo / revert / restore
     if contains_any(
@@ -370,7 +764,7 @@ pub fn route_voice_intent_deterministic(
             "previous version",
         ],
     ) {
-        let app_id = matched_app
+        let app_id = context_app
             .or_else(|| existing_app_ids.first().cloned())
             .unwrap_or_else(|| slugify_app_id(trimmed));
         let mut args = serde_json::Map::new();
@@ -466,27 +860,51 @@ pub fn route_voice_intent_deterministic(
         };
     }
 
-    // 5. Edit existing Micro-App
+    // 5. Explicit create intent ("become a ...", "build me ...", "create a ...")
+    let has_explicit_create = contains_any(
+        &lower,
+        &[
+            "become a ",
+            "become an ",
+            "build me ",
+            "create a ",
+            "create an ",
+            "make me a ",
+            "make a new ",
+            "turn into a ",
+        ],
+    );
+
+    // 6. Edit existing Micro-App
     let has_edit_verb = contains_any(
         &lower,
         &[
             "edit ",
             "update ",
             "modify ",
-            "add a chart",
+            "add a ",
             "add chart",
-            "add a timer",
             "add timer",
-            "add a toggle",
             "add reminder",
-            "add a reminder",
             "add field",
+            "add checklist",
+            "add slider",
+            "add progress",
+            "add tab",
+            "add search",
+            "switch the theme",
+            "switch theme",
             "change the",
+            "change theme",
+            "change color",
             "rename ",
         ],
     );
-    if has_edit_verb && (matched_app.is_some() || !existing_app_ids.is_empty()) {
-        let app_id = matched_app
+    if !has_explicit_create
+        && has_edit_verb
+        && (context_app.is_some() || !existing_app_ids.is_empty())
+    {
+        let app_id = context_app
             .or_else(|| existing_app_ids.first().cloned())
             .unwrap_or_else(|| slugify_app_id(trimmed));
         return RoutedVoiceCommand {
@@ -501,7 +919,7 @@ pub fn route_voice_intent_deterministic(
         };
     }
 
-    // 6. Run an action on an existing Micro-App (log entry / export / summary)
+    // 7. Run an action on an existing Micro-App (log entry / export / summary / toggle / delete)
     let has_run_verb = contains_any(
         &lower,
         &[
@@ -512,23 +930,38 @@ pub fn route_voice_intent_deterministic(
             "summary ",
             "compute ",
             "run action",
+            "toggle ",
+            "check off ",
+            "delete ",
+            "remove entry",
         ],
     );
-    if has_run_verb && matched_app.is_some() {
-        let app_id = matched_app.unwrap_or_default();
+    if !has_explicit_create && has_run_verb && context_app.is_some() {
+        let app_id = context_app.unwrap_or_default();
         let action_id = if lower.contains("export") {
             "export_local_csv"
         } else if contains_any(&lower, &["summary", "summarize", "compute"]) {
             "compute_summary"
+        } else if contains_any(&lower, &["toggle", "check off"]) {
+            "toggle_item"
+        } else if contains_any(&lower, &["delete", "remove entry"]) {
+            "delete_entry"
         } else {
             "append_entry"
         };
+        let mut payload = serde_json::Map::new();
+        payload.insert("note".to_string(), Value::String(trimmed.to_string()));
+        if let Some(num) = extract_first_number(&lower) {
+            payload.insert("severity".to_string(), Value::from(num));
+            payload.insert("value".to_string(), Value::from(num));
+            payload.insert("amount".to_string(), Value::from(num));
+        }
         return RoutedVoiceCommand {
             tool: MobileToolName::RunMicroAppAction,
             arguments: json!({
                 "app_id": app_id,
                 "action_id": action_id,
-                "payload": { "note": trimmed }
+                "payload": Value::Object(payload)
             }),
             routed_by: "deterministic-local-router".to_string(),
             confidence: 0.88,
@@ -536,7 +969,7 @@ pub fn route_voice_intent_deterministic(
         };
     }
 
-    // 7. Default: Create a new Micro-App
+    // 8. Default: Create a new Micro-App
     let suggested_id = slugify_app_id(trimmed);
     RoutedVoiceCommand {
         tool: MobileToolName::CreateMicroApp,
@@ -548,6 +981,73 @@ pub fn route_voice_intent_deterministic(
         confidence: 0.93,
         transcript: trimmed.to_string(),
     }
+}
+
+/// Extract the first balanced JSON object `{...}` from arbitrary LLM output text
+/// (tolerant of `<think>...</think>` reasoning blocks, stray leading/trailing prose,
+/// and markdown ```json fences).
+///
+/// If an unclosed `<think>` block is still streaming, searches ONLY text before `<think>`
+/// (returning `None` if no complete JSON object precedes it) so streaming stops never
+/// trigger prematurely on braces inside reasoning traces.
+pub fn extract_first_json_object(raw: &str) -> Option<&str> {
+    let search_region = strip_leading_think_blocks(raw);
+    let cleaned = strip_code_fences(search_region);
+    let start = cleaned.find('{')?;
+    let bytes = cleaned.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut i = start;
+    while i < bytes.len() {
+        if in_string {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&cleaned[start..=i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_leading_think_blocks(raw: &str) -> &str {
+    let mut rest = raw.trim_start();
+    loop {
+        if let Some(after_open) = rest.strip_prefix("<think>") {
+            if let Some(close_idx) = after_open.find("</think>") {
+                rest = after_open[close_idx + "</think>".len()..].trim_start();
+                continue;
+            }
+            // Still inside an unclosed `<think>` block: never extract JSON from thinking prose.
+            return "";
+        }
+        // Also handle stray leading text before `</think>` when prompt ended with `<think>`.
+        if let Some(close_idx) = rest.find("</think>") {
+            let before = &rest[..close_idx];
+            if !before.trim_start().starts_with('{') {
+                rest = rest[close_idx + "</think>".len()..].trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    rest
 }
 
 /// Conservative upper-bound prompt token estimator for compact mobile prompts.
@@ -582,12 +1082,16 @@ pub fn estimate_prompt_tokens(text: &str) -> usize {
 }
 
 /// Parse and strictly validate live GGUF neural JSON emitted by LFM3-1.7B GSQ-RCO.
+///
+/// Tolerant of stray leading/trailing prose or markdown ```json fences via balanced-brace
+/// JSON object extraction before strict schema & Air-Gap validation.
 pub fn parse_and_validate_builder_output(
     raw_json: &str,
     privacy_mode: PrivacyMode,
 ) -> Result<MicroAppBundle, VoiceRouterError> {
-    let cleaned = strip_code_fences(raw_json);
-    let bundle: MicroAppBundle = serde_json::from_str(cleaned)
+    let extracted =
+        extract_first_json_object(raw_json).unwrap_or_else(|| strip_code_fences(raw_json));
+    let bundle: MicroAppBundle = serde_json::from_str(extracted)
         .map_err(|e| VoiceRouterError::InvalidBuilderOutput(format!("JSON decode failed: {e}")))?;
     validate_micro_app_bundle(&bundle, privacy_mode)?;
     Ok(bundle)
@@ -617,18 +1121,62 @@ pub fn synthesize_micro_app(
             "health",
             "pill",
             "migraine",
+            "headache",
         ],
     ) {
-        return build_symptom_medication_tracker(trimmed, model_id);
+        return build_symptom_medication_tracker(trimmed, &lower, model_id);
     }
 
     if contains_any(
         &lower,
         &[
-            "expense", "budget", "spend", "spending", "receipt", "finance", "money",
+            "expense", "budget", "spend", "spending", "receipt", "finance", "money", "split",
         ],
     ) {
-        return build_private_expense_log(trimmed, model_id);
+        return build_private_expense_log(trimmed, &lower, model_id);
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "fasting",
+            "fast ",
+            "pomodoro",
+            "focus timer",
+            "interval timer",
+        ],
+    ) {
+        return build_timer_coach(trimmed, &lower, model_id);
+    }
+
+    if contains_any(
+        &lower,
+        &["habit", "checklist", "todo", "to-do", "routine", "streak"],
+    ) {
+        return build_habit_checklist_coach(trimmed, &lower, model_id);
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "workout", "fitness", "macro", "protein", "calorie", "gym", "lift", "running",
+        ],
+    ) {
+        return build_workout_macro_tracker(trimmed, &lower, model_id);
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "journal",
+            "diary",
+            "flashcard",
+            "study",
+            "mood",
+            "gratitude",
+        ],
+    ) {
+        return build_journal_flashcards(trimmed, &lower, model_id);
     }
 
     build_general_personal_tracker(trimmed, &lower, model_id)
@@ -995,18 +1543,63 @@ fn detect_total_ram_mb() -> Option<u64> {
     None
 }
 
-fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBundle {
+fn build_symptom_medication_tracker(prompt: &str, lower: &str, model_id: &str) -> MicroAppBundle {
     let desc = if prompt.is_empty() {
         "Private on-device symptom & medication tracker with daily trend chart.".to_string()
     } else {
         sanitize_description(prompt)
     };
+    let is_migraine = contains_any(lower, &["migraine", "headache"]);
+    let title = if is_migraine {
+        "Migraine & Symptom Tracker".to_string()
+    } else {
+        "Symptom & Medication Tracker".to_string()
+    };
+    let accent_hex = extract_accent_hex(prompt).or_else(|| {
+        if is_migraine {
+            Some("#7C3AED".to_string())
+        } else {
+            Some("#0EA5E9".to_string())
+        }
+    });
+
+    let mut guardrails = vec![
+        GuardrailRule {
+            id: "gr_airgap".to_string(),
+            description: "Health logs never leave this device.".to_string(),
+            check: GuardrailCheck::ForbidNetworkEgress,
+        },
+        GuardrailRule {
+            id: "gr_local_vault".to_string(),
+            description: "Store all symptom records in the AES-256-GCM local vault.".to_string(),
+            check: GuardrailCheck::RequireLocalStorageOnly,
+        },
+        GuardrailRule {
+            id: "gr_severity_bounds".to_string(),
+            description: "Severity score must stay within 0 to 10.".to_string(),
+            check: GuardrailCheck::NumericRange {
+                field: "severity".to_string(),
+                min: 0.0,
+                max: 10.0,
+            },
+        },
+    ];
+    if !is_migraine {
+        guardrails.push(GuardrailRule {
+            id: "gr_non_empty_med".to_string(),
+            description: "Medication or symptom note must not be blank.".to_string(),
+            check: GuardrailCheck::RequireNonEmptyField {
+                field: "medication".to_string(),
+            },
+        });
+    }
 
     MicroAppBundle {
         id: "symptom_medication_tracker".to_string(),
-        title: "Symptom & Medication Tracker".to_string(),
+        title,
         version: 1,
         description: desc,
+        accent_hex,
         swl_workflow: SwlMobileWorkflow {
             name: "symptom_medication_workflow".to_string(),
             triggers: vec![
@@ -1037,6 +1630,7 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                         "date".to_string(),
                         "medication".to_string(),
                         "symptom".to_string(),
+                        "trigger".to_string(),
                         "severity".to_string(),
                         "dose_taken".to_string(),
                     ],
@@ -1044,13 +1638,25 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                 SwlAction::UpdateRecord {
                     id: "update_entry".to_string(),
                     collection: "daily_logs".to_string(),
-                    key_field: "date".to_string(),
+                    key_field: "id".to_string(),
                     fields: vec![
                         "medication".to_string(),
                         "symptom".to_string(),
+                        "trigger".to_string(),
                         "severity".to_string(),
                         "dose_taken".to_string(),
                     ],
+                },
+                SwlAction::DeleteRecord {
+                    id: "delete_entry".to_string(),
+                    collection: "daily_logs".to_string(),
+                    key_field: "id".to_string(),
+                },
+                SwlAction::ToggleRecordField {
+                    id: "toggle_dose_taken".to_string(),
+                    collection: "daily_logs".to_string(),
+                    key_field: "id".to_string(),
+                    field: "dose_taken".to_string(),
                 },
                 SwlAction::ComputeSummary {
                     id: "compute_summary".to_string(),
@@ -1060,8 +1666,9 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                 },
                 SwlAction::SpeakText {
                     id: "speak_confirmation".to_string(),
-                    template: "Logged your symptom and medication entry privately on device."
-                        .to_string(),
+                    template:
+                        "Logged entry privately on device. Average severity is {{avg_severity}}."
+                            .to_string(),
                 },
                 SwlAction::ExportLocalFile {
                     id: "export_local_csv".to_string(),
@@ -1069,35 +1676,7 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                     format: ExportFormat::Csv,
                 },
             ],
-            guardrails: vec![
-                GuardrailRule {
-                    id: "gr_airgap".to_string(),
-                    description: "Health logs never leave this device.".to_string(),
-                    check: GuardrailCheck::ForbidNetworkEgress,
-                },
-                GuardrailRule {
-                    id: "gr_local_vault".to_string(),
-                    description: "Store all symptom records in the AES-256-GCM local vault."
-                        .to_string(),
-                    check: GuardrailCheck::RequireLocalStorageOnly,
-                },
-                GuardrailRule {
-                    id: "gr_non_empty_med".to_string(),
-                    description: "Medication or symptom note must not be blank.".to_string(),
-                    check: GuardrailCheck::RequireNonEmptyField {
-                        field: "medication".to_string(),
-                    },
-                },
-                GuardrailRule {
-                    id: "gr_severity_bounds".to_string(),
-                    description: "Severity score must stay within 0 to 10.".to_string(),
-                    check: GuardrailCheck::NumericRange {
-                        field: "severity".to_string(),
-                        min: 0.0,
-                        max: 10.0,
-                    },
-                },
-            ],
+            guardrails,
         },
         ui_tree: UiNode::VStack {
             id: "root_stack".to_string(),
@@ -1130,11 +1709,11 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                         },
                         UiNode::LineChart {
                             id: "daily_severity_chart".to_string(),
-                            title: "Daily Symptom Severity".to_string(),
+                            title: "7-Day Severity Trend".to_string(),
                             series_key: "daily_logs".to_string(),
                             x_field: "date".to_string(),
                             y_field: "severity".to_string(),
-                            max_points: Some(30),
+                            max_points: Some(7),
                         },
                     ],
                 },
@@ -1143,6 +1722,31 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                     title: Some("Log Dose & Symptom".to_string()),
                     submit_action_id: "append_entry".to_string(),
                     children: vec![
+                        UiNode::Slider {
+                            id: "slider_severity".to_string(),
+                            label: "Pain / Severity".to_string(),
+                            field: "severity".to_string(),
+                            min: 1.0,
+                            max: 10.0,
+                            step: 1.0,
+                            value: 5.0,
+                            unit: Some("/10".to_string()),
+                            action_id: None,
+                        },
+                        UiNode::SegmentedControl {
+                            id: "picker_trigger".to_string(),
+                            label: "Primary Trigger".to_string(),
+                            field: "trigger".to_string(),
+                            options: vec![
+                                "Stress".to_string(),
+                                "Sleep".to_string(),
+                                "Light".to_string(),
+                                "Food".to_string(),
+                                "Weather".to_string(),
+                            ],
+                            selected: Some("Stress".to_string()),
+                            action_id: None,
+                        },
                         UiNode::TextInput {
                             id: "input_medication".to_string(),
                             field_key: "medication".to_string(),
@@ -1156,6 +1760,12 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                             label: "Symptoms & Notes".to_string(),
                             placeholder: Some("Mild headache, rested well".to_string()),
                             multiline: true,
+                        },
+                        UiNode::DatePicker {
+                            id: "picker_date".to_string(),
+                            label: "Date & Time".to_string(),
+                            field: "date".to_string(),
+                            include_time: true,
                         },
                         UiNode::Toggle {
                             id: "toggle_dose_taken".to_string(),
@@ -1177,12 +1787,22 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                                     id: "btn_voice_log".to_string(),
                                     label: "Dictate Log".to_string(),
                                     prompt_hint: Some(
-                                        "Say medication name and symptom severity 1-10".to_string(),
+                                        "Say severity 1-10, trigger, and medication".to_string(),
                                     ),
                                     action_id: "speak_confirmation".to_string(),
                                 },
                             ],
                         },
+                    ],
+                },
+                UiNode::SearchBar {
+                    id: "search_logs".to_string(),
+                    placeholder: "Filter logs by trigger or medication...".to_string(),
+                    target_collection: "daily_logs".to_string(),
+                    filter_fields: vec![
+                        "medication".to_string(),
+                        "symptom".to_string(),
+                        "trigger".to_string(),
                     ],
                 },
                 UiNode::Table {
@@ -1193,6 +1813,10 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
                         TableColumn {
                             key: "date".to_string(),
                             label: "Date".to_string(),
+                        },
+                        TableColumn {
+                            key: "trigger".to_string(),
+                            label: "Trigger".to_string(),
                         },
                         TableColumn {
                             key: "medication".to_string(),
@@ -1217,7 +1841,7 @@ fn build_symptom_medication_tracker(prompt: &str, model_id: &str) -> MicroAppBun
     }
 }
 
-fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
+fn build_private_expense_log(prompt: &str, _lower: &str, model_id: &str) -> MicroAppBundle {
     let desc = if prompt.is_empty() {
         "Private on-device expense ledger with local totals and CSV export.".to_string()
     } else {
@@ -1229,6 +1853,7 @@ fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
         title: "Private Expense Log".to_string(),
         version: 1,
         description: desc,
+        accent_hex: extract_accent_hex(prompt).or_else(|| Some("#10B981".to_string())),
         swl_workflow: SwlMobileWorkflow {
             name: "private_expense_workflow".to_string(),
             triggers: vec![
@@ -1251,6 +1876,11 @@ fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
                         "category".to_string(),
                         "amount".to_string(),
                     ],
+                },
+                SwlAction::DeleteRecord {
+                    id: "delete_entry".to_string(),
+                    collection: "expenses".to_string(),
+                    key_field: "id".to_string(),
                 },
                 SwlAction::ComputeSummary {
                     id: "compute_summary".to_string(),
@@ -1303,13 +1933,21 @@ fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
                             unit: Some("USD".to_string()),
                             trend_key: None,
                         },
-                        UiNode::LineChart {
-                            id: "spend_chart".to_string(),
-                            title: "Daily Spend".to_string(),
-                            series_key: "expenses".to_string(),
-                            x_field: "date".to_string(),
+                        UiNode::ProgressBar {
+                            id: "budget_progress".to_string(),
+                            label: "Monthly Budget".to_string(),
+                            value_key: "total_spend".to_string(),
+                            goal: 1500.0,
+                            unit: Some("USD".to_string()),
+                            accent_hex: Some("#10B981".to_string()),
+                        },
+                        UiNode::BarChart {
+                            id: "spend_bar_chart".to_string(),
+                            title: "Spend by Entry".to_string(),
+                            collection: "expenses".to_string(),
+                            x_field: "merchant".to_string(),
                             y_field: "amount".to_string(),
-                            max_points: Some(30),
+                            max_bars: 12,
                         },
                     ],
                 },
@@ -1325,12 +1963,35 @@ fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
                             placeholder: Some("Local Grocer".to_string()),
                             multiline: false,
                         },
-                        UiNode::TextInput {
-                            id: "input_category".to_string(),
-                            field_key: "category".to_string(),
+                        UiNode::NumberInput {
+                            id: "input_amount".to_string(),
+                            label: "Amount".to_string(),
+                            field: "amount".to_string(),
+                            placeholder: Some("24.50".to_string()),
+                            min: Some(0.0),
+                            max: Some(1_000_000.0),
+                            step: Some(0.5),
+                            unit: Some("USD".to_string()),
+                        },
+                        UiNode::SegmentedControl {
+                            id: "picker_category".to_string(),
                             label: "Category".to_string(),
-                            placeholder: Some("Groceries".to_string()),
-                            multiline: false,
+                            field: "category".to_string(),
+                            options: vec![
+                                "Groceries".to_string(),
+                                "Dining".to_string(),
+                                "Transit".to_string(),
+                                "Home".to_string(),
+                                "Other".to_string(),
+                            ],
+                            selected: Some("Groceries".to_string()),
+                            action_id: None,
+                        },
+                        UiNode::DatePicker {
+                            id: "picker_expense_date".to_string(),
+                            label: "Date".to_string(),
+                            field: "date".to_string(),
+                            include_time: false,
                         },
                         UiNode::Button {
                             id: "btn_add_expense".to_string(),
@@ -1339,6 +2000,12 @@ fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
                             style: Some("primary".to_string()),
                         },
                     ],
+                },
+                UiNode::SearchBar {
+                    id: "search_expenses".to_string(),
+                    placeholder: "Search merchants or categories...".to_string(),
+                    target_collection: "expenses".to_string(),
+                    filter_fields: vec!["merchant".to_string(), "category".to_string()],
                 },
                 UiNode::Table {
                     id: "expenses_table".to_string(),
@@ -1352,6 +2019,10 @@ fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
                         TableColumn {
                             key: "merchant".to_string(),
                             label: "Merchant".to_string(),
+                        },
+                        TableColumn {
+                            key: "category".to_string(),
+                            label: "Category".to_string(),
                         },
                         TableColumn {
                             key: "amount".to_string(),
@@ -1384,9 +2055,653 @@ fn build_private_expense_log(prompt: &str, model_id: &str) -> MicroAppBundle {
     }
 }
 
+fn build_timer_coach(prompt: &str, lower: &str, model_id: &str) -> MicroAppBundle {
+    let is_fasting = lower.contains("fast");
+    let app_id = if is_fasting {
+        "fasting_timer_coach".to_string()
+    } else {
+        "focus_pomodoro_coach".to_string()
+    };
+    let title = if is_fasting {
+        "Private Fasting Timer".to_string()
+    } else {
+        "Focus & Pomodoro Coach".to_string()
+    };
+    let duration_seconds = if is_fasting { 57_600 } else { 1_500 };
+
+    MicroAppBundle {
+        id: app_id,
+        title,
+        version: 1,
+        description: sanitize_description(prompt),
+        accent_hex: extract_accent_hex(prompt).or_else(|| Some("#D97706".to_string())),
+        swl_workflow: SwlMobileWorkflow {
+            name: "timer_coach_workflow".to_string(),
+            triggers: vec![
+                SwlTrigger::VoicePhrase {
+                    phrase: "complete session".to_string(),
+                    action_id: "append_entry".to_string(),
+                },
+                SwlTrigger::ButtonTap {
+                    button_id: "btn_complete_session".to_string(),
+                    action_id: "append_entry".to_string(),
+                },
+            ],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "append_entry".to_string(),
+                    collection: "sessions".to_string(),
+                    fields: vec![
+                        "date".to_string(),
+                        "preset".to_string(),
+                        "minutes".to_string(),
+                        "completed".to_string(),
+                    ],
+                },
+                SwlAction::SetStateValue {
+                    id: "set_preset".to_string(),
+                    key: "active_preset".to_string(),
+                    value_field: "preset".to_string(),
+                },
+                SwlAction::ComputeSummary {
+                    id: "compute_streak".to_string(),
+                    source_collection: "sessions".to_string(),
+                    target_metric: "session_streak".to_string(),
+                    operation: SummaryOp::Streak,
+                },
+                SwlAction::SpeakText {
+                    id: "speak_done".to_string(),
+                    template: "Timer complete. Streak is now {{session_streak}} sessions."
+                        .to_string(),
+                },
+                SwlAction::ExportLocalFile {
+                    id: "export_local_json".to_string(),
+                    collection: "sessions".to_string(),
+                    format: ExportFormat::Json,
+                },
+            ],
+            guardrails: vec![
+                GuardrailRule {
+                    id: "gr_airgap".to_string(),
+                    description: "Zero outbound network egress.".to_string(),
+                    check: GuardrailCheck::ForbidNetworkEgress,
+                },
+                GuardrailRule {
+                    id: "gr_local_vault".to_string(),
+                    description: "Encrypted local storage only.".to_string(),
+                    check: GuardrailCheck::RequireLocalStorageOnly,
+                },
+            ],
+        },
+        ui_tree: UiNode::TabGroup {
+            id: "root_tabs".to_string(),
+            active_tab_id: Some("tab_timer".to_string()),
+            tabs: vec![
+                TabItem {
+                    id: "tab_timer".to_string(),
+                    title: "Timer".to_string(),
+                    icon: Some("timer".to_string()),
+                    content: Box::new(UiNode::VStack {
+                        id: "timer_stack".to_string(),
+                        spacing: Some(12),
+                        children: vec![
+                            UiNode::HStack {
+                                id: "timer_metrics".to_string(),
+                                spacing: Some(12),
+                                children: vec![
+                                    UiNode::Metric {
+                                        id: "metric_streak".to_string(),
+                                        label: "Streak".to_string(),
+                                        value_key: "session_streak".to_string(),
+                                        unit: Some("runs".to_string()),
+                                        trend_key: None,
+                                    },
+                                    UiNode::ProgressBar {
+                                        id: "daily_goal_bar".to_string(),
+                                        label: "Daily Goal".to_string(),
+                                        value_key: "session_streak".to_string(),
+                                        goal: 4.0,
+                                        unit: Some("runs".to_string()),
+                                        accent_hex: Some("#D97706".to_string()),
+                                    },
+                                ],
+                            },
+                            UiNode::SegmentedControl {
+                                id: "picker_preset".to_string(),
+                                label: "Preset".to_string(),
+                                field: "preset".to_string(),
+                                options: if is_fasting {
+                                    vec!["16:8".to_string(), "18:6".to_string(), "20:4".to_string()]
+                                } else {
+                                    vec!["25m".to_string(), "50m".to_string(), "90m".to_string()]
+                                },
+                                selected: Some(if is_fasting { "16:8" } else { "25m" }.to_string()),
+                                action_id: Some("set_preset".to_string()),
+                            },
+                            UiNode::Timer {
+                                id: "active_timer".to_string(),
+                                label: if is_fasting {
+                                    "Fasting Window".to_string()
+                                } else {
+                                    "Focus Block".to_string()
+                                },
+                                duration_seconds,
+                                on_complete_action_id: Some("speak_done".to_string()),
+                            },
+                            UiNode::Button {
+                                id: "btn_complete_session".to_string(),
+                                label: "Log Completed Session".to_string(),
+                                action_id: "append_entry".to_string(),
+                                style: Some("primary".to_string()),
+                            },
+                        ],
+                    }),
+                },
+                TabItem {
+                    id: "tab_history".to_string(),
+                    title: "History".to_string(),
+                    icon: Some("chart.bar".to_string()),
+                    content: Box::new(UiNode::VStack {
+                        id: "history_stack".to_string(),
+                        spacing: Some(12),
+                        children: vec![
+                            UiNode::BarChart {
+                                id: "sessions_chart".to_string(),
+                                title: "Recent Sessions".to_string(),
+                                collection: "sessions".to_string(),
+                                x_field: "date".to_string(),
+                                y_field: "minutes".to_string(),
+                                max_bars: 14,
+                            },
+                            UiNode::Table {
+                                id: "sessions_table".to_string(),
+                                title: Some("Completed Sessions".to_string()),
+                                collection_key: "sessions".to_string(),
+                                columns: vec![
+                                    TableColumn {
+                                        key: "date".to_string(),
+                                        label: "Date".to_string(),
+                                    },
+                                    TableColumn {
+                                        key: "preset".to_string(),
+                                        label: "Preset".to_string(),
+                                    },
+                                    TableColumn {
+                                        key: "minutes".to_string(),
+                                        label: "Minutes".to_string(),
+                                    },
+                                ],
+                            },
+                        ],
+                    }),
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_habit_checklist_coach(prompt: &str, _lower: &str, model_id: &str) -> MicroAppBundle {
+    let app_id = slugify_app_id(prompt);
+    let title = humanize_slug(&app_id);
+
+    MicroAppBundle {
+        id: app_id,
+        title,
+        version: 1,
+        description: sanitize_description(prompt),
+        accent_hex: extract_accent_hex(prompt).or_else(|| Some("#0D9488".to_string())),
+        swl_workflow: SwlMobileWorkflow {
+            name: "habit_checklist_workflow".to_string(),
+            triggers: vec![SwlTrigger::ButtonTap {
+                button_id: "btn_add_habit".to_string(),
+                action_id: "append_entry".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "append_entry".to_string(),
+                    collection: "habits".to_string(),
+                    fields: vec![
+                        "label".to_string(),
+                        "checked".to_string(),
+                        "count".to_string(),
+                    ],
+                },
+                SwlAction::ToggleRecordField {
+                    id: "toggle_item".to_string(),
+                    collection: "habits".to_string(),
+                    key_field: "id".to_string(),
+                    field: "checked".to_string(),
+                },
+                SwlAction::IncrementField {
+                    id: "bump_count".to_string(),
+                    collection: "habits".to_string(),
+                    key_field: "id".to_string(),
+                    field: "count".to_string(),
+                    delta: 1.0,
+                },
+                SwlAction::DeleteRecord {
+                    id: "delete_entry".to_string(),
+                    collection: "habits".to_string(),
+                    key_field: "id".to_string(),
+                },
+                SwlAction::ComputeSummary {
+                    id: "compute_streak".to_string(),
+                    source_collection: "habits".to_string(),
+                    target_metric: "habit_streak".to_string(),
+                    operation: SummaryOp::Streak,
+                },
+                SwlAction::ComputeSummary {
+                    id: "compute_goal_pct".to_string(),
+                    source_collection: "habits".to_string(),
+                    target_metric: "goal_pct".to_string(),
+                    operation: SummaryOp::PercentOfGoal { goal: 5.0 },
+                },
+            ],
+            guardrails: vec![
+                GuardrailRule {
+                    id: "gr_airgap".to_string(),
+                    description: "Zero outbound network egress.".to_string(),
+                    check: GuardrailCheck::ForbidNetworkEgress,
+                },
+                GuardrailRule {
+                    id: "gr_local_vault".to_string(),
+                    description: "Encrypted local storage only.".to_string(),
+                    check: GuardrailCheck::RequireLocalStorageOnly,
+                },
+            ],
+        },
+        ui_tree: UiNode::VStack {
+            id: "root_stack".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Card {
+                    id: "progress_card".to_string(),
+                    title: "Daily Habit Progress".to_string(),
+                    subtitle: Some("Encrypted local routine vault".to_string()),
+                    children: vec![
+                        UiNode::Metric {
+                            id: "metric_streak".to_string(),
+                            label: "Streak".to_string(),
+                            value_key: "habit_streak".to_string(),
+                            unit: Some("days".to_string()),
+                            trend_key: None,
+                        },
+                        UiNode::ProgressBar {
+                            id: "habit_goal_bar".to_string(),
+                            label: "Daily Completion".to_string(),
+                            value_key: "habit_streak".to_string(),
+                            goal: 5.0,
+                            unit: Some("habits".to_string()),
+                            accent_hex: Some("#0D9488".to_string()),
+                        },
+                    ],
+                },
+                UiNode::SearchBar {
+                    id: "search_habits".to_string(),
+                    placeholder: "Search habits...".to_string(),
+                    target_collection: "habits".to_string(),
+                    filter_fields: vec!["label".to_string()],
+                },
+                UiNode::Checklist {
+                    id: "habit_checklist".to_string(),
+                    title: "Today's Checklist".to_string(),
+                    collection: "habits".to_string(),
+                    label_field: "label".to_string(),
+                    checked_field: "checked".to_string(),
+                    toggle_action_id: "toggle_item".to_string(),
+                    add_action_id: Some("append_entry".to_string()),
+                },
+                UiNode::Form {
+                    id: "add_habit_form".to_string(),
+                    title: Some("New Habit".to_string()),
+                    submit_action_id: "append_entry".to_string(),
+                    children: vec![
+                        UiNode::TextInput {
+                            id: "input_habit".to_string(),
+                            field_key: "label".to_string(),
+                            label: "Habit Name".to_string(),
+                            placeholder: Some("Morning walk 20m".to_string()),
+                            multiline: false,
+                        },
+                        UiNode::Button {
+                            id: "btn_add_habit".to_string(),
+                            label: "Add Habit".to_string(),
+                            action_id: "append_entry".to_string(),
+                            style: Some("primary".to_string()),
+                        },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_workout_macro_tracker(prompt: &str, _lower: &str, model_id: &str) -> MicroAppBundle {
+    let app_id = slugify_app_id(prompt);
+    let title = humanize_slug(&app_id);
+
+    MicroAppBundle {
+        id: app_id,
+        title,
+        version: 1,
+        description: sanitize_description(prompt),
+        accent_hex: extract_accent_hex(prompt).or_else(|| Some("#E11D48".to_string())),
+        swl_workflow: SwlMobileWorkflow {
+            name: "workout_macro_workflow".to_string(),
+            triggers: vec![SwlTrigger::ButtonTap {
+                button_id: "btn_log_workout".to_string(),
+                action_id: "append_entry".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "append_entry".to_string(),
+                    collection: "workouts".to_string(),
+                    fields: vec![
+                        "date".to_string(),
+                        "activity".to_string(),
+                        "protein_g".to_string(),
+                        "intensity".to_string(),
+                    ],
+                },
+                SwlAction::ComputeSummary {
+                    id: "compute_summary".to_string(),
+                    source_collection: "workouts".to_string(),
+                    target_metric: "total_protein".to_string(),
+                    operation: SummaryOp::Sum,
+                },
+                SwlAction::ExportLocalFile {
+                    id: "export_local_csv".to_string(),
+                    collection: "workouts".to_string(),
+                    format: ExportFormat::Csv,
+                },
+            ],
+            guardrails: vec![
+                GuardrailRule {
+                    id: "gr_airgap".to_string(),
+                    description: "Zero outbound network egress.".to_string(),
+                    check: GuardrailCheck::ForbidNetworkEgress,
+                },
+                GuardrailRule {
+                    id: "gr_local_vault".to_string(),
+                    description: "Encrypted local storage only.".to_string(),
+                    check: GuardrailCheck::RequireLocalStorageOnly,
+                },
+            ],
+        },
+        ui_tree: UiNode::VStack {
+            id: "root_stack".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Card {
+                    id: "fitness_card".to_string(),
+                    title: "Daily Training & Macros".to_string(),
+                    subtitle: Some("Private fitness ledger".to_string()),
+                    children: vec![
+                        UiNode::ProgressBar {
+                            id: "protein_bar".to_string(),
+                            label: "Protein Target".to_string(),
+                            value_key: "total_protein".to_string(),
+                            goal: 150.0,
+                            unit: Some("g".to_string()),
+                            accent_hex: Some("#E11D48".to_string()),
+                        },
+                        UiNode::BarChart {
+                            id: "workout_chart".to_string(),
+                            title: "Protein / Output".to_string(),
+                            collection: "workouts".to_string(),
+                            x_field: "date".to_string(),
+                            y_field: "protein_g".to_string(),
+                            max_bars: 14,
+                        },
+                    ],
+                },
+                UiNode::Form {
+                    id: "workout_form".to_string(),
+                    title: Some("Log Set or Meal".to_string()),
+                    submit_action_id: "append_entry".to_string(),
+                    children: vec![
+                        UiNode::TextInput {
+                            id: "input_activity".to_string(),
+                            field_key: "activity".to_string(),
+                            label: "Activity / Meal".to_string(),
+                            placeholder: Some("Push-ups or Salmon Bowl".to_string()),
+                            multiline: false,
+                        },
+                        UiNode::NumberInput {
+                            id: "input_protein".to_string(),
+                            label: "Protein".to_string(),
+                            field: "protein_g".to_string(),
+                            placeholder: Some("40".to_string()),
+                            min: Some(0.0),
+                            max: Some(500.0),
+                            step: Some(5.0),
+                            unit: Some("g".to_string()),
+                        },
+                        UiNode::Slider {
+                            id: "slider_rpe".to_string(),
+                            label: "Intensity (RPE)".to_string(),
+                            field: "intensity".to_string(),
+                            min: 1.0,
+                            max: 10.0,
+                            step: 1.0,
+                            value: 7.0,
+                            unit: Some("/10".to_string()),
+                            action_id: None,
+                        },
+                        UiNode::Button {
+                            id: "btn_log_workout".to_string(),
+                            label: "Save Entry".to_string(),
+                            action_id: "append_entry".to_string(),
+                            style: Some("primary".to_string()),
+                        },
+                    ],
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
+fn build_journal_flashcards(prompt: &str, _lower: &str, model_id: &str) -> MicroAppBundle {
+    let app_id = slugify_app_id(prompt);
+    let title = humanize_slug(&app_id);
+
+    MicroAppBundle {
+        id: app_id,
+        title,
+        version: 1,
+        description: sanitize_description(prompt),
+        accent_hex: extract_accent_hex(prompt).or_else(|| Some("#6366F1".to_string())),
+        swl_workflow: SwlMobileWorkflow {
+            name: "journal_flashcards_workflow".to_string(),
+            triggers: vec![SwlTrigger::ButtonTap {
+                button_id: "btn_save_note".to_string(),
+                action_id: "append_entry".to_string(),
+            }],
+            actions: vec![
+                SwlAction::AppendRecord {
+                    id: "append_entry".to_string(),
+                    collection: "entries".to_string(),
+                    fields: vec![
+                        "date".to_string(),
+                        "mood".to_string(),
+                        "energy".to_string(),
+                        "note".to_string(),
+                    ],
+                },
+                SwlAction::ComputeSummary {
+                    id: "compute_summary".to_string(),
+                    source_collection: "entries".to_string(),
+                    target_metric: "entry_count".to_string(),
+                    operation: SummaryOp::Count,
+                },
+                SwlAction::SpeakText {
+                    id: "speak_saved".to_string(),
+                    template: "Private entry encrypted on device.".to_string(),
+                },
+            ],
+            guardrails: vec![
+                GuardrailRule {
+                    id: "gr_airgap".to_string(),
+                    description: "Zero outbound network egress.".to_string(),
+                    check: GuardrailCheck::ForbidNetworkEgress,
+                },
+                GuardrailRule {
+                    id: "gr_local_vault".to_string(),
+                    description: "Encrypted local storage only.".to_string(),
+                    check: GuardrailCheck::RequireLocalStorageOnly,
+                },
+            ],
+        },
+        ui_tree: UiNode::VStack {
+            id: "root_stack".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::SearchBar {
+                    id: "search_notes".to_string(),
+                    placeholder: "Search encrypted journal...".to_string(),
+                    target_collection: "entries".to_string(),
+                    filter_fields: vec!["note".to_string(), "mood".to_string()],
+                },
+                UiNode::Form {
+                    id: "journal_form".to_string(),
+                    title: Some("New Entry".to_string()),
+                    submit_action_id: "append_entry".to_string(),
+                    children: vec![
+                        UiNode::SegmentedControl {
+                            id: "picker_mood".to_string(),
+                            label: "Mood".to_string(),
+                            field: "mood".to_string(),
+                            options: vec![
+                                "Calm".to_string(),
+                                "Focused".to_string(),
+                                "Energized".to_string(),
+                                "Tired".to_string(),
+                            ],
+                            selected: Some("Calm".to_string()),
+                            action_id: None,
+                        },
+                        UiNode::Slider {
+                            id: "slider_energy".to_string(),
+                            label: "Energy".to_string(),
+                            field: "energy".to_string(),
+                            min: 1.0,
+                            max: 10.0,
+                            step: 1.0,
+                            value: 7.0,
+                            unit: Some("/10".to_string()),
+                            action_id: None,
+                        },
+                        UiNode::TextInput {
+                            id: "input_note".to_string(),
+                            field_key: "note".to_string(),
+                            label: "Reflection".to_string(),
+                            placeholder: Some("Write or dictate privately...".to_string()),
+                            multiline: true,
+                        },
+                        UiNode::DatePicker {
+                            id: "picker_date".to_string(),
+                            label: "Date".to_string(),
+                            field: "date".to_string(),
+                            include_time: false,
+                        },
+                        UiNode::Button {
+                            id: "btn_save_note".to_string(),
+                            label: "Save Privately".to_string(),
+                            action_id: "append_entry".to_string(),
+                            style: Some("primary".to_string()),
+                        },
+                    ],
+                },
+                UiNode::List {
+                    id: "entries_list".to_string(),
+                    title: Some("Recent Entries".to_string()),
+                    collection_key: "entries".to_string(),
+                    item_template: Box::new(UiNode::Text {
+                        id: "entry_row_text".to_string(),
+                        content: "{{date}} — {{mood}}: {{note}}".to_string(),
+                        style: Some("body".to_string()),
+                    }),
+                },
+            ],
+        },
+        created_by_model: model_id.to_string(),
+        kv_precision: MOBILE_KV_PRECISION.to_string(),
+    }
+}
+
 fn build_general_personal_tracker(prompt: &str, lower: &str, model_id: &str) -> MicroAppBundle {
     let app_id = slugify_app_id(prompt);
     let title = humanize_slug(&app_id);
+    let accent_hex = extract_accent_hex(prompt);
+    let mut actions = vec![
+        SwlAction::AppendRecord {
+            id: "append_entry".to_string(),
+            collection: "entries".to_string(),
+            fields: vec!["date".to_string(), "note".to_string(), "value".to_string()],
+        },
+        SwlAction::ComputeSummary {
+            id: "compute_summary".to_string(),
+            source_collection: "entries".to_string(),
+            target_metric: "entry_count".to_string(),
+            operation: SummaryOp::Count,
+        },
+        SwlAction::SpeakText {
+            id: "speak_done".to_string(),
+            template: "Session complete. Entry saved locally.".to_string(),
+        },
+        SwlAction::ExportLocalFile {
+            id: "export_local_json".to_string(),
+            collection: "entries".to_string(),
+            format: ExportFormat::Json,
+        },
+    ];
+
+    let mut form_children = vec![UiNode::TextInput {
+        id: "input_note".to_string(),
+        field_key: "note".to_string(),
+        label: "Entry".to_string(),
+        placeholder: Some("Write or dictate an entry".to_string()),
+        multiline: true,
+    }];
+
+    if contains_any(lower, &["slider", "scale", "rating", "1 to 10", "1-10"]) {
+        form_children.push(UiNode::Slider {
+            id: "input_slider".to_string(),
+            label: "Score".to_string(),
+            field: "value".to_string(),
+            min: 1.0,
+            max: 10.0,
+            step: 1.0,
+            value: 5.0,
+            unit: Some("/10".to_string()),
+            action_id: None,
+        });
+    }
+    if contains_any(lower, &["number", "amount", "count", "quantity"]) {
+        form_children.push(UiNode::NumberInput {
+            id: "input_number".to_string(),
+            label: "Value".to_string(),
+            field: "value".to_string(),
+            placeholder: Some("0".to_string()),
+            min: Some(0.0),
+            max: None,
+            step: Some(1.0),
+            unit: None,
+        });
+    }
+    form_children.push(UiNode::Button {
+        id: "btn_save".to_string(),
+        label: "Save".to_string(),
+        action_id: "append_entry".to_string(),
+        style: Some("primary".to_string()),
+    });
+
     let mut children = vec![
         UiNode::Card {
             id: "overview_card".to_string(),
@@ -1404,25 +2719,20 @@ fn build_general_personal_tracker(prompt: &str, lower: &str, model_id: &str) -> 
             id: "entry_form".to_string(),
             title: Some("New Entry".to_string()),
             submit_action_id: "append_entry".to_string(),
-            children: vec![
-                UiNode::TextInput {
-                    id: "input_note".to_string(),
-                    field_key: "note".to_string(),
-                    label: "Entry".to_string(),
-                    placeholder: Some("Write or dictate an entry".to_string()),
-                    multiline: true,
-                },
-                UiNode::Button {
-                    id: "btn_save".to_string(),
-                    label: "Save".to_string(),
-                    action_id: "append_entry".to_string(),
-                    style: Some("primary".to_string()),
-                },
-            ],
+            children: form_children,
         },
     ];
 
-    if contains_any(lower, &["chart", "graph", "trend", "daily"]) {
+    if contains_any(lower, &["bar chart", "barchart", "bars"]) {
+        children.push(UiNode::BarChart {
+            id: "bar_chart".to_string(),
+            title: "Recent Activity".to_string(),
+            collection: "entries".to_string(),
+            x_field: "date".to_string(),
+            y_field: "value".to_string(),
+            max_bars: 14,
+        });
+    } else if contains_any(lower, &["chart", "graph", "trend", "daily"]) {
         children.push(UiNode::LineChart {
             id: "trend_chart".to_string(),
             title: "Daily Trend".to_string(),
@@ -1430,6 +2740,33 @@ fn build_general_personal_tracker(prompt: &str, lower: &str, model_id: &str) -> 
             x_field: "date".to_string(),
             y_field: "value".to_string(),
             max_points: Some(30),
+        });
+    }
+    if contains_any(lower, &["progress", "goal"]) {
+        children.push(UiNode::ProgressBar {
+            id: "goal_progress".to_string(),
+            label: "Goal Progress".to_string(),
+            value_key: "entry_count".to_string(),
+            goal: 10.0,
+            unit: None,
+            accent_hex: accent_hex.clone(),
+        });
+    }
+    if contains_any(lower, &["checklist", "check list"]) {
+        actions.push(SwlAction::ToggleRecordField {
+            id: "toggle_item".to_string(),
+            collection: "entries".to_string(),
+            key_field: "id".to_string(),
+            field: "checked".to_string(),
+        });
+        children.push(UiNode::Checklist {
+            id: "items_checklist".to_string(),
+            title: "Checklist".to_string(),
+            collection: "entries".to_string(),
+            label_field: "note".to_string(),
+            checked_field: "checked".to_string(),
+            toggle_action_id: "toggle_item".to_string(),
+            add_action_id: Some("append_entry".to_string()),
         });
     }
     if contains_any(lower, &["timer", "pomodoro", "focus", "countdown"]) {
@@ -1467,6 +2804,7 @@ fn build_general_personal_tracker(prompt: &str, lower: &str, model_id: &str) -> 
         title,
         version: 1,
         description: sanitize_description(prompt),
+        accent_hex,
         swl_workflow: SwlMobileWorkflow {
             name: "personal_micro_app_workflow".to_string(),
             triggers: vec![
@@ -1479,28 +2817,7 @@ fn build_general_personal_tracker(prompt: &str, lower: &str, model_id: &str) -> 
                     action_id: "append_entry".to_string(),
                 },
             ],
-            actions: vec![
-                SwlAction::AppendRecord {
-                    id: "append_entry".to_string(),
-                    collection: "entries".to_string(),
-                    fields: vec!["date".to_string(), "note".to_string(), "value".to_string()],
-                },
-                SwlAction::ComputeSummary {
-                    id: "compute_summary".to_string(),
-                    source_collection: "entries".to_string(),
-                    target_metric: "entry_count".to_string(),
-                    operation: SummaryOp::Count,
-                },
-                SwlAction::SpeakText {
-                    id: "speak_done".to_string(),
-                    template: "Session complete. Entry saved locally.".to_string(),
-                },
-                SwlAction::ExportLocalFile {
-                    id: "export_local_json".to_string(),
-                    collection: "entries".to_string(),
-                    format: ExportFormat::Json,
-                },
-            ],
+            actions,
             guardrails: vec![
                 GuardrailRule {
                     id: "gr_airgap".to_string(),
@@ -1536,6 +2853,14 @@ fn synthesize_micro_app_edit(
     updated.kv_precision = MOBILE_KV_PRECISION.to_string();
     let v = updated.version;
 
+    // 1. Apply requested theme/accent color morph if mentioned.
+    let accent_changed = if let Some(new_accent) = extract_accent_hex(prompt) {
+        updated.accent_hex = Some(new_accent);
+        true
+    } else {
+        false
+    };
+
     let first_action_id = updated
         .swl_workflow
         .actions
@@ -1543,37 +2868,121 @@ fn synthesize_micro_app_edit(
         .map(|a| a.id().to_string())
         .unwrap_or_else(|| "append_entry".to_string());
 
-    let new_widget = if contains_any(lower, &["timer", "countdown", "pomodoro"]) {
-        UiNode::Timer {
+    let primary_collection = updated
+        .swl_workflow
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            SwlAction::AppendRecord { collection, .. } => Some(collection.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "entries".to_string());
+
+    // 2. Build requested additive widget(s).
+    let mut added_widgets: Vec<UiNode> = Vec::new();
+
+    if contains_any(lower, &["checklist", "check list"]) {
+        let collection = if lower.contains("medication") {
+            "medications".to_string()
+        } else {
+            format!("checklist_v{v}")
+        };
+        let toggle_id = format!("toggle_checklist_v{v}");
+        let add_id = format!("add_checklist_v{v}");
+        updated
+            .swl_workflow
+            .actions
+            .push(SwlAction::ToggleRecordField {
+                id: toggle_id.clone(),
+                collection: collection.clone(),
+                key_field: "id".to_string(),
+                field: "checked".to_string(),
+            });
+        updated.swl_workflow.actions.push(SwlAction::AppendRecord {
+            id: add_id.clone(),
+            collection: collection.clone(),
+            fields: vec!["label".to_string(), "checked".to_string()],
+        });
+        added_widgets.push(UiNode::Checklist {
+            id: format!("checklist_v{v}"),
+            title: if lower.contains("medication") {
+                "Medication Checklist".to_string()
+            } else {
+                "Checklist".to_string()
+            },
+            collection,
+            label_field: "label".to_string(),
+            checked_field: "checked".to_string(),
+            toggle_action_id: toggle_id,
+            add_action_id: Some(add_id),
+        });
+    }
+    if contains_any(lower, &["timer", "countdown", "pomodoro"]) {
+        added_widgets.push(UiNode::Timer {
             id: format!("timer_v{v}"),
             label: "Session Timer".to_string(),
             duration_seconds: 900,
             on_complete_action_id: Some(first_action_id.clone()),
-        }
+        });
+    }
+    if contains_any(lower, &["slider", "scale"]) {
+        added_widgets.push(UiNode::Slider {
+            id: format!("slider_v{v}"),
+            label: "Level".to_string(),
+            field: format!("level_v{v}"),
+            min: 1.0,
+            max: 10.0,
+            step: 1.0,
+            value: 5.0,
+            unit: Some("/10".to_string()),
+            action_id: None,
+        });
+    }
+    if contains_any(lower, &["progress bar", "progress", "goal bar"]) {
+        added_widgets.push(UiNode::ProgressBar {
+            id: format!("progress_v{v}"),
+            label: "Daily Progress".to_string(),
+            value_key: "entry_count".to_string(),
+            goal: 10.0,
+            unit: None,
+            accent_hex: updated.accent_hex.clone(),
+        });
+    }
+    if contains_any(lower, &["bar chart", "barchart"]) {
+        added_widgets.push(UiNode::BarChart {
+            id: format!("barchart_v{v}"),
+            title: "Activity Breakdown".to_string(),
+            collection: primary_collection.clone(),
+            x_field: "date".to_string(),
+            y_field: "value".to_string(),
+            max_bars: 14,
+        });
     } else if contains_any(lower, &["chart", "graph", "trend"]) {
-        UiNode::LineChart {
+        added_widgets.push(UiNode::LineChart {
             id: format!("chart_v{v}"),
             title: "Progress Trend".to_string(),
-            series_key: "daily_logs".to_string(),
+            series_key: primary_collection.clone(),
             x_field: "date".to_string(),
             y_field: "value".to_string(),
             max_points: Some(30),
-        }
-    } else if contains_any(lower, &["toggle", "switch", "check"]) {
-        UiNode::Toggle {
+        });
+    }
+    if contains_any(lower, &["search bar", "search"]) {
+        added_widgets.push(UiNode::SearchBar {
+            id: format!("search_v{v}"),
+            placeholder: "Search records...".to_string(),
+            target_collection: primary_collection,
+            filter_fields: vec!["note".to_string(), "date".to_string()],
+        });
+    }
+    if contains_any(lower, &["toggle", "switch"]) && !accent_changed && added_widgets.is_empty() {
+        added_widgets.push(UiNode::Toggle {
             id: format!("toggle_v{v}"),
             field_key: format!("flag_v{v}"),
             label: "Completed Today".to_string(),
             default_value: false,
-        }
-    } else {
-        UiNode::Text {
-            id: format!("note_v{v}"),
-            content: sanitize_description(prompt),
-            style: Some("caption".to_string()),
-        }
-    };
-
+        });
+    }
     if contains_any(lower, &["reminder", "remind"]) {
         updated
             .swl_workflow
@@ -1586,23 +2995,84 @@ fn synthesize_micro_app_edit(
             });
     }
 
-    match &mut updated.ui_tree {
-        UiNode::VStack { children, .. }
-        | UiNode::HStack { children, .. }
-        | UiNode::Card { children, .. } => {
-            children.push(new_widget);
-        }
-        other => {
-            let old_root = other.clone();
-            *other = UiNode::VStack {
-                id: format!("root_wrapper_v{v}"),
-                spacing: Some(12),
-                children: vec![old_root, new_widget],
-            };
+    if added_widgets.is_empty() && !accent_changed {
+        added_widgets.push(UiNode::Text {
+            id: format!("note_v{v}"),
+            content: sanitize_description(prompt),
+            style: Some("caption".to_string()),
+        });
+    }
+
+    if !added_widgets.is_empty() {
+        match &mut updated.ui_tree {
+            UiNode::VStack { children, .. }
+            | UiNode::HStack { children, .. }
+            | UiNode::Card { children, .. } => {
+                children.extend(added_widgets);
+            }
+            other => {
+                let old_root = other.clone();
+                let mut children = Vec::with_capacity(1 + added_widgets.len());
+                children.push(old_root);
+                children.extend(added_widgets);
+                *other = UiNode::VStack {
+                    id: format!("root_wrapper_v{v}"),
+                    spacing: Some(12),
+                    children,
+                };
+            }
         }
     }
 
     updated
+}
+
+/// Extract an explicit `#RRGGBB` or named theme color from a voice instruction.
+pub fn extract_accent_hex(prompt: &str) -> Option<String> {
+    for token in
+        prompt.split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ')' | '('))
+    {
+        let bytes = token.as_bytes();
+        if bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit) {
+            return Some(token.to_ascii_uppercase());
+        }
+    }
+    let lower = prompt.to_ascii_lowercase();
+    if contains_any(&lower, &["dark crimson", "crimson", "scarlet", "ruby"]) {
+        Some("#DC2626".to_string())
+    } else if contains_any(&lower, &["dark violet", "violet", "purple", "amethyst"]) {
+        Some("#7C3AED".to_string())
+    } else if contains_any(&lower, &["emerald", "forest green", "jade", "green"]) {
+        Some("#10B981".to_string())
+    } else if contains_any(
+        &lower,
+        &["ocean blue", "cobalt", "sapphire", "sky blue", "blue"],
+    ) {
+        Some("#0284C7".to_string())
+    } else if contains_any(&lower, &["amber", "gold", "sunset", "orange"]) {
+        Some("#D97706".to_string())
+    } else if contains_any(&lower, &["rose", "magenta", "pink"]) {
+        Some("#E11D48".to_string())
+    } else if contains_any(&lower, &["teal", "cyan"]) {
+        Some("#0D9488".to_string())
+    } else if contains_any(&lower, &["indigo", "midnight"]) {
+        Some("#4F46E5".to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_first_number(text: &str) -> Option<f64> {
+    for tok in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        if !tok.is_empty() {
+            if let Ok(v) = tok.parse::<f64>() {
+                if v.is_finite() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn sanitize_description(raw: &str) -> String {
@@ -1683,7 +3153,7 @@ fn extract_first_url(text: &str) -> Option<String> {
 pub fn slugify_app_id(prompt: &str) -> String {
     const STOP_WORDS: &[&str] = &[
         "build", "me", "a", "an", "the", "create", "make", "new", "private", "app", "micro",
-        "with", "for", "my", "to", "and", "of", "in", "on", "please",
+        "with", "for", "my", "to", "and", "of", "in", "on", "please", "become", "turn", "into",
     ];
     let mut parts: Vec<String> = Vec::new();
     for raw_word in prompt

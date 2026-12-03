@@ -5,7 +5,7 @@
 //! HuggingFace model weights, and mirrors Selfware's SSRF / host-spoofing hardening
 //! when optional private LAN pairing is explicitly enabled.
 
-use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -382,16 +382,61 @@ pub fn verify_model_artifact_bytes(
 
 /// Stream-verify a local GGUF model file against a pinned SHA-256 artifact without
 /// loading the entire file into RAM.
+///
+/// Rejects symlinks and non-regular files (`O_NOFOLLOW` on Unix + `symlink_metadata`),
+/// performs a fast byte-size check before streaming, and verifies the exact SHA-256 digest.
 pub fn verify_model_file(model_id: &str, path: &Path) -> Result<VerifiedModelBadge, PrivacyError> {
     let spec = find_pinned_model(model_id).ok_or_else(|| PrivacyError::UnknownPinnedModel {
         model_id: model_id.to_string(),
     })?;
-    let mut file = File::open(path).map_err(|e| PrivacyError::ArtifactReadError {
+
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| PrivacyError::ArtifactReadError {
         model_id: model_id.to_string(),
         reason: e.to_string(),
     })?;
+    if !sym_meta.file_type().is_file() {
+        return Err(PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: "refusing to load symlinked or non-regular model artifact".to_string(),
+        });
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: e.to_string(),
+        })?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: e.to_string(),
+        })?;
+    if !meta.file_type().is_file() {
+        return Err(PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: "refusing to load non-regular model artifact".to_string(),
+        });
+    }
+    if meta.len() != spec.size_bytes {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: model_id.to_string(),
+            expected: format!("{} ({} bytes)", spec.sha256, spec.size_bytes),
+            actual: format!("size mismatch ({} bytes)", meta.len()),
+        });
+    }
+
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total_bytes: u64 = 0;
     loop {
         let n = file
