@@ -1,0 +1,4 @@
+module CSelfwareMobile [system] {
+    header "c_selfware_mobile.h"
+    export *
+}

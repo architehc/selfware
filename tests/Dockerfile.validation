@@ -28,11 +28,13 @@ WORKDIR /app
 
 # Copy manifests and the package build script first for dependency caching
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates/selfware-mobile/Cargo.toml ./crates/selfware-mobile/Cargo.toml
 
 # Create dummy source tree so cargo can resolve and cache deps
-RUN mkdir -p src/bin && \
+RUN mkdir -p src/bin crates/selfware-mobile/src && \
     echo "fn main() {}" > src/main.rs && \
     echo "// dummy lib" > src/lib.rs && \
+    echo "// dummy mobile lib" > crates/selfware-mobile/src/lib.rs && \
     echo "fn main() {}" > src/bin/vlm_gen_fixtures.rs && \
     echo "fn main() {}" > src/bin/vlm_bench_run.rs && \
     mkdir -p benches && \
@@ -42,10 +44,11 @@ RUN mkdir -p src/bin && \
     mkdir -p tests/integration && echo "" > tests/integration/mod.rs
 
 # Build deps only (layer cache)
-RUN cargo build --release 2>/dev/null || true && rm -rf src benches tests
+RUN cargo build --release 2>/dev/null || true && rm -rf src benches tests crates
 
 # Copy real source
 COPY src ./src
+COPY crates ./crates
 # Compile-time includes used by page_controller and project templates.
 COPY scripts ./scripts
 COPY tests ./tests

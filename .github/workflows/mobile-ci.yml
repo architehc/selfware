@@ -1,0 +1,225 @@
+name: Mobile Substrate CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+    paths:
+      - "crates/selfware-mobile/**"
+      - "mobile/**"
+      - "src/engine/**"
+      - ".github/workflows/mobile-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/selfware-mobile/**"
+      - "mobile/**"
+      - "src/engine/**"
+      - ".github/workflows/mobile-ci.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  mobile-rust-host-tests:
+    name: Mobile Rust Host Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-host-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy on selfware-mobile
+        run: cargo clippy -p selfware-mobile --all-targets -- -D warnings
+
+      - name: Run unit tests on selfware-mobile
+        run: cargo test -p selfware-mobile --verbose
+
+  ios-xcframework:
+    name: Build iOS SelfwareCore.xcframework
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-ios-xcframework
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build static library for iOS device (aarch64-apple-ios)
+        run: cargo build --release -p selfware-mobile --target aarch64-apple-ios
+
+      - name: Build static library for iOS simulator (aarch64-apple-ios-sim)
+        run: cargo build --release -p selfware-mobile --target aarch64-apple-ios-sim
+
+      - name: Package SelfwareCore.xcframework
+        run: |
+          set -euo pipefail
+          test -f crates/selfware-mobile/include/selfware_mobile.h
+          test -f target/aarch64-apple-ios/release/libselfware_mobile.a
+          test -f target/aarch64-apple-ios-sim/release/libselfware_mobile.a
+
+          rm -rf build/ios-headers build/SelfwareCore.xcframework
+          mkdir -p build/ios-headers
+          cp crates/selfware-mobile/include/selfware_mobile.h build/ios-headers/selfware_mobile.h
+          cat <<'EOF' > build/ios-headers/module.modulemap
+          module CSelfwareMobile {
+              header "selfware_mobile.h"
+              export *
+          }
+          EOF
+
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libselfware_mobile.a \
+            -headers build/ios-headers \
+            -library target/aarch64-apple-ios-sim/release/libselfware_mobile.a \
+            -headers build/ios-headers \
+            -output build/SelfwareCore.xcframework
+
+          ls -la build/SelfwareCore.xcframework
+
+      - name: Verify iOS Swift sources parse cleanly
+        run: |
+          set -euo pipefail
+          cd mobile/ios/SelfwareSubstrate
+          for f in Package.swift Sources/*/*.swift Tests/*/*.swift; do
+            swiftc -parse "$f"
+          done
+          swift package dump-package > /dev/null
+
+      - name: Upload SelfwareCore.xcframework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SelfwareCore-xcframework
+          path: build/SelfwareCore.xcframework
+          if-no-files-found: error
+
+  android-arm64-aar:
+    name: Build Android arm64-v8a Native Library
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable with Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Locate Android NDK
+        run: |
+          set -euo pipefail
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_PATH" ] && [ -d "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" ]; then
+            NDK_PATH="$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "Android NDK not found on runner." >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "Using Android NDK at $NDK_PATH"
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-android-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build arm64-v8a libselfware_mobile.so via cargo-ndk
+        run: |
+          set -euo pipefail
+          cargo ndk \
+            -t arm64-v8a \
+            -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
+            build --release -p selfware-mobile
+
+      - name: Verify libselfware_mobile.so ELF AArch64 header
+        run: |
+          set -euo pipefail
+          SO_PATH="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so"
+          test -f "$SO_PATH"
+          file "$SO_PATH"
+          readelf -h "$SO_PATH"
+          readelf -h "$SO_PATH" | grep -E "Class:[[:space:]]+ELF64"
+          readelf -h "$SO_PATH" | grep -E "Machine:[[:space:]]+AArch64"
+
+      - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so)
+        run: |
+          set -euo pipefail
+          CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          test -x "$CLANG"
+          JNI_SO="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so"
+          "$CLANG" -std=c99 -Wall -Wextra -Werror -shared -fPIC \
+            -I crates/selfware-mobile/include \
+            mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c \
+            -L mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a \
+            -lselfware_mobile \
+            -Wl,-soname,libselfware_mobile_jni.so \
+            -o "$JNI_SO"
+          readelf -h "$JNI_SO" | grep -E "Machine:[[:space:]]+AArch64"
+          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInit"
+          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp"
+          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent"
+          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy"
+
+      - name: Validate Android XML manifests and resources
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          root = pathlib.Path("mobile/android/SelfwareSubstrate/app/src/main")
+          xml_files = sorted(root.rglob("*.xml"))
+          assert xml_files, "Expected Android XML files"
+          for p in xml_files:
+              ET.parse(p)
+              print(f"XML OK: {p}")
+          PY
+
+      - name: Upload Android arm64-v8a native library artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-v8a-libselfware-mobile
+          path: |
+            mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so
+            mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so
+          if-no-files-found: error
