@@ -1241,7 +1241,10 @@ pub async fn run_axis2_env_chaos() -> Vec<EnvChaosCaseResult> {
                             None,
                             None,
                             false,
-                            Duration::from_secs(2),
+                            // Windows loopback TCP SYN retransmission takes ~2.0–2.5s before
+                            // returning WSAECONNREFUSED (os error 10061); allow 6s so Windows
+                            // classifies closed ports as ConnectionRefused rather than timeout.
+                            Duration::from_secs(6),
                         )
                         .await)
                     }
@@ -1307,7 +1310,12 @@ pub async fn run_axis2_env_chaos() -> Vec<EnvChaosCaseResult> {
 // ============================================================================
 
 fn inspect_cached_functiongemma(boot_dir: &Path) -> Result<PathBuf, String> {
-    let fg_path = boot_dir.join(model::MODEL_FILE_NAME);
+    let mut fg_path = boot_dir.join(model::MODEL_FILE_NAME);
+    if std::fs::symlink_metadata(&fg_path).is_err() && boot_dir == model::boot_dir() {
+        if let Some(bundled) = model::find_bundled_model() {
+            fg_path = bundled;
+        }
+    }
     let meta = std::fs::symlink_metadata(&fg_path).map_err(|_| {
         format!(
             "FunctionGemma 270M GGUF not cached locally at `{}`; run `selfware boot --chat` or `selfware boot --auto` to download (273 MiB).",
