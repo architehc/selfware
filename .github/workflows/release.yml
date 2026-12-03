@@ -177,12 +177,14 @@ jobs:
             ./dist/selfware models list --json >/dev/null
             ./dist/selfware models fit --json >/dev/null
             ./dist/bin/llama-server --version
-            BENCH_DATA="$(mktemp -d)"
-            mkdir -p "${BENCH_DATA}/selfware/boot"
-            cp "${MODEL_DEST}" "${BENCH_DATA}/selfware/boot/"
-            XDG_DATA_HOME="${BENCH_DATA}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"
+            BENCH_BOOT_DIR="$(mktemp -d)"
+            cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
+            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
+              cat "${{ matrix.name }}.boot-bench.json" || true
+              exit 1
+            fi
             python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("Linux x86_64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
-            rm -rf "${BENCH_DATA}"
+            rm -rf "${BENCH_BOOT_DIR}"
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz"
             LLAMA_SHA="648f6f3b93323196db82eacd9739a323e85663f97fb5989d004589da1003477a"
@@ -225,12 +227,14 @@ jobs:
             ./dist/selfware models list --json >/dev/null
             ./dist/selfware models fit --json >/dev/null
             ./dist/bin/llama-server --version
-            BENCH_HOME="$(mktemp -d)"
-            mkdir -p "${BENCH_HOME}/Library/Application Support/selfware/boot"
-            cp "${MODEL_DEST}" "${BENCH_HOME}/Library/Application Support/selfware/boot/"
-            HOME="${BENCH_HOME}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"
+            BENCH_BOOT_DIR="$(mktemp -d)"
+            cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
+            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
+              cat "${{ matrix.name }}.boot-bench.json" || true
+              exit 1
+            fi
             python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("macOS aarch64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
-            rm -rf "${BENCH_HOME}"
+            rm -rf "${BENCH_BOOT_DIR}"
           fi
           cd dist
           zip -ry ../${{ matrix.name }}.zip *
@@ -394,20 +398,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "End-to-end Windows boot --check (FunctionGemma 270M round-trip) failed"
           }
-          $benchLocalAppData = Join-Path $env:RUNNER_TEMP "selfware-bench-appdata"
-          $benchBootDir = Join-Path $benchLocalAppData "selfware\boot"
+          $benchBootDir = Join-Path $env:RUNNER_TEMP "selfware-bench-boot"
           New-Item -ItemType Directory -Force -Path $benchBootDir | Out-Null
           Copy-Item -Path $modelDest -Destination (Join-Path $benchBootDir "functiongemma-270m-it-UD-Q6_K_XL.gguf") -Force
-          $prevLocalAppData = $env:LOCALAPPDATA
-          $env:LOCALAPPDATA = $benchLocalAppData
+          $prevBootDir = $env:SELFWARE_BOOT_DIR
+          $env:SELFWARE_BOOT_DIR = $benchBootDir
           try {
             & .\dist\selfware.exe boot --bench --json | Out-File -FilePath "${{ matrix.name }}.boot-bench.json" -Encoding utf8
             if ($LASTEXITCODE -ne 0) {
+              if (Test-Path "${{ matrix.name }}.boot-bench.json") {
+                Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | Write-Host
+              }
               throw "Windows boot --bench --json failed"
             }
           } finally {
-            $env:LOCALAPPDATA = $prevLocalAppData
-            Remove-Item -Recurse -Force $benchLocalAppData -ErrorAction SilentlyContinue
+            if ($null -eq $prevBootDir) {
+              Remove-Item Env:SELFWARE_BOOT_DIR -ErrorAction SilentlyContinue
+            } else {
+              $env:SELFWARE_BOOT_DIR = $prevBootDir
+            }
+            Remove-Item -Recurse -Force $benchBootDir -ErrorAction SilentlyContinue
           }
           $benchReport = Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | ConvertFrom-Json
           if ($benchReport.axis1_passed -ne 12 -or $benchReport.axis2_passed -ne 16 -or $benchReport.zero_fabrication_passed -ne 8 -or $benchReport.required_tool_routing_passed -lt 7 -or $benchReport.axis4_perf_status -ne "Pass" -or $benchReport.perf_matrix.Count -lt 2) {
