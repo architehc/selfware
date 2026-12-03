@@ -102,6 +102,9 @@ public enum ModelInstallState: Equatable, Sendable {
 public final class LocalModelInstaller: NSObject, ObservableObject {
     @Published public private(set) var states: [String: ModelInstallState] = [:]
 
+    /// Invoked on the main actor immediately after a model finishes downloading and passes SHA-256 verification.
+    public var onModelInstalled: ((String) -> Void)?
+
     private let modelsDirectory: URL
     private var resumeDataByModelId: [String: Data] = [:]
     private var activeTasks: [String: URLSessionDownloadTask] = [:]
@@ -217,6 +220,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             values.isExcludedFromBackup = true
             try? excluded.setResourceValues(values)
             states[modelId] = .installed(sha256Hex: digest, matchesExpected: true)
+            onModelInstalled?(modelId)
         } catch {
             states[modelId] = .failed(reason: "Install error: \(error.localizedDescription)")
         }
@@ -278,23 +282,37 @@ public struct ModelManagerView: View {
     public let airGapHardLock: Bool
     public let jetsamTier: DeviceJetsamTier
     public let physicalRamBytes: UInt64
+    public let onReloadModels: (() -> Void)?
 
     public init(
         installer: LocalModelInstaller,
         airGapHardLock: Bool,
         jetsamTier: DeviceJetsamTier = .detect(),
-        physicalRamBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+        physicalRamBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        onReloadModels: (() -> Void)? = nil
     ) {
         self.installer = installer
         self.airGapHardLock = airGapHardLock
         self.jetsamTier = jetsamTier
         self.physicalRamBytes = physicalRamBytes
+        self.onReloadModels = onReloadModels
     }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 deviceFitCard
+                if let onReloadModels {
+                    Button {
+                        installer.scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
+                        onReloadModels()
+                    } label: {
+                        Label("Scan & Load Local GGUF Weights", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(SelfwarePalette.phiAmber)
+                }
                 ForEach(MobileModelCatalogItem.defaultCohort) { item in
                     modelCard(item)
                 }

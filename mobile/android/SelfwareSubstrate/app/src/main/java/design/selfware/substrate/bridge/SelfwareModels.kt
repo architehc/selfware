@@ -3,6 +3,40 @@ package design.selfware.substrate.bridge
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Safe `#RRGGBB` hex parser falling back deterministically to Selfware Amber (`#E07A24`). */
+object HexColor {
+    const val AMBER_HEX: String = "#E07A24"
+    const val AMBER_ARGB: Long = 0xFFE07A24L
+
+    /** Parses `#RRGGBB` (or 6-digit `RRGGBB`) into an opaque 32-bit ARGB color value (`0xFFRRGGBB`). */
+    fun parseArgb(raw: String?): Long {
+        val cleaned = raw?.trim()?.removePrefix("#") ?: return AMBER_ARGB
+        if (cleaned.length != 6) return AMBER_ARGB
+        val rgb = cleaned.toLongOrNull(16) ?: return AMBER_ARGB
+        return 0xFF000000L or (rgb and 0x00FFFFFFL)
+    }
+
+    /** Returns canonical `#RRGGBB` uppercase hex or `#E07A24` on invalid input. */
+    fun normalize(raw: String?): String {
+        val cleaned = raw?.trim()?.removePrefix("#") ?: return AMBER_HEX
+        if (cleaned.length != 6 || cleaned.toLongOrNull(16) == null) return AMBER_HEX
+        return "#${cleaned.uppercase()}"
+    }
+}
+
+/** Honest inference path identifier reported by `sw_mobile_voice_command`. */
+enum class InferenceMode(val wireValue: String, val displayLabel: String) {
+    NEURAL_LIVE("neural_live", "Neural Live (FunctionGemma + LFM3)"),
+    OFFLINE_DETERMINISTIC("offline_deterministic", "Offline Deterministic");
+
+    companion object {
+        fun fromWire(raw: String?): InferenceMode = when (raw?.trim()?.lowercase()) {
+            "neural_live", "neurallive", "live" -> NEURAL_LIVE
+            else -> OFFLINE_DETERMINISTIC
+        }
+    }
+}
+
 /** Matches `SelfwareMobileConfig.privacy_mode` in `selfware_mobile.h`. */
 enum class PrivacyMode(val wireValue: Byte, val label: String) {
     SOVEREIGN_DEVICE_ONLY(0, "Sovereign Device Only (Air-Gap)"),
@@ -39,7 +73,7 @@ enum class KvPrecision(val wireValue: Byte, val label: String) {
     }
 }
 
-/** Matches `event` in `sw_mobile_on_lifecycle_event(SwHandle* h, uint8_t event, uint8_t thermal_level)`. */
+/** Matches `SW_MOBILE_EVENT_*` in `sw_mobile_on_lifecycle_event(SwMobileHandle* handle, uint32_t event_code)`. */
 enum class MobileLifecycleEvent(val wireValue: Byte) {
     FOREGROUND(0),
     BACKGROUND(1),
@@ -47,7 +81,7 @@ enum class MobileLifecycleEvent(val wireValue: Byte) {
     THERMAL_CHANGE(3)
 }
 
-/** Matches `thermal_level` in `sw_mobile_on_lifecycle_event(SwHandle* h, uint8_t event, uint8_t thermal_level)`. */
+/** Host thermal severity mapped from Android `PowerManager.getCurrentThermalStatus()`. */
 enum class MobileThermalLevel(val wireValue: Byte, val label: String) {
     NOMINAL(0, "Nominal"),
     FAIR(1, "Fair"),
@@ -55,8 +89,9 @@ enum class MobileThermalLevel(val wireValue: Byte, val label: String) {
     CRITICAL(3, "Critical")
 }
 
-/** All 15 native Jetpack Compose declarative widget primitives. */
+/** All 24 native Jetpack Compose declarative widget primitives (15 original + 9 Phase 4 interactive). */
 enum class UiNodeKind(val wireName: String) {
+    // Original 15
     VStack("VStack"),
     HStack("HStack"),
     Card("Card"),
@@ -71,7 +106,17 @@ enum class UiNodeKind(val wireName: String) {
     Toggle("Toggle"),
     Button("Button"),
     Timer("Timer"),
-    VoicePromptButton("VoicePromptButton");
+    VoicePromptButton("VoicePromptButton"),
+    // Phase 4 Interactive 9
+    TabGroup("TabGroup"),
+    Slider("Slider"),
+    ProgressBar("ProgressBar"),
+    BarChart("BarChart"),
+    Checklist("Checklist"),
+    NumberInput("NumberInput"),
+    SegmentedControl("SegmentedControl"),
+    DatePicker("DatePicker"),
+    SearchBar("SearchBar");
 
     companion object {
         fun fromWire(name: String): UiNodeKind =
@@ -79,6 +124,13 @@ enum class UiNodeKind(val wireName: String) {
                 ?: throw IllegalArgumentException("Unsupported UiNodeKind: $name")
     }
 }
+
+data class TabItem(
+    val id: String,
+    val title: String,
+    val icon: String? = null,
+    val content: UiNode
+)
 
 data class UiChartPoint(
     val id: String,
@@ -99,32 +151,73 @@ data class UiNode(
     val title: String? = null,
     val text: String? = null,
     val value: String? = null,
+    val valueKey: String? = null,
     val unit: String? = null,
     val delta: String? = null,
     val placeholder: String? = null,
     val stateKey: String? = null,
+    val collection: String? = null,
     val action: String? = null,
     val prompt: String? = null,
     val durationSeconds: Int? = null,
     val spacing: Float? = null,
     val columns: List<String> = emptyList(),
+    val columnKeys: List<String> = emptyList(),
     val rows: List<List<String>> = emptyList(),
     val items: List<UiListItem> = emptyList(),
     val points: List<UiChartPoint> = emptyList(),
-    val children: List<UiNode> = emptyList()
+    val children: List<UiNode> = emptyList(),
+    // Phase 4 interactive widget properties
+    val tabs: List<TabItem> = emptyList(),
+    val activeTabId: String? = null,
+    val minValue: Double? = null,
+    val maxValue: Double? = null,
+    val stepValue: Double? = null,
+    val goal: Double? = null,
+    val accentHex: String? = null,
+    val xField: String? = null,
+    val yField: String? = null,
+    val maxBars: Int? = null,
+    val labelField: String? = null,
+    val checkedField: String? = null,
+    val toggleActionId: String? = null,
+    val addActionId: String? = null,
+    val options: List<String> = emptyList(),
+    val selected: String? = null,
+    val includeTime: Boolean? = null,
+    val filterFields: List<String> = emptyList()
 ) {
     fun distinctKinds(maxDepth: Int = 32): Set<UiNodeKind> {
         val acc = mutableSetOf(kind)
         if (maxDepth > 0) {
             children.forEach { acc.addAll(it.distinctKinds(maxDepth - 1)) }
+            tabs.forEach { acc.addAll(it.content.distinctKinds(maxDepth - 1)) }
         }
         return acc
     }
 
     fun totalNodeCount(maxDepth: Int = 32): Int {
         if (maxDepth <= 0) return 1
-        return 1 + children.sumOf { it.totalNodeCount(maxDepth - 1) }
+        return 1 +
+            children.sumOf { it.totalNodeCount(maxDepth - 1) } +
+            tabs.sumOf { it.content.totalNodeCount(maxDepth - 1) }
     }
+}
+
+/** Live materialized state returned by `sw_mobile_dispatch_action`, `sw_mobile_voice_command`, and vault queries. */
+data class RenderedAppState(
+    val appId: String,
+    val version: Int = 1,
+    val accentHex: String? = null,
+    val activeTabId: String? = null,
+    val metrics: Map<String, String> = emptyMap(),
+    val progress: Map<String, Double> = emptyMap(),
+    val collections: Map<String, List<Map<String, Any?>>> = emptyMap(),
+    val stateValues: Map<String, Any?> = emptyMap(),
+    val recordCounts: Map<String, Int> = emptyMap()
+) {
+    val stringStateValues: Map<String, String>
+        get() = stateValues.mapValues { (_, v) -> formatScalarValue(v) }
 }
 
 data class MicroAppBundle(
@@ -135,10 +228,15 @@ data class MicroAppBundle(
     val ui: UiNode,
     val state: Map<String, String> = emptyMap(),
     val previousVersions: List<Int> = emptyList(),
-    val updatedAt: String? = null
+    val updatedAt: String? = null,
+    val accentHex: String? = null,
+    val renderedState: RenderedAppState? = null
 ) {
     val canRollback: Boolean
         get() = previousVersions.isNotEmpty() || version > 1
+
+    val effectiveAccentHex: String
+        get() = HexColor.normalize(renderedState?.accentHex ?: accentHex)
 }
 
 data class VerifiedModelEntry(
@@ -183,6 +281,55 @@ data class DeviceProbeReport(
     val gpuBackend: String
 )
 
+/** Response from `sw_mobile_load_models`. */
+data class LoadedModelsReport(
+    val ok: Boolean,
+    val modelsDir: String,
+    val routerReady: Boolean,
+    val builderReady: Boolean,
+    val backend: String,
+    val kvPrecision: KvPrecision,
+    val verifiedModels: List<VerifiedModelEntry> = emptyList(),
+    val memoryMode: String = "offline",
+    val error: String? = null
+) {
+    val isNeuralLiveReady: Boolean
+        get() = routerReady && builderReady
+}
+
+/** Response from `sw_mobile_voice_command`. */
+data class VoiceCommandResult(
+    val ok: Boolean,
+    val inferenceMode: InferenceMode,
+    val toolName: String,
+    val spokenReply: String,
+    val activeAppId: String? = null,
+    val bundle: MicroAppBundle? = null,
+    val renderedState: RenderedAppState? = null,
+    val privacyLedger: PrivacyLedger? = null,
+    val timingsMs: Map<String, Double> = emptyMap(),
+    val error: String? = null
+)
+
+/** Response from `sw_mobile_dispatch_action`. */
+data class ActionDispatchResult(
+    val ok: Boolean,
+    val appId: String,
+    val actionId: String,
+    val renderedState: RenderedAppState,
+    val spokenReply: String? = null,
+    val exportPath: String? = null,
+    val error: String? = null
+)
+
+internal fun formatScalarValue(raw: Any?): String = when (raw) {
+    null, JSONObject.NULL -> ""
+    is Boolean -> if (raw) "true" else "false"
+    is Double -> if (raw % 1.0 == 0.0 && kotlin.math.abs(raw) < 1e15) raw.toLong().toString() else raw.toString()
+    is Float -> if (raw % 1.0f == 0.0f) raw.toLong().toString() else raw.toString()
+    else -> raw.toString()
+}
+
 /**
  * Dependency-free JSON decoder supporting both snake_case (Rust `serde_json` default)
  * and camelCase keys for all C-ABI JSON payloads.
@@ -195,11 +342,19 @@ object SelfwareJsonParser {
             throw IllegalStateException(root.optString("error", "Rust mobile core returned error"))
         }
         val bundleObj = root.optJSONObject("bundle") ?: root
-        val parsed = parseMicroAppBundleObject(bundleObj)
+        var parsed = parseMicroAppBundleObject(bundleObj)
         val snapArr = root.optJSONArray("snapshot_versions")
         if (snapArr != null && parsed.previousVersions.isEmpty()) {
             val versions = List(snapArr.length()) { i -> snapArr.optInt(i) }
-            return parsed.copy(previousVersions = versions)
+            parsed = parsed.copy(previousVersions = versions)
+        }
+        val envelopeStateObj = root.optJSONObject("rendered_state") ?: root.optJSONObject("renderedState")
+        if (envelopeStateObj != null && parsed.renderedState == null) {
+            val state = parseRenderedAppStateObject(envelopeStateObj)
+            parsed = parsed.copy(
+                renderedState = state,
+                accentHex = parsed.accentHex ?: state.accentHex
+            )
         }
         return parsed
     }
@@ -219,7 +374,8 @@ object SelfwareJsonParser {
                         name = item.firstString("title", "name") ?: "Micro-App",
                         version = item.optInt("version", 1),
                         summary = item.firstString("description", "summary") ?: "",
-                        ui = UiNode(id = "placeholder-$idx", kind = UiNodeKind.VStack)
+                        ui = UiNode(id = "placeholder-$idx", kind = UiNodeKind.VStack),
+                        accentHex = item.firstString("accent_hex", "accentHex")
                     )
                 }
             }
@@ -245,17 +401,22 @@ object SelfwareJsonParser {
             val keys = st.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                stateMap[k] = st.opt(k)?.toString() ?: ""
+                stateMap[k] = formatScalarValue(st.opt(k))
             }
         }
 
         val prevVersions = mutableListOf<Int>()
-        val prevArr = obj.optJSONArray("previous_versions") ?: obj.optJSONArray("previousVersions")
+        val prevArr = obj.optJSONArray("previous_versions")
+            ?: obj.optJSONArray("previousVersions")
+            ?: obj.optJSONArray("snapshot_versions")
         if (prevArr != null) {
             for (i in 0 until prevArr.length()) {
                 prevVersions.add(prevArr.optInt(i))
             }
         }
+
+        val renderedState = (obj.optJSONObject("rendered_state") ?: obj.optJSONObject("renderedState"))
+            ?.let { parseRenderedAppStateObject(it) }
 
         return MicroAppBundle(
             appId = appId,
@@ -265,7 +426,9 @@ object SelfwareJsonParser {
             ui = parseUiNode(uiObj),
             state = stateMap,
             previousVersions = prevVersions,
-            updatedAt = obj.firstString("updated_at", "updatedAt")
+            updatedAt = obj.firstString("updated_at", "updatedAt"),
+            accentHex = obj.firstString("accent_hex", "accentHex") ?: renderedState?.accentHex,
+            renderedState = renderedState
         )
     }
 
@@ -277,12 +440,22 @@ object SelfwareJsonParser {
         val id = obj.firstString("id") ?: "${kind.wireName}-${title ?: obj.hashCode()}"
 
         val columns = mutableListOf<String>()
+        val columnKeys = mutableListOf<String>()
         (obj.optJSONArray("columns") ?: obj.optJSONArray("headers"))?.let { arr ->
             for (i in 0 until arr.length()) {
                 val entry = arr.opt(i)
                 when (entry) {
-                    is JSONObject -> columns.add(entry.firstString("label", "key") ?: "")
-                    else -> columns.add(arr.optString(i))
+                    is JSONObject -> {
+                        val lbl = entry.firstString("label", "key") ?: ""
+                        val key = entry.firstString("key", "label") ?: lbl
+                        columns.add(lbl)
+                        columnKeys.add(key)
+                    }
+                    else -> {
+                        val s = arr.optString(i)
+                        columns.add(s)
+                        columnKeys.add(s)
+                    }
                 }
             }
         }
@@ -301,7 +474,7 @@ object SelfwareJsonParser {
                 val raw = arr.opt(i)
                 when (raw) {
                     is JSONObject -> {
-                        val itemTitle = raw.optString("title")
+                        val itemTitle = raw.firstString("title", "label") ?: ""
                         items.add(
                             UiListItem(
                                 id = raw.firstString("id") ?: "$id-item-$i",
@@ -342,10 +515,41 @@ object SelfwareJsonParser {
             obj.optJSONObject("item_template")?.let { children.add(parseUiNode(it)) }
         }
 
+        val tabs = mutableListOf<TabItem>()
+        obj.optJSONArray("tabs")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val t = arr.optJSONObject(i) ?: continue
+                val contentObj = t.optJSONObject("content") ?: continue
+                tabs.add(
+                    TabItem(
+                        id = t.firstString("id") ?: "tab-$i",
+                        title = t.firstString("title", "label") ?: "Tab ${i + 1}",
+                        icon = t.firstString("icon"),
+                        content = parseUiNode(contentObj)
+                    )
+                )
+            }
+        }
+
+        val options = mutableListOf<String>()
+        obj.optJSONArray("options")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                options.add(arr.optString(i))
+            }
+        }
+
+        val filterFields = mutableListOf<String>()
+        (obj.optJSONArray("filter_fields") ?: obj.optJSONArray("filterFields"))?.let { arr ->
+            for (i in 0 until arr.length()) {
+                filterFields.add(arr.optString(i))
+            }
+        }
+
+        val valueKey = obj.firstString("value_key", "valueKey")
         val rawValue = when {
-            obj.has("value") && !obj.isNull("value") -> obj.opt("value")?.toString()
-            obj.has("default_value") && !obj.isNull("default_value") -> obj.opt("default_value")?.toString()
-            obj.has("value_key") && !obj.isNull("value_key") -> obj.optString("value_key")
+            obj.has("value") && !obj.isNull("value") -> formatScalarValue(obj.opt("value"))
+            obj.has("default_value") && !obj.isNull("default_value") -> formatScalarValue(obj.opt("default_value"))
+            valueKey != null -> valueKey
             else -> null
         }
         val duration = when {
@@ -360,25 +564,240 @@ object SelfwareJsonParser {
             title = title,
             text = obj.firstString("text", "content", "markdown", "subtitle"),
             value = rawValue,
+            valueKey = valueKey,
             unit = obj.firstString("unit"),
             delta = obj.firstString("delta", "trend_key"),
             placeholder = obj.firstString("placeholder"),
-            stateKey = obj.firstString("state_key", "stateKey", "field_key", "collection_key", "series_key"),
+            stateKey = obj.firstString(
+                "field",
+                "field_key",
+                "state_key",
+                "stateKey",
+                "collection",
+                "collection_key",
+                "target_collection",
+                "series_key"
+            ),
+            collection = obj.firstString("collection", "collection_key", "target_collection", "series_key"),
             action = obj.firstString("action", "action_id", "submit_action_id", "on_complete_action_id"),
             prompt = obj.firstString("prompt", "prompt_hint"),
             durationSeconds = duration,
             spacing = if (obj.has("spacing")) obj.optDouble("spacing").toFloat() else null,
             columns = columns,
+            columnKeys = columnKeys,
             rows = rows,
             items = items,
             points = points,
-            children = children
+            children = children,
+            tabs = tabs,
+            activeTabId = obj.firstString("active_tab_id", "activeTabId"),
+            minValue = obj.firstNullableDouble("min", "min_value", "minValue"),
+            maxValue = obj.firstNullableDouble("max", "max_value", "maxValue"),
+            stepValue = obj.firstNullableDouble("step", "step_value", "stepValue"),
+            goal = obj.firstNullableDouble("goal"),
+            accentHex = obj.firstString("accent_hex", "accentHex"),
+            xField = obj.firstString("x_field", "xField"),
+            yField = obj.firstString("y_field", "yField"),
+            maxBars = obj.firstNullableInt("max_bars", "maxBars"),
+            labelField = obj.firstString("label_field", "labelField"),
+            checkedField = obj.firstString("checked_field", "checkedField"),
+            toggleActionId = obj.firstString("toggle_action_id", "toggleActionId"),
+            addActionId = obj.firstString("add_action_id", "addActionId"),
+            options = options,
+            selected = obj.firstString("selected"),
+            includeTime = obj.firstNullableBool("include_time", "includeTime"),
+            filterFields = filterFields
         )
+    }
+
+    fun parseRenderedAppState(json: String): RenderedAppState =
+        parseRenderedAppStateObject(JSONObject(json))
+
+    private fun parseRenderedAppStateObject(obj: JSONObject): RenderedAppState {
+        val metrics = mutableMapOf<String, String>()
+        obj.optJSONObject("metrics")?.let { m ->
+            val keys = m.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                metrics[k] = formatScalarValue(m.opt(k))
+            }
+        }
+
+        val progress = mutableMapOf<String, Double>()
+        obj.optJSONObject("progress")?.let { p ->
+            val keys = p.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = p.optDouble(k, Double.NaN)
+                if (!v.isNaN()) progress[k] = v
+            }
+        }
+
+        val collections = mutableMapOf<String, List<Map<String, Any?>>>()
+        obj.optJSONObject("collections")?.let { cols ->
+            val keys = cols.keys()
+            while (keys.hasNext()) {
+                val colName = keys.next()
+                val arr = cols.optJSONArray(colName) ?: continue
+                val records = mutableListOf<Map<String, Any?>>()
+                for (i in 0 until arr.length()) {
+                    val recObj = arr.optJSONObject(i) ?: continue
+                    records.add(recObj.toKotlinMap())
+                }
+                collections[colName] = records
+            }
+        }
+
+        val stateValues = (obj.optJSONObject("state_values") ?: obj.optJSONObject("stateValues"))
+            ?.toKotlinMap()
+            ?: emptyMap()
+
+        val recordCounts = mutableMapOf<String, Int>()
+        (obj.optJSONObject("record_counts") ?: obj.optJSONObject("recordCounts"))?.let { rc ->
+            val keys = rc.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                recordCounts[k] = rc.optInt(k, 0)
+            }
+        }
+
+        return RenderedAppState(
+            appId = obj.firstString("app_id", "appId") ?: "",
+            version = obj.optInt("version", 1),
+            accentHex = obj.firstString("accent_hex", "accentHex"),
+            activeTabId = obj.firstString("active_tab_id", "activeTabId"),
+            metrics = metrics,
+            progress = progress,
+            collections = collections,
+            stateValues = stateValues,
+            recordCounts = recordCounts
+        )
+    }
+
+    fun parseLoadedModelsReport(json: String): LoadedModelsReport {
+        val obj = JSONObject(json)
+        val models = mutableListOf<VerifiedModelEntry>()
+        (obj.optJSONArray("verified_models") ?: obj.optJSONArray("verifiedModels"))?.let { arr ->
+            for (i in 0 until arr.length()) {
+                when (val raw = arr.opt(i)) {
+                    is JSONObject -> models.add(parseVerifiedModelEntry(raw, i))
+                    is String -> models.add(
+                        VerifiedModelEntry(
+                            id = raw,
+                            name = raw,
+                            filename = if (raw.endsWith(".gguf")) raw else "$raw.gguf",
+                            role = "verified-local-model",
+                            quantization = "gguf",
+                            sizeBytes = 0L,
+                            sha256 = "",
+                            sha256Verified = true,
+                            loaded = true
+                        )
+                    )
+                }
+            }
+        }
+
+        return LoadedModelsReport(
+            ok = obj.optBoolean("ok", false),
+            modelsDir = obj.firstString("models_dir", "modelsDir") ?: "",
+            routerReady = obj.firstBool("router_ready", "routerReady", defaultValue = false),
+            builderReady = obj.firstBool("builder_ready", "builderReady", defaultValue = false),
+            backend = obj.firstString("backend") ?: "cpu",
+            kvPrecision = KvPrecision.fromJsonAny(obj.opt("kv_precision") ?: obj.opt("kvPrecision")),
+            verifiedModels = models,
+            memoryMode = obj.firstString("memory_mode", "memoryMode") ?: "offline",
+            error = obj.firstString("error")
+        )
+    }
+
+    fun parseVoiceCommandResult(json: String): VoiceCommandResult {
+        val obj = JSONObject(json)
+        val renderedState = (obj.optJSONObject("rendered_state") ?: obj.optJSONObject("renderedState"))
+            ?.let { parseRenderedAppStateObject(it) }
+        val snapVersions = obj.optJSONArray("snapshot_versions")?.let { arr ->
+            List(arr.length()) { i -> arr.optInt(i) }
+        } ?: emptyList()
+        val bundle = obj.optJSONObject("bundle")?.let { bObj ->
+            val parsed = parseMicroAppBundleObject(bObj)
+            parsed.copy(
+                previousVersions = parsed.previousVersions.ifEmpty { snapVersions },
+                renderedState = parsed.renderedState ?: renderedState,
+                accentHex = parsed.accentHex ?: renderedState?.accentHex
+            )
+        }
+        val ledger = (obj.optJSONObject("privacy_ledger") ?: obj.optJSONObject("privacyLedger"))
+            ?.let { parsePrivacyLedgerObject(obj, it) }
+
+        val timings = mutableMapOf<String, Double>()
+        (obj.optJSONObject("timings_ms") ?: obj.optJSONObject("timingsMs"))?.let { tObj ->
+            val keys = tObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = tObj.optDouble(k, Double.NaN)
+                if (!v.isNaN()) timings[k] = v
+            }
+        }
+
+        return VoiceCommandResult(
+            ok = obj.optBoolean("ok", false),
+            inferenceMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode")),
+            toolName = obj.firstString("tool_name", "toolName") ?: "",
+            spokenReply = obj.firstString("spoken_reply", "spokenReply") ?: "",
+            activeAppId = obj.firstString("active_app_id", "activeAppId") ?: bundle?.appId,
+            bundle = bundle,
+            renderedState = renderedState,
+            privacyLedger = ledger,
+            timingsMs = timings,
+            error = obj.firstString("error")
+        )
+    }
+
+    fun parseActionDispatchResult(json: String): ActionDispatchResult {
+        val obj = JSONObject(json)
+        val appId = obj.firstString("app_id", "appId") ?: ""
+        val renderedObj = obj.optJSONObject("rendered_state") ?: obj.optJSONObject("renderedState")
+        val renderedState = renderedObj?.let { parseRenderedAppStateObject(it) } ?: RenderedAppState(appId = appId)
+        return ActionDispatchResult(
+            ok = obj.optBoolean("ok", false),
+            appId = appId,
+            actionId = obj.firstString("action_id", "actionId") ?: "",
+            renderedState = renderedState,
+            spokenReply = obj.firstString("spoken_reply", "spokenReply"),
+            exportPath = obj.firstString("export_path", "exportPath"),
+            error = obj.firstString("error")
+        )
+    }
+
+    fun encodeActionPayload(
+        actionId: String,
+        inputs: Map<String, Any?> = emptyMap(),
+        searchQuery: String? = null,
+        activeTab: String? = null
+    ): String {
+        val payload = JSONObject()
+        payload.put("action_id", actionId)
+        val inputsObj = JSONObject()
+        for ((key, value) in inputs) {
+            inputsObj.put(key, toJsonCompatible(value))
+        }
+        payload.put("inputs", inputsObj)
+        if (searchQuery != null) {
+            payload.put("search_query", searchQuery)
+        }
+        if (activeTab != null) {
+            payload.put("active_tab", activeTab)
+        }
+        return payload.toString()
     }
 
     fun parsePrivacyLedger(json: String): PrivacyLedger {
         val root = JSONObject(json)
         val obj = root.optJSONObject("ledger") ?: root
+        return parsePrivacyLedgerObject(root, obj)
+    }
+
+    private fun parsePrivacyLedgerObject(root: JSONObject, obj: JSONObject): PrivacyLedger {
         val rawMode = obj.opt("privacy_mode") ?: obj.opt("privacyMode")
         val mode = when (rawMode) {
             is Number -> PrivacyMode.fromWire(rawMode.toInt())
@@ -394,21 +813,7 @@ object SelfwareJsonParser {
         (obj.optJSONArray("verified_models") ?: obj.optJSONArray("active_models") ?: obj.optJSONArray("activeModels"))?.let { arr ->
             for (i in 0 until arr.length()) {
                 val m = arr.optJSONObject(i) ?: continue
-                val modelId = m.firstString("model_id", "id") ?: "local-model-$i"
-                val filename = m.optString("filename", "$modelId.gguf")
-                models.add(
-                    VerifiedModelEntry(
-                        id = modelId,
-                        name = m.firstString("name") ?: modelId,
-                        filename = filename,
-                        role = m.optString("role", "verified-local-model"),
-                        quantization = m.firstString("quantization", "quant_format") ?: "unknown",
-                        sizeBytes = m.firstLong("size_bytes", "sizeBytes", defaultValue = 0L),
-                        sha256 = m.optString("sha256", ""),
-                        sha256Verified = m.firstBool("sha256_verified", "sha256Verified", defaultValue = false),
-                        loaded = m.optBoolean("loaded", true)
-                    )
-                )
+                models.add(parseVerifiedModelEntry(m, i))
             }
         }
 
@@ -426,6 +831,22 @@ object SelfwareJsonParser {
             vaultEncrypted = obj.firstBool("vault_encrypted", "vaultEncrypted", defaultValue = true),
             activeModels = models,
             lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp")
+        )
+    }
+
+    private fun parseVerifiedModelEntry(m: JSONObject, idx: Int): VerifiedModelEntry {
+        val modelId = m.firstString("model_id", "id") ?: "local-model-$idx"
+        val filename = m.optString("filename", "$modelId.gguf")
+        return VerifiedModelEntry(
+            id = modelId,
+            name = m.firstString("name") ?: modelId,
+            filename = filename,
+            role = m.optString("role", "verified-local-model"),
+            quantization = m.firstString("quantization", "quant_format") ?: "unknown",
+            sizeBytes = m.firstLong("size_bytes", "sizeBytes", defaultValue = 0L),
+            sha256 = m.optString("sha256", ""),
+            sha256Verified = m.firstBool("sha256_verified", "sha256Verified", defaultValue = false),
+            loaded = m.optBoolean("loaded", true)
         )
     }
 
@@ -458,6 +879,43 @@ object SelfwareJsonParser {
         )
     }
 
+    private fun toJsonCompatible(value: Any?): Any = when (value) {
+        null -> JSONObject.NULL
+        is Boolean, is Int, is Long, is Double, is Float, is String -> value
+        is Map<*, *> -> JSONObject().apply {
+            for ((k, v) in value) {
+                if (k != null) put(k.toString(), toJsonCompatible(v))
+            }
+        }
+        is Collection<*> -> JSONArray().apply {
+            for (item in value) put(toJsonCompatible(item))
+        }
+        else -> value.toString()
+    }
+
+    private fun JSONObject.toKotlinMap(): Map<String, Any?> {
+        val out = mutableMapOf<String, Any?>()
+        val keys = keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = opt(k)
+            out[k] = when (v) {
+                JSONObject.NULL -> null
+                is JSONObject -> v.toKotlinMap()
+                is JSONArray -> List(v.length()) { idx ->
+                    val el = v.opt(idx)
+                    when (el) {
+                        JSONObject.NULL -> null
+                        is JSONObject -> el.toKotlinMap()
+                        else -> el
+                    }
+                }
+                else -> v
+            }
+        }
+        return out
+    }
+
     private fun JSONObject.firstString(vararg keys: String): String? {
         for (k in keys) {
             if (has(k) && !isNull(k)) {
@@ -482,6 +940,13 @@ object SelfwareJsonParser {
         return defaultValue
     }
 
+    private fun JSONObject.firstNullableInt(vararg keys: String): Int? {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) return optInt(k)
+        }
+        return null
+    }
+
     private fun JSONObject.firstDouble(vararg keys: String, defaultValue: Double): Double {
         for (k in keys) {
             if (has(k) && !isNull(k)) return optDouble(k, defaultValue)
@@ -489,10 +954,27 @@ object SelfwareJsonParser {
         return defaultValue
     }
 
+    private fun JSONObject.firstNullableDouble(vararg keys: String): Double? {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) {
+                val v = optDouble(k, Double.NaN)
+                if (!v.isNaN()) return v
+            }
+        }
+        return null
+    }
+
     private fun JSONObject.firstBool(vararg keys: String, defaultValue: Boolean): Boolean {
         for (k in keys) {
             if (has(k) && !isNull(k)) return optBoolean(k, defaultValue)
         }
         return defaultValue
+    }
+
+    private fun JSONObject.firstNullableBool(vararg keys: String): Boolean? {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) return optBoolean(k)
+        }
+        return null
     }
 }

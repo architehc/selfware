@@ -4,86 +4,222 @@ import SelfwareSubstrateUI
 import XCTest
 
 final class UiNodeDecodingTests: XCTestCase {
-    func testDecodesFullMicroAppBundleWithAll15WidgetKinds() throws {
+    func testDecodesFullMicroAppBundleWithAll24WidgetKinds() throws {
         let json = """
         {
-          "app_id": "sovereign-lab-tracker",
-          "name": "Lab Telemetry Tracker",
+          "app_id": "sovereign-migraine-morph",
+          "name": "Private Migraine & Lab Tracker",
           "version": 3,
-          "summary": "Offline voice-built personal measurement dashboard",
+          "accent_hex": "#7C3AED",
+          "summary": "Offline voice-built personal measurement dashboard with all 24 widgets",
           "previous_versions": [1, 2],
-          "updated_at": "2026-12-02T23:45:00Z",
+          "updated_at": "2026-12-03T13:30:00Z",
           "state": {
             "notes": "Baseline calibrated",
-            "alerts_enabled": "true"
+            "alerts_enabled": "true",
+            "severity": "6"
           },
           "ui": {
             "id": "root-vstack",
-            "kind": "VStack",
+            "type": "VStack",
             "spacing": 12,
             "children": [
               {
-                "id": "hero-card",
-                "kind": "Card",
-                "title": "Overview",
-                "children": [
+                "type": "SearchBar",
+                "id": "search-entries",
+                "placeholder": "Search triggers or notes...",
+                "target_collection": "entries",
+                "filter_fields": ["title", "trigger", "notes"]
+              },
+              {
+                "type": "TabGroup",
+                "id": "main-tabs",
+                "active_tab_id": "overview",
+                "tabs": [
                   {
-                    "id": "intro-text",
-                    "kind": "Text",
-                    "text": "Strictly local encrypted micro-app."
+                    "id": "overview",
+                    "title": "Overview",
+                    "icon": "dashboard",
+                    "content": {
+                      "id": "overview-stack",
+                      "type": "VStack",
+                      "children": [
+                        {
+                          "id": "hero-card",
+                          "type": "Card",
+                          "title": "Overview",
+                          "children": [
+                            {
+                              "id": "intro-text",
+                              "type": "Text",
+                              "text": "Strictly local encrypted micro-app."
+                            },
+                            {
+                              "id": "notes-md",
+                              "type": "Markdown",
+                              "text": "**Status:** 100% on-device with `RotatedQ4_0` KV."
+                            },
+                            {
+                              "id": "metrics-row",
+                              "type": "HStack",
+                              "spacing": 8,
+                              "children": [
+                                {
+                                  "id": "metric-toks",
+                                  "type": "Metric",
+                                  "title": "Avg Pain",
+                                  "value_key": "avg_pain",
+                                  "value": "6.0",
+                                  "unit": "/10",
+                                  "delta": "-0.8"
+                                },
+                                {
+                                  "id": "metric-kv",
+                                  "type": "Metric",
+                                  "title": "Total Entries",
+                                  "value_key": "total_entries",
+                                  "value": "3",
+                                  "unit": "logs"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "ProgressBar",
+                              "id": "hydration-goal",
+                              "label": "Daily Relief Protocol",
+                              "value_key": "daily_goal",
+                              "goal": 100,
+                              "unit": "%",
+                              "accent_hex": "#10B981"
+                            }
+                          ]
+                        },
+                        {
+                          "id": "trend-chart",
+                          "type": "LineChart",
+                          "title": "Latency (ms)",
+                          "unit": "ms",
+                          "points": [
+                            { "label": "T-3", "value": 26.4 },
+                            { "label": "T-2", "value": 24.1 },
+                            { "label": "T-1", "value": 23.5 }
+                          ]
+                        },
+                        {
+                          "type": "BarChart",
+                          "id": "severity-bars",
+                          "title": "14-Day Severity",
+                          "collection": "entries",
+                          "x_field": "date",
+                          "y_field": "severity",
+                          "max_bars": 14
+                        }
+                      ]
+                    }
                   },
                   {
-                    "id": "notes-md",
-                    "kind": "Markdown",
-                    "text": "**Status:** 100% on-device with `RotatedQ4_0` KV."
-                  },
-                  {
-                    "id": "metrics-row",
-                    "kind": "HStack",
-                    "spacing": 8,
-                    "children": [
-                      {
-                        "id": "metric-toks",
-                        "kind": "Metric",
-                        "title": "Decode Speed",
-                        "value": "42.5",
-                        "unit": "tok/s",
-                        "delta": "+4.1%"
-                      },
-                      {
-                        "id": "metric-kv",
-                        "kind": "Metric",
-                        "title": "KV Footprint",
-                        "value": "48",
-                        "unit": "MiB"
-                      }
-                    ]
+                    "id": "log",
+                    "title": "Log",
+                    "icon": "log",
+                    "content": {
+                      "id": "log-stack",
+                      "type": "VStack",
+                      "children": [
+                        {
+                          "id": "settings-form",
+                          "type": "Form",
+                          "title": "Log Entry",
+                          "action_id": "log_entry",
+                          "text": "Save Locally",
+                          "children": [
+                            {
+                              "type": "Slider",
+                              "id": "severity-slider",
+                              "label": "Pain Severity",
+                              "field": "severity",
+                              "min": 1,
+                              "max": 10,
+                              "step": 1,
+                              "value": 6,
+                              "unit": "/10",
+                              "action_id": "set_severity"
+                            },
+                            {
+                              "type": "NumberInput",
+                              "id": "med-dose",
+                              "label": "Medication Dose",
+                              "field": "dose_mg",
+                              "placeholder": "200",
+                              "min": 0,
+                              "max": 2000,
+                              "step": 50,
+                              "unit": "mg"
+                            },
+                            {
+                              "type": "SegmentedControl",
+                              "id": "aura-level",
+                              "label": "Aura Intensity",
+                              "field": "aura",
+                              "options": ["Low", "Med", "High"],
+                              "selected": "Med",
+                              "action_id": "set_aura"
+                            },
+                            {
+                              "type": "DatePicker",
+                              "id": "onset-time",
+                              "label": "Onset Time",
+                              "field": "onset_at",
+                              "include_time": true
+                            },
+                            {
+                              "id": "note-input",
+                              "type": "TextInput",
+                              "title": "Trigger Notes",
+                              "placeholder": "Add encrypted note",
+                              "state_key": "notes"
+                            },
+                            {
+                              "id": "alert-toggle",
+                              "type": "Toggle",
+                              "title": "Enable Local Alerts",
+                              "state_key": "alerts_enabled"
+                            },
+                            {
+                              "id": "export-btn",
+                              "type": "Button",
+                              "title": "Export Encrypted Snapshot",
+                              "action_id": "export_snapshot"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "Checklist",
+                          "id": "relief-checklist",
+                          "title": "Relief Checklist",
+                          "collection": "relief_steps",
+                          "label_field": "label",
+                          "checked_field": "done",
+                          "toggle_action_id": "toggle_step",
+                          "add_action_id": "add_step"
+                        }
+                      ]
+                    }
                   }
                 ]
               },
               {
-                "id": "trend-chart",
-                "kind": "LineChart",
-                "title": "Latency (ms)",
-                "unit": "ms",
-                "points": [
-                  { "label": "T-3", "value": 26.4 },
-                  { "label": "T-2", "value": 24.1 },
-                  { "label": "T-1", "value": 23.5 }
-                ]
-              },
-              {
                 "id": "recent-list",
-                "kind": "List",
+                "type": "List",
                 "title": "Snapshots",
+                "collection": "entries",
                 "items": [
-                  { "id": "s1", "title": "Snapshot v3", "subtitle": "Added countdown timer", "badge": "ACTIVE" },
+                  { "id": "s1", "title": "Snapshot v3", "subtitle": "Added 9 interactive widgets", "badge": "ACTIVE" },
                   { "id": "s2", "title": "Snapshot v2", "subtitle": "Added latency table", "badge": "STORED" }
                 ]
               },
               {
                 "id": "budget-table",
-                "kind": "Table",
+                "type": "Table",
                 "title": "Device Budgets",
                 "columns": ["Tier", "KV", "Context"],
                 "rows": [
@@ -93,44 +229,17 @@ final class UiNodeDecodingTests: XCTestCase {
                 ]
               },
               {
-                "id": "settings-form",
-                "kind": "Form",
-                "title": "Controls",
-                "action": "save_settings",
-                "text": "Save Locally",
-                "children": [
-                  {
-                    "id": "note-input",
-                    "kind": "TextInput",
-                    "title": "Note",
-                    "placeholder": "Add encrypted note",
-                    "state_key": "notes"
-                  },
-                  {
-                    "id": "alert-toggle",
-                    "kind": "Toggle",
-                    "title": "Enable Local Alerts",
-                    "state_key": "alerts_enabled"
-                  },
-                  {
-                    "id": "export-btn",
-                    "kind": "Button",
-                    "title": "Export Encrypted Snapshot",
-                    "action": "export_snapshot"
-                  }
-                ]
-              },
-              {
                 "id": "focus-timer",
-                "kind": "Timer",
-                "title": "Protocol Timer",
-                "duration_seconds": 90
+                "type": "Timer",
+                "title": "Rest Timer",
+                "duration_seconds": 90,
+                "action_id": "save_rest_session"
               },
               {
                 "id": "voice-edit",
-                "kind": "VoicePromptButton",
+                "type": "VoicePromptButton",
                 "title": "Refine by Voice",
-                "prompt": "Add a weekly comparison chart"
+                "prompt": "Add a weekly trigger breakdown"
               }
             ]
           }
@@ -140,18 +249,206 @@ final class UiNodeDecodingTests: XCTestCase {
         let data = try XCTUnwrap(json.data(using: .utf8))
         let bundle = try JSONDecoder().decode(MicroAppBundle.self, from: data)
 
-        XCTAssertEqual(bundle.appId, "sovereign-lab-tracker")
-        XCTAssertEqual(bundle.name, "Lab Telemetry Tracker")
+        XCTAssertEqual(bundle.appId, "sovereign-migraine-morph")
+        XCTAssertEqual(bundle.name, "Private Migraine & Lab Tracker")
         XCTAssertEqual(bundle.version, 3)
+        XCTAssertEqual(bundle.accentHex, "#7C3AED")
         XCTAssertEqual(bundle.previousVersions, [1, 2])
         XCTAssertTrue(bundle.canRollback)
         XCTAssertEqual(bundle.state["alerts_enabled"], "true")
 
-        // Verify every single one of the 15 declarative widget kinds decoded cleanly.
+        // Verify every single one of the 24 declarative widget kinds decoded cleanly.
         let decodedKinds = bundle.ui.distinctKinds()
         XCTAssertEqual(decodedKinds, Set(UiNodeKind.allCases))
-        XCTAssertEqual(decodedKinds.count, 15)
-        XCTAssertEqual(bundle.ui.totalNodeCount(), 16)
+        XCTAssertEqual(decodedKinds.count, 24)
+        XCTAssertGreaterThanOrEqual(bundle.ui.totalNodeCount(), 26)
+
+        // Spot-check newly added Phase 4 widget properties.
+        let searchBar = bundle.ui.children[0]
+        XCTAssertEqual(searchBar.kind, .searchBar)
+        XCTAssertEqual(searchBar.collection, "entries")
+        XCTAssertEqual(searchBar.filterFields, ["title", "trigger", "notes"])
+
+        let tabGroup = bundle.ui.children[1]
+        XCTAssertEqual(tabGroup.kind, .tabGroup)
+        XCTAssertEqual(tabGroup.activeTabId, "overview")
+        XCTAssertEqual(tabGroup.tabs.count, 2)
+        XCTAssertEqual(tabGroup.tabs[0].icon, "dashboard")
+
+        let logForm = tabGroup.tabs[1].content.children[0]
+        XCTAssertEqual(logForm.kind, .form)
+        let slider = logForm.children[0]
+        XCTAssertEqual(slider.kind, .slider)
+        XCTAssertEqual(slider.stateKey, "severity")
+        XCTAssertEqual(slider.minValue, 1.0)
+        XCTAssertEqual(slider.maxValue, 10.0)
+        XCTAssertEqual(slider.stepValue, 1.0)
+        XCTAssertEqual(slider.unit, "/10")
+        XCTAssertEqual(slider.action, "set_severity")
+
+        let numberInput = logForm.children[1]
+        XCTAssertEqual(numberInput.kind, .numberInput)
+        XCTAssertEqual(numberInput.unit, "mg")
+        XCTAssertEqual(numberInput.stepValue, 50.0)
+
+        let segmented = logForm.children[2]
+        XCTAssertEqual(segmented.kind, .segmentedControl)
+        XCTAssertEqual(segmented.options, ["Low", "Med", "High"])
+        XCTAssertEqual(segmented.selected, "Med")
+
+        let datePicker = logForm.children[3]
+        XCTAssertEqual(datePicker.kind, .datePicker)
+        XCTAssertEqual(datePicker.includeTime, true)
+
+        let checklist = tabGroup.tabs[1].content.children[1]
+        XCTAssertEqual(checklist.kind, .checklist)
+        XCTAssertEqual(checklist.collection, "relief_steps")
+        XCTAssertEqual(checklist.labelField, "label")
+        XCTAssertEqual(checklist.checkedField, "done")
+        XCTAssertEqual(checklist.toggleActionId, "toggle_step")
+        XCTAssertEqual(checklist.addActionId, "add_step")
+    }
+
+    func testDecodesRenderedAppStateVoiceCommandAndActionDispatchResults() throws {
+        let renderedStateJson = """
+        {
+          "app_id": "migraine_tracker",
+          "version": 1,
+          "accent_hex": "#7C3AED",
+          "active_tab_id": "overview",
+          "metrics": { "avg_pain": "6.0", "total_entries": "3" },
+          "progress": { "daily_goal": 0.75 },
+          "collections": {
+            "entries": [
+              { "id": "e1", "severity": 6, "trigger": "screens" },
+              { "id": "e2", "severity": 4, "trigger": "dehydration" }
+            ]
+          },
+          "state_values": { "severity": 6, "aura": "Med" },
+          "record_counts": { "entries": 3 }
+        }
+        """
+
+        let renderedState = try JSONDecoder().decode(
+            RenderedAppState.self,
+            from: XCTUnwrap(renderedStateJson.data(using: .utf8))
+        )
+        XCTAssertEqual(renderedState.appId, "migraine_tracker")
+        XCTAssertEqual(renderedState.version, 1)
+        XCTAssertEqual(renderedState.accentHex, "#7C3AED")
+        XCTAssertEqual(renderedState.activeTabId, "overview")
+        XCTAssertEqual(renderedState.metrics["avg_pain"], "6.0")
+        XCTAssertEqual(renderedState.metrics["total_entries"], "3")
+        XCTAssertEqual(renderedState.progress["daily_goal"] ?? 0.0, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(renderedState.collections["entries"]?.count, 2)
+        XCTAssertEqual(renderedState.collections["entries"]?.first?["trigger"]?.stringValue, "screens")
+        XCTAssertEqual(renderedState.stateValues["severity"]?.doubleValue, 6.0)
+        XCTAssertEqual(renderedState.stringStateValues["severity"], "6")
+        XCTAssertEqual(renderedState.recordCounts["entries"], 3)
+
+        let voiceCommandJson = """
+        {
+          "ok": true,
+          "inference_mode": "neural_live",
+          "tool_name": "create_micro_app",
+          "spoken_reply": "Created your private Migraine Tracker.",
+          "active_app_id": "migraine_tracker",
+          "bundle": {
+            "id": "migraine_tracker",
+            "title": "Migraine Tracker",
+            "version": 1,
+            "accent_hex": "#7C3AED",
+            "description": "Local encrypted migraine journal",
+            "ui_tree": {
+              "type": "VStack",
+              "id": "root",
+              "children": [
+                { "type": "Text", "id": "h1", "content": "Private Migraine Tracker" }
+              ]
+            }
+          },
+          "rendered_state": \(renderedStateJson),
+          "timings_ms": { "route_ms": 28.4, "build_ms": 612.0, "total_ms": 640.4 }
+        }
+        """
+
+        let voiceResult = try JSONDecoder().decode(
+            VoiceCommandResult.self,
+            from: XCTUnwrap(voiceCommandJson.data(using: .utf8))
+        )
+        XCTAssertTrue(voiceResult.ok)
+        XCTAssertEqual(voiceResult.inferenceMode, .neuralLive)
+        XCTAssertEqual(voiceResult.toolName, "create_micro_app")
+        XCTAssertEqual(voiceResult.spokenReply, "Created your private Migraine Tracker.")
+        XCTAssertEqual(voiceResult.activeAppId, "migraine_tracker")
+        XCTAssertEqual(voiceResult.bundle?.accentHex, "#7C3AED")
+        XCTAssertEqual(voiceResult.renderedState?.metrics["avg_pain"], "6.0")
+        XCTAssertEqual(voiceResult.timingsMs["total_ms"] ?? 0.0, 640.4, accuracy: 0.01)
+
+        let dispatchJson = """
+        {
+          "ok": true,
+          "app_id": "migraine_tracker",
+          "action_id": "log_entry",
+          "rendered_state": \(renderedStateJson),
+          "spoken_reply": "Logged severity 6.",
+          "export_path": "/var/mobile/vault/migraine_tracker.enc.json"
+        }
+        """
+
+        let dispatchResult = try JSONDecoder().decode(
+            ActionDispatchResult.self,
+            from: XCTUnwrap(dispatchJson.data(using: .utf8))
+        )
+        XCTAssertTrue(dispatchResult.ok)
+        XCTAssertEqual(dispatchResult.appId, "migraine_tracker")
+        XCTAssertEqual(dispatchResult.actionId, "log_entry")
+        XCTAssertEqual(dispatchResult.renderedState.recordCounts["entries"], 3)
+        XCTAssertEqual(dispatchResult.spokenReply, "Logged severity 6.")
+        XCTAssertEqual(dispatchResult.exportPath, "/var/mobile/vault/migraine_tracker.enc.json")
+
+        let loadModelsJson = """
+        {
+          "ok": true,
+          "models_dir": "/var/mobile/models",
+          "router_ready": true,
+          "builder_ready": true,
+          "backend": "metal",
+          "kv_precision": "RotatedQ4_0",
+          "verified_models": [
+            "functiongemma-270m-it-UD-Q6_K_XL.gguf",
+            "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf"
+          ],
+          "memory_mode": "co_resident"
+        }
+        """
+
+        let modelsReport = try JSONDecoder().decode(
+            LoadedModelsReport.self,
+            from: XCTUnwrap(loadModelsJson.data(using: .utf8))
+        )
+        XCTAssertTrue(modelsReport.ok)
+        XCTAssertTrue(modelsReport.isNeuralLiveReady)
+        XCTAssertEqual(modelsReport.backend, "metal")
+        XCTAssertEqual(modelsReport.kvPrecision, .rotatedQ4_0)
+        XCTAssertEqual(modelsReport.verifiedModels.count, 2)
+        XCTAssertEqual(modelsReport.memoryMode, "co_resident")
+    }
+
+    func testHexColorSafeParserAndAmberFallback() {
+        let purple = HexColor.parse("#7C3AED")
+        XCTAssertEqual(purple.hex, "#7C3AED")
+        XCTAssertEqual(purple.red, 124.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(purple.green, 58.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(purple.blue, 237.0 / 255.0, accuracy: 0.001)
+
+        let emerald = HexColor.parse("10b981")
+        XCTAssertEqual(emerald.hex, "#10B981")
+
+        XCTAssertEqual(HexColor.parse(nil), .amberFallback)
+        XCTAssertEqual(HexColor.parse(""), .amberFallback)
+        XCTAssertEqual(HexColor.parse("#ZZZ"), .amberFallback)
+        XCTAssertEqual(HexColor.parse("#12345678"), .amberFallback)
     }
 
     func testDecodesPrivacyLedgerAndVerifiedModels() throws {
@@ -296,6 +593,7 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertEqual(bundle.version, 2)
         XCTAssertEqual(bundle.ui.kind, .vStack)
         XCTAssertEqual(bundle.ui.children[1].columns, ["Time", "Volume (ml)"])
+        XCTAssertEqual(bundle.ui.children[1].columnKeys, ["time", "ml"])
         XCTAssertEqual(bundle.ui.children[2].children.first?.kind, .text)
         XCTAssertEqual(bundle.ui.children[3].action, "act_log")
 

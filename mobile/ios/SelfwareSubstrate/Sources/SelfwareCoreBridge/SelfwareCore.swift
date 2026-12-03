@@ -209,10 +209,219 @@ public final class SelfwareKeychainVaultKey: Sendable {
     }
 }
 
+// MARK: - Dynamic Accent Color & Generic JSON Value Helpers
+
+/// Safe `#RRGGBB` hex color parser that falls back deterministically to Selfware Amber (`#E07A24`).
+public struct HexColor: Equatable, Hashable, Sendable {
+    public static let amberFallback = HexColor(red: 0.878, green: 0.478, blue: 0.141, hex: "#E07A24")
+
+    public let red: Double
+    public let green: Double
+    public let blue: Double
+    public let hex: String
+
+    public init(red: Double, green: Double, blue: Double, hex: String) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.hex = hex
+    }
+
+    /// Parses `#RRGGBB` (or 6-digit `RRGGBB`), returning `.amberFallback` for `nil` or malformed strings.
+    public static func parse(_ raw: String?) -> HexColor {
+        guard let raw else { return .amberFallback }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        guard body.count == 6,
+              body.allSatisfy({ $0.isHexDigit }),
+              let rgb = UInt32(body, radix: 16)
+        else {
+            return .amberFallback
+        }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        return HexColor(red: r, green: g, blue: b, hex: "#\(body.uppercased())")
+    }
+}
+
+/// Honest inference path identifier reported by `sw_mobile_voice_command`.
+/// Never reports `.neuralLive` unless real on-device GGUF weights executed.
+public enum InferenceMode: String, Codable, CaseIterable, Sendable, Equatable {
+    case neuralLive = "neural_live"
+    case offlineDeterministic = "offline_deterministic"
+
+    public var displayBadge: String {
+        switch self {
+        case .neuralLive:
+            return "Neural Live (FunctionGemma + LFM3 Metal)"
+        case .offlineDeterministic:
+            return "Offline Deterministic"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch raw {
+        case "neural_live", "neurallive", "live":
+            self = .neuralLive
+        default:
+            self = .offlineDeterministic
+        }
+    }
+}
+
+/// Strictly `Sendable` dynamic JSON value for `RenderedAppState.collections`, `state_values`,
+/// and typed action dispatch payloads.
+public enum JsonValue: Codable, Equatable, Hashable, Sendable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+    case array([JsonValue])
+    case object([String: JsonValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let n = try? container.decode(Double.self) {
+            self = .number(n)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([JsonValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: JsonValue].self) {
+            self = .object(obj)
+        } else {
+            self = .null
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try container.encode(s)
+        case .number(let n): try container.encode(n)
+        case .bool(let b): try container.encode(b)
+        case .null: try container.encodeNil()
+        case .array(let arr): try container.encode(arr)
+        case .object(let obj): try container.encode(obj)
+        }
+    }
+
+    public var stringValue: String {
+        switch self {
+        case .string(let s):
+            return s
+        case .number(let n):
+            if n.rounded() == n && abs(n) < 1e15 {
+                return String(Int64(n))
+            }
+            return String(n)
+        case .bool(let b):
+            return b ? "true" : "false"
+        case .null:
+            return ""
+        case .array(let arr):
+            return arr.map(\.stringValue).joined(separator: ", ")
+        case .object(let obj):
+            return obj.sorted(by: { $0.key < $1.key }).map { "\($0.key): \($0.value.stringValue)" }.joined(separator: ", ")
+        }
+    }
+
+    public var doubleValue: Double? {
+        switch self {
+        case .number(let n): return n
+        case .string(let s): return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .bool(let b): return b ? 1.0 : 0.0
+        default: return nil
+        }
+    }
+
+    public var boolValue: Bool? {
+        switch self {
+        case .bool(let b): return b
+        case .number(let n): return n != 0
+        case .string(let s):
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "yes", "checked": return true
+            case "false", "0", "no", "unchecked": return false
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+
+    public static func fromAny(_ value: Any) -> JsonValue {
+        if let v = value as? JsonValue {
+            return v
+        }
+        if let b = value as? Bool {
+            return .bool(b)
+        }
+        if let i = value as? Int {
+            return .number(Double(i))
+        }
+        if let i64 = value as? Int64 {
+            return .number(Double(i64))
+        }
+        if let u64 = value as? UInt64 {
+            return .number(Double(u64))
+        }
+        if let d = value as? Double {
+            return d.isFinite ? .number(d) : .null
+        }
+        if let f = value as? Float {
+            return f.isFinite ? .number(Double(f)) : .null
+        }
+        if let s = value as? String {
+            return .string(s)
+        }
+        if value is NSNull {
+            return .null
+        }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .bool(num.boolValue)
+            }
+            let d = num.doubleValue
+            return d.isFinite ? .number(d) : .null
+        }
+        if let arr = value as? [Any] {
+            return .array(arr.map(Self.fromAny))
+        }
+        if let dict = value as? [String: Any] {
+            var out: [String: JsonValue] = [:]
+            for (k, v) in dict {
+                out[k] = Self.fromAny(v)
+            }
+            return .object(out)
+        }
+        return .string(String(describing: value))
+    }
+
+    public func toFoundationObject() -> Any {
+        switch self {
+        case .string(let s): return s
+        case .number(let n): return n
+        case .bool(let b): return b
+        case .null: return NSNull()
+        case .array(let arr): return arr.map { $0.toFoundationObject() }
+        case .object(let obj): return obj.mapValues { $0.toFoundationObject() }
+        }
+    }
+}
+
 // MARK: - Declarative UI & Substrate Codable Models
 
-/// All 15 native declarative widget types rendered at 120 Hz by `SubstrateRendererView`.
+/// All 24 native declarative widget types rendered at 120 Hz by `SubstrateRendererView`
+/// (15 original primitives + 9 Phase 4 interactive controls).
 public enum UiNodeKind: String, Codable, CaseIterable, Sendable, Equatable {
+    // Original 15
     case vStack = "VStack"
     case hStack = "HStack"
     case card = "Card"
@@ -228,6 +437,31 @@ public enum UiNodeKind: String, Codable, CaseIterable, Sendable, Equatable {
     case button = "Button"
     case timer = "Timer"
     case voicePromptButton = "VoicePromptButton"
+    // Phase 4 Interactive 9
+    case tabGroup = "TabGroup"
+    case slider = "Slider"
+    case progressBar = "ProgressBar"
+    case barChart = "BarChart"
+    case checklist = "Checklist"
+    case numberInput = "NumberInput"
+    case segmentedControl = "SegmentedControl"
+    case datePicker = "DatePicker"
+    case searchBar = "SearchBar"
+}
+
+/// Tab entry inside a `TabGroup` node.
+public struct TabItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let icon: String?
+    public let content: UiNode
+
+    public init(id: String, title: String, icon: String? = nil, content: UiNode) {
+        self.id = id
+        self.title = title
+        self.icon = icon
+        self.content = content
+    }
 }
 
 public struct UiChartPoint: Codable, Equatable, Sendable, Identifiable {
@@ -318,28 +552,49 @@ private extension KeyedDecodingContainer {
     }
 }
 
-/// Recursive declarative UI node supporting both `crates/selfware-mobile` (`type`, `content`,
-/// `label`, `value_key`, `collection_key`, `item_template`, `submit_action_id`, `field_key`,
-/// `action_id`, `prompt_hint`) and direct inline-data snapshots (`kind`, `items`, `points`, `rows`).
+/// Recursive declarative UI node supporting all 24 `UiNodeKind` widgets across both
+/// `crates/selfware-mobile` wire schemas and inline-data snapshots.
 public struct UiNode: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let kind: UiNodeKind
     public let title: String?
     public let text: String?
     public let value: String?
+    public let valueKey: String?
     public let unit: String?
     public let delta: String?
     public let placeholder: String?
     public let stateKey: String?
+    public let collection: String?
     public let action: String?
     public let prompt: String?
     public let durationSeconds: Int?
     public let spacing: Double?
     public let columns: [String]
+    public let columnKeys: [String]
     public let rows: [[String]]
     public let items: [UiListItem]
     public let points: [UiChartPoint]
     public let children: [UiNode]
+    // Phase 4 interactive widget properties
+    public let tabs: [TabItem]
+    public let activeTabId: String?
+    public let minValue: Double?
+    public let maxValue: Double?
+    public let stepValue: Double?
+    public let goal: Double?
+    public let accentHex: String?
+    public let xField: String?
+    public let yField: String?
+    public let maxBars: Int?
+    public let labelField: String?
+    public let checkedField: String?
+    public let toggleActionId: String?
+    public let addActionId: String?
+    public let options: [String]
+    public let selected: String?
+    public let includeTime: Bool?
+    public let filterFields: [String]
 
     public init(
         id: String,
@@ -347,38 +602,80 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         title: String? = nil,
         text: String? = nil,
         value: String? = nil,
+        valueKey: String? = nil,
         unit: String? = nil,
         delta: String? = nil,
         placeholder: String? = nil,
         stateKey: String? = nil,
+        collection: String? = nil,
         action: String? = nil,
         prompt: String? = nil,
         durationSeconds: Int? = nil,
         spacing: Double? = nil,
         columns: [String] = [],
+        columnKeys: [String] = [],
         rows: [[String]] = [],
         items: [UiListItem] = [],
         points: [UiChartPoint] = [],
-        children: [UiNode] = []
+        children: [UiNode] = [],
+        tabs: [TabItem] = [],
+        activeTabId: String? = nil,
+        minValue: Double? = nil,
+        maxValue: Double? = nil,
+        stepValue: Double? = nil,
+        goal: Double? = nil,
+        accentHex: String? = nil,
+        xField: String? = nil,
+        yField: String? = nil,
+        maxBars: Int? = nil,
+        labelField: String? = nil,
+        checkedField: String? = nil,
+        toggleActionId: String? = nil,
+        addActionId: String? = nil,
+        options: [String] = [],
+        selected: String? = nil,
+        includeTime: Bool? = nil,
+        filterFields: [String] = []
     ) {
         self.id = id
         self.kind = kind
         self.title = title
         self.text = text
         self.value = value
+        self.valueKey = valueKey
         self.unit = unit
         self.delta = delta
         self.placeholder = placeholder
         self.stateKey = stateKey
+        self.collection = collection
         self.action = action
         self.prompt = prompt
         self.durationSeconds = durationSeconds
         self.spacing = spacing
         self.columns = columns
+        self.columnKeys = columnKeys.isEmpty ? columns : columnKeys
         self.rows = rows
         self.items = items
         self.points = points
         self.children = children
+        self.tabs = tabs
+        self.activeTabId = activeTabId
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.stepValue = stepValue
+        self.goal = goal
+        self.accentHex = accentHex
+        self.xField = xField
+        self.yField = yField
+        self.maxBars = maxBars
+        self.labelField = labelField
+        self.checkedField = checkedField
+        self.toggleActionId = toggleActionId
+        self.addActionId = addActionId
+        self.options = options
+        self.selected = selected
+        self.includeTime = includeTime
+        self.filterFields = filterFields
     }
 
     enum CodingKeys: String, CodingKey {
@@ -386,11 +683,11 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         case kind, type
         case title, label, subtitle
         case text, content, markdown
-        case value, value_key, default_value
+        case value, value_key, valueKey, default_value
         case unit
         case delta, trend_key
         case placeholder
-        case stateKey, state_key, field_key, collection_key, series_key
+        case stateKey, state_key, field, field_key, collection, collection_key, target_collection, series_key
         case action, action_id, submit_action_id, on_complete_action_id
         case prompt, prompt_hint
         case durationSeconds, duration_seconds
@@ -400,6 +697,24 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         case items
         case points, series
         case children, item_template
+        case tabs
+        case activeTabId, active_tab_id
+        case min, min_value, minValue
+        case max, max_value, maxValue
+        case step, step_value, stepValue
+        case goal
+        case accentHex, accent_hex
+        case xField, x_field
+        case yField, y_field
+        case maxBars, max_bars
+        case labelField, label_field
+        case checkedField, checked_field
+        case toggleActionId, toggle_action_id
+        case addActionId, add_action_id
+        case options
+        case selected
+        case includeTime, include_time
+        case filterFields, filter_fields
     }
 
     public init(from decoder: Decoder) throws {
@@ -414,7 +729,7 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
                 CodingKeys.type,
                 DecodingError.Context(
                     codingPath: decoder.codingPath,
-                    debugDescription: "Expected 'type' or 'kind' matching one of the 15 UiNodeKind variants."
+                    debugDescription: "Expected 'type' or 'kind' matching one of the 24 UiNodeKind variants."
                 )
             )
         }
@@ -424,15 +739,19 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         self.id = c.decodeFirst(String.self, forKeys: [.id])
             ?? "\(decodedKind.rawValue)-\(decodedTitle ?? UUID().uuidString)"
         self.text = c.decodeFirst(String.self, forKeys: [.text, .content, .markdown, .subtitle])
+
+        let decodedValueKey = c.decodeFirst(String.self, forKeys: [.value_key, .valueKey])
+        self.valueKey = decodedValueKey
+
         if let s = try? c.decodeIfPresent(String.self, forKey: .value) {
             self.value = s
         } else if let n = try? c.decodeIfPresent(Double.self, forKey: .value) {
-            self.value = String(n)
+            self.value = n.rounded() == n && abs(n) < 1e15 ? String(Int64(n)) : String(n)
         } else if let b = try? c.decodeIfPresent(Bool.self, forKey: .value) {
             self.value = b ? "true" : "false"
         } else if let b = try? c.decodeIfPresent(Bool.self, forKey: .default_value) {
             self.value = b ? "true" : "false"
-        } else if let vk = try? c.decodeIfPresent(String.self, forKey: .value_key) {
+        } else if let vk = decodedValueKey {
             self.value = vk
         } else {
             self.value = nil
@@ -442,7 +761,11 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         self.placeholder = try? c.decodeIfPresent(String.self, forKey: .placeholder)
         self.stateKey = c.decodeFirst(
             String.self,
-            forKeys: [.stateKey, .state_key, .field_key, .collection_key, .series_key]
+            forKeys: [.field, .field_key, .stateKey, .state_key, .collection, .collection_key, .target_collection, .series_key]
+        )
+        self.collection = c.decodeFirst(
+            String.self,
+            forKeys: [.collection, .collection_key, .target_collection, .series_key]
         )
         self.action = c.decodeFirst(
             String.self,
@@ -454,10 +777,13 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
 
         if let strCols = c.decodeFirst([String].self, forKeys: [.columns, .headers]) {
             self.columns = strCols
+            self.columnKeys = strCols
         } else if let objCols = try? c.decodeIfPresent([RustTableColumn].self, forKey: .columns) {
             self.columns = objCols.map(\.label)
+            self.columnKeys = objCols.map(\.key)
         } else {
             self.columns = []
+            self.columnKeys = []
         }
 
         self.rows = (try? c.decodeIfPresent([[String]].self, forKey: .rows)) ?? []
@@ -469,6 +795,25 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
             decodedChildren = [itemTemplate]
         }
         self.children = decodedChildren
+
+        self.tabs = (try? c.decodeIfPresent([TabItem].self, forKey: .tabs)) ?? []
+        self.activeTabId = c.decodeFirst(String.self, forKeys: [.active_tab_id, .activeTabId])
+        self.minValue = c.decodeFirst(Double.self, forKeys: [.min, .min_value, .minValue])
+        self.maxValue = c.decodeFirst(Double.self, forKeys: [.max, .max_value, .maxValue])
+        self.stepValue = c.decodeFirst(Double.self, forKeys: [.step, .step_value, .stepValue])
+        self.goal = try? c.decodeIfPresent(Double.self, forKey: .goal)
+        self.accentHex = c.decodeFirst(String.self, forKeys: [.accent_hex, .accentHex])
+        self.xField = c.decodeFirst(String.self, forKeys: [.x_field, .xField])
+        self.yField = c.decodeFirst(String.self, forKeys: [.y_field, .yField])
+        self.maxBars = c.decodeFirst(Int.self, forKeys: [.max_bars, .maxBars])
+        self.labelField = c.decodeFirst(String.self, forKeys: [.label_field, .labelField])
+        self.checkedField = c.decodeFirst(String.self, forKeys: [.checked_field, .checkedField])
+        self.toggleActionId = c.decodeFirst(String.self, forKeys: [.toggle_action_id, .toggleActionId])
+        self.addActionId = c.decodeFirst(String.self, forKeys: [.add_action_id, .addActionId])
+        self.options = (try? c.decodeIfPresent([String].self, forKey: .options)) ?? []
+        self.selected = try? c.decodeIfPresent(String.self, forKey: .selected)
+        self.includeTime = c.decodeFirst(Bool.self, forKeys: [.include_time, .includeTime])
+        self.filterFields = c.decodeFirst([String].self, forKeys: [.filter_fields, .filterFields]) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -478,10 +823,12 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         try c.encodeIfPresent(title, forKey: .title)
         try c.encodeIfPresent(text, forKey: .text)
         try c.encodeIfPresent(value, forKey: .value)
+        try c.encodeIfPresent(valueKey, forKey: .value_key)
         try c.encodeIfPresent(unit, forKey: .unit)
         try c.encodeIfPresent(delta, forKey: .delta)
         try c.encodeIfPresent(placeholder, forKey: .placeholder)
         try c.encodeIfPresent(stateKey, forKey: .state_key)
+        try c.encodeIfPresent(collection, forKey: .collection)
         try c.encodeIfPresent(action, forKey: .action_id)
         try c.encodeIfPresent(prompt, forKey: .prompt_hint)
         try c.encodeIfPresent(durationSeconds, forKey: .duration_seconds)
@@ -491,22 +838,128 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         if !items.isEmpty { try c.encode(items, forKey: .items) }
         if !points.isEmpty { try c.encode(points, forKey: .points) }
         if !children.isEmpty { try c.encode(children, forKey: .children) }
+        if !tabs.isEmpty { try c.encode(tabs, forKey: .tabs) }
+        try c.encodeIfPresent(activeTabId, forKey: .active_tab_id)
+        try c.encodeIfPresent(minValue, forKey: .min)
+        try c.encodeIfPresent(maxValue, forKey: .max)
+        try c.encodeIfPresent(stepValue, forKey: .step)
+        try c.encodeIfPresent(goal, forKey: .goal)
+        try c.encodeIfPresent(accentHex, forKey: .accent_hex)
+        try c.encodeIfPresent(xField, forKey: .x_field)
+        try c.encodeIfPresent(yField, forKey: .y_field)
+        try c.encodeIfPresent(maxBars, forKey: .max_bars)
+        try c.encodeIfPresent(labelField, forKey: .label_field)
+        try c.encodeIfPresent(checkedField, forKey: .checked_field)
+        try c.encodeIfPresent(toggleActionId, forKey: .toggle_action_id)
+        try c.encodeIfPresent(addActionId, forKey: .add_action_id)
+        if !options.isEmpty { try c.encode(options, forKey: .options) }
+        try c.encodeIfPresent(selected, forKey: .selected)
+        try c.encodeIfPresent(includeTime, forKey: .include_time)
+        if !filterFields.isEmpty { try c.encode(filterFields, forKey: .filter_fields) }
     }
 
-    /// Recursively counts all nodes in this subtree (bounded against pathological trees).
+    /// Recursively counts all nodes in this subtree including nested `TabGroup` tabs.
     public func totalNodeCount(maxDepth: Int = 32) -> Int {
         guard maxDepth > 0 else { return 1 }
-        return 1 + children.reduce(0) { $0 + $1.totalNodeCount(maxDepth: maxDepth - 1) }
+        let childTotal = children.reduce(0) { $0 + $1.totalNodeCount(maxDepth: maxDepth - 1) }
+        let tabTotal = tabs.reduce(0) { $0 + $1.content.totalNodeCount(maxDepth: maxDepth - 1) }
+        return 1 + childTotal + tabTotal
     }
 
-    /// Collects the set of all widget kinds used in this subtree.
+    /// Collects the set of all widget kinds used in this subtree including nested `TabGroup` tabs.
     public func distinctKinds(maxDepth: Int = 32) -> Set<UiNodeKind> {
         var set: Set<UiNodeKind> = [kind]
         guard maxDepth > 0 else { return set }
         for child in children {
             set.formUnion(child.distinctKinds(maxDepth: maxDepth - 1))
         }
+        for tab in tabs {
+            set.formUnion(tab.content.distinctKinds(maxDepth: maxDepth - 1))
+        }
         return set
+    }
+}
+
+/// Live materialized state returned by `sw_mobile_dispatch_action`, `sw_mobile_voice_command`,
+/// `sw_mobile_get_micro_app_json`, and `sw_mobile_build_or_edit_micro_app`.
+public struct RenderedAppState: Codable, Equatable, Sendable {
+    public let appId: String
+    public let version: Int
+    public let accentHex: String?
+    public let activeTabId: String?
+    public let metrics: [String: String]
+    public let progress: [String: Double]
+    public let collections: [String: [[String: JsonValue]]]
+    public let stateValues: [String: JsonValue]
+    public let recordCounts: [String: Int]
+
+    public init(
+        appId: String,
+        version: Int = 1,
+        accentHex: String? = nil,
+        activeTabId: String? = nil,
+        metrics: [String: String] = [:],
+        progress: [String: Double] = [:],
+        collections: [String: [[String: JsonValue]]] = [:],
+        stateValues: [String: JsonValue] = [:],
+        recordCounts: [String: Int] = [:]
+    ) {
+        self.appId = appId
+        self.version = version
+        self.accentHex = accentHex
+        self.activeTabId = activeTabId
+        self.metrics = metrics
+        self.progress = progress
+        self.collections = collections
+        self.stateValues = stateValues
+        self.recordCounts = recordCounts
+    }
+
+    /// Convenience flattened string view of `stateValues` for form/input bindings.
+    public var stringStateValues: [String: String] {
+        stateValues.mapValues(\.stringValue)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case appId, app_id
+        case version
+        case accentHex, accent_hex
+        case activeTabId, active_tab_id
+        case metrics
+        case progress
+        case collections
+        case stateValues, state_values
+        case recordCounts, record_counts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.appId = c.decodeFirst(String.self, forKeys: [.app_id, .appId]) ?? ""
+        self.version = (try? c.decode(Int.self, forKey: .version)) ?? 1
+        self.accentHex = c.decodeFirst(String.self, forKeys: [.accent_hex, .accentHex])
+        self.activeTabId = c.decodeFirst(String.self, forKeys: [.active_tab_id, .activeTabId])
+        if let rawMetrics = try? c.decodeIfPresent([String: JsonValue].self, forKey: .metrics) {
+            self.metrics = rawMetrics.mapValues(\.stringValue)
+        } else {
+            self.metrics = [:]
+        }
+        self.progress = (try? c.decodeIfPresent([String: Double].self, forKey: .progress)) ?? [:]
+        self.collections = (try? c.decodeIfPresent([String: [[String: JsonValue]]].self, forKey: .collections)) ?? [:]
+        self.stateValues = c.decodeFirst([String: JsonValue].self, forKeys: [.state_values, .stateValues]) ?? [:]
+        self.recordCounts = c.decodeFirst([String: Int].self, forKeys: [.record_counts, .recordCounts]) ?? [:]
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(appId, forKey: .app_id)
+        try c.encode(version, forKey: .version)
+        try c.encodeIfPresent(accentHex, forKey: .accent_hex)
+        try c.encodeIfPresent(activeTabId, forKey: .active_tab_id)
+        try c.encode(metrics, forKey: .metrics)
+        try c.encode(progress, forKey: .progress)
+        try c.encode(collections, forKey: .collections)
+        try c.encode(stateValues, forKey: .state_values)
+        try c.encode(recordCounts, forKey: .record_counts)
     }
 }
 
@@ -521,6 +974,8 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
     public let state: [String: String]
     public let previousVersions: [Int]
     public let updatedAt: String?
+    public let accentHex: String?
+    public let renderedState: RenderedAppState?
 
     public init(
         appId: String,
@@ -530,7 +985,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         ui: UiNode,
         state: [String: String] = [:],
         previousVersions: [Int] = [],
-        updatedAt: String? = nil
+        updatedAt: String? = nil,
+        accentHex: String? = nil,
+        renderedState: RenderedAppState? = nil
     ) {
         self.appId = appId
         self.name = name
@@ -540,13 +997,20 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         self.state = state
         self.previousVersions = previousVersions
         self.updatedAt = updatedAt
+        self.accentHex = accentHex
+        self.renderedState = renderedState
     }
 
     public var canRollback: Bool {
         !previousVersions.isEmpty || version > 1
     }
 
-    public func withSnapshotVersions(_ versions: [Int]) -> MicroAppBundle {
+    /// Resolved dynamic accent color (preferring live `renderedState.accentHex`, then `bundle.accentHex`, else Amber).
+    public var effectiveAccentColor: HexColor {
+        HexColor.parse(renderedState?.accentHex ?? accentHex)
+    }
+
+    public func withSnapshotVersions(_ versions: [Int], renderedState: RenderedAppState? = nil) -> MicroAppBundle {
         MicroAppBundle(
             appId: appId,
             name: name,
@@ -555,7 +1019,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
             ui: ui,
             state: state,
             previousVersions: versions.isEmpty ? previousVersions : versions,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            accentHex: accentHex ?? renderedState?.accentHex,
+            renderedState: renderedState ?? self.renderedState
         )
     }
 
@@ -568,6 +1034,8 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         case state
         case previousVersions, previous_versions, snapshot_versions
         case updatedAt, updated_at
+        case accentHex, accent_hex
+        case renderedState, rendered_state
     }
 
     public init(from decoder: Decoder) throws {
@@ -597,7 +1065,13 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         } else {
             self.ui = try c.decode(UiNode.self, forKey: .root)
         }
-        self.state = (try? c.decode([String: String].self, forKey: .state)) ?? [:]
+        if let strMap = try? c.decode([String: String].self, forKey: .state) {
+            self.state = strMap
+        } else if let dynMap = try? c.decode([String: JsonValue].self, forKey: .state) {
+            self.state = dynMap.mapValues(\.stringValue)
+        } else {
+            self.state = [:]
+        }
         self.previousVersions =
             (try? c.decode([Int].self, forKey: .previousVersions))
             ?? (try? c.decode([Int].self, forKey: .previous_versions))
@@ -606,6 +1080,8 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         self.updatedAt =
             (try? c.decodeIfPresent(String.self, forKey: .updatedAt))
             ?? (try? c.decodeIfPresent(String.self, forKey: .updated_at))
+        self.accentHex = c.decodeFirst(String.self, forKeys: [.accent_hex, .accentHex])
+        self.renderedState = c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -618,6 +1094,8 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         try c.encode(state, forKey: .state)
         try c.encode(previousVersions, forKey: .previous_versions)
         try c.encodeIfPresent(updatedAt, forKey: .updated_at)
+        try c.encodeIfPresent(accentHex, forKey: .accent_hex)
+        try c.encodeIfPresent(renderedState, forKey: .rendered_state)
     }
 }
 
@@ -969,6 +1447,270 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Phase 4a Voice Morph Canvas Result Models
+
+/// Response from `sw_mobile_load_models(handle, models_dir_utf8)`.
+public struct LoadedModelsReport: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let modelsDir: String
+    public let routerReady: Bool
+    public let builderReady: Bool
+    public let backend: String
+    public let kvPrecision: KvPrecision
+    public let verifiedModels: [VerifiedModelEntry]
+    public let memoryMode: String
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        modelsDir: String,
+        routerReady: Bool,
+        builderReady: Bool,
+        backend: String,
+        kvPrecision: KvPrecision,
+        verifiedModels: [VerifiedModelEntry] = [],
+        memoryMode: String = "co_resident",
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.modelsDir = modelsDir
+        self.routerReady = routerReady
+        self.builderReady = builderReady
+        self.backend = backend
+        self.kvPrecision = kvPrecision
+        self.verifiedModels = verifiedModels
+        self.memoryMode = memoryMode
+        self.error = error
+    }
+
+    public var isNeuralLiveReady: Bool {
+        routerReady && builderReady
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case modelsDir, models_dir
+        case routerReady, router_ready
+        case builderReady, builder_ready
+        case backend
+        case kvPrecision, kv_precision
+        case verifiedModels, verified_models
+        case memoryMode, memory_mode
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        self.modelsDir = c.decodeFirst(String.self, forKeys: [.models_dir, .modelsDir]) ?? ""
+        self.routerReady = c.decodeFirst(Bool.self, forKeys: [.router_ready, .routerReady]) ?? false
+        self.builderReady = c.decodeFirst(Bool.self, forKeys: [.builder_ready, .builderReady]) ?? false
+        self.backend = (try? c.decode(String.self, forKey: .backend)) ?? "cpu"
+        self.kvPrecision =
+            (try? c.decode(KvPrecision.self, forKey: .kv_precision))
+            ?? (try? c.decode(KvPrecision.self, forKey: .kvPrecision))
+            ?? .rotatedQ4_0
+        if let entries = c.decodeFirst([VerifiedModelEntry].self, forKeys: [.verified_models, .verifiedModels]) {
+            self.verifiedModels = entries
+        } else if let names = c.decodeFirst([String].self, forKeys: [.verified_models, .verifiedModels]) {
+            self.verifiedModels = names.map { name in
+                VerifiedModelEntry(
+                    id: name,
+                    name: name,
+                    filename: name.hasSuffix(".gguf") ? name : "\(name).gguf",
+                    role: "verified-local-model",
+                    quantization: "gguf",
+                    sizeBytes: 0,
+                    sha256: "",
+                    sha256Verified: true,
+                    loaded: true
+                )
+            }
+        } else {
+            self.verifiedModels = []
+        }
+        self.memoryMode = c.decodeFirst(String.self, forKeys: [.memory_mode, .memoryMode]) ?? "offline"
+        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(modelsDir, forKey: .models_dir)
+        try c.encode(routerReady, forKey: .router_ready)
+        try c.encode(builderReady, forKey: .builder_ready)
+        try c.encode(backend, forKey: .backend)
+        try c.encode(kvPrecision.rawValue, forKey: .kv_precision)
+        try c.encode(verifiedModels, forKey: .verified_models)
+        try c.encode(memoryMode, forKey: .memory_mode)
+        try c.encodeIfPresent(error, forKey: .error)
+    }
+}
+
+/// Response from `sw_mobile_voice_command(handle, transcript_utf8, active_app_id_utf8, on_token, user_data)`.
+public struct VoiceCommandResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let inferenceMode: InferenceMode
+    public let toolName: String
+    public let spokenReply: String
+    public let activeAppId: String?
+    public let bundle: MicroAppBundle?
+    public let renderedState: RenderedAppState?
+    public let privacyLedger: PrivacyLedger?
+    public let timingsMs: [String: Double]
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        inferenceMode: InferenceMode,
+        toolName: String,
+        spokenReply: String,
+        activeAppId: String? = nil,
+        bundle: MicroAppBundle? = nil,
+        renderedState: RenderedAppState? = nil,
+        privacyLedger: PrivacyLedger? = nil,
+        timingsMs: [String: Double] = [:],
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.inferenceMode = inferenceMode
+        self.toolName = toolName
+        self.spokenReply = spokenReply
+        self.activeAppId = activeAppId
+        self.bundle = bundle
+        self.renderedState = renderedState
+        self.privacyLedger = privacyLedger
+        self.timingsMs = timingsMs
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case inferenceMode, inference_mode
+        case toolName, tool_name
+        case spokenReply, spoken_reply
+        case activeAppId, active_app_id
+        case bundle
+        case renderedState, rendered_state
+        case privacyLedger, privacy_ledger
+        case timingsMs, timings_ms
+        case snapshot_versions
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        self.inferenceMode =
+            c.decodeFirst(InferenceMode.self, forKeys: [.inference_mode, .inferenceMode])
+            ?? .offlineDeterministic
+        self.toolName = c.decodeFirst(String.self, forKeys: [.tool_name, .toolName]) ?? ""
+        self.spokenReply = c.decodeFirst(String.self, forKeys: [.spoken_reply, .spokenReply]) ?? ""
+        self.activeAppId = c.decodeFirst(String.self, forKeys: [.active_app_id, .activeAppId])
+        let decodedState = c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
+        self.renderedState = decodedState
+        let snapVersions = (try? c.decodeIfPresent([Int].self, forKey: .snapshot_versions)) ?? []
+        if let decodedBundle = try? c.decodeIfPresent(MicroAppBundle.self, forKey: .bundle) {
+            self.bundle = decodedBundle.withSnapshotVersions(snapVersions, renderedState: decodedState)
+        } else {
+            self.bundle = nil
+        }
+        self.privacyLedger = c.decodeFirst(PrivacyLedger.self, forKeys: [.privacy_ledger, .privacyLedger])
+        if let rawTimings = c.decodeFirst([String: Double].self, forKeys: [.timings_ms, .timingsMs]) {
+            self.timingsMs = rawTimings
+        } else if let rawDyn = c.decodeFirst([String: JsonValue].self, forKeys: [.timings_ms, .timingsMs]) {
+            var mapped: [String: Double] = [:]
+            for (k, v) in rawDyn {
+                if let d = v.doubleValue {
+                    mapped[k] = d
+                }
+            }
+            self.timingsMs = mapped
+        } else {
+            self.timingsMs = [:]
+        }
+        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(inferenceMode, forKey: .inference_mode)
+        try c.encode(toolName, forKey: .tool_name)
+        try c.encode(spokenReply, forKey: .spoken_reply)
+        try c.encodeIfPresent(activeAppId, forKey: .active_app_id)
+        try c.encodeIfPresent(bundle, forKey: .bundle)
+        try c.encodeIfPresent(renderedState, forKey: .rendered_state)
+        try c.encodeIfPresent(privacyLedger, forKey: .privacy_ledger)
+        if !timingsMs.isEmpty { try c.encode(timingsMs, forKey: .timings_ms) }
+        try c.encodeIfPresent(error, forKey: .error)
+    }
+}
+
+/// Response from `sw_mobile_dispatch_action(handle, app_id_utf8, action_payload_json_utf8)`.
+public struct ActionDispatchResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let appId: String
+    public let actionId: String
+    public let renderedState: RenderedAppState
+    public let spokenReply: String?
+    public let exportPath: String?
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        appId: String,
+        actionId: String,
+        renderedState: RenderedAppState,
+        spokenReply: String? = nil,
+        exportPath: String? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.appId = appId
+        self.actionId = actionId
+        self.renderedState = renderedState
+        self.spokenReply = spokenReply
+        self.exportPath = exportPath
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case appId, app_id
+        case actionId, action_id
+        case renderedState, rendered_state
+        case spokenReply, spoken_reply
+        case exportPath, export_path
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        let appId = c.decodeFirst(String.self, forKeys: [.app_id, .appId]) ?? ""
+        self.appId = appId
+        self.actionId = c.decodeFirst(String.self, forKeys: [.action_id, .actionId]) ?? ""
+        self.renderedState =
+            c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
+            ?? RenderedAppState(appId: appId)
+        self.spokenReply = c.decodeFirst(String.self, forKeys: [.spoken_reply, .spokenReply])
+        self.exportPath = c.decodeFirst(String.self, forKeys: [.export_path, .exportPath])
+        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(appId, forKey: .app_id)
+        try c.encode(actionId, forKey: .action_id)
+        try c.encode(renderedState, forKey: .rendered_state)
+        try c.encodeIfPresent(spokenReply, forKey: .spoken_reply)
+        try c.encodeIfPresent(exportPath, forKey: .export_path)
+        try c.encodeIfPresent(error, forKey: .error)
+    }
+}
+
 // MARK: - Rust FFI JSON Envelopes (`crates/selfware-mobile/src/ffi.rs`)
 
 private struct FfiErrorEnvelope: Decodable {
@@ -980,6 +1722,7 @@ private struct FfiBundleEnvelope: Decodable {
     let ok: Bool?
     let bundle: MicroAppBundle
     let snapshot_versions: [Int]?
+    let rendered_state: RenderedAppState?
 }
 
 private struct FfiLedgerEnvelope: Decodable {
@@ -1033,6 +1776,19 @@ private func selfwareOnTokenTrampoline(
 
 public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
     func probeDevice() throws -> DeviceProbeReport
+    func loadModels(modelsDir: URL) throws -> LoadedModelsReport
+    func voiceCommand(
+        transcript: String,
+        activeAppId: String?,
+        onToken: ((String) -> Void)?
+    ) throws -> VoiceCommandResult
+    func dispatchAction(
+        appId: String,
+        actionId: String,
+        inputs: [String: Any],
+        searchQuery: String?,
+        activeTab: String?
+    ) throws -> ActionDispatchResult
     func routeVoiceIntent(transcript: String) throws -> VoiceIntentResult
     func buildOrEditMicroApp(
         appId: String,
@@ -1125,6 +1881,131 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return try decode(DeviceProbeReport.self, from: json, operation: "sw_mobile_probe_device_json")
     }
 
+    /// Discovers, SHA-256 verifies, and loads on-device FunctionGemma 270M + LFM3-1.7B GSQ-RCO weights.
+    public func loadModels(modelsDir: URL) throws -> LoadedModelsReport {
+        let json = try invokeStringOperation("sw_mobile_load_models") { h in
+            modelsDir.path.withCString { dirPtr in
+                sw_mobile_load_models(h, dirPtr)
+            }
+        }
+        let report = try decode(LoadedModelsReport.self, from: json, operation: "sw_mobile_load_models")
+        if !report.ok, let err = report.error, !err.isEmpty {
+            throw SelfwareCoreError.backendError(err)
+        }
+        return report
+    }
+
+    /// Executes the full on-device Voice Morph loop (`sw_mobile_voice_command`):
+    /// FunctionGemma 270M routing -> LFM3-1.7B GSQ-RCO build/morph -> live `RenderedAppState`.
+    public func voiceCommand(
+        transcript: String,
+        activeAppId: String? = nil,
+        onToken: ((String) -> Void)? = nil
+    ) throws -> VoiceCommandResult {
+        let box = onToken.map { cb in
+            TokenCallbackBox { token in
+                cb(token)
+                return true
+            }
+        }
+        let json: String
+        if let box {
+            json = try withExtendedLifetime(box) {
+                let userData = Unmanaged.passUnretained(box).toOpaque()
+                return try invokeStringOperation("sw_mobile_voice_command") { h in
+                    transcript.withCString { transcriptPtr in
+                        if let activeAppId, !activeAppId.isEmpty {
+                            return activeAppId.withCString { appIdPtr in
+                                sw_mobile_voice_command(
+                                    h,
+                                    transcriptPtr,
+                                    appIdPtr,
+                                    selfwareOnTokenTrampoline,
+                                    userData
+                                )
+                            }
+                        } else {
+                            return sw_mobile_voice_command(
+                                h,
+                                transcriptPtr,
+                                nil,
+                                selfwareOnTokenTrampoline,
+                                userData
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            json = try invokeStringOperation("sw_mobile_voice_command") { h in
+                transcript.withCString { transcriptPtr in
+                    if let activeAppId, !activeAppId.isEmpty {
+                        return activeAppId.withCString { appIdPtr in
+                            sw_mobile_voice_command(h, transcriptPtr, appIdPtr, nil, nil)
+                        }
+                    } else {
+                        return sw_mobile_voice_command(h, transcriptPtr, nil, nil, nil)
+                    }
+                }
+            }
+        }
+        let result = try decode(VoiceCommandResult.self, from: json, operation: "sw_mobile_voice_command")
+        if !result.ok, let err = result.error, !err.isEmpty {
+            throw SelfwareCoreError.backendError(err)
+        }
+        return result
+    }
+
+    /// Dispatches a native interactive widget action (`sw_mobile_dispatch_action`) against the
+    /// encrypted micro-app store and returns the refreshed `RenderedAppState`.
+    public func dispatchAction(
+        appId: String,
+        actionId: String,
+        inputs: [String: Any] = [:],
+        searchQuery: String? = nil,
+        activeTab: String? = nil
+    ) throws -> ActionDispatchResult {
+        var payloadObj: [String: Any] = [
+            "action_id": actionId,
+            "inputs": inputs.mapValues { JsonValue.fromAny($0).toFoundationObject() },
+        ]
+        if let searchQuery {
+            payloadObj["search_query"] = searchQuery
+        }
+        if let activeTab {
+            payloadObj["active_tab"] = activeTab
+        }
+
+        let payloadData: Data
+        do {
+            payloadData = try JSONSerialization.data(withJSONObject: payloadObj, options: [])
+        } catch {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_dispatch_action",
+                detail: "Failed to encode action payload: \(error.localizedDescription)"
+            )
+        }
+        guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_dispatch_action",
+                detail: "Action payload UTF-8 encoding failed"
+            )
+        }
+
+        let json = try invokeStringOperation("sw_mobile_dispatch_action") { h in
+            appId.withCString { appIdPtr in
+                payloadJson.withCString { payloadPtr in
+                    sw_mobile_dispatch_action(h, appIdPtr, payloadPtr)
+                }
+            }
+        }
+        let result = try decode(ActionDispatchResult.self, from: json, operation: "sw_mobile_dispatch_action")
+        if !result.ok, let err = result.error, !err.isEmpty {
+            throw SelfwareCoreError.backendError(err)
+        }
+        return result
+    }
+
     public func routeVoiceIntent(transcript: String) throws -> VoiceIntentResult {
         let json = try invokeStringOperation("sw_mobile_route_voice_intent") { h in
             transcript.withCString { cStr in
@@ -1174,7 +2055,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
         try checkFfiError(json)
         if let env = try? decode(FfiBundleEnvelope.self, from: json, operation: "sw_mobile_build_or_edit_micro_app") {
-            return env.bundle.withSnapshotVersions(env.snapshot_versions ?? [])
+            return env.bundle.withSnapshotVersions(env.snapshot_versions ?? [], renderedState: env.rendered_state)
         }
         return try decode(MicroAppBundle.self, from: json, operation: "sw_mobile_build_or_edit_micro_app")
     }
@@ -1203,7 +2084,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
         try checkFfiError(json)
         if let env = try? decode(FfiBundleEnvelope.self, from: json, operation: "sw_mobile_get_micro_app_json") {
-            return env.bundle.withSnapshotVersions(env.snapshot_versions ?? [])
+            return env.bundle.withSnapshotVersions(env.snapshot_versions ?? [], renderedState: env.rendered_state)
         }
         return try decode(MicroAppBundle.self, from: json, operation: "sw_mobile_get_micro_app_json")
     }
@@ -1217,7 +2098,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
         try checkFfiError(json)
         if let env = try? decode(FfiBundleEnvelope.self, from: json, operation: "sw_mobile_rollback_micro_app") {
-            return env.bundle.withSnapshotVersions(env.snapshot_versions ?? [])
+            return env.bundle.withSnapshotVersions(env.snapshot_versions ?? [], renderedState: env.rendered_state)
         }
         return try decode(MicroAppBundle.self, from: json, operation: "sw_mobile_rollback_micro_app")
     }

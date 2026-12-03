@@ -107,6 +107,7 @@ sealed interface ModelDownloadState {
 fun ModelManagerScreen(
     modelsDir: File,
     airGapHardLock: Boolean,
+    onModelsChanged: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -191,6 +192,12 @@ fun ModelManagerScreen(
                     color = SelfwareColors.TextPrimary
                 )
                 Text(tierNotes, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary)
+                OutlinedButton(
+                    onClick = onModelsChanged,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Scan & Load Local GGUF Weights")
+                }
             }
         }
 
@@ -239,7 +246,12 @@ fun ModelManagerScreen(
                                         )
                                     } else {
                                         scope.launch {
-                                            downloadResumableSha256(entry, modelsDir) { next -> states[entry.id] = next }
+                                            downloadResumableSha256(entry, modelsDir) { next ->
+                                                states[entry.id] = next
+                                                if (next is ModelDownloadState.Installed && next.verified) {
+                                                    onModelsChanged()
+                                                }
+                                            }
                                         }
                                     }
                                 },
@@ -295,7 +307,12 @@ fun ModelManagerScreen(
                                 onClick = {
                                     if (!airGapHardLock) {
                                         scope.launch {
-                                            downloadResumableSha256(entry, modelsDir) { next -> states[entry.id] = next }
+                                            downloadResumableSha256(entry, modelsDir) { next ->
+                                                states[entry.id] = next
+                                                if (next is ModelDownloadState.Installed && next.verified) {
+                                                    onModelsChanged()
+                                                }
+                                            }
                                         }
                                     }
                                 }

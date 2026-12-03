@@ -36,6 +36,44 @@ static void jni_token_trampoline(const char *token_utf8, void *user_data) {
     (*ctx->env)->DeleteLocalRef(ctx->env, jtoken);
 }
 
+static void init_token_context(
+    JNIEnv *env,
+    jobject callback,
+    JniTokenContext *ctx,
+    SwMobileTokenCallback *out_fn,
+    void **out_user_data
+) {
+    ctx->env = NULL;
+    ctx->callback_obj = NULL;
+    ctx->on_token_method = NULL;
+    *out_fn = NULL;
+    *out_user_data = NULL;
+
+    if (callback == NULL) {
+        return;
+    }
+    jclass cb_cls = (*env)->GetObjectClass(env, callback);
+    if (cb_cls == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return;
+    }
+    jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onToken", "(Ljava/lang/String;)Z");
+    (*env)->DeleteLocalRef(env, cb_cls);
+    if (mid == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return;
+    }
+    ctx->env = env;
+    ctx->callback_obj = callback;
+    ctx->on_token_method = mid;
+    *out_fn = jni_token_trampoline;
+    *out_user_data = ctx;
+}
+
 static jstring take_rust_json_to_jstring(JNIEnv *env, char *raw) {
     if (raw == NULL) {
         return NULL;
@@ -153,29 +191,27 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp(
     const char *target_c = NULL;
     if (target_app_id_utf8 != NULL) {
         target_c = (*env)->GetStringUTFChars(env, target_app_id_utf8, NULL);
+        if (target_c == NULL) {
+            (*env)->ReleaseStringUTFChars(env, prompt_utf8, prompt_c);
+            return NULL;
+        }
     }
     const char *neural_c = NULL;
     if (neural_bundle_json_utf8 != NULL) {
         neural_c = (*env)->GetStringUTFChars(env, neural_bundle_json_utf8, NULL);
-    }
-
-    JniTokenContext token_ctx = {NULL, NULL, NULL};
-    SwMobileTokenCallback cb_fn = NULL;
-    void *cb_user_data = NULL;
-    if (callback != NULL) {
-        jclass cb_cls = (*env)->GetObjectClass(env, callback);
-        if (cb_cls != NULL) {
-            jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onToken", "(Ljava/lang/String;)Z");
-            (*env)->DeleteLocalRef(env, cb_cls);
-            if (mid != NULL) {
-                token_ctx.env = env;
-                token_ctx.callback_obj = callback;
-                token_ctx.on_token_method = mid;
-                cb_fn = jni_token_trampoline;
-                cb_user_data = &token_ctx;
+        if (neural_c == NULL) {
+            if (target_c != NULL) {
+                (*env)->ReleaseStringUTFChars(env, target_app_id_utf8, target_c);
             }
+            (*env)->ReleaseStringUTFChars(env, prompt_utf8, prompt_c);
+            return NULL;
         }
     }
+
+    JniTokenContext token_ctx;
+    SwMobileTokenCallback cb_fn = NULL;
+    void *cb_user_data = NULL;
+    init_token_context(env, callback, &token_ctx, &cb_fn, &cb_user_data);
 
     char *raw = sw_mobile_build_or_edit_micro_app(
         handle_from_jlong(handle),
@@ -281,6 +317,105 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent(
         return -1;
     }
     return (jint)sw_mobile_on_lifecycle_event(handle_from_jlong(handle), (uint32_t)event_code);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeLoadModels(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring models_dir_utf8
+) {
+    (void)clazz;
+    if (models_dir_utf8 == NULL) {
+        return NULL;
+    }
+    const char *models_dir_c = (*env)->GetStringUTFChars(env, models_dir_utf8, NULL);
+    if (models_dir_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_load_models(handle_from_jlong(handle), models_dir_c);
+    (*env)->ReleaseStringUTFChars(env, models_dir_utf8, models_dir_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring transcript_utf8,
+    jstring active_app_id_utf8,
+    jobject callback
+) {
+    (void)clazz;
+    if (transcript_utf8 == NULL) {
+        return NULL;
+    }
+    const char *transcript_c = (*env)->GetStringUTFChars(env, transcript_utf8, NULL);
+    if (transcript_c == NULL) {
+        return NULL;
+    }
+    const char *active_app_id_c = NULL;
+    if (active_app_id_utf8 != NULL) {
+        active_app_id_c = (*env)->GetStringUTFChars(env, active_app_id_utf8, NULL);
+        if (active_app_id_c == NULL) {
+            (*env)->ReleaseStringUTFChars(env, transcript_utf8, transcript_c);
+            return NULL;
+        }
+    }
+
+    JniTokenContext token_ctx;
+    SwMobileTokenCallback cb_fn = NULL;
+    void *cb_user_data = NULL;
+    init_token_context(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+
+    char *raw = sw_mobile_voice_command(
+        handle_from_jlong(handle),
+        transcript_c,
+        active_app_id_c,
+        cb_fn,
+        cb_user_data
+    );
+
+    if (active_app_id_c != NULL) {
+        (*env)->ReleaseStringUTFChars(env, active_app_id_utf8, active_app_id_c);
+    }
+    (*env)->ReleaseStringUTFChars(env, transcript_utf8, transcript_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDispatchAction(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring app_id_utf8,
+    jstring action_payload_json_utf8
+) {
+    (void)clazz;
+    if (app_id_utf8 == NULL || action_payload_json_utf8 == NULL) {
+        return NULL;
+    }
+    const char *app_id_c = (*env)->GetStringUTFChars(env, app_id_utf8, NULL);
+    if (app_id_c == NULL) {
+        return NULL;
+    }
+    const char *payload_c = (*env)->GetStringUTFChars(env, action_payload_json_utf8, NULL);
+    if (payload_c == NULL) {
+        (*env)->ReleaseStringUTFChars(env, app_id_utf8, app_id_c);
+        return NULL;
+    }
+
+    char *raw = sw_mobile_dispatch_action(
+        handle_from_jlong(handle),
+        app_id_c,
+        payload_c
+    );
+
+    (*env)->ReleaseStringUTFChars(env, action_payload_json_utf8, payload_c);
+    (*env)->ReleaseStringUTFChars(env, app_id_utf8, app_id_c);
+    return take_rust_json_to_jstring(env, raw);
 }
 
 JNIEXPORT void JNICALL

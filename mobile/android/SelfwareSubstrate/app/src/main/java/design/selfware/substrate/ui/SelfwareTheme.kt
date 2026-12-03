@@ -15,6 +15,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.HexColor
+
+/** Safe `#RRGGBB` Compose Color parser falling back to Selfware Amber (`#E07A24`). */
+fun parseHexColorOrAmber(hex: String?): Color = Color(HexColor.parseArgb(hex))
 
 /** Workshop Obsidian + Amber Signal + Honest Status palette matching Selfware's design constitution. */
 object SelfwareColors {
@@ -77,9 +81,17 @@ private val SelfwareDarkScheme = darkColorScheme(
 )
 
 @Composable
-fun SelfwareSubstrateTheme(content: @Composable () -> Unit) {
+fun SelfwareSubstrateTheme(
+    accentHex: String? = null,
+    content: @Composable () -> Unit
+) {
+    val accentColor = parseHexColorOrAmber(accentHex)
+    val dynamicScheme = SelfwareDarkScheme.copy(
+        primary = accentColor,
+        secondary = accentColor.copy(alpha = 0.85f)
+    )
     MaterialTheme(
-        colorScheme = SelfwareDarkScheme,
+        colorScheme = dynamicScheme,
         content = content
     )
 }

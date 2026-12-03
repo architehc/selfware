@@ -1,3 +1,4 @@
+import SelfwareCoreBridge
 import SwiftUI
 
 /// Workshop Obsidian + Amber Signal + Honest Status palette shared across the iOS Substrate UI.
@@ -18,6 +19,20 @@ public enum SelfwarePalette {
     public static let statusPartial = Color(red: 0.824, green: 0.600, blue: 0.133)  // #d29922
     public static let statusBlocked = Color(red: 0.973, green: 0.318, blue: 0.286)  // #f85149
     public static let statusInfo = Color(red: 0.345, green: 0.651, blue: 1.000)     // #58a6ff
+}
+
+public extension HexColor {
+    /// Converts a safely parsed `HexColor` into a native SwiftUI `Color`.
+    var swiftUIColor: Color {
+        Color(red: red, green: green, blue: blue)
+    }
+}
+
+public extension Color {
+    /// Safe `#RRGGBB` parser falling back to Selfware Amber (`#E07A24`) on invalid input.
+    static func fromHexOrAmber(_ hex: String?) -> Color {
+        HexColor.parse(hex).swiftUIColor
+    }
 }
 
 /// Honest verification badge following Selfware's zero-optimistic-green policy.

@@ -51,6 +51,22 @@ char *sw_mobile_get_micro_app_json(SwMobileHandle *handle, const char *app_id_ut
 char *sw_mobile_rollback_micro_app(SwMobileHandle *handle, const char *app_id_utf8, uint64_t target_version);
 char *sw_mobile_privacy_ledger_json(SwMobileHandle *handle);
 int32_t sw_mobile_on_lifecycle_event(SwMobileHandle *handle, uint32_t event_code);
+char *sw_mobile_load_models(
+    SwMobileHandle *handle,
+    const char *models_dir_utf8
+);
+char *sw_mobile_voice_command(
+    SwMobileHandle *handle,
+    const char *transcript_utf8,
+    const char *active_app_id_utf8,
+    SwMobileTokenCallback on_token,
+    void *user_data
+);
+char *sw_mobile_dispatch_action(
+    SwMobileHandle *handle,
+    const char *app_id_utf8,
+    const char *action_payload_json_utf8
+);
 void sw_mobile_free_string(char *ptr);
 void sw_mobile_destroy(SwMobileHandle *handle);
 

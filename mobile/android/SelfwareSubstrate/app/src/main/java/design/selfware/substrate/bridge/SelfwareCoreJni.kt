@@ -6,8 +6,8 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * Callback interface invoked from native Rust `sw_mobile_build_or_edit_micro_app`
- * for each streamed UTF-8 token. Return `false` to cancel generation early.
+ * Callback interface invoked from native Rust `sw_mobile_build_or_edit_micro_app` and
+ * `sw_mobile_voice_command` for each streamed UTF-8 token. Return `false` to cancel generation early.
  */
 fun interface TokenStreamCallback {
     fun onToken(tokenUtf8: String): Boolean
@@ -49,6 +49,27 @@ object SelfwareCoreJni {
     /** Maps to `sw_mobile_probe_device_json(SwMobileHandle* handle)`. */
     @JvmStatic
     external fun nativeProbeDeviceJson(handle: Long): String?
+
+    /** Maps to `sw_mobile_load_models(SwMobileHandle* handle, const char* models_dir_utf8)`. */
+    @JvmStatic
+    external fun nativeLoadModels(handle: Long, modelsDirUtf8: String): String?
+
+    /** Maps to `sw_mobile_voice_command(handle, transcript_utf8, active_app_id_utf8, on_token, user_data)`. */
+    @JvmStatic
+    external fun nativeVoiceCommand(
+        handle: Long,
+        transcriptUtf8: String,
+        activeAppIdUtf8: String?,
+        callback: TokenStreamCallback?
+    ): String?
+
+    /** Maps to `sw_mobile_dispatch_action(handle, app_id_utf8, action_payload_json_utf8)`. */
+    @JvmStatic
+    external fun nativeDispatchAction(
+        handle: Long,
+        appIdUtf8: String,
+        actionPayloadJsonUtf8: String
+    ): String?
 
     /** Maps to `sw_mobile_route_voice_intent(SwMobileHandle* handle, const char* transcript_utf8)`. */
     @JvmStatic
@@ -138,6 +159,60 @@ class SelfwareSubstrateClient(
         SelfwareJsonParser.parseDeviceProbeReport(json)
     }
 
+    /** Discovers, SHA-256 verifies, and loads on-device FunctionGemma 270M + LFM3-1.7B GSQ-RCO weights. */
+    fun loadModels(modelsDir: File = this.modelsDir): LoadedModelsReport = withHandle { h ->
+        val json = SelfwareCoreJni.nativeLoadModels(h, modelsDir.absolutePath)
+            ?: error("sw_mobile_load_models returned null")
+        val report = SelfwareJsonParser.parseLoadedModelsReport(json)
+        if (!report.ok && !report.error.isNullOrEmpty()) {
+            throw IllegalStateException(report.error)
+        }
+        report
+    }
+
+    /** Runs the full on-device Voice Morph loop via `sw_mobile_voice_command`. */
+    fun voiceCommand(
+        transcript: String,
+        activeAppId: String? = null,
+        onToken: ((String) -> Boolean)? = null
+    ): VoiceCommandResult = withHandle { h ->
+        val callback = onToken?.let { cb -> TokenStreamCallback { token -> cb(token) } }
+        val json = SelfwareCoreJni.nativeVoiceCommand(
+            handle = h,
+            transcriptUtf8 = transcript,
+            activeAppIdUtf8 = activeAppId?.takeIf { it.isNotEmpty() },
+            callback = callback
+        ) ?: error("sw_mobile_voice_command returned null")
+        val result = SelfwareJsonParser.parseVoiceCommandResult(json)
+        if (!result.ok && !result.error.isNullOrEmpty()) {
+            throw IllegalStateException(result.error)
+        }
+        result
+    }
+
+    /** Dispatches an interactive widget action via `sw_mobile_dispatch_action` and returns live `RenderedAppState`. */
+    fun dispatchAction(
+        appId: String,
+        actionId: String,
+        inputs: Map<String, Any?> = emptyMap(),
+        searchQuery: String? = null,
+        activeTab: String? = null
+    ): ActionDispatchResult = withHandle { h ->
+        val payloadJson = SelfwareJsonParser.encodeActionPayload(
+            actionId = actionId,
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        )
+        val json = SelfwareCoreJni.nativeDispatchAction(h, appId, payloadJson)
+            ?: error("sw_mobile_dispatch_action returned null")
+        val result = SelfwareJsonParser.parseActionDispatchResult(json)
+        if (!result.ok && !result.error.isNullOrEmpty()) {
+            throw IllegalStateException(result.error)
+        }
+        result
+    }
+
     fun routeVoiceIntent(transcript: String): VoiceIntentResult = withHandle { h ->
         val json = SelfwareCoreJni.nativeRouteVoiceIntent(h, transcript)
             ?: error("sw_mobile_route_voice_intent returned null")
@@ -162,7 +237,17 @@ class SelfwareSubstrateClient(
     fun listMicroApps(): List<MicroAppBundle> = withHandle { h ->
         val json = SelfwareCoreJni.nativeListMicroAppsJson(h)
             ?: error("sw_mobile_list_micro_apps_json returned null")
-        SelfwareJsonParser.parseMicroAppList(json)
+        val summaries = SelfwareJsonParser.parseMicroAppList(json)
+        summaries.map { summary ->
+            if (summary.ui.id.startsWith("placeholder-")) {
+                runCatching {
+                    val detailJson = SelfwareCoreJni.nativeGetMicroAppJson(h, summary.appId)
+                    if (detailJson != null) SelfwareJsonParser.parseMicroAppBundle(detailJson) else summary
+                }.getOrDefault(summary)
+            } else {
+                summary
+            }
+        }
     }
 
     fun getMicroApp(appId: String): MicroAppBundle = withHandle { h ->

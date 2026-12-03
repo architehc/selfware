@@ -1,15 +1,49 @@
+import Foundation
 import SelfwareCoreBridge
 import SwiftUI
 
+/// Typed action dispatch callback invoked by all interactive native controls inside `SubstrateRendererView`.
+public typealias SubstrateActionDispatcher = (
+    _ actionId: String,
+    _ inputs: [String: Any],
+    _ searchQuery: String?,
+    _ activeTab: String?
+) -> Void
+
 /// Native 120 Hz declarative SwiftUI renderer for versioned `MicroAppBundle` trees.
-/// Renders all 15 `UiNodeKind` primitives directly with SwiftUI + Metal (no WebView or dynamic JS/JIT).
+/// Renders all 24 `UiNodeKind` primitives directly with SwiftUI + Metal (no WebView or dynamic JS/JIT)
+/// and binds every interactive control to `sw_mobile_dispatch_action` + dynamic `accentHex` morphing.
 public struct SubstrateRendererView: View {
     public let bundle: MicroAppBundle
+    public let renderedState: RenderedAppState?
+    public let inferenceMode: InferenceMode
     @Binding public var appState: [String: String]
-    public let onAction: (String, [String: String]) -> Void
+    public let onDispatchAction: SubstrateActionDispatcher
     public let onVoicePrompt: (String) -> Void
     public let onRollback: (String) -> Void
 
+    @State private var searchQueries: [String: String] = [:]
+    @State private var activeTabOverrides: [String: String] = [:]
+
+    public init(
+        bundle: MicroAppBundle,
+        renderedState: RenderedAppState? = nil,
+        inferenceMode: InferenceMode = .offlineDeterministic,
+        appState: Binding<[String: String]>,
+        onDispatchAction: @escaping SubstrateActionDispatcher,
+        onVoicePrompt: @escaping (String) -> Void,
+        onRollback: @escaping (String) -> Void
+    ) {
+        self.bundle = bundle
+        self.renderedState = renderedState ?? bundle.renderedState
+        self.inferenceMode = inferenceMode
+        self._appState = appState
+        self.onDispatchAction = onDispatchAction
+        self.onVoicePrompt = onVoicePrompt
+        self.onRollback = onRollback
+    }
+
+    /// Backward-compatible initializer bridging `(String, [String: String]) -> Void` handlers.
     public init(
         bundle: MicroAppBundle,
         appState: Binding<[String: String]>,
@@ -17,11 +51,26 @@ public struct SubstrateRendererView: View {
         onVoicePrompt: @escaping (String) -> Void,
         onRollback: @escaping (String) -> Void
     ) {
-        self.bundle = bundle
-        self._appState = appState
-        self.onAction = onAction
-        self.onVoicePrompt = onVoicePrompt
-        self.onRollback = onRollback
+        self.init(
+            bundle: bundle,
+            renderedState: bundle.renderedState,
+            inferenceMode: .offlineDeterministic,
+            appState: appState,
+            onDispatchAction: { actionId, inputs, _, _ in
+                let stringInputs = inputs.mapValues { JsonValue.fromAny($0).stringValue }
+                onAction(actionId, stringInputs)
+            },
+            onVoicePrompt: onVoicePrompt,
+            onRollback: onRollback
+        )
+    }
+
+    private var effectiveRenderedState: RenderedAppState? {
+        renderedState ?? bundle.renderedState
+    }
+
+    private var dynamicAccentColor: Color {
+        Color.fromHexOrAmber(effectiveRenderedState?.accentHex ?? bundle.accentHex)
     }
 
     public var body: some View {
@@ -31,14 +80,20 @@ public struct SubstrateRendererView: View {
                 UiNodeView(
                     node: bundle.ui,
                     depth: 0,
+                    accentColor: dynamicAccentColor,
+                    renderedState: effectiveRenderedState,
                     appState: $appState,
-                    onAction: onAction,
+                    searchQueries: $searchQueries,
+                    activeTabOverrides: $activeTabOverrides,
+                    onDispatchAction: onDispatchAction,
                     onVoicePrompt: onVoicePrompt
                 )
             }
             .padding(16)
+            .padding(.bottom, 84)
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .tint(dynamicAccentColor)
         .navigationTitle(bundle.name)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -48,7 +103,7 @@ public struct SubstrateRendererView: View {
                     Label("Undo / Rollback Version", systemImage: "arrow.uturn.backward.circle.fill")
                 }
                 .disabled(!bundle.canRollback)
-                .tint(SelfwarePalette.phiAmber)
+                .tint(dynamicAccentColor)
                 .accessibilityLabel("Undo or Rollback Micro-App Version")
                 .accessibilityHint(
                     bundle.canRollback
@@ -60,8 +115,11 @@ public struct SubstrateRendererView: View {
     }
 
     private var headerBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Circle()
+                    .fill(dynamicAccentColor)
+                    .frame(width: 9, height: 9)
                 Text(bundle.name)
                     .font(.headline)
                     .foregroundStyle(SelfwarePalette.textPrimary)
@@ -73,53 +131,76 @@ public struct SubstrateRendererView: View {
                     .font(.subheadline)
                     .foregroundStyle(SelfwarePalette.textSecondary)
             }
-            if bundle.canRollback {
-                Button {
-                    onRollback(bundle.appId)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.uturn.backward")
-                        Text("Undo / Rollback to v\(bundle.previousVersions.last ?? max(1, bundle.version - 1))")
-                    }
-                    .font(.caption.monospaced().weight(.medium))
-                    .foregroundStyle(SelfwarePalette.phiAmber)
+            HStack(spacing: 8) {
+                HonestStatusBadge(
+                    inferenceMode == .neuralLive ? "NEURAL LIVE" : "OFFLINE DETERMINISTIC",
+                    level: inferenceMode == .neuralLive ? .verified : .partial
+                )
+                if let totalRecords = effectiveRenderedState?.recordCounts.values.reduce(0, +), totalRecords > 0 {
+                    HonestStatusBadge("\(totalRecords) RECORDS", level: .info)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Rollback \(bundle.name) to previous version")
+                Spacer()
+                if bundle.canRollback {
+                    Button {
+                        onRollback(bundle.appId)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.uturn.backward")
+                            Text("Undo -> v\(bundle.previousVersions.last ?? max(1, bundle.version - 1))")
+                        }
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(dynamicAccentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Rollback \(bundle.name) to previous version")
+                }
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(SelfwarePalette.panel)
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(dynamicAccentColor.opacity(0.45), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
-/// Recursive renderer for a single `UiNode` (bounded to depth 24 for stack safety).
+/// Recursive renderer for a single `UiNode` covering all 24 native widget kinds
+/// (bounded to depth 24 for stack safety).
 public struct UiNodeView: View {
     public static let maxRenderDepth = 24
 
     public let node: UiNode
     public let depth: Int
+    public let accentColor: Color
+    public let renderedState: RenderedAppState?
     @Binding public var appState: [String: String]
-    public let onAction: (String, [String: String]) -> Void
+    @Binding public var searchQueries: [String: String]
+    @Binding public var activeTabOverrides: [String: String]
+    public let onDispatchAction: SubstrateActionDispatcher
     public let onVoicePrompt: (String) -> Void
 
     public init(
         node: UiNode,
         depth: Int = 0,
+        accentColor: Color = SelfwarePalette.phiAmber,
+        renderedState: RenderedAppState? = nil,
         appState: Binding<[String: String]>,
-        onAction: @escaping (String, [String: String]) -> Void,
+        searchQueries: Binding<[String: String]> = .constant([:]),
+        activeTabOverrides: Binding<[String: String]> = .constant([:]),
+        onDispatchAction: @escaping SubstrateActionDispatcher,
         onVoicePrompt: @escaping (String) -> Void
     ) {
         self.node = node
         self.depth = depth
+        self.accentColor = accentColor
+        self.renderedState = renderedState
         self._appState = appState
-        self.onAction = onAction
+        self._searchQueries = searchQueries
+        self._activeTabOverrides = activeTabOverrides
+        self.onDispatchAction = onDispatchAction
         self.onVoicePrompt = onVoicePrompt
     }
 
@@ -137,13 +218,7 @@ public struct UiNodeView: View {
         case .vStack:
             VStack(alignment: .leading, spacing: CGFloat(node.spacing ?? 12)) {
                 ForEach(node.children) { child in
-                    UiNodeView(
-                        node: child,
-                        depth: depth + 1,
-                        appState: $appState,
-                        onAction: onAction,
-                        onVoicePrompt: onVoicePrompt
-                    )
+                    childView(child)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -151,13 +226,7 @@ public struct UiNodeView: View {
         case .hStack:
             HStack(alignment: .top, spacing: CGFloat(node.spacing ?? 10)) {
                 ForEach(node.children) { child in
-                    UiNodeView(
-                        node: child,
-                        depth: depth + 1,
-                        appState: $appState,
-                        onAction: onAction,
-                        onVoicePrompt: onVoicePrompt
-                    )
+                    childView(child)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -175,13 +244,7 @@ public struct UiNodeView: View {
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
                 ForEach(node.children) { child in
-                    UiNodeView(
-                        node: child,
-                        depth: depth + 1,
-                        appState: $appState,
-                        onAction: onAction,
-                        onVoicePrompt: onVoicePrompt
-                    )
+                    childView(child)
                 }
             }
             .padding(14)
@@ -209,7 +272,12 @@ public struct UiNodeView: View {
             metricView
 
         case .lineChart:
-            SubstrateLineChartView(title: node.title, unit: node.unit, points: node.points)
+            SubstrateLineChartView(
+                title: node.title,
+                unit: node.unit,
+                points: resolvedChartPoints(maxCount: nil),
+                accentColor: accentColor
+            )
 
         case .list:
             listView
@@ -232,15 +300,255 @@ public struct UiNodeView: View {
         case .timer:
             SubstrateTimerView(
                 title: node.title ?? "Timer",
-                initialSeconds: max(1, node.durationSeconds ?? 60)
+                initialSeconds: max(1, node.durationSeconds ?? 60),
+                actionId: node.action,
+                accentColor: accentColor,
+                onSaveSession: { actionId, elapsedSeconds, completed in
+                    dispatchWithContext(
+                        actionId: actionId,
+                        inputs: [
+                            "duration_seconds": elapsedSeconds,
+                            "elapsed_seconds": elapsedSeconds,
+                            "completed": completed,
+                        ]
+                    )
+                }
             )
 
         case .voicePromptButton:
             voicePromptButtonView
+
+        case .tabGroup:
+            tabGroupView
+
+        case .slider:
+            sliderView
+
+        case .progressBar:
+            progressBarView
+
+        case .barChart:
+            SubstrateBarChartView(
+                title: node.title,
+                unit: node.unit,
+                points: resolvedChartPoints(maxCount: node.maxBars ?? 14),
+                accentColor: resolvedNodeAccent
+            )
+
+        case .checklist:
+            SubstrateChecklistView(
+                title: node.title,
+                records: filteredCollectionRecords(for: node.collection ?? node.stateKey),
+                fallbackItems: node.items,
+                labelField: node.labelField ?? "label",
+                checkedField: node.checkedField ?? "checked",
+                canQuickAdd: !(node.addActionId ?? "").isEmpty,
+                accentColor: accentColor,
+                onToggle: { itemId, nextChecked in
+                    let actionId = node.toggleActionId ?? node.action ?? "toggle_item"
+                    let checkedKey = node.checkedField ?? "checked"
+                    dispatchWithContext(
+                        actionId: actionId,
+                        inputs: [
+                            "id": itemId,
+                            "item_id": itemId,
+                            checkedKey: nextChecked,
+                        ]
+                    )
+                },
+                onAdd: { text in
+                    guard let actionId = node.addActionId, !actionId.isEmpty else { return }
+                    let labelKey = node.labelField ?? "label"
+                    let checkedKey = node.checkedField ?? "checked"
+                    dispatchWithContext(
+                        actionId: actionId,
+                        inputs: [
+                            labelKey: text,
+                            checkedKey: false,
+                        ]
+                    )
+                }
+            )
+
+        case .numberInput:
+            numberInputView
+
+        case .segmentedControl:
+            segmentedControlView
+
+        case .datePicker:
+            datePickerView
+
+        case .searchBar:
+            searchBarView
         }
     }
 
-    // MARK: - Individual Native Widget Renderers
+    private func childView(_ child: UiNode) -> UiNodeView {
+        UiNodeView(
+            node: child,
+            depth: depth + 1,
+            accentColor: accentColor,
+            renderedState: renderedState,
+            appState: $appState,
+            searchQueries: $searchQueries,
+            activeTabOverrides: $activeTabOverrides,
+            onDispatchAction: onDispatchAction,
+            onVoicePrompt: onVoicePrompt
+        )
+    }
+
+    private var resolvedNodeAccent: Color {
+        if let hex = node.accentHex, !hex.isEmpty {
+            return Color.fromHexOrAmber(hex)
+        }
+        return accentColor
+    }
+
+    /// Dispatches a declared SWL action while forwarding any active live search query and active tab ID.
+    private func dispatchWithContext(
+        actionId: String,
+        inputs: [String: Any],
+        searchQueryOverride: String? = nil,
+        activeTabOverride: String? = nil
+    ) {
+        let currentQuery = searchQueryOverride ?? searchQueries.values.first(where: { !$0.isEmpty })
+        let currentTab = activeTabOverride ?? activeTabOverrides.values.first ?? renderedState?.activeTabId
+        onDispatchAction(actionId, inputs, currentQuery, currentTab)
+    }
+
+    // MARK: - Live State & Collection Helpers
+
+    private func typedInputsFromAppState() -> [String: Any] {
+        var result: [String: Any] = [:]
+        for (key, rawValue) in appState {
+            let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased() == "true" {
+                result[key] = true
+            } else if trimmed.lowercased() == "false" {
+                result[key] = false
+            } else if let intVal = Int(trimmed) {
+                result[key] = intVal
+            } else if let dblVal = Double(trimmed) {
+                result[key] = dblVal
+            } else {
+                result[key] = rawValue
+            }
+        }
+        return result
+    }
+
+    private func filteredCollectionRecords(for collectionKey: String?) -> [[String: JsonValue]] {
+        guard let key = collectionKey, !key.isEmpty,
+              let records = renderedState?.collections[key]
+        else {
+            return []
+        }
+        let query = (searchQueries[key] ?? searchQueries["*"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !query.isEmpty else { return records }
+        let fields = node.filterFields
+        return records.filter { record in
+            if !fields.isEmpty {
+                return fields.contains { field in
+                    record[field]?.stringValue.lowercased().contains(query) == true
+                }
+            }
+            return record.values.contains { $0.stringValue.lowercased().contains(query) }
+        }
+    }
+
+    private func resolvedChartPoints(maxCount: Int?) -> [UiChartPoint] {
+        if !node.points.isEmpty {
+            if let limit = maxCount, limit > 0, node.points.count > limit {
+                return Array(node.points.suffix(limit))
+            }
+            return node.points
+        }
+        let records = filteredCollectionRecords(for: node.collection ?? node.stateKey)
+        guard !records.isEmpty else { return [] }
+        let xKey = node.xField ?? "label"
+        let yKey = node.yField ?? "value"
+        let mapped: [UiChartPoint] = records.enumerated().compactMap { idx, rec in
+            let label =
+                rec[xKey]?.stringValue
+                ?? rec["date"]?.stringValue
+                ?? rec["day"]?.stringValue
+                ?? rec["time"]?.stringValue
+                ?? rec["title"]?.stringValue
+                ?? "#\(idx + 1)"
+            let yVal =
+                rec[yKey]?.doubleValue
+                ?? rec["value"]?.doubleValue
+                ?? rec["severity"]?.doubleValue
+                ?? rec["amount"]?.doubleValue
+                ?? rec["count"]?.doubleValue
+                ?? rec["ml"]?.doubleValue
+            guard let yVal else { return nil }
+            let id = rec["id"]?.stringValue ?? "\(label)-\(idx)"
+            return UiChartPoint(id: id, label: label, value: yVal)
+        }
+        if let limit = maxCount, limit > 0, mapped.count > limit {
+            return Array(mapped.suffix(limit))
+        }
+        return mapped
+    }
+
+    private func resolvedListItems() -> [UiListItem] {
+        let records = filteredCollectionRecords(for: node.collection ?? node.stateKey)
+        if !records.isEmpty {
+            return records.enumerated().map { idx, rec in
+                let id = rec["id"]?.stringValue ?? "\(node.id)-rec-\(idx)"
+                let title =
+                    rec["title"]?.stringValue
+                    ?? rec["label"]?.stringValue
+                    ?? rec["name"]?.stringValue
+                    ?? rec["trigger"]?.stringValue
+                    ?? rec["category"]?.stringValue
+                    ?? rec["notes"]?.stringValue
+                    ?? "Entry \(idx + 1)"
+                let badge =
+                    rec["badge"]?.stringValue
+                    ?? rec["severity"].map { "\($0.stringValue)/10" }
+                    ?? rec["amount"].map { "$\($0.stringValue)" }
+                    ?? rec["status"]?.stringValue
+                let subtitleParts = rec
+                    .filter { key, _ in !["id", "title", "label", "name", "badge"].contains(key) }
+                    .sorted(by: { $0.key < $1.key })
+                    .prefix(3)
+                    .map { "\($0.key): \($0.value.stringValue)" }
+                let subtitle = subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")
+                return UiListItem(id: id, title: title, subtitle: subtitle, badge: badge)
+            }
+        }
+        let query = (searchQueries[node.collection ?? node.stateKey ?? ""] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !query.isEmpty else { return node.items }
+        return node.items.filter { item in
+            item.title.lowercased().contains(query)
+                || (item.subtitle?.lowercased().contains(query) ?? false)
+                || (item.badge?.lowercased().contains(query) ?? false)
+        }
+    }
+
+    private func resolvedTableRows() -> [[String]] {
+        let records = filteredCollectionRecords(for: node.collection ?? node.stateKey)
+        if !records.isEmpty {
+            let keys = !node.columnKeys.isEmpty
+                ? node.columnKeys
+                : (records.first?.keys.sorted() ?? [])
+            return records.map { rec in
+                keys.map { key in
+                    rec[key]?.stringValue ?? rec[key.lowercased()]?.stringValue ?? "—"
+                }
+            }
+        }
+        return node.rows
+    }
+
+    // MARK: - Individual Native Widget Renderers (Original 15)
 
     private func markdownView(_ source: String) -> some View {
         let attributed: AttributedString = (try? AttributedString(
@@ -251,34 +559,44 @@ public struct UiNodeView: View {
         return Text(attributed)
             .font(.body)
             .foregroundStyle(SelfwarePalette.textPrimary)
-            .tint(SelfwarePalette.phiAmber)
+            .tint(accentColor)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityLabel(source)
     }
 
     private var metricView: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let resolvedValue: String = {
+            if let key = node.valueKey {
+                if let live = renderedState?.metrics[key], !live.isEmpty { return live }
+                if let stateVal = renderedState?.stateValues[key]?.stringValue, !stateVal.isEmpty { return stateVal }
+                if let local = appState[key], !local.isEmpty { return local }
+            }
+            return node.value ?? "—"
+        }()
+
+        return VStack(alignment: .leading, spacing: 4) {
             if let title = node.title {
                 Text(title.uppercased())
                     .font(.caption.monospaced())
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(node.value ?? "—")
+                Text(resolvedValue)
                     .font(.title2.monospaced().weight(.bold))
                     .monospacedDigit()
                     .foregroundStyle(SelfwarePalette.textPrimary)
                 if let unit = node.unit, !unit.isEmpty {
                     Text(unit)
                         .font(.caption.monospaced())
-                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .foregroundStyle(accentColor)
                 }
             }
             if let delta = node.delta, !delta.isEmpty {
-                Text(delta)
+                let resolvedDelta = renderedState?.metrics[delta] ?? delta
+                Text(resolvedDelta)
                     .font(.caption.monospaced())
                     .foregroundStyle(
-                        delta.hasPrefix("-") ? SelfwarePalette.statusBlocked : SelfwarePalette.statusVerified
+                        resolvedDelta.hasPrefix("-") ? SelfwarePalette.statusBlocked : SelfwarePalette.statusVerified
                     )
             }
         }
@@ -292,53 +610,71 @@ public struct UiNodeView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title ?? "Metric")
-        .accessibilityValue("\(node.value ?? "none") \(node.unit ?? "") \(node.delta ?? "")")
+        .accessibilityValue("\(resolvedValue) \(node.unit ?? "") \(node.delta ?? "")")
     }
 
     private var listView: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let items = resolvedListItems()
+        return VStack(alignment: .leading, spacing: 8) {
             if let title = node.title, !title.isEmpty {
-                Text(title)
-                    .font(.headline)
-                    .foregroundStyle(SelfwarePalette.textPrimary)
-            }
-            VStack(spacing: 0) {
-                ForEach(Array(node.items.enumerated()), id: \.element.id) { idx, item in
-                    HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
-                                .font(.body)
-                                .foregroundStyle(SelfwarePalette.textPrimary)
-                            if let subtitle = item.subtitle, !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(SelfwarePalette.textSecondary)
-                            }
-                        }
-                        Spacer()
-                        if let badge = item.badge, !badge.isEmpty {
-                            HonestStatusBadge(badge, level: .info)
-                        }
-                    }
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 12)
-                    .accessibilityElement(children: .combine)
-                    if idx < node.items.count - 1 {
-                        Divider().background(SelfwarePalette.hairline)
-                    }
+                HStack {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Spacer()
+                    Text("\(items.count)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textMuted)
                 }
             }
-            .background(SelfwarePalette.panel)
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            if items.isEmpty {
+                Text("No items yet.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.panel)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.body)
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                    Text(subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                }
+                            }
+                            Spacer()
+                            if let badge = item.badge, !badge.isEmpty {
+                                HonestStatusBadge(badge, level: .info)
+                            }
+                        }
+                        .padding(.vertical, 10)
+                        .padding(.horizontal, 12)
+                        .accessibilityElement(children: .combine)
+                        if idx < items.count - 1 {
+                            Divider().background(SelfwarePalette.hairline)
+                        }
+                    }
+                }
+                .background(SelfwarePalette.panel)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
         }
     }
 
     private var tableView: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let rows = resolvedTableRows()
+        return VStack(alignment: .leading, spacing: 8) {
             if let title = node.title, !title.isEmpty {
                 Text(title)
                     .font(.headline)
@@ -357,7 +693,7 @@ public struct UiNodeView: View {
                         .padding(.bottom, 4)
                         Divider().background(SelfwarePalette.hairline)
                     }
-                    ForEach(Array(node.rows.enumerated()), id: \.offset) { _, row in
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
                                 Text(cell)
@@ -389,17 +725,11 @@ public struct UiNodeView: View {
                     .foregroundStyle(SelfwarePalette.textPrimary)
             }
             ForEach(node.children) { child in
-                UiNodeView(
-                    node: child,
-                    depth: depth + 1,
-                    appState: $appState,
-                    onAction: onAction,
-                    onVoicePrompt: onVoicePrompt
-                )
+                childView(child)
             }
             if let action = node.action, !action.isEmpty {
                 Button {
-                    onAction(action, appState)
+                    dispatchWithContext(actionId: action, inputs: typedInputsFromAppState())
                 } label: {
                     Text(node.text ?? "Submit")
                         .font(.callout.weight(.semibold))
@@ -407,7 +737,7 @@ public struct UiNodeView: View {
                         .padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(SelfwarePalette.phiAmber)
+                .tint(accentColor)
                 .accessibilityLabel(node.text ?? "Submit form")
             }
         }
@@ -423,7 +753,7 @@ public struct UiNodeView: View {
     private var textInputView: some View {
         let key = node.stateKey ?? node.id
         let binding = Binding<String>(
-            get: { appState[key] ?? node.value ?? "" },
+            get: { appState[key] ?? renderedState?.stateValues[key]?.stringValue ?? node.value ?? "" },
             set: { appState[key] = $0 }
         )
         return VStack(alignment: .leading, spacing: 6) {
@@ -443,13 +773,15 @@ public struct UiNodeView: View {
         let key = node.stateKey ?? node.id
         let binding = Binding<Bool>(
             get: {
-                let raw = (appState[key] ?? node.value ?? "false").lowercased()
+                let raw = (appState[key] ?? renderedState?.stateValues[key]?.stringValue ?? node.value ?? "false").lowercased()
                 return raw == "true" || raw == "1" || raw == "yes"
             },
             set: { newValue in
                 appState[key] = newValue ? "true" : "false"
-                if let action = node.action {
-                    onAction(action, appState)
+                if let action = node.action, !action.isEmpty {
+                    var payload = typedInputsFromAppState()
+                    payload[key] = newValue
+                    onDispatchAction(action, payload, nil, nil)
                 }
             }
         )
@@ -458,7 +790,7 @@ public struct UiNodeView: View {
                 .font(.body)
                 .foregroundStyle(SelfwarePalette.textPrimary)
         }
-        .tint(SelfwarePalette.phiAmber)
+        .tint(accentColor)
         .padding(10)
         .background(SelfwarePalette.panelAlt)
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -467,7 +799,7 @@ public struct UiNodeView: View {
 
     private var buttonView: some View {
         Button {
-            onAction(node.action ?? node.id, appState)
+            dispatchWithContext(actionId: node.action ?? node.id, inputs: typedInputsFromAppState())
         } label: {
             Text(node.title ?? node.text ?? "Run Action")
                 .font(.callout.weight(.semibold))
@@ -475,7 +807,7 @@ public struct UiNodeView: View {
                 .padding(.vertical, 10)
         }
         .buttonStyle(.borderedProminent)
-        .tint(SelfwarePalette.phiAmber)
+        .tint(accentColor)
         .accessibilityLabel(node.title ?? node.text ?? "Action Button")
     }
 
@@ -487,6 +819,7 @@ public struct UiNodeView: View {
             HStack(spacing: 8) {
                 Image(systemName: "waveform.circle.fill")
                     .font(.title3)
+                    .foregroundStyle(accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(node.title ?? "Speak to Modify")
                         .font(.callout.weight(.semibold))
@@ -500,16 +833,443 @@ public struct UiNodeView: View {
             .padding(12)
             .frame(maxWidth: .infinity)
             .foregroundStyle(SelfwarePalette.textPrimary)
-            .background(SelfwarePalette.phiAmber.opacity(0.18))
+            .background(accentColor.opacity(0.16))
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(SelfwarePalette.phiAmber, lineWidth: 1)
+                    .strokeBorder(accentColor, lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("On-Device Voice Prompt: \(node.title ?? prompt)")
         .accessibilityHint("Starts 100 percent on-device voice guidance with this prompt.")
+    }
+
+    // MARK: - Phase 4 Interactive Widget Renderers (9 New Native 120 Hz Widgets)
+
+    private var tabGroupView: some View {
+        let tabs = node.tabs
+        let activeId =
+            activeTabOverrides[node.id]
+            ?? renderedState?.activeTabId
+            ?? node.activeTabId
+            ?? tabs.first?.id
+        let selectedTab = tabs.first(where: { $0.id == activeId }) ?? tabs.first
+
+        return VStack(alignment: .leading, spacing: 12) {
+            if !tabs.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tabs) { tab in
+                            let isSelected = tab.id == selectedTab?.id
+                            Button {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    activeTabOverrides[node.id] = tab.id
+                                }
+                                if let actionId = node.action, !actionId.isEmpty {
+                                    dispatchWithContext(
+                                        actionId: actionId,
+                                        inputs: ["tab_id": tab.id],
+                                        activeTabOverride: tab.id
+                                    )
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if let icon = tab.icon, !icon.isEmpty {
+                                        Image(systemName: safeSFSymbolName(icon))
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    Text(tab.title)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .foregroundStyle(isSelected ? Color.black : SelfwarePalette.textSecondary)
+                                .background(isSelected ? accentColor : SelfwarePalette.panelAlt)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .strokeBorder(isSelected ? accentColor : SelfwarePalette.hairline, lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+
+            if let selectedTab {
+                childView(selectedTab.content)
+                    .id(selectedTab.id)
+            }
+        }
+    }
+
+    private var sliderView: some View {
+        let key = node.stateKey ?? node.id
+        let minVal = node.minValue ?? 0.0
+        let maxVal = max(node.maxValue ?? 10.0, minVal + 1.0)
+        let stepVal = max(node.stepValue ?? 1.0, 0.01)
+        let initialVal = Double(node.value ?? "") ?? renderedState?.stateValues[key]?.doubleValue ?? minVal
+
+        let currentBinding = Binding<Double>(
+            get: {
+                let raw = appState[key].flatMap(Double.init)
+                    ?? renderedState?.stateValues[key]?.doubleValue
+                    ?? initialVal
+                return min(max(raw, minVal), maxVal)
+            },
+            set: { next in
+                let formatted = stepVal.rounded() == stepVal ? String(Int(next.rounded())) : String(format: "%.2f", next)
+                appState[key] = formatted
+            }
+        )
+
+        let displayNum: String = {
+            let v = currentBinding.wrappedValue
+            return stepVal.rounded() == stepVal ? String(Int(v.rounded())) : String(format: "%.1f", v)
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(node.title ?? "Value")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                Spacer()
+                Text("\(displayNum)\(node.unit ?? "")")
+                    .font(.callout.monospaced().weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(accentColor)
+            }
+            Slider(
+                value: currentBinding,
+                in: minVal...maxVal,
+                step: stepVal,
+                onEditingChanged: { editing in
+                    if !editing {
+                        let committed = currentBinding.wrappedValue
+                        if let actionId = node.action, !actionId.isEmpty {
+                            var payload = typedInputsFromAppState()
+                            payload[key] = committed
+                            onDispatchAction(actionId, payload, nil, nil)
+                        }
+                    }
+                }
+            )
+            .tint(accentColor)
+            HStack {
+                Text(formatCompactNumber(minVal))
+                Spacer()
+                Text(formatCompactNumber(maxVal))
+            }
+            .font(.caption2.monospaced())
+            .foregroundStyle(SelfwarePalette.textMuted)
+        }
+        .padding(12)
+        .background(SelfwarePalette.panelAlt)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(node.title ?? "Slider")
+        .accessibilityValue("\(displayNum)\(node.unit ?? "")")
+    }
+
+    private var progressBarView: some View {
+        let key = node.valueKey ?? node.stateKey ?? node.id
+        let goal = max(node.goal ?? 100.0, 1e-6)
+        let ratio: Double = {
+            // `crates/selfware-mobile/src/runtime.rs` keys `RenderedAppState.progress` by ProgressBar node `id`,
+            // while external snapshots may also key by `value_key`. Support both deterministically.
+            if let liveProgress = renderedState?.progress[node.id] ?? renderedState?.progress[key] {
+                return liveProgress > 1.0 && goal > 1.0 ? min(max(liveProgress / goal, 0.0), 1.0) : min(max(liveProgress, 0.0), 1.0)
+            }
+            if let liveMetric = renderedState?.metrics[key].flatMap(Double.init) {
+                return min(max(liveMetric / goal, 0.0), 1.0)
+            }
+            if let local = appState[key].flatMap(Double.init) {
+                return min(max(local / goal, 0.0), 1.0)
+            }
+            if let literal = node.value.flatMap(Double.init) {
+                return literal <= 1.0 ? min(max(literal, 0.0), 1.0) : min(max(literal / goal, 0.0), 1.0)
+            }
+            return 0.0
+        }()
+        let barTint = resolvedNodeAccent
+        let percentText = "\(Int((ratio * 100.0).rounded()))%"
+        let detailText: String = {
+            if let unit = node.unit, !unit.isEmpty, unit != "%" {
+                let achieved = ratio * goal
+                return "\(formatCompactNumber(achieved)) / \(formatCompactNumber(goal)) \(unit)"
+            }
+            return percentText
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(node.title ?? "Progress")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                Spacer()
+                Text(detailText)
+                    .font(.caption.monospaced().weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(barTint)
+            }
+            ProgressView(value: ratio, total: 1.0)
+                .tint(barTint)
+                .scaleEffect(x: 1, y: 1.6, anchor: .center)
+        }
+        .padding(12)
+        .background(SelfwarePalette.panelAlt)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(node.title ?? "Progress Bar")
+        .accessibilityValue(detailText)
+    }
+
+    private var numberInputView: some View {
+        let key = node.stateKey ?? node.id
+        let minVal = node.minValue ?? 0.0
+        let maxVal = max(node.maxValue ?? 9999.0, minVal)
+        let stepVal = max(node.stepValue ?? 1.0, 0.01)
+
+        let textBinding = Binding<String>(
+            get: { appState[key] ?? renderedState?.stateValues[key]?.stringValue ?? node.value ?? "" },
+            set: { appState[key] = $0 }
+        )
+
+        func nudge(_ delta: Double) {
+            let current = Double(textBinding.wrappedValue) ?? minVal
+            let clamped = min(max(current + delta, minVal), maxVal)
+            textBinding.wrappedValue = formatCompactNumber(clamped)
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if let title = node.title, !title.isEmpty {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    nudge(-stepVal)
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Decrease \(node.title ?? "number")")
+
+                TextField(node.placeholder ?? "0", text: textBinding)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+                    .multilineTextAlignment(.center)
+                    #if os(iOS)
+                    .keyboardType(.decimalPad)
+                    #endif
+                    .accessibilityLabel(node.title ?? "Number Input")
+
+                if let unit = node.unit, !unit.isEmpty {
+                    Text(unit)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+
+                Button {
+                    nudge(stepVal)
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Increase \(node.title ?? "number")")
+            }
+        }
+    }
+
+    private var segmentedControlView: some View {
+        let key = node.stateKey ?? node.id
+        let choices = node.options.isEmpty ? ["Low", "Med", "High"] : node.options
+        let fallback = node.selected ?? choices.first ?? ""
+        let binding = Binding<String>(
+            get: {
+                let current = appState[key] ?? renderedState?.stateValues[key]?.stringValue ?? fallback
+                return choices.contains(current) ? current : fallback
+            },
+            set: { next in
+                appState[key] = next
+                if let actionId = node.action, !actionId.isEmpty {
+                    var payload = typedInputsFromAppState()
+                    payload[key] = next
+                    onDispatchAction(actionId, payload, nil, nil)
+                }
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if let title = node.title, !title.isEmpty {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+            }
+            Picker(node.title ?? "Select", selection: binding) {
+                ForEach(choices, id: \.self) { option in
+                    Text(option).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .tint(accentColor)
+            .accessibilityLabel(node.title ?? "Segmented Control")
+        }
+    }
+
+    private var datePickerView: some View {
+        let key = node.stateKey ?? node.id
+        let includeTime = node.includeTime ?? true
+        let binding = Binding<Date>(
+            get: {
+                if let raw = appState[key] ?? renderedState?.stateValues[key]?.stringValue,
+                   let parsed = parseIsoDate(raw)
+                {
+                    return parsed
+                }
+                return Date()
+            },
+            set: { newDate in
+                let formatted = formatIsoDate(newDate, includeTime: includeTime)
+                appState[key] = formatted
+                if let actionId = node.action, !actionId.isEmpty {
+                    var payload = typedInputsFromAppState()
+                    payload[key] = formatted
+                    onDispatchAction(actionId, payload, nil, nil)
+                }
+            }
+        )
+
+        return HStack {
+            DatePicker(
+                node.title ?? "Date",
+                selection: binding,
+                displayedComponents: includeTime ? [.date, .hourAndMinute] : [.date]
+            )
+            .tint(accentColor)
+            .foregroundStyle(SelfwarePalette.textPrimary)
+        }
+        .padding(10)
+        .background(SelfwarePalette.panelAlt)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var searchBarView: some View {
+        let targetKey = node.collection ?? node.stateKey ?? "*"
+        let binding = Binding<String>(
+            get: { searchQueries[targetKey] ?? "" },
+            set: { next in
+                searchQueries[targetKey] = next
+            }
+        )
+
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(SelfwarePalette.textMuted)
+            TextField(node.placeholder ?? "Search...", text: binding)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .foregroundStyle(SelfwarePalette.textPrimary)
+                .submitLabel(.search)
+                .onSubmit {
+                    let q = binding.wrappedValue
+                    if let actionId = node.action, !actionId.isEmpty {
+                        dispatchWithContext(
+                            actionId: actionId,
+                            inputs: ["query": q, "collection": targetKey],
+                            searchQueryOverride: q
+                        )
+                    }
+                }
+                .accessibilityLabel(node.placeholder ?? "Search")
+            if !binding.wrappedValue.isEmpty {
+                Button {
+                    searchQueries[targetKey] = ""
+                    if let actionId = node.action, !actionId.isEmpty {
+                        dispatchWithContext(
+                            actionId: actionId,
+                            inputs: ["query": "", "collection": targetKey],
+                            searchQueryOverride: ""
+                        )
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(SelfwarePalette.panelAlt)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - Formatting & Icon Utilities
+
+    private func formatCompactNumber(_ value: Double) -> String {
+        if value.rounded() == value && abs(value) < 1e12 {
+            return String(Int64(value))
+        }
+        return String(format: "%.1f", value)
+    }
+
+    private func formatIsoDate(_ date: Date, includeTime: Bool) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = includeTime
+            ? [.withInternetDateTime]
+            : [.withFullDate]
+        return formatter.string(from: date)
+    }
+
+    private func parseIsoDate(_ raw: String) -> Date? {
+        let full = ISO8601DateFormatter()
+        full.formatOptions = [.withInternetDateTime]
+        if let d = full.date(from: raw) { return d }
+        let dateOnly = ISO8601DateFormatter()
+        dateOnly.formatOptions = [.withFullDate]
+        return dateOnly.date(from: raw)
+    }
+
+    private func safeSFSymbolName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "overview", "home", "dashboard", "house": return "square.grid.2x2.fill"
+        case "chart", "charts", "stats", "analytics", "bar", "trends": return "chart.bar.fill"
+        case "log", "add", "plus", "new", "edit": return "plus.circle.fill"
+        case "history", "list", "entries", "records": return "list.bullet.rectangle.portrait"
+        case "timer", "clock", "focus", "pomodoro": return "timer"
+        case "check", "checklist", "habits", "tasks": return "checklist"
+        case "settings", "gear", "config": return "gearshape.fill"
+        case "calendar", "date", "schedule": return "calendar"
+        case "health", "heart", "migraine": return "heart.text.square.fill"
+        case "wallet", "money", "expense", "expenses", "budget": return "creditcard.fill"
+        default: return raw.contains(".") ? raw : "circle.grid.2x2"
+        }
     }
 }
 
@@ -519,6 +1279,7 @@ private struct SubstrateLineChartView: View {
     let title: String?
     let unit: String?
     let points: [UiChartPoint]
+    let accentColor: Color
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -532,7 +1293,7 @@ private struct SubstrateLineChartView: View {
                 if let last = points.last {
                     Text("\(String(format: "%.1f", last.value)) \(unit ?? "")")
                         .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.phiAmber)
+                        .foregroundStyle(accentColor)
                 }
             }
 
@@ -552,7 +1313,6 @@ private struct SubstrateLineChartView: View {
                     let inset: CGFloat = 10
 
                     ZStack {
-                        // Horizontal gridlines
                         Path { grid in
                             for step in 0...3 {
                                 let y = inset + (height - inset * 2) * CGFloat(step) / 3.0
@@ -562,7 +1322,6 @@ private struct SubstrateLineChartView: View {
                         }
                         .stroke(SelfwarePalette.hairline, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
-                        // Plotted series path
                         Path { path in
                             for (index, point) in points.enumerated() {
                                 let x = width * CGFloat(index) / CGFloat(max(points.count - 1, 1))
@@ -575,9 +1334,8 @@ private struct SubstrateLineChartView: View {
                                 }
                             }
                         }
-                        .stroke(SelfwarePalette.phiAmber, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                        .stroke(accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
 
-                        // Point markers
                         ForEach(Array(points.enumerated()), id: \.element.id) { index, point in
                             let x = width * CGFloat(index) / CGFloat(max(points.count - 1, 1))
                             let normalized = (point.value - minVal) / span
@@ -614,48 +1372,299 @@ private struct SubstrateLineChartView: View {
     }
 }
 
+// MARK: - Native SwiftUI Path/GeometryReader BarChart (120 Hz Metal-Backed)
+
+private struct SubstrateBarChartView: View {
+    let title: String?
+    let unit: String?
+    let points: [UiChartPoint]
+    let accentColor: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if let title, !title.isEmpty {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                }
+                Spacer()
+                if let maxPoint = points.max(by: { $0.value < $1.value }) {
+                    Text("Peak \(String(format: "%.1f", maxPoint.value)) \(unit ?? "")")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(accentColor)
+                }
+            }
+
+            if points.isEmpty {
+                Text("Log entries to populate bar chart.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            } else {
+                let maxVal = max(points.map(\.value).max() ?? 1.0, 1e-6)
+
+                GeometryReader { geo in
+                    let plotHeight = max(geo.size.height - 22, 40)
+                    let spacing: CGFloat = 6
+                    let barCount = CGFloat(max(points.count, 1))
+                    let barWidth = max((geo.size.width - spacing * (barCount - 1)) / barCount, 8)
+
+                    ZStack(alignment: .bottomLeading) {
+                        Path { grid in
+                            for step in 0...2 {
+                                let y = plotHeight * CGFloat(step) / 2.0
+                                grid.move(to: CGPoint(x: 0, y: y))
+                                grid.addLine(to: CGPoint(x: geo.size.width, y: y))
+                            }
+                        }
+                        .stroke(SelfwarePalette.hairline, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+
+                        HStack(alignment: .bottom, spacing: spacing) {
+                            ForEach(points) { point in
+                                let fraction = min(max(point.value / maxVal, 0.04), 1.0)
+                                let barHeight = plotHeight * CGFloat(fraction)
+                                VStack(spacing: 4) {
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [accentColor, accentColor.opacity(0.55)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                        )
+                                        .frame(width: barWidth, height: barHeight)
+                                    Text(String(point.label.prefix(4)))
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(SelfwarePalette.textMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(height: 165)
+            }
+        }
+        .padding(14)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title ?? "Bar Chart") with \(points.count) bars")
+    }
+}
+
+// MARK: - Interactive Native Checklist Widget (Tap-to-Toggle + Inline Quick-Add)
+
+private struct SubstrateChecklistView: View {
+    let title: String?
+    let records: [[String: JsonValue]]
+    let fallbackItems: [UiListItem]
+    let labelField: String
+    let checkedField: String
+    let canQuickAdd: Bool
+    let accentColor: Color
+    let onToggle: (_ itemId: String, _ nextChecked: Bool) -> Void
+    let onAdd: (_ text: String) -> Void
+
+    @State private var quickAddText: String = ""
+    @State private var localCheckedOverrides: [String: Bool] = [:]
+
+    private struct ChecklistRowModel: Identifiable {
+        let id: String
+        let label: String
+        let checked: Bool
+    }
+
+    private var rows: [ChecklistRowModel] {
+        if !records.isEmpty {
+            return records.enumerated().map { idx, rec in
+                let id = rec["id"]?.stringValue ?? "chk-\(idx)"
+                let label = rec[labelField]?.stringValue
+                    ?? rec["label"]?.stringValue
+                    ?? rec["title"]?.stringValue
+                    ?? "Item \(idx + 1)"
+                let remoteChecked = rec[checkedField]?.boolValue ?? rec["checked"]?.boolValue ?? false
+                return ChecklistRowModel(
+                    id: id,
+                    label: label,
+                    checked: localCheckedOverrides[id] ?? remoteChecked
+                )
+            }
+        }
+        return fallbackItems.map { item in
+            let initial = item.badge?.lowercased() == "done" || item.badge?.lowercased() == "true"
+            return ChecklistRowModel(
+                id: item.id,
+                label: item.title,
+                checked: localCheckedOverrides[item.id] ?? initial
+            )
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let title, !title.isEmpty {
+                HStack {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Spacer()
+                    let doneCount = rows.filter(\.checked).count
+                    Text("\(doneCount)/\(rows.count)")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(accentColor)
+                }
+            }
+
+            if rows.isEmpty {
+                Text("No checklist items yet. Add one below.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                        Button {
+                            let next = !row.checked
+                            localCheckedOverrides[row.id] = next
+                            onToggle(row.id, next)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: row.checked ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(row.checked ? accentColor : SelfwarePalette.textMuted)
+                                Text(row.label)
+                                    .font(.body)
+                                    .strikethrough(row.checked)
+                                    .foregroundStyle(row.checked ? SelfwarePalette.textMuted : SelfwarePalette.textPrimary)
+                                Spacer()
+                            }
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 12)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(row.label)
+                        .accessibilityValue(row.checked ? "Checked" : "Unchecked")
+
+                        if idx < rows.count - 1 {
+                            Divider().background(SelfwarePalette.hairline)
+                        }
+                    }
+                }
+                .background(SelfwarePalette.panelAlt)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
+            if canQuickAdd {
+                HStack(spacing: 8) {
+                    TextField("Quick add item...", text: $quickAddText)
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.done)
+                        .onSubmit(commitQuickAdd)
+                    Button(action: commitQuickAdd) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(quickAddText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("Add checklist item")
+                }
+            }
+        }
+        .padding(14)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func commitQuickAdd() {
+        let trimmed = quickAddText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        quickAddText = ""
+        onAdd(trimmed)
+    }
+}
+
 // MARK: - Interactive Native Countdown Timer Widget
 
 private struct SubstrateTimerView: View {
     let title: String
     let initialSeconds: Int
+    let actionId: String?
+    let accentColor: Color
+    let onSaveSession: (_ actionId: String, _ elapsedSeconds: Int, _ completed: Bool) -> Void
 
     @State private var remainingSeconds: Int
     @State private var isRunning: Bool = false
 
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    init(title: String, initialSeconds: Int) {
+    init(
+        title: String,
+        initialSeconds: Int,
+        actionId: String?,
+        accentColor: Color,
+        onSaveSession: @escaping (_ actionId: String, _ elapsedSeconds: Int, _ completed: Bool) -> Void
+    ) {
         self.title = title
         self.initialSeconds = initialSeconds
+        self.actionId = actionId
+        self.accentColor = accentColor
+        self.onSaveSession = onSaveSession
         self._remainingSeconds = State(initialValue: initialSeconds)
     }
 
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(SelfwarePalette.textSecondary)
-                Text(formattedTime)
-                    .font(.title.monospaced().weight(.bold))
-                    .monospacedDigit()
-                    .foregroundStyle(remainingSeconds == 0 ? SelfwarePalette.statusVerified : SelfwarePalette.textPrimary)
-            }
-            Spacer()
-            HStack(spacing: 8) {
-                Button(isRunning ? "Pause" : "Start") {
-                    if remainingSeconds == 0 { remainingSeconds = initialSeconds }
-                    isRunning.toggle()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(SelfwarePalette.phiAmber)
+    private var elapsedSeconds: Int {
+        max(0, initialSeconds - remainingSeconds)
+    }
 
-                Button("Reset") {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Text(formattedTime)
+                        .font(.title.monospaced().weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(remainingSeconds == 0 ? SelfwarePalette.statusVerified : SelfwarePalette.textPrimary)
+                }
+                Spacer()
+                HStack(spacing: 8) {
+                    Button(isRunning ? "Pause" : "Start") {
+                        if remainingSeconds == 0 { remainingSeconds = initialSeconds }
+                        isRunning.toggle()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accentColor)
+
+                    Button("Reset") {
+                        isRunning = false
+                        remainingSeconds = initialSeconds
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            if let actionId, !actionId.isEmpty, (elapsedSeconds > 0 || remainingSeconds == 0) {
+                Button {
                     isRunning = false
-                    remainingSeconds = initialSeconds
+                    onSaveSession(actionId, max(1, elapsedSeconds), remainingSeconds == 0)
+                } label: {
+                    Label("Save Session (\(max(1, elapsedSeconds))s)", systemImage: "checkmark.seal.fill")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+                .tint(accentColor)
             }
         }
         .padding(12)
@@ -669,6 +1678,12 @@ private struct SubstrateTimerView: View {
             guard isRunning else { return }
             if remainingSeconds > 0 {
                 remainingSeconds -= 1
+                if remainingSeconds == 0 {
+                    isRunning = false
+                    if let actionId, !actionId.isEmpty {
+                        onSaveSession(actionId, initialSeconds, true)
+                    }
+                }
             } else {
                 isRunning = false
             }
