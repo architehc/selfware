@@ -57,6 +57,41 @@ specs), and end-to-end honesty, safety, Windows, and interactive TUI improvement
   round-to-nearest-even `f32_to_f16`, `ggml`-compatible `Q2_0`, PrismML `PTQ1_0`
   (`GGML_TYPE_PTQ1_0 = 143`) + Sylvester Walsh-Hadamard (`quant_kernels.rs`), and
   3-tier MoE expert residency planning (`moe_residency.rs`).
+- **Pure-Rust FlashAttention-2, 4-bit `RotatedQ4_0` KV, Single-CB Metal (`Gemma3`/`LFM3`/`Bonsai`) & native `Llama`/`Qwen2`/`Qwen3`/`Mistral` engine (`src/engine/`).**
+  Added O(1)-memory streaming FlashAttention-2 online-softmax and O(1)-FWHT 4-bit
+  `RotatedQ4_0` KV compression across AVX-512F, AVX2+FMA, ARM64 NEON (`20–22×` CPU
+  FA2 speedup; `1.89×` CPU / `3.56×` GPU KV memory reduction), Apple Metal
+  (Single-Command-Buffer GPU decode & multi-token prefill GEMM for `Gemma3` and
+  `LFM3` with GPU-resident `ShortConv` rings, plus 4-bit GPU KV for `Bonsai-27B`
+  and O(1) FA2 for `Inkling-2-Mini`), and zero-`#include` embedded NVIDIA CUDA /
+  AMD ROCm HIP kernels (compile- and unit-test verified, awaiting physical
+  NVIDIA/AMD GPUs for live timing). Added `NativeLlamaEngine` (`native_llama.rs`)
+  supporting `llama`, `qwen2`, `qwen3`, and `mistral` GGUFs (interleaved & NeoX
+  RoPE, Qwen2 QKV biases, Qwen3 QK-norm & custom `key_length`, Mistral SWA,
+  SwiGLU, GPU offload, and bit-exact prefix reuse), OpenAI `tool_choice`
+  (`auto`, `none`, `required`, forced function with HTTP 400 validation and
+  FunctionGemma prefix priming), and `PcCapabilityReport` (`hardware_probe.rs`).
+- **Environment Precheck Toolkit, 8-Tool FunctionGemma & 4-Axis Bootstrap Benchmark (`selfware boot --auto`, `--check`, `--bench [--json]`).**
+  Added `src/boot/env_doctor.rs` (8 offline environment preflight checks — proxy
+  localhost trap with credential redaction, `SSL_CERT_FILE`, `TMPDIR`, GGUF header
+  verification, config symlink/TOML/context-floor/key checks, loopback bind,
+  `RLIMIT_NOFILE`, `git` — plus a 13-class live `EndpointFailureClass` classifier
+  and prioritized `render_repair_plan`), 8-tool FunctionGemma onboarding with
+  3-tool adaptive-timeout `boot --auto` (`2.52 s` on Apple M2 Max, `12.5 s` on
+  AMD EPYC 9454P), `validate_functiongemma_candidate_pick` privacy/locality hard
+  guardrail on Endpoint Scout, `Backend::SelfwareNative` in `llm-doctor`, and
+  `selfware boot --bench [--json]` (`src/boot/bench.rs`) evaluating 12 hardware
+  profiles, 16 env/HTTP chaos scenarios, live FunctionGemma `auto` +
+  `tool_choice="required"` routing (`8/8` on both M2 Max and EPYC), and
+  hardware-adaptive KV/backend throughput (`344.0 / 320.8 tok/s` Metal Single-CB
+  `F16`/`RotatedQ4_0`, `150.6 / 126.4 tok/s` EPYC AVX-512F).
+- **Compact local-model agent tool profile (`<=2B` / `<=16k` ctx, `src/agent/mod.rs`, `src/tools/mod.rs`).**
+  Auto-selects a concise coding prompt and 8 schema-intact core tools
+  (`SELFWARE_COMPACT_TOOLS=1|0` override), cutting measured Native FC prompt +
+  tool tokens from `5,234 → 993` (`5.27×` smaller) and XML mode from
+  `5,947 → 1,192` (`4.99×` smaller); combined with `LFM3-1.7B` Single-CB Metal
+  4-bit KV (`4.24×` faster than per-op Metal), cold headless `selfware -p` Step 1
+  dropped from `89.1 s` to `< 8 s`.
 - **Multi-model, multi-infrastructure verification suite (`scripts/eval_local_models.py`).**
   Added `SELFWARE_SIMULATE_HARDWARE_JSON` (marking `hardware.simulated = true`)
   and `python3 scripts/eval_local_models.py --hardware-matrix-check <selfware-bin>`
@@ -78,6 +113,14 @@ specs), and end-to-end honesty, safety, Windows, and interactive TUI improvement
   playbook, and interactive Garden View with right-click clipboard copy (`0.9.14`).
 
 ### Changed
+- **Pure-Rust `InProcessRust` boot default & broadened 4-bit `RotatedQ4_0` KV default.**
+  Natively supported GGUF architectures (`gemma3`, `lfm3`, `qwen35`,
+  `inkling2_loop`, `llama`, `qwen2`, `qwen3`, `mistral`) now boot via Selfware's
+  in-process pure-Rust engine by default even when `llama-server` is on `PATH`
+  (opt-out via `SELFWARE_USE_LLAMA_SERVER=1` or `SELFWARE_FORCE_LLAMA_DOWNLOAD=1`),
+  and `recommend_pc_kv_precision` defaults to 4-bit `RotatedQ4_0` on `cpu-simd`
+  hosts, `<=16 GiB` GPUs, and `>=128k` contexts (`F16` retained on `>=24 GiB` GPUs
+  at `<=64k` ctx).
 - **Strict non-neural `StubHarness` & `StandbyNoServer` separation (`AGENTS.md` Rule 3).**
   `EngineKind::StandbyNoServer` and deterministic offline `EngineKind::StubHarness`
   always report `neural_inference: false`. `boot::model::is_llama_health_json`
