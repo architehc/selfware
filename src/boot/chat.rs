@@ -45,19 +45,45 @@ const STOPWORDS: &[&str] = &[
 pub enum BootChatAction {
     /// Report measured CPU/RAM/GPU/VRAM/disk and detected local runtimes.
     DiagnoseHardware,
+    /// Audit proxy env vars, TLS cert paths, writable dirs, cached GGUFs, config TOML, ports, and git.
+    DiagnoseEnvironment,
+    /// Probe the configured LLM endpoint and classify HTTP, auth, TLS, tunnel, stub, or model failures.
+    DiagnoseEndpoint,
     /// Recommend the best local cohort tier + cloud fallback for this machine.
     RecommendModel,
     /// Show exact commands to download/activate local or cloud backends.
     ShowDownloadCommands,
     /// Explain realistic tok/s, context windows, and workloads per tier.
     ExplainCapabilities,
+    /// Render the exact verified recipe card recommendation and one-command setup.
+    ConfigureRecommended,
+    /// Build a prioritized step-by-step repair checklist from environment, endpoint, and hardware findings.
+    RepairPlan,
 }
 
 impl BootChatAction {
+    /// All 8 deterministic actions exposed to FunctionGemma 270M.
+    pub const ALL: &'static [Self] = &[
+        Self::DiagnoseHardware,
+        Self::DiagnoseEnvironment,
+        Self::DiagnoseEndpoint,
+        Self::RecommendModel,
+        Self::ConfigureRecommended,
+        Self::ShowDownloadCommands,
+        Self::ExplainCapabilities,
+        Self::RepairPlan,
+    ];
+
     /// Resolve a tool or action identifier by name.
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "diagnose_hardware" | "hardware" | "diagnose" | "probe" => Some(Self::DiagnoseHardware),
+            "diagnose_environment" | "env" | "environment" | "proxy" | "preflight" => {
+                Some(Self::DiagnoseEnvironment)
+            }
+            "diagnose_endpoint" | "endpoint" | "connect" | "connection" | "401" | "502" => {
+                Some(Self::DiagnoseEndpoint)
+            }
             "recommend_model" | "recommend" | "fit" | "model_fit" => Some(Self::RecommendModel),
             "show_download_commands" | "download" | "commands" | "install" => {
                 Some(Self::ShowDownloadCommands)
@@ -65,6 +91,10 @@ impl BootChatAction {
             "explain_capabilities" | "capabilities" | "speeds" | "tiers" => {
                 Some(Self::ExplainCapabilities)
             }
+            "configure_recommended" | "configure" | "apply" | "setup" | "auto" => {
+                Some(Self::ConfigureRecommended)
+            }
+            "repair_plan" | "repair" | "fix" | "debug" | "troubleshoot" => Some(Self::RepairPlan),
             _ => None,
         }
     }
@@ -73,10 +103,133 @@ impl BootChatAction {
     pub fn tool_name(self) -> &'static str {
         match self {
             Self::DiagnoseHardware => "diagnose_hardware",
+            Self::DiagnoseEnvironment => "diagnose_environment",
+            Self::DiagnoseEndpoint => "diagnose_endpoint",
             Self::RecommendModel => "recommend_model",
             Self::ShowDownloadCommands => "show_download_commands",
             Self::ExplainCapabilities => "explain_capabilities",
+            Self::ConfigureRecommended => "configure_recommended",
+            Self::RepairPlan => "repair_plan",
         }
+    }
+}
+
+/// Return the 8 OpenAI/FunctionGemma tool declarations for `selfware boot --chat`
+/// with distinct, single-sentence descriptions tuned for 270M FunctionGemma routing.
+pub fn functiongemma_boot_tools_json() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "diagnose_hardware",
+                "description": "Report measured host CPU, SIMD, GPU, RAM, VRAM, disk space, and installed local inference runtimes.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "diagnose_environment",
+                "description": "Audit proxy variables, TLS CA paths, writable temp and boot directories, cached GGUF headers, config TOML syntax, loopback ports, and git availability.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "diagnose_endpoint",
+                "description": "Probe the configured LLM endpoint to diagnose connection refused, 401 auth, missing /v1 404, 429 rate limit, 502 tunnel, HTML interstitial, stub, or model mismatch errors.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "recommend_model",
+                "description": "Recommend which local model tier and cloud fallback best fit this PC.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "configure_recommended",
+                "description": "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "show_download_commands",
+                "description": "List exact CLI commands to download, hot-switch, or launch local GGUF, Ollama, MLX, or vLLM backends.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "explain_capabilities",
+                "description": "Compare realistic tokens-per-second speeds, context windows, and suitable coding workloads across all local tiers and cloud cards.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "repair_plan",
+                "description": "Generate a prioritized step-by-step repair checklist from measured environment hazards, endpoint failures, and hardware limits.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }
+    ])
+}
+
+/// Return the focused 3-tool OpenAI/FunctionGemma declaration subset used by
+/// `selfware boot --auto` onboarding advisory (`configure_recommended`,
+/// `diagnose_environment`, `repair_plan`), cutting cold prompt tokens by >50%
+/// while preserving deterministic routing.
+pub fn functiongemma_auto_onboarding_tools_json() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "configure_recommended",
+                "description": "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "diagnose_environment",
+                "description": "Audit proxy variables, TLS CA paths, writable temp and boot directories, cached GGUF headers, config TOML syntax, loopback ports, and git availability.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "repair_plan",
+                "description": "Generate a prioritized step-by-step repair checklist from measured environment hazards, endpoint failures, and hardware limits.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }
+    ])
+}
+
+/// Compute the adaptive HTTP timeout for [`consult_functiongemma_onboarding_advisory`]
+/// based on the active pure-Rust compute backend: CPU SIMD hosts receive a 20s
+/// budget for cold prompt prefill, while GPU backends (`AppleMetal`,
+/// `NvidiaCuda`, `AmdMlirHip`) keep an 8s budget.
+pub fn onboarding_advisory_timeout(
+    backend: crate::engine::ComputeBackendKind,
+) -> std::time::Duration {
+    match backend {
+        crate::engine::ComputeBackendKind::CpuSimd => std::time::Duration::from_secs(20),
+        crate::engine::ComputeBackendKind::AppleMetal
+        | crate::engine::ComputeBackendKind::NvidiaCuda
+        | crate::engine::ComputeBackendKind::AmdMlirHip => std::time::Duration::from_secs(8),
     }
 }
 
@@ -90,11 +243,13 @@ pub struct InstalledLocalRuntimes {
 }
 
 impl InstalledLocalRuntimes {
-    /// Human-readable summary of installed local server binaries.
+    /// Human-readable summary of built-in and optional external local runtimes.
     pub fn summary_line(&self) -> String {
-        let mut found = Vec::new();
+        let mut found = vec![
+            "built-in pure-Rust engine (InProcessRust: Metal/CUDA/AMD/SIMD + 4-bit KV)".to_string(),
+        ];
         if let Some(ref p) = self.llama_server {
-            found.push(format!("llama-server ({})", p.display()));
+            found.push(format!("optional llama-server ({})", p.display()));
         }
         if let Some(ref p) = self.ollama {
             found.push(format!("ollama ({})", p.display()));
@@ -105,12 +260,7 @@ impl InstalledLocalRuntimes {
         if let Some(ref p) = self.vllm {
             found.push(format!("vllm ({})", p.display()));
         }
-        if found.is_empty() {
-            "none on PATH (`selfware` auto-fetches pinned llama-server b12859 on demand)"
-                .to_string()
-        } else {
-            found.join(", ")
-        }
+        found.join(", ")
     }
 }
 
@@ -128,6 +278,7 @@ pub struct CohortTierAssessment {
 #[derive(Debug, Clone)]
 pub struct BootChatEnvironment {
     pub hw: crate::engine::HardwareProfile,
+    pub capabilities: crate::engine::hardware_probe::PcCapabilityReport,
     pub memory: model::BootMemorySnapshot,
     pub disk_available_mb: u64,
     pub disk_measured: bool,
@@ -183,6 +334,26 @@ pub fn build_boot_chat_environment_from_parts(
     boot_dir: &Path,
     runtimes: InstalledLocalRuntimes,
 ) -> BootChatEnvironment {
+    let capabilities = crate::engine::hardware_probe::PcCapabilityReport::from_hardware_profile(hw);
+    build_boot_chat_environment_from_parts_with_capabilities(
+        capabilities,
+        memory,
+        disk_available_mb,
+        disk_measured,
+        boot_dir,
+        runtimes,
+    )
+}
+
+fn build_boot_chat_environment_from_parts_with_capabilities(
+    capabilities: crate::engine::hardware_probe::PcCapabilityReport,
+    memory: model::BootMemorySnapshot,
+    disk_available_mb: u64,
+    disk_measured: bool,
+    boot_dir: &Path,
+    runtimes: InstalledLocalRuntimes,
+) -> BootChatEnvironment {
+    let hw = capabilities.hardware.clone();
     let ordered_ids = [
         model::SHIPPED_BOOT_MODEL_ID,
         "lfm3-1.7b-gsq-1gb",
@@ -227,6 +398,7 @@ pub fn build_boot_chat_environment_from_parts(
 
     BootChatEnvironment {
         hw,
+        capabilities,
         memory,
         disk_available_mb,
         disk_measured,
@@ -239,7 +411,8 @@ pub fn build_boot_chat_environment_from_parts(
 /// Probe host hardware, memory, disk space, installed runtimes, and cohort readiness
 /// across all pinned models in [`model::BOOT_MODELS`].
 pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
-    let hw = crate::engine::probe_hardware();
+    let capabilities = crate::engine::hardware_probe::probe_pc_capabilities();
+    let hw = &capabilities.hardware;
     let memory = if hw.simulated {
         model::BootMemorySnapshot {
             selfware_rss_mb: 48,
@@ -263,8 +436,8 @@ pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
         model::detect_available_disk_measured(boot_dir)
     };
     let runtimes = detect_installed_local_runtimes();
-    build_boot_chat_environment_from_parts(
-        hw,
+    build_boot_chat_environment_from_parts_with_capabilities(
+        capabilities,
         memory,
         disk_available_mb,
         disk_measured,
@@ -389,6 +562,9 @@ pub fn format_boot_chat_welcome_banner(env: &BootChatEnvironment, base_url: &str
         "unmeasured".to_string()
     };
     let recommended = env.hw.recommended_cohort_model_id();
+    let compute_backend = env.capabilities.selected_compute_backend.as_str();
+    let kv_precision = env.capabilities.recommended_kv_precision.as_str();
+    let rec_card = env.capabilities.recommended_card_name.as_str();
 
     let mut fit_badges = Vec::new();
     for t in &env.tiers {
@@ -398,12 +574,12 @@ pub fn format_boot_chat_welcome_banner(env: &BootChatEnvironment, base_url: &str
     }
 
     format!(
-        "  Boot assistant ready ({base_url} · FunctionGemma 270M IT · 32k ctx).\n\
+        "  Boot assistant ready ({base_url} · FunctionGemma 270M IT · 32k ctx · pure-Rust compute: {compute_backend} · KV: {kv_precision}).\n\
          \x20 Measured host: {os}/{arch} · {cores} cores ({isa}) · RAM {avail_ram_note} · Accelerator: {gpu_note} · Disk: {disk_note}\n\
          \x20 Local runtimes: {runtimes}\n\
          \x20 Cohort fit: {fits}\n\
-         \x20 Recommended model for this machine: `{recommended}` — {rationale}\n\
-         \x20 Shortcuts: `/hardware` · `/fit` · `/download` · `/capabilities` · `exit` (configs come from `selfware boot` recipe cards)\n",
+         \x20 Recommended model for this machine: `{recommended}` (card: `{rec_card}`) — {rationale}\n\
+         \x20 Shortcuts: `/hardware` · `/env` · `/endpoint` · `/fit` · `/download` · `/capabilities` · `/configure` · `/repair` · `exit` (configs come from `selfware boot` recipe cards)\n",
         os = env.hw.os,
         arch = env.hw.arch,
         cores = env.hw.cpu_cores,
@@ -470,25 +646,41 @@ pub fn build_hardware_capability_brief(env: &BootChatEnvironment) -> String {
     } else {
         format!("unmeasured in {}", env.boot_dir.display())
     };
+    let active_backend = env.capabilities.selected_compute_backend.as_str();
+    let recommended_kv = env.capabilities.recommended_kv_precision.as_str();
+    let recommended_card = env.capabilities.recommended_card_name.as_str();
+    let active_pipeline = env
+        .capabilities
+        .compute_backends
+        .iter()
+        .find(|b| b.kind == env.capabilities.selected_compute_backend && b.available)
+        .map(|b| b.compiler_pipeline.as_str())
+        .unwrap_or("cpu-simd");
 
     let mut lines = vec![
         format!(
-            "- Host: {}/{} | CPU: {} ({} cores, {}) | Preferred backend: {} (usable accelerator budget: {} MiB)",
+            "- Host: {}/{} | CPU: {} ({} cores, {}) | Preferred backend: {} | Pure-Rust compute backend: {} ({}) | Usable accelerator budget: {} MiB",
             env.hw.os,
             env.hw.arch,
             env.hw.cpu_brand,
             env.hw.cpu_cores,
             env.hw.cpu_isa.label(),
             env.hw.preferred_backend().as_str(),
+            active_backend,
+            active_pipeline,
             env.hw.effective_accelerator_memory_mb(),
+        ),
+        format!(
+            "- Pure-Rust Engine Capabilities: FlashAttention + 4-bit RotatedQ4_0 / Q8_0 / F16 paged KV cache (recommended KV: `{recommended_kv}`) + multi-turn prefix cache (zero external binaries required)"
         ),
         format!("- Memory: {ram_line}"),
         format!("- GPU / Accelerator: {gpu_line}"),
         format!("- Disk: {disk_line}"),
         format!("- Installed local runtimes: {}", env.runtimes.summary_line()),
         format!(
-            "- Recommended model for this host: `{}` ({})",
+            "- Recommended model for this host: `{}` | Verified recipe card: `{}` ({})",
             env.hw.recommended_cohort_model_id(),
+            recommended_card,
             env.hw.recommendation_rationale()
         ),
         "- Local Cohort Fit & Realistic Expectations:".to_string(),
@@ -506,11 +698,11 @@ pub fn build_hardware_capability_brief(env: &BootChatEnvironment) -> String {
             "LOW DISK"
         };
         let profile_note = match t.spec.id {
-            "boot-assistant" => "~150-240 tok/s, 32k ctx — setup Q&A, endpoint scouting, routing (not multi-file coding)",
-            "lfm3-1.7b-gsq-1gb" => "~30-65 tok/s, 64k-256k ctx (q8_0<=128k, q4_0@256k) — single-file edits, shell/git helpers",
-            "lfm3-1.7b-gsq-slq" => "~25-55 tok/s, 64k-256k ctx (higher-precision Q6_K_SLQ) — lightweight coding & log analysis",
-            model::BONSAI_27B_MODEL_ID => "~12-35 tok/s (GPU/Metal), 32k ctx — dense 27B ternary coder (<8 GiB via PrismML llama.cpp)",
-            model::INKLING_2_MINI_MODEL_ID => "~18-55 tok/s (12+ GiB VRAM / 16+ GiB unified), 32k-128k bounded SWA — flagship repo-scale MoE",
+            "boot-assistant" => "~150-240 tok/s, 32k ctx (pure-Rust in-process) — setup Q&A, PC discovery, endpoint scouting, routing (not multi-file coding)",
+            "lfm3-1.7b-gsq-1gb" => "~30-65 tok/s, 64k-256k ctx (pure-Rust Q8_0 / 4-bit RotatedQ4_0 KV) — single-file edits, shell/git helpers",
+            "lfm3-1.7b-gsq-slq" => "~25-55 tok/s, 64k-256k ctx (higher-precision Q6_K_SLQ in pure Rust) — lightweight coding & log analysis",
+            model::BONSAI_27B_MODEL_ID => "~12-35 tok/s (pure-Rust Metal/CUDA/AMD/SIMD PTQ1_0 + Prism Hadamard), 32k ctx — dense 27B ternary coder (<8 GiB)",
+            model::INKLING_2_MINI_MODEL_ID => "~18-55 tok/s (12+ GiB VRAM / 16+ GiB unified, pure-Rust iq_lowbit + bounded SWA), 32k-128k ctx — flagship repo-scale MoE",
             _ => "local GGUF tier",
         };
         lines.push(format!(
@@ -520,16 +712,190 @@ pub fn build_hardware_capability_brief(env: &BootChatEnvironment) -> String {
     }
 
     lines.push(
-        "- Activation commands: `selfware boot` (write verified recipe card: local-bundled, local-lfm3-64k/128k/256k, local-lfm3-slq, local-bonsai-27b, local-inkling-2-mini, local-mlx, ollama, vllm, lmstudio, selfware-design, openrouter-free), `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` (live TUI switch), `selfware engine probe`, `selfware models fit`, `selfware llm-doctor`."
+        "- Activation commands: `selfware boot --auto` (auto-configure verified recipe card for this PC), `selfware boot` (write verified recipe card: local-bundled, local-lfm3-64k/128k/256k, local-lfm3-slq, local-bonsai-27b, local-inkling-2-mini, local-mlx, ollama, vllm, lmstudio, selfware-design, openrouter-free), `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` (live TUI switch), `selfware engine probe`, `selfware models fit`, `selfware llm-doctor`."
             .to_string(),
     );
 
     lines.join("\n")
 }
 
-/// Execute one of the four deterministic onboarding actions against `env`.
+/// Short `/endpoint upgrade <alias>` target corresponding to a local cohort model id.
+pub fn upgrade_alias_for_model_id(model_id: &str) -> Option<&'static str> {
+    match model_id.trim() {
+        model::INKLING_2_MINI_MODEL_ID => Some("inkling"),
+        model::BONSAI_27B_MODEL_ID => Some("bonsai"),
+        "lfm3-1.7b-gsq-slq" => Some("slq"),
+        "lfm3-1.7b-gsq-256k" => Some("lfm3-256k"),
+        "lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-64k" | "lfm3-1.7b-gsq-128k" => Some("lfm3"),
+        "boot-assistant" => Some("gemma"),
+        _ => None,
+    }
+}
+
+/// Format the concise 2-line startup notice displayed on interactive cold-start
+/// when no config exists and FunctionGemma 270M (`boot-assistant`) boots to
+/// guide onboarding.
+pub fn format_cold_start_onboarding_notice(
+    caps: &crate::engine::hardware_probe::PcCapabilityReport,
+    active_kind: Option<crate::engine::EngineKind>,
+) -> String {
+    let hw = &caps.hardware;
+    let ram_desc = if hw.ram_available_measured {
+        format!(
+            "{:.1}/{:.1} GiB RAM free",
+            hw.ram_available_mb as f64 / 1024.0,
+            hw.ram_total_mb as f64 / 1024.0
+        )
+    } else {
+        format!("{:.1} GiB RAM", hw.ram_total_mb as f64 / 1024.0)
+    };
+    let gpu_desc = hw
+        .primary_gpu()
+        .map(|g| g.name.as_str())
+        .unwrap_or("CPU-only");
+    let line1 = format!(
+        "Selfware PC Probe: {}/{} · {} ({} cores, {}) · {} · {} · pure-Rust backend: {} (KV: {})",
+        hw.os,
+        hw.arch,
+        hw.cpu_brand,
+        hw.cpu_cores,
+        hw.cpu_isa.label(),
+        ram_desc,
+        gpu_desc,
+        caps.selected_compute_backend.as_str(),
+        caps.recommended_kv_precision.as_str(),
+    );
+    let engine_note = match active_kind {
+        Some(crate::engine::EngineKind::InProcessRust) => {
+            "FunctionGemma 270M active in-process (pure-Rust)"
+        }
+        Some(crate::engine::EngineKind::StubHarness) => {
+            "Offline setup assistant active (non-neural StubHarness)"
+        }
+        Some(
+            crate::engine::EngineKind::ManagedLlamaUpstream
+            | crate::engine::EngineKind::ManagedLlamaPrism
+            | crate::engine::EngineKind::ManagedStrataInkling,
+        ) => "FunctionGemma 270M active (external local engine)",
+        _ => "FunctionGemma 270M onboarding ready",
+    };
+    let line2 = if let Some(alias) = upgrade_alias_for_model_id(&caps.recommended_model_id) {
+        format!(
+            "{engine_note} · Recommended: `{}` — run `/endpoint upgrade {alias}` or `selfware boot --auto`",
+            caps.recommended_card_name
+        )
+    } else {
+        format!(
+            "{engine_note} · Host below 520 MiB local floor — run `selfware boot --auto` or `selfware boot` for `{}`",
+            caps.recommended_card_name
+        )
+    };
+    format!("{line1}\n{line2}")
+}
+
+fn discover_active_config_path() -> Option<PathBuf> {
+    let local = PathBuf::from("selfware.toml");
+    if std::fs::symlink_metadata(&local).is_ok() {
+        return Some(local);
+    }
+    if let Some(home) = dirs::home_dir() {
+        let global = home.join(".config/selfware/config.toml");
+        if std::fs::symlink_metadata(&global).is_ok() {
+            return Some(global);
+        }
+    }
+    None
+}
+
+fn build_default_preflight_input(
+    env: &BootChatEnvironment,
+) -> super::env_doctor::EnvironmentPreflightInput {
+    let config_path = discover_active_config_path();
+    let mut endpoint = std::env::var("SELFWARE_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut expected_model = std::env::var("SELFWARE_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut api_key = std::env::var("SELFWARE_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut context_length = None;
+    let mut max_tokens = None;
+
+    if let Some(ref path) = config_path {
+        if std::fs::symlink_metadata(path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+        {
+            if let Ok(file) = std::fs::File::open(path) {
+                let mut raw = String::new();
+                let capped = file
+                    .take(2 * 1024 * 1024 + 1)
+                    .read_to_string(&mut raw)
+                    .ok()
+                    .filter(|&n| n <= 2 * 1024 * 1024);
+                if capped.is_some() {
+                    if let Ok(parsed) = toml::from_str::<toml::Value>(&raw) {
+                        let endpoint_from_toml = endpoint.is_none();
+                        if endpoint_from_toml {
+                            endpoint = parsed
+                                .get("endpoint")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        if expected_model.is_none() {
+                            expected_model = parsed
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        if api_key.is_none() && endpoint_from_toml {
+                            api_key = parsed
+                                .get("api_key")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        context_length = parsed
+                            .get("context_length")
+                            .and_then(|v| v.as_integer())
+                            .filter(|&n| n >= 0)
+                            .map(|n| n as usize);
+                        max_tokens = parsed
+                            .get("max_tokens")
+                            .and_then(|v| v.as_integer())
+                            .filter(|&n| n >= 0)
+                            .map(|n| n as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut input = super::env_doctor::EnvironmentPreflightInput::from_host(
+        env.boot_dir.clone(),
+        config_path,
+        endpoint,
+        expected_model,
+        api_key,
+    );
+    input.context_length = context_length;
+    input.max_tokens = max_tokens;
+    input
+}
+
+/// Execute one of the eight deterministic onboarding & diagnostic actions against `env`.
 pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironment) -> String {
     let has_unified = env.hw.primary_gpu().is_some_and(|g| g.unified_memory);
+    let compute_backend = env.capabilities.selected_compute_backend.as_str();
+    let kv_precision = env.capabilities.recommended_kv_precision.as_str();
+    let rec_card_name = env.capabilities.recommended_card_name.as_str();
     match action {
         BootChatAction::DiagnoseHardware => {
             let mut out = vec![
@@ -580,9 +946,17 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                 }
             }
             out.push(format!(
-                "  • Preferred Engine Backend: {} ({} MiB usable accelerator budget)",
+                "  • Pure-Rust Compute Backend: {} (hardware backend: {}, {} MiB usable accelerator budget)",
+                compute_backend,
                 env.hw.preferred_backend().as_str(),
                 env.hw.effective_accelerator_memory_mb()
+            ));
+            out.push(format!(
+                "  • KV Cache & Features: FlashAttention + 4-bit RotatedQ4_0 / Q8_0 / F16 paged KV + prefix cache (recommended KV: `{kv_precision}`)"
+            ));
+            out.push(format!(
+                "  • Recommended Verified Recipe Card: `{rec_card_name}` (model: `{}`)",
+                env.capabilities.recommended_model_id
             ));
             out.push(format!(
                 "  • Boot Cache Disk ({}): {}",
@@ -607,7 +981,10 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
             let rec_id = env.hw.recommended_cohort_model_id();
             let mut out = vec![
                 format!(
-                    "Recommended Model for This Host: `{rec_id}` (Memory formula: Weights + KV Cache + Compute Headroom)"
+                    "Recommended Model for This Host: `{rec_id}` → verified recipe card `{rec_card_name}` (Memory formula: Weights + KV Cache + Compute Headroom)"
+                ),
+                format!(
+                    "  • Pure-Rust Engine Plan: backend `{compute_backend}`, recommended KV `{kv_precision}` (4-bit `RotatedQ4_0` supported for tight RAM / 256k ctx)"
                 ),
                 format!("  • Why: {}", env.hw.recommendation_rationale()),
             ];
@@ -637,7 +1014,7 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
             }
             if env.hw.os == "macos" && env.hw.arch == "aarch64" {
                 out.push(
-                    "  • Apple Silicon tip: Unified memory avoids PCIe offload cliffs; `llama-server` uses Metal automatically, or run `mlx_lm.server --port 8080` with the `local-mlx` card in `selfware boot`."
+                    "  • Apple Silicon tip: Unified memory avoids PCIe offload cliffs; Selfware's built-in pure-Rust engine uses `apple-metal` zero-copy UMA automatically, or run `mlx_lm.server --port 8080` with the `local-mlx` card in `selfware boot`."
                         .to_string(),
                 );
             }
@@ -653,6 +1030,7 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                 return [
                     "Commands to Configure & Verify Remote Inference (host below 520 MiB local RAM floor):",
                     "  1. Configure a remote provider recipe card (`openrouter-free` or `selfware-design`):",
+                    "     selfware boot --auto",
                     "     selfware boot",
                     "     selfware boot --cards",
                     "     selfware llm-doctor",
@@ -664,16 +1042,13 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                 ]
                 .join("\n");
             }
-            let short = match rec_id {
-                model::INKLING_2_MINI_MODEL_ID => "inkling",
-                model::BONSAI_27B_MODEL_ID => "bonsai",
-                "lfm3-1.7b-gsq-slq" => "slq",
-                "lfm3-1.7b-gsq-1gb" => "lfm3",
-                _ => "gemma",
-            };
+            let short = upgrade_alias_for_model_id(rec_id).unwrap_or("gemma");
             let mut out = vec![
                 "Commands to Download, Configure & Verify:".to_string(),
-                "  1. Write a verified config from a recipe card (recommended):".to_string(),
+                format!(
+                    "  1. Auto-configure verified recipe card `{rec_card_name}` (pure-Rust `{compute_backend}`, KV `{kv_precision}`):"
+                ),
+                "     selfware boot --auto".to_string(),
                 "     selfware boot".to_string(),
                 "     selfware llm-doctor".to_string(),
                 format!(
@@ -681,7 +1056,10 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                 ),
                 format!("     /endpoint upgrade {short}"),
                 "     (All tiers: `/endpoint upgrade gemma`, `lfm3`, `lfm3-256k`, `slq`, `bonsai`, `inkling`)".to_string(),
-                "  3. Inspect hardware & exact memory/KV execution plan:".to_string(),
+                format!(
+                    "  3. Pure-Rust KV precision tuning (4-bit `RotatedQ4_0` supported) & hardware diagnostics:"
+                ),
+                format!("     SELFWARE_KV_PRECISION={kv_precision} selfware"),
                 "     selfware engine probe".to_string(),
                 "     selfware models fit".to_string(),
                 format!("     selfware engine plan {rec_id}"),
@@ -702,24 +1080,146 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
             out.join("\n")
         }
         BootChatAction::ExplainCapabilities => [
-            "Realistic Capabilities, Speeds & Context Windows by Tier:",
-            "  • Tier 1 — `boot-assistant` (FunctionGemma 270M IT, 273 MB GGUF, ~520 MiB RAM, 32k ctx):",
-            "    Speed: ~150-240 tok/s on CPU/Metal. Best for: setup Q&A, endpoint scouting, lightweight function routing. Not for multi-file coding.",
-            "  • Tier 2 — `lfm3-1.7b-gsq-1gb` / `lfm3-1.7b-gsq-slq` (1.00-1.59 GB GGUF, ~1.58-2.61 GiB RAM, 64k-256k ctx):",
-            "    Speed: ~25-65 tok/s on CPU/GPU (`-np 1 --no-repack`, `q8_0` KV <=128k, `q4_0` KV @256k). Best for: single-file edits, commit messages, log triage.",
-            "  • Tier 3 — `ternary-bonsai-2.5-27b-ptq1` (5.58 GiB PTQ1_0 GGUF, ~7.45-7.70 GiB VRAM/RAM, 32k ctx):",
-            "    Speed: ~12-35 tok/s on 8 GiB GPU / 12+ GiB Apple Silicon (PrismML Hadamard kernels, `--min-p 0`). Best for: multi-file code edits, test debugging, tool calling.",
-            "  • Tier 4 — `inkling-2-mini-gsq-rco-q2k-xl` (9.12 GiB looped MoE 128E/8A, ~10.9-11.6 GiB VRAM/RAM, 32k-128k ctx):",
-            "    Speed: ~18-55 tok/s on 12+ GiB VRAM / 16+ GiB unified RAM (`LLAMA_ARG_SWA_FULL=0` bounded SWA). Best for: repository-scale agentic engineering & refactoring.",
+            &format!(
+                "Realistic Capabilities, Speeds & Context Windows (Pure-Rust Engine: `{compute_backend}` + FlashAttention + 4-bit `RotatedQ4_0` KV + prefix cache; recommended card `{rec_card_name}`):"
+            ),
+            "  • Tier 1 — `boot-assistant` (`local-bundled`, FunctionGemma 270M IT, 273 MB GGUF, ~520 MiB RAM, 32k ctx):",
+            "    Speed: ~150-240 tok/s on CPU/Metal in-process in pure Rust. Best for: PC capability onboarding, setup Q&A, endpoint scouting, lightweight function routing. Not for multi-file coding.",
+            "  • Tier 2 — `lfm3-1.7b-gsq-1gb` / `lfm3-1.7b-gsq-slq` (`local-lfm3-64k`/`128k`/`256k`/`slq`, 1.00-1.59 GB GGUF, ~1.58-2.61 GiB RAM, 64k-256k ctx):",
+            "    Speed: ~25-65 tok/s in pure Rust (`Q8_0` KV <=128k, 4-bit `RotatedQ4_0` KV @256k or tight RAM). Best for: single-file edits, commit messages, log triage.",
+            "  • Tier 3 — `ternary-bonsai-2.5-27b-ptq1` (`local-bonsai-27b`, 5.58 GiB PTQ1_0 GGUF, ~7.45-7.70 GiB VRAM/RAM, 32k ctx):",
+            "    Speed: ~12-35 tok/s on 8 GiB GPU / 12+ GiB Apple Silicon (pure-Rust `PTQ1_0` SIMD/GPU + Prism Hadamard kernels). Best for: multi-file code edits, test debugging, tool calling.",
+            "  • Tier 4 — `inkling-2-mini-gsq-rco-q2k-xl` (`local-inkling-2-mini`, 9.12 GiB looped MoE 128E/8A, ~10.9-11.6 GiB VRAM/RAM, 32k-128k ctx):",
+            "    Speed: ~18-55 tok/s on 12+ GiB VRAM / 16+ GiB unified RAM (pure-Rust `iq_lowbit` + bounded SWA + 4-bit `RotatedQ4_0` KV). Best for: repository-scale agentic engineering & refactoring.",
             "  • Cloud — `selfware-design` (`deepseek-v4.1-flash`, 1M ctx) / `openrouter-free`:",
             "    Zero local RAM/VRAM overhead; full 1M-token multi-file reasoning when local memory is constrained. Configure via `selfware boot` and verify with `selfware llm-doctor`.",
         ]
         .join("\n"),
+        BootChatAction::ConfigureRecommended => {
+            let rec_id = env.capabilities.recommended_model_id.as_str();
+            let card = super::cards::find_card(rec_card_name);
+            let endpoint = card
+                .map(|c| c.endpoint)
+                .unwrap_or("http://127.0.0.1:8787/v1");
+            let card_model = card.map(|c| c.model).unwrap_or(rec_id);
+            let card_ctx = card.map(|c| c.context_length).unwrap_or(32_768);
+            let mut out = vec![
+                format!("Verified Recipe Card Configuration for This PC: `{rec_card_name}`"),
+                format!("  • Endpoint: {endpoint}"),
+                format!("  • Model: {card_model} (context: {card_ctx} tokens)"),
+                format!(
+                    "  • Pure-Rust Engine: backend `{compute_backend}` · recommended KV `{kv_precision}` (supports 4-bit `RotatedQ4_0` KV + FlashAttention + prefix cache)"
+                ),
+                format!("  • Rationale: {}", env.capabilities.rationale),
+                "  • One-command setup:".to_string(),
+                "      selfware boot --auto".to_string(),
+            ];
+            if let Some(alias) = upgrade_alias_for_model_id(rec_id) {
+                out.push(format!(
+                    "  • Or hot-switch inside the live TUI: `/endpoint upgrade {alias}`"
+                ));
+            } else {
+                out.push(
+                    "  • Host RAM is below the 520 MiB local model floor — run `selfware boot` to configure `openrouter-free` or `selfware-design`."
+                        .to_string(),
+                );
+            }
+            out.push("  • Verify after setup: `selfware llm-doctor`".to_string());
+            out.join("\n")
+        }
+        BootChatAction::DiagnoseEnvironment => {
+            let input = build_default_preflight_input(env);
+            let report = super::env_doctor::run_environment_preflight(&input);
+            super::env_doctor::render_environment_report(&report)
+        }
+        BootChatAction::DiagnoseEndpoint => {
+            let input = build_default_preflight_input(env);
+            let report = super::env_doctor::run_environment_preflight(&input);
+            let mut rendered = super::env_doctor::render_environment_report(&report);
+            match input.endpoint.as_deref() {
+                Some(ep) => {
+                    let safe_ep = super::env_doctor::sanitize_url_for_display(ep);
+                    rendered.push_str(&format!(
+                        "\nEndpoint Preflight Note:\n  • Configured endpoint: {safe_ep}\n  • Run `selfware llm-doctor`, `/endpoint` in `selfware boot --chat`, or `/endpoint scout` to perform a live HTTP reachability & model-catalog probe."
+                    ));
+                }
+                None => {
+                    rendered.push_str(
+                        "\nEndpoint Preflight Note:\n  • No endpoint configured in `selfware.toml` or `SELFWARE_ENDPOINT` — run `selfware boot --auto` to write a verified recipe card, or `/endpoint scout` to discover live servers.",
+                    );
+                }
+            }
+            rendered
+        }
+        BootChatAction::RepairPlan => {
+            let input = build_default_preflight_input(env);
+            let report = super::env_doctor::run_environment_preflight(&input);
+            super::env_doctor::render_repair_plan(&report, env)
+        }
     }
 }
 
-/// Detect direct slash commands in the `boot>` REPL (`/hardware`, `/fit`,
-/// `/download`, `/capabilities`).
+/// Async variant of [`execute_boot_chat_action`] with an explicit
+/// [`super::env_doctor::EnvironmentPreflightInput`] and timeout, probing live
+/// endpoints for [`BootChatAction::DiagnoseEndpoint`] and
+/// [`BootChatAction::RepairPlan`].
+pub async fn execute_boot_chat_action_with_input_async(
+    action: BootChatAction,
+    env: &BootChatEnvironment,
+    input: &super::env_doctor::EnvironmentPreflightInput,
+    timeout: std::time::Duration,
+) -> String {
+    match action {
+        BootChatAction::DiagnoseEnvironment => {
+            let report = super::env_doctor::run_environment_preflight(input);
+            super::env_doctor::render_environment_report(&report)
+        }
+        BootChatAction::DiagnoseEndpoint => {
+            let report =
+                super::env_doctor::run_full_environment_preflight_async(input, timeout).await;
+            let mut rendered = super::env_doctor::render_environment_report(&report);
+            if report.endpoint.is_none() {
+                rendered.push_str(
+                    "\nEndpoint Diagnostic:\n  • No endpoint configured in `selfware.toml` or `SELFWARE_ENDPOINT` — run `selfware boot --auto` to configure a verified recipe card or `/endpoint scout` to scan for live servers.",
+                );
+            }
+            rendered
+        }
+        BootChatAction::RepairPlan => {
+            let report =
+                super::env_doctor::run_full_environment_preflight_async(input, timeout).await;
+            super::env_doctor::render_repair_plan(&report, env)
+        }
+        other => execute_boot_chat_action(other, env),
+    }
+}
+
+/// Async variant of [`execute_boot_chat_action`] that runs live endpoint probes
+/// for [`BootChatAction::DiagnoseEndpoint`] and [`BootChatAction::RepairPlan`]
+/// against the active host configuration.
+pub async fn execute_boot_chat_action_async(
+    action: BootChatAction,
+    env: &BootChatEnvironment,
+) -> String {
+    match action {
+        BootChatAction::DiagnoseEnvironment
+        | BootChatAction::DiagnoseEndpoint
+        | BootChatAction::RepairPlan => {
+            let input = build_default_preflight_input(env);
+            execute_boot_chat_action_with_input_async(
+                action,
+                env,
+                &input,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        }
+        other => execute_boot_chat_action(other, env),
+    }
+}
+
+/// Detect direct slash commands in the `boot>` REPL (`/hardware`, `/env`,
+/// `/endpoint`, `/fit`, `/download`, `/capabilities`, `/configure`, `/repair`).
 pub fn detect_direct_boot_chat_command(input: &str) -> Option<BootChatAction> {
     let trimmed = input.trim();
     let cmd = trimmed.strip_prefix('/')?;
@@ -758,6 +1258,71 @@ pub fn infer_relevant_actions(question: &str) -> Vec<BootChatAction> {
         "diagnose_hardware",
     ]) {
         actions.push(BootChatAction::DiagnoseHardware);
+    }
+    if has(&[
+        "env",
+        "environment",
+        "preflight",
+        "proxy",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "ssl",
+        "tls",
+        "cert",
+        "certs",
+        "certificate",
+        "ca",
+        "bundle",
+        "ssl_cert_file",
+        "tmpdir",
+        "tmp",
+        "temp",
+        "permission",
+        "permissions",
+        "writable",
+        "symlink",
+        "corrupt",
+        "corrupted",
+        "gguf",
+        "toml",
+        "ulimit",
+        "fd",
+        "diagnose_environment",
+    ]) {
+        actions.push(BootChatAction::DiagnoseEnvironment);
+    }
+    if has(&[
+        "endpoint",
+        "connect",
+        "connection",
+        "unreachable",
+        "refused",
+        "timeout",
+        "401",
+        "403",
+        "404",
+        "429",
+        "502",
+        "503",
+        "504",
+        "unauthorized",
+        "ratelimit",
+        "rate",
+        "tunnel",
+        "ngrok",
+        "cloudflare",
+        "html",
+        "interstitial",
+        "mismatch",
+        "stub",
+        "api_key",
+        "apikey",
+        "v1",
+        "diagnose_endpoint",
+    ]) {
+        actions.push(BootChatAction::DiagnoseEndpoint);
     }
     if has(&[
         "fit",
@@ -820,6 +1385,32 @@ pub fn infer_relevant_actions(question: &str) -> Vec<BootChatAction> {
     ]) {
         actions.push(BootChatAction::ExplainCapabilities);
     }
+    if has(&[
+        "configure",
+        "apply",
+        "setup",
+        "auto",
+        "configure_recommended",
+    ]) {
+        actions.push(BootChatAction::ConfigureRecommended);
+    }
+    if has(&[
+        "repair",
+        "fix",
+        "debug",
+        "troubleshoot",
+        "broken",
+        "recover",
+        "recovery",
+        "error",
+        "errors",
+        "failing",
+        "failed",
+        "crash",
+        "repair_plan",
+    ]) {
+        actions.push(BootChatAction::RepairPlan);
+    }
     actions
 }
 
@@ -841,12 +1432,7 @@ pub fn parse_functiongemma_tool_call(reply: &str) -> Option<BootChatAction> {
             return Some(action);
         }
     }
-    for action in [
-        BootChatAction::DiagnoseHardware,
-        BootChatAction::RecommendModel,
-        BootChatAction::ShowDownloadCommands,
-        BootChatAction::ExplainCapabilities,
-    ] {
+    for &action in BootChatAction::ALL {
         let marker = format!("call:{}", action.tool_name());
         if reply.contains(&marker) {
             return Some(action);
@@ -980,8 +1566,10 @@ pub fn build_messages(question: &str, snippet: Option<&str>) -> serde_json::Valu
 
 /// Hardware-aware chat-completion messages used by `selfware boot --chat`:
 /// injects the live **Measured Machine & Capability Brief**, grounded tool
-/// outputs (`diagnose_hardware`, `recommend_model`, `show_download_commands`,
-/// `explain_capabilities`), and the bundled documentation snippet.
+/// outputs (`diagnose_hardware`, `diagnose_environment`, `diagnose_endpoint`,
+/// `recommend_model`, `configure_recommended`, `show_download_commands`,
+/// `explain_capabilities`, `repair_plan`), the 8 FunctionGemma tool
+/// declarations, and the bundled documentation snippet.
 pub fn build_hardware_guided_messages(
     question: &str,
     snippet: Option<&str>,
@@ -990,8 +1578,8 @@ pub fn build_hardware_guided_messages(
     let hw_brief = build_hardware_capability_brief(env);
     let mut system = format!(
         "{GROUNDING_PROMPT}\n\
-         - Ground every hardware/model recommendation in the MEASURED MACHINE & CAPABILITY BRIEF below: explain WHY a model fits this host's RAM/VRAM/bandwidth, HOW to download or activate it (`selfware boot`, `/endpoint upgrade <tier>`, `ollama pull`, `mlx_lm.server`), and WHAT speeds, context windows, and coding tasks are realistic.\n\
-         - You may also invoke `<start_function_call>call:diagnose_hardware{{}}<end_function_call>`, `<start_function_call>call:recommend_model{{}}<end_function_call>`, `<start_function_call>call:show_download_commands{{}}<end_function_call>`, or `<start_function_call>call:explain_capabilities{{}}<end_function_call>` when a structured hardware/setup report is needed.\n\n\
+         - Ground every hardware/model recommendation in the MEASURED MACHINE & CAPABILITY BRIEF below: explain WHY a model fits this host's RAM/VRAM/bandwidth, HOW to download or activate it (`selfware boot --auto`, `selfware boot`, `/endpoint upgrade <tier>`, `ollama pull`, `mlx_lm.server`), and WHAT speeds, context windows, and coding tasks are realistic.\n\
+         - You may also invoke `<start_function_call>call:diagnose_hardware{{}}<end_function_call>`, `<start_function_call>call:diagnose_environment{{}}<end_function_call>`, `<start_function_call>call:diagnose_endpoint{{}}<end_function_call>`, `<start_function_call>call:recommend_model{{}}<end_function_call>`, `<start_function_call>call:configure_recommended{{}}<end_function_call>`, `<start_function_call>call:show_download_commands{{}}<end_function_call>`, `<start_function_call>call:explain_capabilities{{}}<end_function_call>`, or `<start_function_call>call:repair_plan{{}}<end_function_call>` when a structured diagnostic or setup report is needed.\n\n\
          MEASURED MACHINE & CAPABILITY BRIEF:\n{hw_brief}"
     );
 
@@ -1021,6 +1609,7 @@ pub fn build_hardware_guided_messages(
             {"role": "system", "content": system},
             {"role": "user", "content": question},
         ],
+        "tools": functiongemma_boot_tools_json(),
         "temperature": 0.3,
         "max_tokens": 640,
         "stream": false,
@@ -1053,34 +1642,194 @@ pub async fn ask_once(
         .context("boot assistant reply had no message content")
 }
 
-/// `selfware boot --chat`: probe hardware, ensure `llama-server` + FunctionGemma 270M,
-/// print the measured hardware & capability banner, and run the interactive Q&A REPL.
+fn contains_disallowed_config_fabrication(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    lower.contains("allowed_paths")
+        || lower.contains("endpoint =")
+        || lower.contains("endpoint=")
+        || lower.contains("api_key =")
+        || lower.contains("api_key=")
+        || lower.contains("[safety]")
+        || lower.contains("[agent]")
+}
+
+/// Consult a live local FunctionGemma 270M server (`gemma_base_url`) to
+/// summarize this PC's measured capabilities in 2-3 concise sentences and
+/// confirm the recommended verified recipe card (or execute a deterministic
+/// `BootChatAction` when FunctionGemma emits a native tool call).
+///
+/// Safety & honesty (`AGENTS.md` Rules 3 & 5):
+/// - Accepts ONLY local loopback URLs (no userinfo, no redirects, adaptive
+///   timeout via [`onboarding_advisory_timeout`]: 20s on CPU SIMD, 8s on GPU).
+/// - Rejects non-neural `StubHarness` replies, malformed JSON, HTTP non-2xx
+///   (including 3xx redirects), and any attempt to emit raw TOML/config keys.
+/// - Returns `None` cleanly whenever unreachable or invalid so callers always
+///   retain the deterministic hardware report.
+pub async fn consult_functiongemma_onboarding_advisory(
+    env: &BootChatEnvironment,
+    gemma_base_url: &str,
+) -> Option<String> {
+    let trimmed_url = gemma_base_url.trim();
+    if trimmed_url.is_empty()
+        || crate::config::endpoint_has_userinfo(trimmed_url)
+        || !crate::config::api_key::is_local_endpoint(trimmed_url)
+    {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed_url).ok()?;
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let base_path = parsed.path().trim_end_matches('/').to_string();
+    parsed.set_path(&format!("{base_path}/chat/completions"));
+    let endpoint_url = parsed.to_string();
+
+    let hw_brief = build_hardware_capability_brief(env);
+    let rec_card = env.capabilities.recommended_card_name.as_str();
+    let system_prompt = format!(
+        "{GROUNDING_PROMPT}\n\
+         - Summarize this PC's measured hardware capabilities in 2-3 concise sentences and confirm the verified recipe card `{rec_card}`.\n\
+         - NEVER emit raw TOML, `endpoint =`, `api_key =`, or `allowed_paths` — all configs come strictly from verified recipe cards.\n\
+         - If a structured deterministic report is better, invoke one of: \
+           `<start_function_call>call:configure_recommended{{}}<end_function_call>`, \
+           `<start_function_call>call:diagnose_environment{{}}<end_function_call>`, or \
+           `<start_function_call>call:repair_plan{{}}<end_function_call>`.\n\n\
+         MEASURED MACHINE & CAPABILITY BRIEF:\n{hw_brief}"
+    );
+
+    let mut body = serde_json::json!({
+        "model": model::SERVER_ALIAS,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": "Inspect this PC's capabilities and confirm the recommended verified recipe card by calling configure_recommended or summarizing concisely."
+            },
+        ],
+        "tools": functiongemma_auto_onboarding_tools_json(),
+        "tool_choice": "required",
+        "temperature": 0.0,
+        "max_tokens": 160,
+        "stream": false,
+    });
+    crate::safety::redact::redact_json(&mut body);
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(onboarding_advisory_timeout(
+            env.capabilities.selected_compute_backend,
+        ))
+        .build()
+        .ok()?;
+
+    let resp = client.post(&endpoint_url).json(&body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let json: serde_json::Value = resp.json().await.ok()?;
+    if model::is_stub_json_value(&json) {
+        return None;
+    }
+
+    let message = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|choice| choice.get("message"))?;
+
+    if let Some(tool_name) = message
+        .get("tool_calls")
+        .and_then(|tc| tc.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|call| call.get("function"))
+        .and_then(|f| f.get("name"))
+        .and_then(|n| n.as_str())
+    {
+        if let Some(action) = BootChatAction::from_name(tool_name) {
+            let tool_output = execute_boot_chat_action_async(action, env).await;
+            return Some(format!(
+                "[FunctionGemma tool: {}]\n{}",
+                action.tool_name(),
+                tool_output
+            ));
+        }
+    }
+
+    let raw_content = message
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim();
+
+    if raw_content.is_empty()
+        || raw_content.contains("NON-NEURAL OFFLINE STUB")
+        || raw_content.contains("EngineKind::StubHarness")
+    {
+        return None;
+    }
+
+    if let Some(action) = parse_functiongemma_tool_call(raw_content) {
+        let tool_output = execute_boot_chat_action_async(action, env).await;
+        return Some(format!(
+            "[FunctionGemma tool: {}]\n{}",
+            action.tool_name(),
+            tool_output
+        ));
+    }
+
+    if contains_disallowed_config_fabrication(raw_content) {
+        return None;
+    }
+
+    let cleaned: String = raw_content
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(1_200)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// `selfware boot --chat`: probe hardware, boot FunctionGemma 270M in-process
+/// via Selfware's built-in pure-Rust engine by default (zero external
+/// `llama-server` required unless `SELFWARE_USE_LLAMA_SERVER=1`), print the
+/// measured hardware & capability banner, and run the interactive Q&A REPL.
 pub async fn run_boot_chat() -> Result<()> {
     let boot_dir = model::boot_dir();
-    let server_bin = match model::ensure_llama_server(&boot_dir).await {
-        Ok(bin) => bin,
+    let mut env = probe_boot_chat_environment(&boot_dir);
+
+    println!(
+        "  Booting FunctionGemma 270M hardware-guided onboarding (pure-Rust backend: {})...",
+        env.capabilities.selected_compute_backend.as_str()
+    );
+    let base_url = match model::ensure_background_boot_server_for_model_with_context(
+        Some(model::SHIPPED_BOOT_MODEL_ID),
+        Some(model::FUNCTIONGEMMA_CTX_32K),
+    )
+    .await
+    {
+        Ok(url) => url,
         Err(err) => {
-            println!("  Could not prepare llama-server ({err:#}).");
-            println!("  {}", model::LLAMA_INSTALL_HINT);
+            println!("  Could not start local FunctionGemma 270M engine ({err:#}).");
+            println!(
+                "  Run `selfware boot --auto` or `selfware boot` to write a verified recipe card."
+            );
             return Ok(());
         }
     };
-    let model_path = model::ensure_model(&boot_dir).await?;
-    let mut env = probe_boot_chat_environment(&boot_dir);
-
-    println!("  Booting llama-server for FunctionGemma 270M hardware-guided onboarding...");
-    let server = model::spawn_server_with_context(
-        &server_bin,
-        &model_path,
-        model::SERVER_ALIAS,
-        model::SERVER_PORT,
-        model::FUNCTIONGEMMA_CTX_32K,
-    )
-    .await?;
-    println!(
-        "{}",
-        format_boot_chat_welcome_banner(&env, &server.base_url())
-    );
+    if model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness) {
+        println!(
+            "  Active listener is non-neural StubHarness — run `selfware boot --check` to verify local model files."
+        );
+        model::shutdown_background_boot_server();
+        return Ok(());
+    }
+    println!("{}", format_boot_chat_welcome_banner(&env, &base_url));
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1089,60 +1838,68 @@ pub async fn run_boot_chat() -> Result<()> {
         .build()?;
     let stdin = std::io::stdin();
     let mut line = String::new();
-    loop {
-        print!("boot> ");
-        std::io::stdout().flush()?;
-        line.clear();
-        if stdin.lock().read_line(&mut line)? == 0 {
-            break; // EOF
-        }
-        let question = line.trim();
-        if question.is_empty() {
-            continue;
-        }
-        if crate::input::command_registry::is_exit_command(question) || question == ":q" {
-            break;
-        }
-        // Refresh dynamic RAM/disk readings before answering hardware questions.
-        env = probe_boot_chat_environment(&boot_dir);
-
-        if let Some(action) = detect_direct_boot_chat_command(question) {
-            println!("\n{}\n", execute_boot_chat_action(action, &env));
-            continue;
-        }
-
-        let snippet = retrieve_bundled_snippet(question);
-        let body = build_hardware_guided_messages(question, snippet.as_deref(), &env);
-        match ask_once(&client, &server.base_url(), &body).await {
-            Ok(reply) => {
-                if let Some(action) = parse_functiongemma_tool_call(&reply) {
-                    let tool_output = execute_boot_chat_action(action, &env);
-                    let follow_up_question = format!(
-                        "{question}\n\n[FunctionGemma tool `{}` result]\n{tool_output}\n\nSummarize this clearly and concisely for the user.",
-                        action.tool_name()
-                    );
-                    let follow_body = build_hardware_guided_messages(
-                        &follow_up_question,
-                        snippet.as_deref(),
-                        &env,
-                    );
-                    match ask_once(&client, &server.base_url(), &follow_body).await {
-                        Ok(final_reply) if !final_reply.contains("<start_function_call>") => {
-                            println!("\n{final_reply}\n");
-                        }
-                        _ => {
-                            println!("\n{tool_output}\n");
-                        }
-                    }
-                } else {
-                    println!("\n{reply}\n");
-                }
+    let repl_result: Result<()> = async {
+        loop {
+            print!("boot> ");
+            std::io::stdout().flush()?;
+            line.clear();
+            if stdin.lock().read_line(&mut line)? == 0 {
+                break; // EOF
             }
-            Err(e) => println!("\n  (boot assistant error: {:#})\n", e),
+            let question = line.trim();
+            if question.is_empty() {
+                continue;
+            }
+            if crate::input::command_registry::is_exit_command(question) || question == ":q" {
+                break;
+            }
+            // Refresh dynamic RAM/disk readings before answering hardware questions.
+            env = probe_boot_chat_environment(&boot_dir);
+
+            if let Some(action) = detect_direct_boot_chat_command(question) {
+                println!(
+                    "\n{}\n",
+                    execute_boot_chat_action_async(action, &env).await
+                );
+                continue;
+            }
+
+            let snippet = retrieve_bundled_snippet(question);
+            let body = build_hardware_guided_messages(question, snippet.as_deref(), &env);
+            match ask_once(&client, &base_url, &body).await {
+                Ok(reply) => {
+                    if let Some(action) = parse_functiongemma_tool_call(&reply) {
+                        let tool_output = execute_boot_chat_action_async(action, &env).await;
+                        let follow_up_question = format!(
+                            "{question}\n\n[FunctionGemma tool `{}` result]\n{tool_output}\n\nSummarize this clearly and concisely for the user.",
+                            action.tool_name()
+                        );
+                        let follow_body = build_hardware_guided_messages(
+                            &follow_up_question,
+                            snippet.as_deref(),
+                            &env,
+                        );
+                        match ask_once(&client, &base_url, &follow_body).await {
+                            Ok(final_reply) if !final_reply.contains("<start_function_call>") => {
+                                println!("\n{final_reply}\n");
+                            }
+                            _ => {
+                                println!("\n{tool_output}\n");
+                            }
+                        }
+                    } else {
+                        println!("\n{reply}\n");
+                    }
+                }
+                Err(e) => println!("\n  (boot assistant error: {:#})\n", e),
+            }
         }
+        Ok(())
     }
+    .await;
     println!("  Shutting down the boot assistant.");
-    Ok(())
+    model::shutdown_background_boot_server();
+    repl_result
 }
 
 #[cfg(test)]

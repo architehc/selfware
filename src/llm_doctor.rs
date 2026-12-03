@@ -36,6 +36,7 @@ pub enum Backend {
     Vllm,
     Ollama,
     LlamaCpp,
+    SelfwareNative,
     LmStudio,
     Unknown(String),
 }
@@ -48,6 +49,7 @@ impl std::fmt::Display for Backend {
             Backend::Vllm => write!(f, "vllm"),
             Backend::Ollama => write!(f, "ollama"),
             Backend::LlamaCpp => write!(f, "llama.cpp"),
+            Backend::SelfwareNative => write!(f, "selfware-rust-native"),
             Backend::LmStudio => write!(f, "lmstudio"),
             Backend::Unknown(hint) => write!(f, "unknown ({})", hint),
         }
@@ -2213,6 +2215,9 @@ async fn identify_backend(
             if let Ok(body) = resp.text().await {
                 if !crate::boot::model::is_stub_health_json(&body) {
                     let lower = body.to_lowercase();
+                    if lower.contains(crate::engine::native_server::NATIVE_ENGINE_LABEL) {
+                        return Backend::SelfwareNative;
+                    }
                     if lower.contains("slots") || lower.contains("llama") {
                         return Backend::LlamaCpp;
                     }
@@ -2226,6 +2231,9 @@ async fn identify_backend(
         for item in data {
             if let Some(owned_by) = item.get("owned_by").and_then(|v| v.as_str()) {
                 let lower = owned_by.to_lowercase();
+                if lower.contains(crate::engine::native_server::NATIVE_ENGINE_LABEL) {
+                    return Backend::SelfwareNative;
+                }
                 if lower.contains("vllm") {
                     return Backend::Vllm;
                 }
@@ -2272,6 +2280,13 @@ pub(crate) fn find_matching_model<'a>(
                     (None, Some(cfg_base)) => m.id.trim().eq_ignore_ascii_case(cfg_base),
                     _ => false,
                 }
+            })
+        })
+        .or_else(|| {
+            let cfg_spec = crate::boot::model::find_boot_model_spec(configured)?;
+            models.iter().find(|m| {
+                crate::boot::model::find_boot_model_spec(m.id.trim())
+                    .is_some_and(|served_spec| served_spec.id == cfg_spec.id)
             })
         })
 }
@@ -2457,6 +2472,12 @@ fn print_context_extension_help(backend: &Backend) {
         Backend::LlamaCpp => {
             println!("     llama.cpp: {}", "-c 131072".bright_white());
         }
+        Backend::SelfwareNative => {
+            println!(
+                "     selfware-rust-native: {}",
+                "--ctx-size 32768 --kv q4_rot --prefix-cache".bright_white()
+            );
+        }
         Backend::LmStudio => {
             println!("     LM Studio: set context length in the model settings UI");
         }
@@ -2611,6 +2632,12 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
                 println!("     grammar or GBNF constraint. Consider sglang or vllm for");
                 println!("     full tool-calling support.");
             }
+        }
+        Backend::SelfwareNative => {
+            println!(
+                "  {} selfware-rust-native: built-in pure-Rust engine handles chat templates, tool calling, FlashAttention, 4-bit RotatedQ4_0 KV, and prefix caching automatically.",
+                "ok".green().bold(),
+            );
         }
         Backend::LmStudio => {
             println!(
@@ -3133,6 +3160,13 @@ fn print_recommendations(
             checks.push((
                 CheckStatus::Info,
                 format!("{SERVER_OPERATOR} --mlock keeps the model from swapping to disk"),
+            ));
+        }
+        Backend::SelfwareNative => {
+            checks.push((
+                CheckStatus::Ok,
+                "Built-in pure-Rust engine (FlashAttention + 4-bit RotatedQ4_0 KV + prefix cache)"
+                    .to_string(),
             ));
         }
         _ => {}

@@ -94,6 +94,123 @@ pub fn default_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("selfware.toml"))
 }
 
+/// Select the highest-tier verified recipe card for `env` whose measured RAM /
+/// VRAM and disk readiness pass (`local-inkling-2-mini` -> `local-bonsai-27b`
+/// -> `local-lfm3-64k` -> `local-bundled`), falling back honestly to
+/// `openrouter-free` when the host cannot satisfy even Tier 1 local resources.
+pub fn select_best_verified_card_for_environment(
+    env: &crate::boot::chat::BootChatEnvironment,
+) -> &'static RecipeCard {
+    const LOCAL_TIER_PRIORITY: &[(&str, &str)] = &[
+        (
+            crate::boot::model::INKLING_2_MINI_MODEL_ID,
+            "local-inkling-2-mini",
+        ),
+        (crate::boot::model::BONSAI_27B_MODEL_ID, "local-bonsai-27b"),
+        ("lfm3-1.7b-gsq-1gb", "local-lfm3-64k"),
+        (crate::boot::model::SHIPPED_BOOT_MODEL_ID, "local-bundled"),
+    ];
+
+    for &(model_id, card_name) in LOCAL_TIER_PRIORITY {
+        if let Some(tier) = env.tiers.iter().find(|t| t.spec.id == model_id) {
+            let disk_ready =
+                tier.cached_on_disk || (tier.readiness.disk_measured && tier.readiness.disk_ok);
+            if tier.hardware_fits && disk_ready {
+                if let Some(card) = find_card(card_name) {
+                    return card;
+                }
+            }
+        }
+    }
+
+    if !env.disk_measured {
+        if let Some(tier) = env
+            .tiers
+            .iter()
+            .find(|t| t.spec.id == crate::boot::model::SHIPPED_BOOT_MODEL_ID && t.hardware_fits)
+        {
+            let _ = tier;
+            if let Some(card) = find_card("local-bundled") {
+                return card;
+            }
+        }
+    }
+
+    find_card("openrouter-free").unwrap()
+}
+
+/// Build a deterministic [`WizardPlan`] for `selfware boot --auto` from a probed
+/// [`crate::boot::chat::BootChatEnvironment`] and optional explicit config path.
+pub fn build_auto_wizard_plan(
+    env: &crate::boot::chat::BootChatEnvironment,
+    config_path: Option<PathBuf>,
+) -> WizardPlan {
+    let card = select_best_verified_card_for_environment(env);
+    WizardPlan {
+        card,
+        model_override: None,
+        context_override: None,
+        api_key: None,
+        config_path: config_path.unwrap_or_else(default_config_path),
+    }
+}
+
+/// Format a compact Measured PC Capability Summary block for the wizard header.
+fn format_wizard_capability_summary(
+    env: &crate::boot::chat::BootChatEnvironment,
+    rec_card: &RecipeCard,
+) -> Vec<String> {
+    let caps = &env.capabilities;
+    let hw = &caps.hardware;
+    let ram_desc = if env.memory.measured {
+        format!(
+            "{} MiB free / {} MiB total",
+            env.memory.system_available_mb, env.memory.system_total_mb
+        )
+    } else {
+        format!("unmeasured free / {} MiB total", hw.ram_total_mb)
+    };
+    let gpu_desc = match hw.primary_gpu() {
+        Some(g) if g.unified_memory => format!(
+            "{} ({} MiB unified, {} MiB usable)",
+            g.name,
+            g.vram_total_mb,
+            hw.effective_accelerator_memory_mb()
+        ),
+        Some(g) if g.vram_free_measured => format!(
+            "{} ({} / {} MiB free VRAM)",
+            g.name, g.vram_free_mb, g.vram_total_mb
+        ),
+        Some(g) => format!("{} ({} MiB VRAM, free unmeasured)", g.name, g.vram_total_mb),
+        None => format!("none (CPU SIMD: {})", hw.cpu_isa.label()),
+    };
+    let disk_desc = if env.disk_measured {
+        format!(
+            "{} MiB ({:.1} GiB) free",
+            env.disk_available_mb,
+            env.disk_available_mb as f64 / 1024.0
+        )
+    } else {
+        "unmeasured".to_string()
+    };
+    vec![
+        "Measured PC Capability Summary:".to_string(),
+        format!(
+            "  CPU: {} ({} cores, {}) | Pure-Rust Backend: {} | KV Precision: {}",
+            hw.cpu_brand,
+            hw.cpu_cores,
+            hw.cpu_isa.label(),
+            caps.selected_compute_backend.as_str(),
+            caps.recommended_kv_precision.as_str(),
+        ),
+        format!("  RAM: {ram_desc} | GPU: {gpu_desc} | Disk: {disk_desc}"),
+        format!(
+            "  Recommended zero-key card: `{}` (`{}`) — {}",
+            rec_card.name, rec_card.model, caps.rationale
+        ),
+    ]
+}
+
 /// Run the question/answer flow. `detect` probes a local server's
 /// `/v1/models` for cards that don't pin a model id; tests inject a stub.
 ///
@@ -102,10 +219,29 @@ pub fn interview(
     io: &mut dyn BootIo,
     detect: &dyn Fn(&RecipeCard) -> Option<DetectedModel>,
 ) -> Result<Option<WizardPlan>> {
+    let boot_dir = crate::boot::model::boot_dir();
+    let boot_env = crate::boot::chat::probe_boot_chat_environment(&boot_dir);
+    let rec_card = select_best_verified_card_for_environment(&boot_env);
+
     io.say("selfware boot — recovery setup assistant");
     io.say("Every config here comes from a verified recipe card, never from a model's guess.");
     io.say("");
+    for line in format_wizard_capability_summary(&boot_env, rec_card) {
+        io.say(&line);
+    }
+    io.say("");
     io.say("What do you have to run models with?");
+    if crate::config::is_local_endpoint(rec_card.endpoint) {
+        io.say(&format!(
+            "  [0] Recommended for this PC — {} (zero-key pure-Rust engine, auto-configured)",
+            rec_card.name
+        ));
+    } else {
+        io.say(&format!(
+            "  [0] Recommended for this PC — {} (host RAM/disk below local floor)",
+            rec_card.name
+        ));
+    }
     io.say("  [1] An OpenRouter API key");
     io.say("  [2] A local server (Ollama / vLLM / SGLang / LM Studio / Bundled)");
     io.say("  [3] Nothing yet");
@@ -115,6 +251,7 @@ pub fn interview(
     let choice = io.ask("  > ")?;
 
     let (card, model_override, context_override, api_key) = match choice.trim() {
+        "0" => (rec_card, None, None, None),
         "1" => {
             io.say("Which OpenRouter recipe?");
             io.say("  [1] openrouter-free  — nemotron-3-ultra free slug, 1M context (recommended)");
@@ -151,7 +288,7 @@ pub fn interview(
             io.say("  [1] Ollama (http://localhost:11434/v1)");
             io.say("  [2] vLLM / SGLang (http://localhost:8000/v1)");
             io.say("  [3] LM Studio (http://localhost:1234/v1)");
-            io.say("  [4] Bundled local engine (llama-server + functiongemma-270m-it-UD-Q6_K_XL.gguf on http://127.0.0.1:8787/v1 — 273 MB, ~476 MiB RAM, 32k ctx)");
+            io.say("  [4] Bundled local engine (pure-Rust in-process + functiongemma-270m-it-UD-Q6_K_XL.gguf on http://127.0.0.1:8787/v1 — 273 MB, ~476 MiB RAM, 32k ctx)");
             io.say("  [5] LFM3-1.7B GSQ 1GB CPU runner (LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf on http://127.0.0.1:8787/v1 — 64k/128k/256k ctx)");
             io.say("  [6] LFM3-1.7B GSQ+SLQ 1.58GB CPU runner (LFM3-1.7B-GSQ-Q6_K_SLQ.gguf on http://127.0.0.1:8787/v1 — 64k/128k/256k ctx)");
             io.say("  [7] LFM3-1.7B GSQ 64k  (65,536 ctx, ~1.49 GiB RAM)");
@@ -524,7 +661,7 @@ async fn doctor_for_path(path: &Path) -> Result<DoctorOutcome> {
                     return Ok(DoctorOutcome {
                         ok: false,
                         failing_checks: vec![
-                            "local-bundled server: active listener is non-neural StubHarness (EngineKind::StubHarness), not a neural llama-server".to_string(),
+                            "local-bundled server: active listener is non-neural StubHarness (EngineKind::StubHarness), not a neural inference engine".to_string(),
                         ],
                     });
                 }
@@ -567,6 +704,208 @@ async fn doctor_for_path(path: &Path) -> Result<DoctorOutcome> {
     }
 }
 
+/// `selfware boot --auto`: probe host PC capabilities, consult local
+/// FunctionGemma 270M in-process (when available, falling back cleanly to the
+/// deterministic hardware profiler), pick the best verified recipe card that
+/// passes RAM & disk readiness, write and validate the TOML atomically, and
+/// verify readiness honestly (`AGENTS.md` Rule 3).
+pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<PathBuf> {
+    let boot_dir = crate::boot::model::boot_dir();
+    let env = crate::boot::chat::probe_boot_chat_environment(&boot_dir);
+
+    println!("selfware boot --auto — autonomous pure-Rust PC discovery & setup");
+    println!();
+    println!(
+        "{}",
+        crate::boot::chat::execute_boot_chat_action(
+            crate::boot::chat::BootChatAction::DiagnoseHardware,
+            &env,
+        )
+    );
+    println!();
+    println!(
+        "{}",
+        crate::boot::chat::execute_boot_chat_action(
+            crate::boot::chat::BootChatAction::RecommendModel,
+            &env,
+        )
+    );
+
+    const ONBOARDING_ADVISORY_CTX: usize = 4_096;
+    let fg_path = crate::boot::model::model_path_in(&boot_dir);
+    let fg_spec = crate::boot::model::shipped_boot_model_spec();
+    let fg_cached = !env.hw.simulated
+        && std::fs::symlink_metadata(&fg_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == fg_spec.size_bytes)
+            .unwrap_or(false);
+    let fg_can_boot = !env.hw.simulated
+        && (fg_cached
+            || env.hw.can_fit_cohort_model(
+                crate::boot::model::SHIPPED_BOOT_MODEL_ID,
+                ONBOARDING_ADVISORY_CTX,
+            ));
+    let mut started_fg_server = false;
+    if fg_can_boot {
+        println!();
+        println!(
+            "  Consulting local FunctionGemma 270M in-process (pure-Rust backend: {})...",
+            env.capabilities.selected_compute_backend.as_str()
+        );
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
+                Some(ONBOARDING_ADVISORY_CTX),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(base_url))
+                if crate::boot::model::active_boot_server_kind()
+                    != Some(crate::engine::EngineKind::StubHarness) =>
+            {
+                started_fg_server = true;
+                if let Some(advisory) =
+                    crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url)
+                        .await
+                {
+                    println!();
+                    println!("FunctionGemma 270M Onboarding Advisory:");
+                    for line in advisory.lines() {
+                        println!("  {line}");
+                    }
+                } else {
+                    println!(
+                        "  FunctionGemma 270M advisory skipped; proceeding with deterministic hardware profile."
+                    );
+                }
+            }
+            _ => {
+                println!(
+                    "  FunctionGemma 270M unavailable offline; proceeding with deterministic hardware profile."
+                );
+            }
+        }
+    }
+
+    let plan = build_auto_wizard_plan(&env, config_path);
+    let written = emit_config(&plan)?;
+    println!();
+    println!(
+        "  Selected verified recipe card `{}` -> {} (model: {}, ctx: {})",
+        plan.card.name, plan.card.endpoint, plan.card.model, plan.card.context_length
+    );
+    println!("  Validated & wrote config to {}", written.display());
+    println!(
+        "  Pure-Rust engine: backend `{}` | recommended KV `{}` (4-bit `RotatedQ4_0` supported)",
+        env.capabilities.selected_compute_backend.as_str(),
+        env.capabilities.recommended_kv_precision.as_str()
+    );
+
+    if env.hw.simulated {
+        println!(
+            "  Readiness: TOML structurally verified for simulated hardware profile `{}` (live server probe skipped under SELFWARE_SIMULATE_HARDWARE_JSON).",
+            plan.card.name
+        );
+    } else if crate::boot::model::is_boot_server_endpoint(plan.card.endpoint) {
+        let selected_spec = crate::boot::model::find_boot_model_spec(plan.card.model);
+        let preflight_ok = selected_spec.and_then(|spec| {
+            let p = boot_dir.join(spec.file_name);
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != spec.size_bytes {
+                return None;
+            }
+            crate::engine::inspect_gguf_file(&p)
+                .ok()
+                .map(|pf| (spec, pf))
+        });
+        if let Some((spec, pf)) = preflight_ok {
+            println!(
+                "  Readiness: TOML validated + cached GGUF preflight verified (`{}`, arch `{}`, {:.1} MiB) — run `selfware` to boot in-process or `selfware llm-doctor` for full live probes.",
+                spec.file_name,
+                pf.architecture,
+                spec.size_bytes as f64 / (1024.0 * 1024.0)
+            );
+        } else {
+            println!(
+                "  Readiness: TOML structurally verified; weights for `{}` are not yet cached on disk (run `selfware` to download & boot in-process, then verify with `selfware llm-doctor`).",
+                plan.card.model
+            );
+        }
+    } else {
+        println!(
+            "  Readiness: TOML structurally verified for remote card `{}` (set `SELFWARE_API_KEY` if required and verify with `selfware llm-doctor`).",
+            plan.card.name
+        );
+    }
+
+    if started_fg_server {
+        crate::boot::model::shutdown_native_boot_server_async().await;
+        crate::boot::model::shutdown_background_boot_server();
+    }
+    Ok(written)
+}
+
+/// Optional offline-safe FunctionGemma 270M PC advisory banner printed before
+/// the interactive wizard menu when FunctionGemma weights are already verified
+/// on disk or a local boot server is already listening.
+async fn maybe_print_cached_functiongemma_advisory() {
+    const ONBOARDING_ADVISORY_CTX: usize = 4_096;
+    let boot_dir = crate::boot::model::boot_dir();
+    let env = crate::boot::chat::probe_boot_chat_environment(&boot_dir);
+    if env.hw.simulated {
+        return;
+    }
+    let fg_path = crate::boot::model::model_path_in(&boot_dir);
+    let fg_spec = crate::boot::model::shipped_boot_model_spec();
+    let fg_cached = std::fs::symlink_metadata(&fg_path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == fg_spec.size_bytes)
+        .unwrap_or(false);
+    let already_healthy =
+        crate::boot::model::is_boot_server_healthy(crate::boot::model::SERVER_PORT).await;
+    if !fg_cached && !already_healthy {
+        return;
+    }
+
+    let base_url = if already_healthy {
+        Some(format!(
+            "http://127.0.0.1:{}/v1",
+            crate::boot::model::SERVER_PORT
+        ))
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
+                Some(ONBOARDING_ADVISORY_CTX),
+            ),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    };
+    let Some(base_url) = base_url else {
+        return;
+    };
+    if crate::boot::model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness)
+    {
+        return;
+    }
+    if let Some(advisory) =
+        crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url).await
+    {
+        println!("FunctionGemma 270M PC Advisory:");
+        for line in advisory.lines() {
+            println!("  {line}");
+        }
+        println!();
+    }
+    if !already_healthy {
+        crate::boot::model::shutdown_native_boot_server_async().await;
+        crate::boot::model::shutdown_background_boot_server();
+    }
+}
+
 /// `selfware boot` with no flags: interview → emit → verify loop.
 pub async fn run_boot_wizard() -> Result<()> {
     run_boot_wizard_for_path(None).await
@@ -580,9 +919,11 @@ pub async fn run_boot_wizard_for_path(config_path: Option<PathBuf>) -> Result<()
     if !std::io::stdin().is_terminal() {
         bail!(
             "`selfware boot` is an interactive wizard and needs a terminal on stdin. \
-             Use `selfware boot --check` for a headless self-test."
+             Use `selfware boot --auto` for autonomous PC discovery or `selfware boot --check` for a headless self-test."
         );
     }
+
+    maybe_print_cached_functiongemma_advisory().await;
 
     let (mut io, plan) = interview_off_runtime(StdinIo, detect_served_model).await?;
     let Some(mut plan) = plan else {

@@ -1224,3 +1224,425 @@ async fn ensure_llama_server_failed_replacement_preserves_existing_cached_binary
         "staging directories must be cleaned up on failure: {leftover_stages:?}"
     );
 }
+
+#[test]
+fn should_use_in_process_rust_boot_defaults_to_pure_rust_and_honors_env_overrides() {
+    use std::time::Duration;
+
+    use crate::engine::{KvPrecision, DEFAULT_PREFIX_CACHE_IDLE_SECS};
+
+    // Pure-Rust InProcessRust is now the default for all natively supported GGUF
+    // architectures even when an external `llama-server` exists on PATH.
+    assert!(super::should_use_in_process_rust_boot(
+        false, false, false, true
+    ));
+    assert!(super::should_use_in_process_rust_boot(
+        false, false, true, true
+    ));
+
+    // Explicit `SELFWARE_NATIVE_ENGINE=1` wins whenever architecture is supported.
+    assert!(super::should_use_in_process_rust_boot(
+        true, false, true, true
+    ));
+    assert!(super::should_use_in_process_rust_boot(
+        true, true, true, true
+    ));
+
+    // Explicit opt-out (`SELFWARE_USE_LLAMA_SERVER=1` / `SELFWARE_FORCE_LLAMA_DOWNLOAD=1`)
+    // routes away from in-process Rust unless `SELFWARE_NATIVE_ENGINE=1` is set.
+    assert!(!super::should_use_in_process_rust_boot(
+        false, true, false, true
+    ));
+    assert!(!super::should_use_in_process_rust_boot(
+        false, true, true, true
+    ));
+
+    // Unsupported GGUF architectures never route to in-process Rust.
+    assert!(!super::should_use_in_process_rust_boot(
+        true, false, false, false
+    ));
+    assert!(!super::should_use_in_process_rust_boot(
+        false, false, false, false
+    ));
+
+    // Native boot server config defaults to prefix_cache=true and 300s idle timeout.
+    let default_cfg = super::resolve_native_boot_server_config_from(|_| None);
+    assert!(default_cfg.prefix_cache);
+    assert_eq!(
+        default_cfg.prefix_cache_idle_timeout,
+        Duration::from_secs(DEFAULT_PREFIX_CACHE_IDLE_SECS)
+    );
+
+    // Respects SELFWARE_PREFIX_CACHE=0|false|off|no and SELFWARE_PREFIX_CACHE_IDLE_SECS.
+    for falsy in ["0", "false", "FALSE", "off", "no"] {
+        let cfg = super::resolve_native_boot_server_config_from(|k| match k {
+            "SELFWARE_PREFIX_CACHE" => Some(falsy.to_string()),
+            "SELFWARE_PREFIX_CACHE_IDLE_SECS" => Some("45".to_string()),
+            _ => None,
+        });
+        assert!(!cfg.prefix_cache, "expected falsy for `{falsy}`");
+        assert_eq!(cfg.prefix_cache_idle_timeout, Duration::from_secs(45));
+    }
+
+    // Respects SELFWARE_KV_PRECISION (auto -> None; explicit precisions -> Some).
+    assert_eq!(super::resolve_kv_precision_override_from(|_| None), None);
+    assert_eq!(
+        super::resolve_kv_precision_override_from(|_| Some("auto".to_string())),
+        None
+    );
+    assert_eq!(
+        super::resolve_kv_precision_override_from(|_| Some("q4_rot".to_string())),
+        Some(KvPrecision::RotatedQ4_0)
+    );
+    assert_eq!(
+        super::resolve_kv_precision_override_from(|_| Some("q8_0".to_string())),
+        Some(KvPrecision::Q8_0)
+    );
+    assert_eq!(
+        super::resolve_kv_precision_override_from(|_| Some("f16".to_string())),
+        Some(KvPrecision::F16)
+    );
+    assert_eq!(
+        super::resolve_kv_precision_override_from(|_| Some("f32".to_string())),
+        Some(KvPrecision::F32)
+    );
+}
+
+#[test]
+fn wizard_option_zero_and_auto_plan_select_verified_cards_while_preserving_menu() {
+    use crate::boot::chat::{build_boot_chat_environment_from_parts, InstalledLocalRuntimes};
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::boot::wizard::{
+        build_auto_wizard_plan, emit_config, interview, select_best_verified_card_for_environment,
+        DetectedModel, ScriptedIo,
+    };
+    use crate::engine::HardwareProfile;
+
+    let no_detect = |_: &crate::boot::RecipeCard| -> Option<DetectedModel> { None };
+
+    // 1. Wizard [0] prints Measured PC Capability Summary and selects a verified recipe card.
+    let mut io0 = ScriptedIo::new(["0"]);
+    let plan0 = interview(&mut io0, &no_detect).unwrap().unwrap();
+    assert!(
+        crate::boot::cards::find_card(plan0.card.name).is_some(),
+        "option [0] must select a verified recipe card"
+    );
+    assert!(
+        io0.said
+            .iter()
+            .any(|l| l.contains("Measured PC Capability Summary:")),
+        "wizard must display measured PC capability summary: {:?}",
+        io0.said
+    );
+    assert!(
+        io0.said
+            .iter()
+            .any(|l| l.contains("[0] Recommended for this PC —")),
+        "wizard must offer [0] Recommended for this PC: {:?}",
+        io0.said
+    );
+
+    // 2. Existing [1]..[4] paths stay identical.
+    let mut io1 = ScriptedIo::new(["1", "1", ""]);
+    assert_eq!(
+        interview(&mut io1, &no_detect).unwrap().unwrap().card.name,
+        "openrouter-free"
+    );
+    let mut io2 = ScriptedIo::new(["2", "4"]);
+    assert_eq!(
+        interview(&mut io2, &no_detect).unwrap().unwrap().card.name,
+        "local-bundled"
+    );
+    let mut io3 = ScriptedIo::new(["3", "n"]);
+    assert!(interview(&mut io3, &no_detect).unwrap().is_none());
+    let mut io4 = ScriptedIo::new(["4"]);
+    assert_eq!(
+        interview(&mut io4, &no_detect).unwrap().unwrap().card.name,
+        "selfware-design"
+    );
+
+    // 3. `select_best_verified_card_for_environment` and `build_auto_wizard_plan` respect BOTH RAM/VRAM and disk readiness.
+    let tmp = tempfile::tempdir().unwrap();
+    let mac_64gb = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3 Max","cpu_cores":14,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":56000,"ram_available_measured":true,"metal_working_set_mb":49152,"gpus":[{"vendor":"Apple","name":"Apple M3 Max (Apple Metal)","vram_total_mb":65536,"vram_free_mb":49152,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-m3-max"}]}"#,
+    )
+    .unwrap();
+    let mem_64gb = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 56_000,
+        system_total_mb: 65_536,
+        measured: true,
+    };
+
+    // Ample disk (30 GiB) -> local-inkling-2-mini
+    let env_ample = build_boot_chat_environment_from_parts(
+        mac_64gb.clone(),
+        mem_64gb.clone(),
+        30_720,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    assert_eq!(
+        select_best_verified_card_for_environment(&env_ample).name,
+        "local-inkling-2-mini"
+    );
+    let auto_cfg_path = tmp.path().join("auto-config.toml");
+    let auto_plan = build_auto_wizard_plan(&env_ample, Some(auto_cfg_path.clone()));
+    let written = emit_config(&auto_plan).expect("emit_config for auto plan");
+    let body = std::fs::read_to_string(&written).unwrap();
+    crate::config::Config::validate_generated_toml(&body).unwrap();
+    assert!(body.contains("local-inkling-2-mini"));
+
+    // Mid disk (3 GiB) on 64 GiB Mac -> skips Inkling (9.12 GiB) & Bonsai (5.58 GiB) -> local-lfm3-64k
+    let env_mid_disk = build_boot_chat_environment_from_parts(
+        mac_64gb.clone(),
+        mem_64gb.clone(),
+        3_072,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    assert_eq!(
+        select_best_verified_card_for_environment(&env_mid_disk).name,
+        "local-lfm3-64k"
+    );
+
+    // Tight disk (512 MiB) -> local-bundled (273 MiB)
+    let env_tight_disk = build_boot_chat_environment_from_parts(
+        mac_64gb,
+        mem_64gb,
+        512,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    assert_eq!(
+        select_best_verified_card_for_environment(&env_tight_disk).name,
+        "local-bundled"
+    );
+
+    // Tiny VPS (256 MiB free RAM) -> honest fallback to openrouter-free
+    let tiny_hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Tiny VPS","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":256,"ram_available_measured":true}"#,
+    )
+    .unwrap();
+    let tiny_mem = BootMemorySnapshot {
+        selfware_rss_mb: 44,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 44,
+        system_available_mb: 256,
+        system_total_mb: 512,
+        measured: true,
+    };
+    let env_tiny = build_boot_chat_environment_from_parts(
+        tiny_hw,
+        tiny_mem,
+        10_240,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    assert_eq!(
+        select_best_verified_card_for_environment(&env_tiny).name,
+        "openrouter-free"
+    );
+}
+
+#[test]
+fn find_boot_model_spec_matches_real_gguf_general_names_and_canonical_aliases() {
+    for (gguf_general_name, expected_id) in [
+        ("Functiongemma-270M-It", super::SHIPPED_BOOT_MODEL_ID),
+        ("LFM3 1.7B", "lfm3-1.7b-gsq-1gb"),
+        ("LFM3 1.7B SLQ", "lfm3-1.7b-gsq-slq"),
+        ("Ternary-Bonsai-2.5-27B", super::BONSAI_27B_MODEL_ID),
+        ("Inkling 2 Mini GSQ-RCO", super::INKLING_2_MINI_MODEL_ID),
+    ] {
+        let spec = super::find_boot_model_spec(gguf_general_name).unwrap_or_else(|| {
+            panic!("GGUF general.name `{gguf_general_name}` must resolve to `{expected_id}`")
+        });
+        assert_eq!(spec.id, expected_id);
+        assert!(
+            super::model_id_matches_boot_expectation(gguf_general_name, Some(expected_id), true),
+            "`{gguf_general_name}` must match canonical boot expectation `{expected_id}`"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "live local GGUF cohort required; run with --ignored --nocapture"]
+async fn live_e2e_background_model_switching_across_all_four_native_ggufs() {
+    use crate::boot::model::{
+        active_boot_server_kind, boot_dir, ensure_background_boot_server_for_model_with_context,
+        find_boot_model_spec, shutdown_native_boot_server_async, BONSAI_27B_MODEL_ID,
+        INKLING_2_MINI_MODEL_ID, SHIPPED_BOOT_MODEL_ID,
+    };
+    use crate::engine::EngineKind;
+
+    let dir = boot_dir();
+    let stages = [
+        (SHIPPED_BOOT_MODEL_ID, 2048usize, None::<&str>),
+        ("lfm3-1.7b-gsq-1gb", 2048usize, Some("q4_rot")),
+        (BONSAI_27B_MODEL_ID, 2048usize, Some("q4_rot")),
+        (INKLING_2_MINI_MODEL_ID, 2048usize, Some("q4_rot")),
+        (SHIPPED_BOOT_MODEL_ID, 2048usize, Some("q4_rot")),
+    ];
+
+    for (id, _, _) in &stages {
+        let spec = find_boot_model_spec(id).expect("known cohort spec");
+        assert!(
+            dir.join(spec.file_name).is_file(),
+            "cached GGUF missing for live E2E test: {}",
+            dir.join(spec.file_name).display()
+        );
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .unwrap();
+
+    let _env_guard = crate::test_support::EnvGuard::capture(&["SELFWARE_KV_PRECISION"]);
+    for (idx, &(model_id, ctx, kv_override)) in stages.iter().enumerate() {
+        match kv_override {
+            Some(v) => _env_guard.set("SELFWARE_KV_PRECISION", v),
+            None => std::env::remove_var("SELFWARE_KV_PRECISION"),
+        }
+        let t0 = std::time::Instant::now();
+        let url = ensure_background_boot_server_for_model_with_context(Some(model_id), Some(ctx))
+            .await
+            .unwrap_or_else(|e| panic!("stage {idx} (`{model_id}`) failed to boot: {e:#}"));
+        let boot_ms = t0.elapsed().as_millis();
+        assert_eq!(
+            active_boot_server_kind(),
+            Some(EngineKind::InProcessRust),
+            "stage {idx} (`{model_id}`) must run on pure-Rust InProcessRust"
+        );
+
+        // Verify hot reuse (zero reload) when re-requesting the exact same model & ctx.
+        let t_reuse = std::time::Instant::now();
+        let url_reuse =
+            ensure_background_boot_server_for_model_with_context(Some(model_id), Some(ctx))
+                .await
+                .unwrap();
+        let reuse_ms = t_reuse.elapsed().as_millis();
+        assert_eq!(url_reuse, url, "same model/ctx must reuse live server URL");
+        assert!(
+            reuse_ms < 2000,
+            "re-requesting `{model_id}` should reuse without reload (took {reuse_ms}ms)"
+        );
+
+        let base = url.trim_end_matches("/v1");
+        let health: serde_json::Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["engine"], "selfware-rust-native");
+        assert_eq!(health["neural_inference"], true);
+        assert_eq!(health["prefix_cache"]["enabled"], true);
+
+        let models: serde_json::Value = client
+            .get(format!("{url}/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let served_id = models["data"][0]["id"].as_str().unwrap_or("");
+        assert!(!served_id.is_empty());
+
+        // Turn 1 completion
+        let sys = "You are Selfware, a pure-Rust coding assistant. Reply in one short sentence.";
+        let r1: serde_json::Value = client
+            .post(format!("{url}/chat/completions"))
+            .json(&serde_json::json!({
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": "Say hello in five words."}
+                ],
+                "max_tokens": 12,
+                "temperature": 0.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let reply1 = r1["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !reply1.is_empty(),
+            "stage {idx} (`{model_id}`) returned empty completion"
+        );
+
+        // Turn 2 completion: verify multi-turn prefix reuse hit!
+        let r2: serde_json::Value = client
+            .post(format!("{url}/chat/completions"))
+            .json(&serde_json::json!({
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": sys},
+                    {"role": "user", "content": "Say hello in five words."},
+                    {"role": "assistant", "content": reply1},
+                    {"role": "user", "content": "Now say goodbye."}
+                ],
+                "max_tokens": 8,
+                "temperature": 0.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let hit_tokens = r2["timings"]["prefix_cache_hit_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(
+            hit_tokens > 0,
+            "stage {idx} (`{model_id}`) expected prefix cache hit on Turn 2, got timings={}",
+            r2["timings"]
+        );
+
+        let health_after: serde_json::Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let kv_prec = health_after["kv_cache"]["precision"]
+            .as_str()
+            .unwrap_or("unknown");
+        if kv_override == Some("q4_rot") {
+            assert_eq!(
+                kv_prec, "RotatedQ4_0",
+                "stage {idx} (`{model_id}`) with SELFWARE_KV_PRECISION=q4_rot must use RotatedQ4_0 KV"
+            );
+        }
+        eprintln!(
+            "[E2E BG SWAP stage={idx}] model={model_id} served={served_id:?} url={url} boot={boot_ms}ms reuse={reuse_ms}ms kv={kv_prec} kv_bytes={} t2_prefix_hit={hit_tokens} reply1={:?}",
+            health_after["kv_cache"]["allocated_bytes"],
+            reply1.chars().take(60).collect::<String>()
+        );
+    }
+
+    shutdown_native_boot_server_async().await;
+}

@@ -235,7 +235,7 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
         return Some(exact);
     }
     let lower = needle.to_ascii_lowercase();
-    if lower.starts_with("lfm3-1.7b-gsq") {
+    if lower.starts_with("lfm3-1.7b") || lower.starts_with("lfm3 1.7b") {
         if lower.contains("slq") {
             return BOOT_MODELS.iter().find(|m| m.id == "lfm3-1.7b-gsq-slq");
         }
@@ -247,7 +247,11 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
     if lower.contains("bonsai") || lower.contains("ptq1_0") || lower.contains("ptq1") {
         return BOOT_MODELS.iter().find(|m| m.id == BONSAI_27B_MODEL_ID);
     }
-    if lower.contains("inkling-2") || lower.contains("inkling2") || lower == "inkling" {
+    if lower.contains("inkling-2")
+        || lower.contains("inkling 2")
+        || lower.contains("inkling2")
+        || lower == "inkling"
+    {
         return BOOT_MODELS.iter().find(|m| m.id == INKLING_2_MINI_MODEL_ID);
     }
     None
@@ -2165,7 +2169,7 @@ fn take_native_boot_server() -> Option<NativeBootServerGuard> {
         .and_then(|mutex| mutex.lock().ok().and_then(|mut slot| slot.take()))
 }
 
-async fn shutdown_native_boot_server_async() {
+pub(crate) async fn shutdown_native_boot_server_async() {
     if let Some(guard) = take_native_boot_server() {
         guard.handle.shutdown().await;
     }
@@ -2891,29 +2895,120 @@ fn env_flag_enabled(var: &str) -> bool {
     })
 }
 
+fn env_flag_disabled_str(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Return `true` when the user explicitly opted into spawning an external
+/// `llama-server` binary via `SELFWARE_USE_LLAMA_SERVER=1` (instead of
+/// Selfware's built-in pure-Rust in-process neural engine).
+pub(crate) fn should_prefer_external_llama_server() -> bool {
+    env_flag_enabled("SELFWARE_USE_LLAMA_SERVER")
+}
+
+/// Resolve [`crate::engine::NativeServerConfig`] for `spawn_native_boot_server`:
+/// - `prefix_cache` defaults to `true` (multi-turn KV prefix reuse active out of the box),
+///   disabled when `SELFWARE_PREFIX_CACHE` (or `SELFWARE_NATIVE_PREFIX_CACHE`) is
+///   `0`, `false`, `off`, or `no`.
+/// - `prefix_cache_idle_timeout` defaults to `DEFAULT_PREFIX_CACHE_IDLE_SECS` (300s),
+///   overridden by `SELFWARE_PREFIX_CACHE_IDLE_SECS` (or
+///   `SELFWARE_NATIVE_PREFIX_CACHE_IDLE_SECS`).
+pub(crate) fn resolve_native_boot_server_config_from<F>(
+    lookup: F,
+) -> crate::engine::NativeServerConfig
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut cfg = crate::engine::NativeServerConfig {
+        prefix_cache: true,
+        prefix_cache_idle_timeout: Duration::from_secs(
+            crate::engine::DEFAULT_PREFIX_CACHE_IDLE_SECS,
+        ),
+    };
+    if let Some(raw) =
+        lookup("SELFWARE_PREFIX_CACHE").or_else(|| lookup("SELFWARE_NATIVE_PREFIX_CACHE"))
+    {
+        if env_flag_disabled_str(&raw) {
+            cfg.prefix_cache = false;
+        } else if matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ) {
+            cfg.prefix_cache = true;
+        }
+    }
+    if let Some(raw) = lookup("SELFWARE_PREFIX_CACHE_IDLE_SECS")
+        .or_else(|| lookup("SELFWARE_NATIVE_PREFIX_CACHE_IDLE_SECS"))
+    {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            cfg.prefix_cache_idle_timeout = Duration::from_secs(secs);
+        }
+    }
+    cfg
+}
+
+/// Resolve an optional explicit [`crate::engine::KvPrecision`] override from
+/// `SELFWARE_KV_PRECISION` (`auto` -> `None`, `q4_rot`/`q4_0` -> `RotatedQ4_0`,
+/// `q8_0` -> `Q8_0`, `f16` -> `F16`, `f32` -> `F32`).
+pub(crate) fn resolve_kv_precision_override_from<F>(lookup: F) -> Option<crate::engine::KvPrecision>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = lookup("SELFWARE_KV_PRECISION")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    crate::engine::KvPrecision::from_cli_str(trimmed)
+}
+
 /// Return `true` when `arch` (from GGUF `general.architecture`) is supported
 /// directly by Selfware's zero-dependency in-process pure-Rust neural engine
 /// (`EngineKind::InProcessRust`).
 pub fn is_natively_supported_architecture(arch: &str) -> bool {
     matches!(
         arch.trim().to_ascii_lowercase().as_str(),
-        "gemma3" | "lfm3" | "qwen35" | "inkling2_loop" | "inkling2"
+        "gemma3"
+            | "lfm3"
+            | "qwen35"
+            | "inkling2_loop"
+            | "inkling2"
+            | "llama"
+            | "qwen2"
+            | "qwen3"
+            | "mistral"
     )
 }
 
 /// Decide whether `selfware boot` should launch the in-process pure-Rust neural
 /// engine (`EngineKind::InProcessRust`) instead of spawning an external
 /// `llama-server` binary.
+///
+/// Pure-Rust `InProcessRust` is the first-class default for every natively
+/// supported GGUF architecture (`gemma3`, `lfm3`, `qwen35`, `inkling2_loop`,
+/// `llama`, `qwen2`, `qwen3`, `mistral`)
+/// even when an external `llama-server` binary is installed on `PATH`, unless
+/// external `llama-server` execution is explicitly requested via
+/// `SELFWARE_USE_LLAMA_SERVER=1` or `SELFWARE_FORCE_LLAMA_DOWNLOAD=1`.
 pub(crate) fn should_use_in_process_rust_boot(
     force_native_env: bool,
     force_llama_download_env: bool,
-    has_external_llama_server: bool,
+    _has_external_llama_server: bool,
     gguf_arch_natively_supported: bool,
 ) -> bool {
     if !gguf_arch_natively_supported {
         return false;
     }
-    force_native_env || (!has_external_llama_server && !force_llama_download_env)
+    if force_native_env {
+        return true;
+    }
+    if force_llama_download_env {
+        return false;
+    }
+    true
 }
 
 /// Load a natively supported GGUF model in-process (on a blocking thread so the
@@ -2927,37 +3022,55 @@ pub(crate) async fn spawn_native_boot_server(
 ) -> Result<String> {
     shutdown_native_boot_server_async().await;
     let path_owned = model_path.to_path_buf();
+    let kv_override = resolve_kv_precision_override_from(|k| std::env::var(k).ok());
+    let server_config = resolve_native_boot_server_config_from(|k| std::env::var(k).ok());
     let engine = tokio::task::spawn_blocking(move || -> Result<Box<dyn crate::engine::NativeCausalModel>> {
         let pf = crate::engine::inspect_gguf_file(&path_owned)?;
         match pf.architecture.trim().to_ascii_lowercase().as_str() {
             "gemma3" => Ok(Box::new(crate::engine::NativeGemma3Engine::load_with_kv(
                 &path_owned,
                 effective_ctx,
-                None,
+                kv_override,
             )?)),
             "lfm3" => Ok(Box::new(crate::engine::NativeLfm3Engine::load_with_kv(
                 &path_owned,
                 effective_ctx,
-                None,
+                kv_override,
             )?)),
             "qwen35" => Ok(Box::new(crate::engine::NativeBonsaiEngine::load_with_kv(
                 &path_owned,
                 effective_ctx,
-                None,
+                kv_override,
             )?)),
             "inkling2_loop" | "inkling2" => Ok(Box::new(
-                crate::engine::NativeInkling2Engine::load_with_kv(&path_owned, effective_ctx, None)?,
+                crate::engine::NativeInkling2Engine::load_with_kv(
+                    &path_owned,
+                    effective_ctx,
+                    kv_override,
+                )?,
+            )),
+            "llama" | "qwen2" | "qwen3" | "mistral" => Ok(Box::new(
+                crate::engine::NativeLlamaEngine::load_with_kv(
+                    &path_owned,
+                    effective_ctx,
+                    kv_override,
+                )?,
             )),
             other => bail!(
-                "GGUF architecture `{other}` is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop)"
+                "GGUF architecture `{other}` is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop, llama, qwen2, qwen3, mistral)"
             ),
         }
     })
     .await
     .context("in-process pure-Rust engine loader task panicked")??;
 
-    let handle =
-        crate::engine::spawn_native_openai_server(engine, "127.0.0.1", target_port).await?;
+    let handle = crate::engine::spawn_native_openai_server_with_config(
+        engine,
+        "127.0.0.1",
+        target_port,
+        server_config,
+    )
+    .await?;
     let bound_port = handle.port();
     let base_url = handle.base_url();
     if let Ok(mut slot) = background_native_server_slot().lock() {
@@ -2972,19 +3085,22 @@ pub(crate) async fn spawn_native_boot_server(
     Ok(base_url)
 }
 
-/// Ensure a real neural local server (`llama-server` or in-process pure-Rust
-/// [`EngineKind::InProcessRust`](crate::engine::EngineKind::InProcessRust)) is
-/// running for the requested `model_id` and `ctx_size` (`65536` / 64k,
-/// `131072` / 128k, `262144` / 256k).
+/// Ensure a real neural local server (Selfware's built-in pure-Rust in-process
+/// engine [`EngineKind::InProcessRust`](crate::engine::EngineKind::InProcessRust)
+/// by default, or optional external `llama-server`) is running for the requested
+/// `model_id` and `ctx_size` (`65536` / 64k, `131072` / 128k, `262144` / 256k).
 ///
-/// Zero-outside-component support:
-/// - When `SELFWARE_NATIVE_ENGINE=1` is set, OR when no external `llama-server`
-///   binary is available (`find_llama_server()` is `None` and external download
-///   is not forced via `SELFWARE_FORCE_LLAMA_DOWNLOAD=1`) and the verified local
-///   GGUF uses a natively supported architecture (e.g. `gemma3` /
-///   `functiongemma-270m-it-UD-Q6_K_XL.gguf`), boots `NativeGemma3Engine`
-///   in-process via `spawn_native_openai_server` and records
-///   `EngineKind::InProcessRust`.
+/// Self-contained pure-Rust default:
+/// - For all natively supported cohort architectures (`gemma3`, `lfm3`,
+///   `qwen35`, `inkling2_loop`, `llama`, `qwen2`, `qwen3`, `mistral`), boots
+///   the pure-Rust in-process engine directly
+///   via [`crate::engine::spawn_native_openai_server_with_config`] with
+///   multi-turn prefix caching enabled (`SELFWARE_PREFIX_CACHE=0` to disable),
+///   auto/override KV precision (`SELFWARE_KV_PRECISION`), and records
+///   `EngineKind::InProcessRust` — requiring ZERO external `llama-server`
+///   downloads or binaries.
+/// - Set `SELFWARE_USE_LLAMA_SERVER=1` or `SELFWARE_FORCE_LLAMA_DOWNLOAD=1` to
+///   opt into external `llama-server` execution instead.
 ///
 /// Honest failure semantics (`AGENTS.md` Rule 3): if downloading/verifying the
 /// model, fetching the runtime pack, or spawning the neural server fails, this
@@ -3000,6 +3116,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
     let requested_alias = model_id.map(str::trim).filter(|s| !s.is_empty());
     let force_native = env_flag_enabled("SELFWARE_NATIVE_ENGINE");
     let force_llama_download = env_flag_enabled("SELFWARE_FORCE_LLAMA_DOWNLOAD");
+    let prefer_external_llama = force_llama_download || should_prefer_external_llama_server();
 
     let existing_native_info = background_native_server_slot()
         .lock()
@@ -3009,7 +3126,9 @@ pub async fn ensure_background_boot_server_for_model_with_context(
                 .map(|g| (g.handle.port(), g.alias.clone(), g.ctx_size))
         });
     if let Some((native_port, native_alias, native_ctx)) = existing_native_info {
-        if is_boot_server_healthy_for_model(native_port, Some(&native_alias)).await {
+        if (!prefer_external_llama || force_native)
+            && is_boot_server_healthy_for_model(native_port, Some(&native_alias)).await
+        {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !native_alias.eq_ignore_ascii_case(req));
             let ctx_mismatch = native_ctx != target_ctx;
@@ -3082,7 +3201,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
 
         if force_native && !arch_supported {
             bail!(
-                "SELFWARE_NATIVE_ENGINE=1 requested, but `{alias}` (architecture `{}`) is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop)",
+                "SELFWARE_NATIVE_ENGINE=1 requested, but `{alias}` (architecture `{}`) is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop, llama, qwen2, qwen3, mistral)",
                 gguf_arch.as_deref().unwrap_or("unknown")
             );
         }
@@ -3090,7 +3209,7 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         let has_external_llama = find_llama_server().is_some();
         if should_use_in_process_rust_boot(
             force_native,
-            force_llama_download,
+            prefer_external_llama,
             has_external_llama,
             arch_supported,
         ) {

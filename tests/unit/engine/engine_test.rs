@@ -2998,8 +2998,10 @@ fn probe_local_engine_status_rejects_spoofed_native_stubs_and_checks_boot_fallba
     assert!(!should_use_in_process_rust_boot(false, false, false, false));
     // Zero-outside-component auto-fallback: no llama-server + not forced download + gemma3 => InProcessRust!
     assert!(should_use_in_process_rust_boot(false, false, false, true));
-    // Existing llama-server keeps external path unless SELFWARE_NATIVE_ENGINE=1 is opted in.
-    assert!(!should_use_in_process_rust_boot(false, false, true, true));
+    // Pure-Rust InProcessRust is the first-class default for natively supported architectures
+    // even when an external llama-server exists on PATH (unless SELFWARE_USE_LLAMA_SERVER=1
+    // or SELFWARE_FORCE_LLAMA_DOWNLOAD=1 overrides it).
+    assert!(should_use_in_process_rust_boot(false, false, true, true));
     // Forced llama download defers to download first.
     assert!(!should_use_in_process_rust_boot(false, true, false, true));
 }

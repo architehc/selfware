@@ -122,8 +122,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 32_768,
         native_function_calling: false,
         temperature: 0.7,
-        notes: "Bundled ultra-light local inference engine (llama-server + functiongemma-270m-it-UD-Q6_K_XL.gguf on 127.0.0.1:8787, ~476 MiB RSS, 273 MB weights, 32k context) for instant offline setup and function calling.",
-        hint: "Ensure `bin/llama-server` (or `llama-server` on PATH) is available and run `selfware boot --check`.",
+        notes: "Built-in pure-Rust in-process engine (Metal / CUDA / AMD / CPU SIMD + FlashAttention + 4-bit RotatedQ4_0 KV cache + prefix cache) running functiongemma-270m-it-UD-Q6_K_XL.gguf on 127.0.0.1:8787 (~476 MiB RSS, 273 MB weights, 32k context) with zero external binaries required.",
+        hint: "Runs directly in-process via Selfware's pure-Rust engine (no external llama-server required; set SELFWARE_USE_LLAMA_SERVER=1 to opt into external llama-server) and verify with `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-functiongemma-270m",
@@ -133,8 +133,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 32_768,
         native_function_calling: false,
         temperature: 0.1,
-        notes: "Google FunctionGemma 270M IT (unsloth/functiongemma-270m-it-GGUF functiongemma-270m-it-UD-Q6_K_XL.gguf, 273 MB, 32k context, ~476 MiB RSS) on 127.0.0.1:8787.",
-        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
+        notes: "Google FunctionGemma 270M IT (unsloth/functiongemma-270m-it-GGUF, 273 MB, 32k context, ~476 MiB RSS) on Selfware's built-in pure-Rust in-process engine (Metal / CUDA / AMD / CPU SIMD + FlashAttention + 4-bit RotatedQ4_0 KV + prefix cache) at 127.0.0.1:8787.",
+        hint: "Runs in-process via Selfware's built-in pure-Rust engine (optional external llama-server via SELFWARE_USE_LLAMA_SERVER=1); run `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-1gb",
@@ -144,8 +144,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 65_536,
         native_function_calling: true,
         temperature: 0.1,
-        notes: "1GB CPU runner (kaitchup/LFM3-1.7B-GSQ-GGUF LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf + llama-server on 127.0.0.1:8787, 64k/128k/256k context).",
-        hint: "Ensure `bin/llama-server` (with LFM3 GSQ support) is available and run `selfware boot --check`.",
+        notes: "1GB pure-Rust in-process runner (kaitchup/LFM3-1.7B-GSQ-GGUF LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf on 127.0.0.1:8787 — Metal / CUDA / AMD / CPU SIMD + FlashAttention + 4-bit RotatedQ4_0 KV + prefix cache, 64k/128k/256k context).",
+        hint: "Runs directly in-process via Selfware's built-in pure-Rust engine (no external llama-server required); verify with `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-slq",
@@ -155,8 +155,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 65_536,
         native_function_calling: true,
         temperature: 0.1,
-        notes: "1.58GB SLQ+GSQ CPU runner (kaitchup/LFM3-1.7B-GSQ-GGUF LFM3-1.7B-GSQ-Q6_K_SLQ.gguf + llama-server on 127.0.0.1:8787, 64k/128k/256k context).",
-        hint: "Ensure `bin/llama-server` (with LFM3 SLQ/GSQ support) is available and run `selfware boot --check`.",
+        notes: "1.58GB SLQ+GSQ pure-Rust in-process runner (kaitchup/LFM3-1.7B-GSQ-GGUF LFM3-1.7B-GSQ-Q6_K_SLQ.gguf on 127.0.0.1:8787 — Metal / CUDA / AMD / CPU SIMD + FlashAttention + 4-bit RotatedQ4_0 KV + prefix cache, 64k/128k/256k context).",
+        hint: "Runs directly in-process via Selfware's built-in pure-Rust engine (no external llama-server required); verify with `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-64k",
@@ -166,8 +166,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 65_536,
         native_function_calling: true,
         temperature: 0.1,
-        notes: "LFM3-1.7B-GSQ 1GB with 64k (65,536) context window (~1.49 GiB RSS with q8_0 KV cache on macOS/Linux/Windows).",
-        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
+        notes: "LFM3-1.7B-GSQ 1GB with 64k (65,536) context on Selfware's built-in pure-Rust in-process engine (Metal / CUDA / AMD / CPU SIMD + FlashAttention + Q8_0 / 4-bit RotatedQ4_0 KV + prefix cache, ~1.49 GiB RSS).",
+        hint: "Runs directly in-process via Selfware's built-in pure-Rust engine (set SELFWARE_KV_PRECISION=q4_rot for tight RAM); verify with `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-128k",
@@ -177,8 +177,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 131_072,
         native_function_calling: true,
         temperature: 0.1,
-        notes: "LFM3-1.7B-GSQ 1GB with 128k (131,072) context window (~1.89 GiB RSS with q8_0 KV cache on macOS/Linux/Windows).",
-        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
+        notes: "LFM3-1.7B-GSQ 1GB with 128k (131,072) context on Selfware's built-in pure-Rust in-process engine (Metal / CUDA / AMD / CPU SIMD + FlashAttention + Q8_0 / 4-bit RotatedQ4_0 KV + prefix cache, ~1.89 GiB RSS).",
+        hint: "Runs directly in-process via Selfware's built-in pure-Rust engine (set SELFWARE_KV_PRECISION=q4_rot for tight RAM); verify with `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-lfm3-256k",
@@ -188,8 +188,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 262_144,
         native_function_calling: true,
         temperature: 0.1,
-        notes: "LFM3-1.7B-GSQ 1GB with full 256k (262,144) native context window (~1.95 GiB RSS with q4_0 KV cache on macOS/Linux/Windows).",
-        hint: "Ensure `bin/llama-server` (b12859+) is available and run `selfware boot --check`.",
+        notes: "LFM3-1.7B-GSQ 1GB with full 256k (262,144) native context on Selfware's built-in pure-Rust in-process engine (Metal / CUDA / AMD / CPU SIMD + FlashAttention + 4-bit RotatedQ4_0 KV + prefix cache, ~1.95 GiB RSS).",
+        hint: "Runs directly in-process via Selfware's built-in pure-Rust engine with 4-bit RotatedQ4_0 KV compression; verify with `selfware boot --check`.",
     },
     RecipeCard {
         name: "local-bonsai-27b",
@@ -199,8 +199,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 32_768,
         native_function_calling: true,
         temperature: 1.0,
-        notes: "PrismML Ternary-Bonsai-2.5-27B (PTQ1_0, 5.58 GiB) — <8 GiB VRAM/RSS dense 27B agentic coder (-np 1 --min-p 0, q8_0 KV at 32k).",
-        hint: "Requires PrismML llama.cpp (auto-fetched on first run; inspect via `selfware engine plan ternary-bonsai-2.5-27b-ptq1`) and >= 8 GiB VRAM or >= 12 GiB unified RAM.",
+        notes: "PrismML Ternary-Bonsai-2.5-27B (PTQ1_0, 5.58 GiB) on Selfware's built-in pure-Rust in-process engine (Metal / CUDA / AMD / CPU SIMD + FlashAttention + 4-bit RotatedQ4_0 / Q8_0 KV + prefix cache, <8 GiB VRAM/RSS dense 27B coder).",
+        hint: "Runs in-process via Selfware's built-in pure-Rust engine (optional PrismML llama.cpp auto-fetched on first run when SELFWARE_USE_LLAMA_SERVER=1; inspect via `selfware engine plan ternary-bonsai-2.5-27b-ptq1`) and needs >= 8 GiB VRAM or >= 12 GiB unified RAM.",
     },
     RecipeCard {
         name: "local-inkling-2-mini",
@@ -210,8 +210,8 @@ pub const CARDS: &[RecipeCard] = &[
         context_length: 32_768,
         native_function_calling: true,
         temperature: 1.0,
-        notes: "ISTA-DASLab Inkling-2-Mini GSQ-RCO (Q2_K_XL, 9.12 GiB) — largest cohort looped MoE flagship (-np 1, bounded SWA LLAMA_ARG_SWA_FULL=0, 12+ GiB VRAM / 16+ GiB unified RAM).",
-        hint: "Requires llama.cpp b12859+ or Strata strata-inkling and >= 12 GiB VRAM or >= 16 GiB unified RAM; run `selfware engine plan inkling-2-mini-gsq-rco-q2k-xl`.",
+        notes: "ISTA-DASLab Inkling-2-Mini GSQ-RCO (Q2_K_XL, 9.12 GiB) on Selfware's built-in pure-Rust in-process engine (Metal / CUDA / AMD / CPU SIMD + FlashAttention + 4-bit RotatedQ4_0 KV + bounded SWA + prefix cache, 12+ GiB VRAM / 16+ GiB unified RAM).",
+        hint: "Runs in-process via Selfware's built-in pure-Rust engine (optional external llama.cpp/Strata via SELFWARE_USE_LLAMA_SERVER=1) and needs >= 12 GiB VRAM or >= 16 GiB unified RAM; run `selfware engine plan inkling-2-mini-gsq-rco-q2k-xl`.",
     },
 ];
 

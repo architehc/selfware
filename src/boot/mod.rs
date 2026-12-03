@@ -5,29 +5,49 @@
 //! writing. The tiny local model ([`model`], [`chat`]) is optional,
 //! freeform-only, and never emits config that isn't from a card.
 
+pub mod bench;
 pub mod cards;
 pub mod chat;
 pub mod check;
 pub mod endpoint_scout;
+pub mod env_doctor;
 pub mod model;
 pub mod wizard;
 
+pub use bench::{
+    generate_bootstrap_recommendations, render_bootstrap_bench_report, run_axis1_hardware_matrix,
+    run_axis2_env_chaos, run_axis3_functiongemma_accuracy, run_axis4_functiongemma_perf,
+    run_bootstrap_benchmark, Axis3FunctionGemmaOutcome, Axis4PerfOutcome, AxisStatus,
+    BootstrapBenchConfig, BootstrapBenchReport, EnvChaosCaseResult, FunctionGemmaPerfRow,
+    FunctionGemmaPromptResult, FunctionGemmaScoutCaseResult, HardwareMatrixCaseResult,
+};
 pub use cards::{find_card, RecipeCard, CARDS};
 pub use chat::{
     build_hardware_capability_brief, build_hardware_guided_messages,
-    detect_direct_boot_chat_command, detect_installed_local_runtimes, execute_boot_chat_action,
-    find_executable_in_path, format_boot_chat_welcome_banner, infer_relevant_actions,
-    parse_functiongemma_tool_call, probe_boot_chat_environment, retrieve_bundled_snippet,
-    retrieve_snippet, BootChatAction, BootChatEnvironment, CohortTierAssessment,
+    consult_functiongemma_onboarding_advisory, detect_direct_boot_chat_command,
+    detect_installed_local_runtimes, execute_boot_chat_action, execute_boot_chat_action_async,
+    execute_boot_chat_action_with_input_async, find_executable_in_path,
+    format_boot_chat_welcome_banner, format_cold_start_onboarding_notice,
+    functiongemma_auto_onboarding_tools_json, functiongemma_boot_tools_json,
+    infer_relevant_actions, onboarding_advisory_timeout, parse_functiongemma_tool_call,
+    probe_boot_chat_environment, retrieve_bundled_snippet, retrieve_snippet,
+    upgrade_alias_for_model_id, BootChatAction, BootChatEnvironment, CohortTierAssessment,
     InstalledLocalRuntimes,
 };
-pub use check::{BootCheck, BootCheckStatus};
+pub use check::{check_environment_preflight, checks_from_env_report, BootCheck, BootCheckStatus};
 pub use endpoint_scout::{
     build_functiongemma_scout_prompt, candidate_endpoints_for_config,
     classify_endpoint_privacy_tier, ensure_functiongemma_scout_server,
     format_cross_platform_provider_commands, is_endpoint_down_error,
-    parse_functiongemma_selected_index, probe_openai_endpoint, rank_best_candidate_index,
-    scout_and_select_endpoint, EndpointScoutReport, PrivacyTier, ScoutedEndpoint,
+    parse_functiongemma_selected_index, parse_functiongemma_tool_call_index, probe_openai_endpoint,
+    rank_best_candidate_index, scout_and_select_endpoint, validate_functiongemma_candidate_pick,
+    EndpointScoutReport, PrivacyTier, ScoutedEndpoint,
+};
+pub use env_doctor::{
+    diagnose_endpoint_live, render_environment_report, render_repair_plan,
+    run_environment_preflight, run_full_environment_preflight_async, EndpointDiagnostic,
+    EndpointFailureClass, EnvCheckCategory, EnvCheckSeverity, EnvFinding,
+    EnvironmentPreflightInput, EnvironmentPreflightReport,
 };
 pub use model::{
     active_boot_server_kind, boot_dir, build_server_args_with_context,
@@ -54,4 +74,7 @@ pub use model::{
     LLAMA_RUNTIME_MARKER_FILE, LLAMA_SERVER_BIN_NAME, LLAMA_SERVER_RUNTIMES, MODEL_FILE_NAME,
     MODEL_SHA256, MODEL_SIZE_BYTES, MODEL_URL, SERVER_ALIAS, SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
 };
-pub use wizard::{BootIo, DetectedModel, ScriptedIo, StdinIo, WizardPlan};
+pub use wizard::{
+    build_auto_wizard_plan, run_boot_auto_for_path, select_best_verified_card_for_environment,
+    BootIo, DetectedModel, ScriptedIo, StdinIo, WizardPlan,
+};

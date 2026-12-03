@@ -962,7 +962,39 @@ pub async fn run() -> Result<()> {
 
     // Recovery must remain reachable even when the selected configuration
     // cannot be parsed or trusted. Load it only for the diagnostic branch.
-    if let Some(Commands::Boot { chat, check, cards }) = &cli.command {
+    if let Some(Commands::Boot {
+        auto,
+        chat,
+        check,
+        cards,
+        bench,
+        json,
+    }) = &cli.command
+    {
+        if *bench {
+            let report = crate::boot::bench::run_bootstrap_benchmark(
+                crate::boot::bench::BootstrapBenchConfig::for_host(),
+            )
+            .await;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}",
+                    crate::boot::bench::render_bootstrap_bench_report(&report)
+                );
+            }
+            if report.axis1_hardware_status == crate::boot::bench::AxisStatus::Fail
+                || report.axis2_chaos_status == crate::boot::bench::AxisStatus::Fail
+            {
+                anyhow::bail!(
+                    "boot --bench: deterministic bootstrap checks failed (Axis 1: {}, Axis 2: {})",
+                    report.axis1_hardware_status.label(),
+                    report.axis2_chaos_status.label()
+                );
+            }
+            return Ok(());
+        }
         if *cards {
             for card in crate::boot::cards::CARDS {
                 println!(
@@ -978,6 +1010,11 @@ pub async fn run() -> Result<()> {
                     card.notes
                 );
             }
+            return Ok(());
+        }
+        if *auto {
+            crate::boot::wizard::run_boot_auto_for_path(config_path.map(std::path::PathBuf::from))
+                .await?;
             return Ok(());
         }
         if *check {
@@ -1152,6 +1189,14 @@ pub async fn run() -> Result<()> {
                     config.sync_default_model_profile();
                 }
             }
+        }
+        if retargeted_bare_defaults && boot_server_started && !cli.quiet {
+            let pc_caps = crate::engine::hardware_probe::probe_pc_capabilities();
+            let notice = crate::boot::chat::format_cold_start_onboarding_notice(
+                &pc_caps,
+                crate::boot::model::active_boot_server_kind(),
+            );
+            eprintln!("{notice}");
         }
     }
     let _ = tokio::time::timeout(

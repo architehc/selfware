@@ -312,6 +312,9 @@ pub(crate) enum Commands {
     /// With no flags, runs the guided wizard that writes a verified config.
     #[command(display_order = 8)]
     Boot {
+        /// Automatically probe this PC, consult FunctionGemma 270M, and configure the best verified local model
+        #[arg(long)]
+        auto: bool,
         /// Freeform setup Q&A with the local boot-assistant model
         /// (downloads FunctionGemma 270M or LFM3-1.7B-GSQ GGUF on first use)
         #[arg(long)]
@@ -322,6 +325,12 @@ pub(crate) enum Commands {
         /// List all verified recipe cards (name, endpoint, model, context window)
         #[arg(long)]
         cards: bool,
+        /// Run the 4-axis Selfware Bootstrap Benchmark (hardware matrix, env chaos recovery, FunctionGemma tool routing, and KV/backend perf)
+        #[arg(long)]
+        bench: bool,
+        /// Emit machine-readable JSON output (with --bench)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Trust this repository's selfware.toml (activates its privileged settings)

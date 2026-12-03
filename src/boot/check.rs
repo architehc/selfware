@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 
 use super::chat;
+use super::env_doctor;
 use super::model;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +276,76 @@ async fn check_current_config(config: &Config) -> BootCheck {
     }
 }
 
+/// Convert an [`env_doctor::EnvironmentPreflightReport`] into [`BootCheck`] rows
+/// so `selfware boot --check` surfaces environment hazards (`proxy_localhost_trap`,
+/// `broken_ssl_cert_path`, `unwritable_tmpdir`, `low_fd_limit`, etc.) honestly.
+///
+/// `Fail` findings become [`BootCheckStatus::Fail`]; advisory `Warn` findings
+/// (such as `low_fd_limit`) render as [`BootCheckStatus::Skip`] with a `WARN:`
+/// prefix so they remain clearly visible without falsely failing healthy hosts.
+pub fn checks_from_env_report(report: &env_doctor::EnvironmentPreflightReport) -> Vec<BootCheck> {
+    if report.fail_count == 0 && report.warn_count == 0 {
+        return vec![BootCheck::pass(
+            "environment preflight",
+            format!(
+                "{} checks passed (no environment hazards detected)",
+                report.pass_count
+            ),
+        )];
+    }
+
+    let mut out = Vec::new();
+    if report.fail_count == 0 {
+        out.push(BootCheck::pass(
+            "environment preflight",
+            format!(
+                "{} checks passed, {} warning(s)",
+                report.pass_count, report.warn_count
+            ),
+        ));
+    }
+
+    for finding in &report.findings {
+        let detail = if finding.remediation.is_empty() {
+            finding.summary.clone()
+        } else {
+            format!("{} | fix: {}", finding.summary, finding.remediation)
+        };
+        match finding.severity {
+            env_doctor::EnvCheckSeverity::Fail => {
+                out.push(BootCheck::fail(&format!("env: {}", finding.id), detail));
+            }
+            env_doctor::EnvCheckSeverity::Warn => {
+                out.push(BootCheck::skip(
+                    &format!("env: {}", finding.id),
+                    format!("WARN: {detail}"),
+                ));
+            }
+            env_doctor::EnvCheckSeverity::Pass => {}
+        }
+    }
+
+    out
+}
+
+/// Check 2c: deterministic environment preflight hazards (`proxy_localhost_trap`,
+/// `broken_ssl_cert_path`, `unwritable_tmpdir`, `low_fd_limit`, config/auth sanity).
+pub fn check_environment_preflight(dir: &Path, config: Option<&Config>) -> Vec<BootCheck> {
+    let mut input = env_doctor::EnvironmentPreflightInput::from_host(
+        dir.to_path_buf(),
+        config.and_then(|c| c.loaded_config_path().map(Path::to_path_buf)),
+        config.map(|c| c.endpoint.clone()),
+        config.map(|c| c.model.clone()),
+        config.and_then(|c| c.api_key.as_ref().map(|k| k.expose().to_string())),
+    );
+    if let Some(cfg) = config {
+        input.context_length = Some(cfg.context_length);
+        input.max_tokens = Some(cfg.max_tokens);
+    }
+    let report = env_doctor::run_environment_preflight(&input);
+    checks_from_env_report(&report)
+}
+
 /// Run all checks; never returns Err. `true` when nothing failed (SKIP is
 /// fine — the model is optional).
 pub async fn run_boot_check(config: &Config) -> (Vec<BootCheck>, bool) {
@@ -288,6 +359,7 @@ pub async fn run_boot_check_with_config(config: Result<&Config, &str>) -> (Vec<B
     let model_check = check_model_file(&boot_dir);
     let server_check = check_llama_server();
     let resource_check = check_resource_readiness(&boot_dir, config.ok());
+    let env_checks = check_environment_preflight(&boot_dir, config.ok());
     let round_trip = check_round_trip(plan_round_trip(&model_check, &server_check)).await;
     let doctor = match config {
         Ok(config) => check_current_config(config).await,
@@ -297,13 +369,10 @@ pub async fn run_boot_check_with_config(config: Result<&Config, &str>) -> (Vec<B
         ),
     };
 
-    let checks = vec![
-        model_check,
-        server_check,
-        resource_check,
-        round_trip,
-        doctor,
-    ];
+    let mut checks = vec![model_check, server_check, resource_check];
+    checks.extend(env_checks);
+    checks.push(round_trip);
+    checks.push(doctor);
     let ok = checks.iter().all(|c| c.status != BootCheckStatus::Fail);
     (checks, ok)
 }

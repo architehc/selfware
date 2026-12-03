@@ -656,31 +656,65 @@ pub fn build_functiongemma_scout_prompt(
 ) -> serde_json::Value {
     let mut listing = String::new();
     for (idx, c) in candidates.iter().enumerate() {
+        let locality = match classify_endpoint_privacy_tier(&c.endpoint) {
+            PrivacyTier::SovereignLoopback => "local_loopback",
+            PrivacyTier::PrivateLanCompute => "private_lan",
+            PrivacyTier::TunneledCompute => "tunneled",
+            PrivacyTier::HuggingFaceProvider => "hf_cloud",
+            PrivacyTier::ExternalCloud => "external_cloud",
+        };
+        let exact_match = c.model.eq_ignore_ascii_case(preferred_model);
         listing.push_str(&format!(
-            "[{}] provider={} | endpoint={} | model={} | context_length={} | latency_ms={}\n",
+            "[{}] provider={} | locality={} | model={} | preferred_match={} | context_length={} | latency_ms={} | endpoint={}\n",
             idx,
             c.provider,
-            crate::config::redact_endpoint(&c.endpoint),
+            locality,
             c.model,
+            if exact_match { "yes" } else { "no" },
             c.context_length,
-            c.latency_ms
+            c.latency_ms,
+            crate::config::redact_endpoint(&c.endpoint),
         ));
     }
 
     let system = "You are FunctionGemma 270M, Selfware's local endpoint recovery assistant.\n\
-        The primary LLM endpoint is down. You must choose the best verified reachable fallback endpoint from the numbered candidate list.\n\
+        The primary LLM endpoint is down. Choose the single best verified reachable fallback endpoint from the numbered candidate list.\n\
         Selection rules:\n\
-        1. Prefer a local/LAN server or configured profile with a coding model (e.g. qwen, deepseek, llama, lfm3, bonsai, inkling) over the tiny boot-assistant model.\n\
+        1. Prefer a local loopback or LAN server with a coding model (e.g. qwen, deepseek, llama, lfm3, bonsai, inkling) or an exact preferred_model match over external clouds and over the tiny boot-assistant model.\n\
         2. Among equals, prefer larger context_length and lower latency_ms.\n\
-        3. Respond ONLY with `SELECT [<index>]` followed by a one-sentence reason.";
+        3. Call the `select_endpoint` tool with `candidate_index` set to the chosen index (or reply `SELECT [<index>]`).";
 
     let user = format!(
-        "Failed endpoint: {}\nPreferred model: {}\n\nVerified live candidates:\n{}\nWhich candidate index `[0..{}]` should Selfware switch to?",
+        "Failed endpoint: {}\nPreferred model: {}\n\nVerified live candidates:\n{}\nSelect the best candidate index `[0..{}]` using `select_endpoint`.",
         crate::config::redact_endpoint(failed_endpoint),
         preferred_model,
         listing.trim_end(),
         candidates.len().saturating_sub(1)
     );
+
+    let tools = serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "select_endpoint",
+                "description": "Select the best verified live LLM endpoint from the candidate list by its zero-based index.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "candidate_index": {
+                            "type": "integer",
+                            "description": "Zero-based index of the chosen verified endpoint candidate."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Brief one-sentence reason for selecting this endpoint."
+                        }
+                    },
+                    "required": ["candidate_index"]
+                }
+            }
+        }
+    ]);
 
     let mut body = serde_json::json!({
         "model": SERVER_ALIAS,
@@ -688,6 +722,8 @@ pub fn build_functiongemma_scout_prompt(
             {"role": "system", "content": system},
             {"role": "user", "content": user}
         ],
+        "tools": tools,
+        "tool_choice": "required",
         "temperature": 0.0,
         "max_tokens": 96,
         "stream": false
@@ -796,6 +832,34 @@ pub fn parse_functiongemma_selected_index(reply: &str, candidate_count: usize) -
     None
 }
 
+fn is_boot_assistant_candidate(c: &ScoutedEndpoint) -> bool {
+    is_boot_server_endpoint(&c.endpoint)
+        && (c.model.eq_ignore_ascii_case(SERVER_ALIAS)
+            || c.model.to_ascii_lowercase().contains("functiongemma"))
+}
+
+/// Shared deterministic ranking key for [`ScoutedEndpoint`] candidates (higher
+/// sorts better): non-boot coding models > exact `preferred_model` match >
+/// configured `[models.<name>]` profile > locality/privacy tier > context
+/// window > lower probe latency.
+fn candidate_rank_key(
+    c: &ScoutedEndpoint,
+    preferred_model: &str,
+) -> (u8, u8, u8, u8, usize, std::cmp::Reverse<u64>) {
+    let is_boot = is_boot_assistant_candidate(c);
+    let exact_model_match = c.model.eq_ignore_ascii_case(preferred_model);
+    let has_profile = c.profile_name.is_some();
+    let locality_rank = endpoint_locality_rank(&c.endpoint);
+    (
+        !is_boot as u8,
+        exact_model_match as u8,
+        has_profile as u8,
+        locality_rank,
+        c.context_length,
+        std::cmp::Reverse(c.latency_ms),
+    )
+}
+
 /// Deterministic fallback ranking when FunctionGemma is unavailable or its output
 /// is ambiguous: prefers non-boot coding models, exact `preferred_model` matches,
 /// configured `[models.<name>]` profiles, and local/LAN endpoints before external
@@ -810,27 +874,124 @@ pub fn rank_best_candidate_index(
     candidates
         .iter()
         .enumerate()
-        .max_by_key(|(_, c)| {
-            let is_boot = is_boot_server_endpoint(&c.endpoint)
-                && (c.model.eq_ignore_ascii_case(SERVER_ALIAS)
-                    || c.model.to_ascii_lowercase().contains("functiongemma"));
-            let exact_model_match = c.model.eq_ignore_ascii_case(preferred_model);
-            let has_profile = c.profile_name.is_some();
-            let locality_rank = endpoint_locality_rank(&c.endpoint);
-            (
-                !is_boot as u8,
-                exact_model_match as u8,
-                has_profile as u8,
-                locality_rank,
-                c.context_length,
-                std::cmp::Reverse(c.latency_ms),
-            )
-        })
+        .max_by_key(|(_, c)| candidate_rank_key(c, preferred_model))
         .map(|(idx, _)| idx)
 }
 
-/// Try to ensure a REAL neural FunctionGemma 270M (`boot-assistant`) `llama-server`
-/// is running on `127.0.0.1:8787..=8797`.
+/// Hard privacy/locality guardrail validating a candidate index returned by
+/// FunctionGemma 270M before accepting it for failover.
+///
+/// Rejects (`false`) when `fg_idx >= reachable.len()` or when `picked` violates
+/// locality/capability safety relative to the deterministic best candidate
+/// (`best = &reachable[rank_best_candidate_index(...)]`):
+/// - `best` is NOT `boot-assistant` (`!is_boot_assistant_candidate(best)`) and
+///   `picked` IS `boot-assistant`;
+/// - `best` has `SovereignLoopback` or `PrivateLanCompute` locality and
+///   `picked` downgrades to `ExternalCloud` or `HuggingFaceProvider` (never
+///   leak local coding traffic to cloud when local/LAN is healthy);
+/// - `best` matches `preferred_model` (case-insensitive) at local/LAN locality
+///   and `picked` does NOT match `preferred_model`.
+pub fn validate_functiongemma_candidate_pick(
+    reachable: &[ScoutedEndpoint],
+    preferred_model: &str,
+    fg_idx: usize,
+) -> bool {
+    let Some(picked) = reachable.get(fg_idx) else {
+        return false;
+    };
+    let Some(best_idx) = rank_best_candidate_index(reachable, preferred_model) else {
+        return false;
+    };
+    let best = &reachable[best_idx];
+
+    if !is_boot_assistant_candidate(best) && is_boot_assistant_candidate(picked) {
+        return false;
+    }
+
+    let best_tier = classify_endpoint_privacy_tier(&best.endpoint);
+    let picked_tier = classify_endpoint_privacy_tier(&picked.endpoint);
+    let best_is_local_or_lan = matches!(
+        best_tier,
+        PrivacyTier::SovereignLoopback | PrivacyTier::PrivateLanCompute
+    );
+    let picked_is_external = matches!(
+        picked_tier,
+        PrivacyTier::ExternalCloud | PrivacyTier::HuggingFaceProvider
+    );
+
+    if best_is_local_or_lan && picked_is_external {
+        return false;
+    }
+
+    if !preferred_model.trim().is_empty()
+        && best_is_local_or_lan
+        && best.model.eq_ignore_ascii_case(preferred_model)
+        && !picked.model.eq_ignore_ascii_case(preferred_model)
+    {
+        return false;
+    }
+
+    true
+}
+
+/// Extract a verified candidate index from OpenAI `message.tool_calls` emitted
+/// by FunctionGemma 270M (`select_endpoint(candidate_index=...)`).
+pub fn parse_functiongemma_tool_call_index(
+    message: &serde_json::Value,
+    candidate_count: usize,
+) -> Option<(usize, String)> {
+    if candidate_count == 0 {
+        return None;
+    }
+    let calls = message.get("tool_calls")?.as_array()?;
+    for call in calls {
+        let func = call.get("function")?;
+        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "select_endpoint" | "select_candidate" | "choose_endpoint"
+        ) {
+            continue;
+        }
+        let args_val = match func.get("arguments") {
+            Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s)
+                .ok()
+                .unwrap_or_else(|| serde_json::Value::String(s.clone())),
+            Some(other) => other.clone(),
+            None => continue,
+        };
+        let idx = if let Some(obj) = args_val.as_object() {
+            obj.get("candidate_index")
+                .or_else(|| obj.get("selected_index"))
+                .or_else(|| obj.get("index"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|n| n as usize)
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+                })
+        } else if let Some(raw) = args_val.as_str() {
+            parse_functiongemma_selected_index(raw, candidate_count)
+        } else {
+            None
+        };
+        if let Some(valid_idx) = idx.filter(|&i| i < candidate_count) {
+            let reason = args_val
+                .as_object()
+                .and_then(|o| o.get("reason"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| format!("select_endpoint(candidate_index={valid_idx}): {r}"))
+                .unwrap_or_else(|| format!("select_endpoint(candidate_index={valid_idx})"));
+            return Some((valid_idx, reason));
+        }
+    }
+    None
+}
+
+/// Try to ensure a REAL neural FunctionGemma 270M (`boot-assistant`) local server
+/// is running on `127.0.0.1:8787..=8797` (using the built-in pure-Rust engine by
+/// default, or external `llama-server` when explicitly requested via env override).
 ///
 /// Honest status (`AGENTS.md` Rule 3): NEVER spawns `StubHarness` — returns `None`
 /// when no neural FunctionGemma server can be started so callers fall back cleanly
@@ -840,10 +1001,16 @@ pub async fn ensure_functiongemma_scout_server(allow_download: bool) -> Option<S
         return Some(format!("http://127.0.0.1:{}/v1", SERVER_PORT));
     }
     if !allow_download {
-        let has_bin = find_llama_server().is_some();
+        let force_llama = std::env::var("SELFWARE_USE_LLAMA_SERVER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            || std::env::var("SELFWARE_FORCE_LLAMA_DOWNLOAD")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+        let has_runtime = !force_llama || find_llama_server().is_some();
         let has_model = verify_model_file(&model_path_in(&boot_dir())).unwrap_or(false)
             || find_bundled_model().is_some();
-        if !has_bin || !has_model {
+        if !has_runtime || !has_model {
             return None;
         }
     }
@@ -921,12 +1088,16 @@ pub async fn select_candidate_with_functiongemma(
     if is_stub_json_value(&json) {
         return None;
     }
-    let reply = json
+    let message = json
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|msg| msg.get("content"))
+        .and_then(|choice| choice.get("message"))?;
+    if let Some((idx, rationale)) = parse_functiongemma_tool_call_index(message, reachable.len()) {
+        return Some((idx, rationale));
+    }
+    let reply = message
+        .get("content")
         .and_then(|c| c.as_str())
         .map(|s| s.trim().to_string())?;
     let idx = parse_functiongemma_selected_index(&reply, reachable.len())?;
@@ -1051,7 +1222,15 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         };
     }
 
-    // Consult neural FunctionGemma 270M IT when online!
+    // Pre-sort reachable candidates in descending deterministic rank order so
+    // the safest, highest-priority candidate sits at index `0` BEFORE
+    // consulting FunctionGemma.
+    reachable.sort_by(|a, b| {
+        candidate_rank_key(b, &config.model).cmp(&candidate_rank_key(a, &config.model))
+    });
+
+    // Consult neural FunctionGemma 270M IT when online, enforcing the hard
+    // privacy/locality guardrail before accepting its pick.
     let mut functiongemma_used = false;
     let mut functiongemma_rationale = None;
     let mut selected_index = None;
@@ -1065,9 +1244,40 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         )
         .await
         {
-            functiongemma_used = true;
-            functiongemma_rationale = Some(reply);
-            selected_index = Some(idx);
+            if validate_functiongemma_candidate_pick(&reachable, &config.model, idx) {
+                functiongemma_used = true;
+                functiongemma_rationale = Some(reply);
+                selected_index = Some(idx);
+            } else {
+                let fallback_idx = rank_best_candidate_index(&reachable, &config.model);
+                let picked_desc = reachable
+                    .get(idx)
+                    .map(|c| {
+                        format!(
+                            "[{}] {} ({})",
+                            idx,
+                            crate::config::redact_endpoint(&c.endpoint),
+                            c.model
+                        )
+                    })
+                    .unwrap_or_else(|| format!("[{idx}] (out of bounds)"));
+                let fallback_desc = fallback_idx
+                    .and_then(|fi| reachable.get(fi).map(|c| (fi, c)))
+                    .map(|(fi, c)| {
+                        format!(
+                            "[{}] {} ({})",
+                            fi,
+                            crate::config::redact_endpoint(&c.endpoint),
+                            c.model
+                        )
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                functiongemma_used = false;
+                functiongemma_rationale = Some(format!(
+                    "guardrail override: rejected FunctionGemma pick {picked_desc} in favor of deterministic best {fallback_desc} (raw: {reply})"
+                ));
+                selected_index = fallback_idx;
+            }
         }
     }
 
@@ -1566,6 +1776,364 @@ mod tests {
             target_hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "redirect target must never be contacted"
+        );
+    }
+
+    #[test]
+    fn test_parse_functiongemma_tool_call_index() {
+        let valid_int = serde_json::json!({
+            "content": "",
+            "tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "select_endpoint",
+                    "arguments": r#"{"candidate_index": 2, "reason": "Loopback native match"}"#
+                }
+            }]
+        });
+        let (idx, rationale) =
+            parse_functiongemma_tool_call_index(&valid_int, 3).expect("should parse index 2");
+        assert_eq!(idx, 2);
+        assert!(rationale.contains("Loopback native match"));
+
+        let valid_str = serde_json::json!({
+            "tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "select_endpoint",
+                    "arguments": r#"{"candidate_index": "1"}"#
+                }
+            }]
+        });
+        assert_eq!(
+            parse_functiongemma_tool_call_index(&valid_str, 3).map(|(i, _)| i),
+            Some(1)
+        );
+
+        let oob = serde_json::json!({
+            "tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "select_endpoint",
+                    "arguments": r#"{"candidate_index": 9}"#
+                }
+            }]
+        });
+        assert!(parse_functiongemma_tool_call_index(&oob, 3).is_none());
+
+        let wrong_tool = serde_json::json!({
+            "tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "unrelated_tool",
+                    "arguments": r#"{"candidate_index": 0}"#
+                }
+            }]
+        });
+        assert!(parse_functiongemma_tool_call_index(&wrong_tool, 3).is_none());
+    }
+
+    #[test]
+    fn test_validate_functiongemma_candidate_pick_enforces_privacy_locality_and_preferred_model() {
+        let local_coding = ScoutedEndpoint {
+            provider: "Local Ollama".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen3.8-27b".to_string(),
+            context_length: 65_536,
+            latency_ms: 6,
+            profile_name: None,
+        };
+        let lan_coding = ScoutedEndpoint {
+            provider: "LAN vLLM".to_string(),
+            endpoint: "http://192.168.10.20:8000/v1".to_string(),
+            model: "deepseek-coder-33b".to_string(),
+            context_length: 131_072,
+            latency_ms: 12,
+            profile_name: None,
+        };
+        let boot_assistant = ScoutedEndpoint {
+            provider: "Bundled FunctionGemma 270M".to_string(),
+            endpoint: "http://127.0.0.1:8787/v1".to_string(),
+            model: "boot-assistant".to_string(),
+            context_length: 32_768,
+            latency_ms: 2,
+            profile_name: None,
+        };
+        let external_cloud = ScoutedEndpoint {
+            provider: "External Cloud".to_string(),
+            endpoint: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            context_length: 128_000,
+            latency_ms: 120,
+            profile_name: None,
+        };
+        let hf_router = ScoutedEndpoint {
+            provider: "HuggingFace Router".to_string(),
+            endpoint: "https://router.huggingface.co/v1".to_string(),
+            model: "Qwen/Qwen3-32B".to_string(),
+            context_length: 131_072,
+            latency_ms: 95,
+            profile_name: None,
+        };
+
+        // 0. Scout prompt sets `"tool_choice": "required"`.
+        let prompt_body = build_functiongemma_scout_prompt(
+            "http://127.0.0.1:9/v1",
+            "qwen3.8-27b",
+            &[local_coding.clone(), external_cloud.clone()],
+        );
+        assert_eq!(prompt_body["tool_choice"], "required");
+
+        // 1. Out-of-bounds index is rejected.
+        assert!(!validate_functiongemma_candidate_pick(
+            std::slice::from_ref(&local_coding),
+            "other-model",
+            1
+        ));
+        assert!(!validate_functiongemma_candidate_pick(
+            &[],
+            "other-model",
+            0
+        ));
+
+        // 2. Cloud / HuggingFace downgrade over healthy local loopback is rejected.
+        let local_vs_clouds = vec![
+            local_coding.clone(),
+            external_cloud.clone(),
+            hf_router.clone(),
+        ];
+        assert!(validate_functiongemma_candidate_pick(
+            &local_vs_clouds,
+            "unmatched-model",
+            0
+        ));
+        assert!(
+            !validate_functiongemma_candidate_pick(&local_vs_clouds, "unmatched-model", 1),
+            "ExternalCloud downgrade over SovereignLoopback must be rejected"
+        );
+        assert!(
+            !validate_functiongemma_candidate_pick(&local_vs_clouds, "unmatched-model", 2),
+            "HuggingFaceProvider downgrade over SovereignLoopback must be rejected"
+        );
+
+        // 3. `boot-assistant` over healthy LAN coding server is rejected.
+        let lan_vs_boot = vec![boot_assistant.clone(), lan_coding.clone()];
+        assert!(
+            !validate_functiongemma_candidate_pick(&lan_vs_boot, "unmatched-model", 0),
+            "boot-assistant must be rejected when a LAN coding server is reachable"
+        );
+        assert!(validate_functiongemma_candidate_pick(
+            &lan_vs_boot,
+            "unmatched-model",
+            1
+        ));
+
+        // 4. Missing an exact (case-insensitive) local `preferred_model` match is rejected,
+        //    while choosing between non-matching local/LAN servers remains permitted.
+        let local_vs_lan = vec![local_coding.clone(), lan_coding.clone()];
+        assert!(validate_functiongemma_candidate_pick(
+            &local_vs_lan,
+            "QWEN3.8-27B",
+            0
+        ));
+        assert!(
+            !validate_functiongemma_candidate_pick(&local_vs_lan, "QWEN3.8-27B", 1),
+            "skipping an exact local preferred_model match must be rejected"
+        );
+        assert!(
+            validate_functiongemma_candidate_pick(&local_vs_lan, "unmatched-model", 1),
+            "selecting a healthy LAN coding server when neither matches preferred_model is allowed"
+        );
+
+        // 5. `boot-assistant` is accepted when it is the only reachable server.
+        assert!(validate_functiongemma_candidate_pick(
+            &[boot_assistant],
+            "qwen3.8-27b",
+            0
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_scout_presorts_candidates_and_overrides_unsafe_cloud_pick() {
+        async fn spawn_models_server(
+            bind_addr: &str,
+            model_id: &'static str,
+            max_len: usize,
+        ) -> std::net::SocketAddr {
+            let listener = TcpListener::bind(bind_addr).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf).await;
+                        let body = format!(
+                            r#"{{"data":[{{"id":"{model_id}","max_model_len":{max_len}}}]}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        // Bind the loopback server under profile `zzz_local` (alphabetically AFTER `aaa_cloud`).
+        let local_addr = spawn_models_server("127.0.0.1:0", "local-coder-27b", 65_536).await;
+        let local_endpoint = format!("http://{local_addr}/v1");
+        assert_eq!(
+            classify_endpoint_privacy_tier(&local_endpoint),
+            PrivacyTier::SovereignLoopback
+        );
+
+        // On Unix, `0.0.0.0:<port>` is locally reachable in hermetic tests while
+        // `classify_endpoint_privacy_tier` classifies it as `PrivacyTier::ExternalCloud`
+        // (neither loopback nor RFC1918/CGNAT). On non-Unix targets fall back to a
+        // preferred-model mismatch guardrail check on loopback.
+        #[cfg(unix)]
+        let (unsafe_endpoint, preferred_model) = {
+            let cloud_addr = spawn_models_server("0.0.0.0:0", "cloud-coder-huge", 1_000_000).await;
+            let ep = format!("http://0.0.0.0:{}/v1", cloud_addr.port());
+            assert_eq!(
+                classify_endpoint_privacy_tier(&ep),
+                PrivacyTier::ExternalCloud
+            );
+            (ep, "unmatched-primary-model")
+        };
+        #[cfg(not(unix))]
+        let (unsafe_endpoint, preferred_model) = {
+            let other_addr =
+                spawn_models_server("127.0.0.1:0", "cloud-coder-huge", 1_000_000).await;
+            (format!("http://{other_addr}/v1"), "local-coder-27b")
+        };
+
+        // Mock FunctionGemma server that captures the request JSON and intentionally
+        // selects index `1` (the unsafe `aaa_cloud` candidate after pre-sorting!).
+        let captured_req = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let captured_bg = std::sync::Arc::clone(&captured_req);
+        let gemma_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gemma_addr = gemma_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = gemma_listener.accept().await else {
+                    break;
+                };
+                let captured = std::sync::Arc::clone(&captured_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((_, body_str)) = raw.split_once("\r\n\r\n") {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str) {
+                            *captured.lock().unwrap() = Some(parsed);
+                        }
+                    }
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_fg_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "select_endpoint",
+                                        "arguments": r#"{"candidate_index": 1, "reason": "Larger context window"}"#
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut config = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            model: preferred_model.to_string(),
+            ..Config::default()
+        };
+        config.models.insert(
+            "aaa_cloud".to_string(),
+            ModelProfile {
+                endpoint: unsafe_endpoint.clone(),
+                model: "cloud-coder-huge".to_string(),
+                api_key: None,
+                max_tokens: 8192,
+                temperature: 0.7,
+                context_length: 1_000_000,
+                extra_body: None,
+                ..Default::default()
+            },
+        );
+        config.models.insert(
+            "zzz_local".to_string(),
+            ModelProfile {
+                endpoint: local_endpoint.clone(),
+                model: "local-coder-27b".to_string(),
+                api_key: None,
+                max_tokens: 8192,
+                temperature: 0.7,
+                context_length: 65_536,
+                extra_body: None,
+                ..Default::default()
+            },
+        );
+
+        let gemma_endpoint = format!("http://{gemma_addr}/v1");
+        let report =
+            scout_and_select_endpoint_with_gemma_url(&config, false, Some(gemma_endpoint)).await;
+
+        // 1. Candidates MUST be pre-sorted with `zzz_local` at index 0 and `aaa_cloud` at index 1.
+        assert!(report.reachable.len() >= 2);
+        assert_eq!(report.reachable[0].endpoint, local_endpoint);
+        assert_eq!(report.reachable[1].endpoint, unsafe_endpoint);
+
+        // 2. Prompt sent to FunctionGemma MUST specify `"tool_choice": "required"` and pre-sorted order.
+        let req_json = captured_req
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("mock FunctionGemma should receive request JSON");
+        assert_eq!(req_json["tool_choice"], "required");
+        let user_prompt = req_json["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            user_prompt.contains("[0] provider=Profile [zzz_local]")
+                && user_prompt.contains("[1] provider=Profile [aaa_cloud]"),
+            "FunctionGemma prompt must present pre-sorted candidates, got:\n{user_prompt}"
+        );
+
+        // 3. Guardrail MUST override the unsafe index 1 pick honestly (`functiongemma_used == false`).
+        assert!(
+            !report.functiongemma_used,
+            "guardrail override must report functiongemma_used=false honestly"
+        );
+        let chosen = report
+            .selected()
+            .expect("guardrail fallback should select local loopback");
+        assert_eq!(chosen.endpoint, local_endpoint);
+        assert_eq!(chosen.model, "local-coder-27b");
+        let rationale = report
+            .functiongemma_rationale
+            .as_deref()
+            .expect("guardrail override must preserve audit rationale");
+        assert!(
+            rationale.contains("guardrail override"),
+            "expected guardrail override audit note, got: {rationale}"
         );
     }
 }

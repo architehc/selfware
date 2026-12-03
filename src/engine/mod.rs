@@ -33,6 +33,11 @@
 //! - [`native_lfm3`]: Pure-Rust in-process Tier 2 LFM3-1.7B neural inference
 //!   engine ([`NativeLfm3Engine`]) combining causal `ShortConv`, SWA, gated
 //!   GQA, partial RoPE, and paged quantized KV cache (`<1.0 GiB` RSS at 256K).
+//! - [`native_llama`]: Pure-Rust in-process standard transformer GGUF engine
+//!   ([`NativeLlamaEngine`]) supporting `llama`, `qwen2`, `qwen3`, and
+//!   `mistral` (interleaved & NeoX RoPE, Qwen2 QKV biases, Qwen3 QK-norm &
+//!   custom `key_length`, Mistral SWA, SwiGLU FFN, GPU offload, and 4-bit
+//!   `RotatedQ4_0` KV FlashAttention-2).
 //! - [`native_bonsai`]: Pure-Rust in-process Tier 3 Ternary-Bonsai-2.5-27B
 //!   neural inference engine ([`NativeBonsaiEngine`]) with 48 Gated DeltaNet
 //!   layers, 16 gated full-attention layers, `PTQ1_0` SIMD kernels, and Prism
@@ -74,6 +79,7 @@ pub mod native_bonsai;
 pub mod native_gemma3;
 pub mod native_inkling2;
 pub mod native_lfm3;
+pub mod native_llama;
 pub mod native_server;
 pub mod quant_kernels;
 pub mod runtime_catalog;
@@ -140,6 +146,7 @@ pub use native_inkling2::{
     NativeInkling2Engine,
 };
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
+pub use native_llama::{LlamaConfig, LlamaRopeStyle, NativeLlamaEngine};
 pub use native_server::{
     format_chat_prompt_for_arch, spawn_native_openai_server,
     spawn_native_openai_server_with_config, NativeCausalModel, NativeChatMessage,
