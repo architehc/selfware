@@ -895,6 +895,33 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Build compact API-compatible tool definitions for the specified subset of
+    /// registered tools, preserving the deterministic order of `allowed_names`.
+    ///
+    /// Unknown tool names are skipped, duplicate names are emitted once, and
+    /// each matching definition is passed through [`compact_tool_definition`].
+    pub fn compact_definitions(
+        &self,
+        allowed_names: &[&str],
+    ) -> Vec<crate::api::types::ToolDefinition> {
+        let mut seen = HashSet::with_capacity(allowed_names.len());
+        allowed_names
+            .iter()
+            .filter(|&&name| seen.insert(name))
+            .filter_map(|&name| self.get(name))
+            .map(|tool| {
+                compact_tool_definition(crate::api::types::ToolDefinition {
+                    def_type: "function".to_string(),
+                    function: crate::api::types::FunctionDefinition {
+                        name: tool.name().to_string(),
+                        description: tool.description().to_string(),
+                        parameters: tool.schema(),
+                    },
+                })
+            })
+            .collect()
+    }
+
     /// Compact manifest of the deferred tools, for the system prompt: one
     /// line per tool (name — first line of its description), measured to
     /// `budget` tokens via `estimate_content_tokens` (AGENTS.md rule 4).
@@ -1034,6 +1061,158 @@ impl ToolRegistry {
 impl Default for ToolRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Maximum character length for a compacted top-level tool description.
+const COMPACT_TOOL_DESCRIPTION_MAX_CHARS: usize = 120;
+/// Maximum character length for a compacted parameter property description.
+const COMPACT_PROPERTY_DESCRIPTION_MAX_CHARS: usize = 80;
+
+/// Compact a single [`ToolDefinition`](crate::api::types::ToolDefinition) for
+/// `<=2B` local models and `<=16k`-context deployments.
+///
+/// Reduces verbose multi-sentence tool descriptions to a crisp single sentence
+/// (`<= 120` chars) and trims verbose `description` strings inside `parameters`
+/// JSON (`<= 80` chars) while preserving 100% of property names, types, enums,
+/// defaults, and `required` fields so execution and JSON schema validation stay
+/// bit-for-bit compatible.
+pub fn compact_tool_definition(
+    mut def: crate::api::types::ToolDefinition,
+) -> crate::api::types::ToolDefinition {
+    def.function.description = compact_description_text(
+        &def.function.description,
+        COMPACT_TOOL_DESCRIPTION_MAX_CHARS,
+    );
+    compact_schema_descriptions(&mut def.function.parameters);
+    def
+}
+
+/// Compact potentially multi-sentence prose to a single sentence capped at
+/// `max_chars` Unicode scalar values, truncating cleanly at a sentence or word
+/// boundary.
+fn compact_description_text(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+
+    let first_sentence = extract_first_sentence(&normalized);
+    truncate_at_word_boundary(first_sentence, max_chars)
+}
+
+/// Extract the first sentence from whitespace-normalized text without breaking
+/// on common inline abbreviations (`e.g.`, `i.e.`, `etc.`) or dotted literals
+/// like `*.rs` / `v1.0` (which are not followed by whitespace).
+fn extract_first_sentence(normalized: &str) -> &str {
+    let bytes = normalized.as_bytes();
+    for (idx, ch) in normalized.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            let next_idx = idx + ch.len_utf8();
+            let at_end = next_idx >= bytes.len();
+            let followed_by_space = !at_end && normalized[next_idx..].starts_with(' ');
+            if at_end || followed_by_space {
+                let candidate = &normalized[..next_idx];
+                if ch == '.' && ends_with_common_abbreviation(candidate) {
+                    continue;
+                }
+                return candidate;
+            }
+        }
+    }
+    normalized
+}
+
+fn ends_with_common_abbreviation(prefix: &str) -> bool {
+    let lower = prefix.to_ascii_lowercase();
+    ["e.g.", "i.e.", "etc."].iter().any(|abbr| {
+        lower.ends_with(abbr)
+            && lower
+                .len()
+                .checked_sub(abbr.len())
+                .and_then(|start| {
+                    if start == 0 {
+                        Some(true)
+                    } else {
+                        lower[..start]
+                            .chars()
+                            .next_back()
+                            .map(|c| !c.is_alphanumeric())
+                    }
+                })
+                .unwrap_or(false)
+    })
+}
+
+/// Truncate `text` to at most `max_chars` Unicode scalar values on a clean
+/// word boundary.
+fn truncate_at_word_boundary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+
+    let limit = max_chars - 3;
+    let prefix: String = text.chars().take(limit).collect();
+    let next_is_space = text.chars().nth(limit).is_some_and(char::is_whitespace);
+    let cut = if next_is_space {
+        prefix.as_str()
+    } else if let Some(space_idx) = prefix.rfind(char::is_whitespace) {
+        if space_idx > 0 {
+            &prefix[..space_idx]
+        } else {
+            prefix.as_str()
+        }
+    } else {
+        prefix.as_str()
+    };
+
+    let trimmed = cut
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '('));
+    if trimmed.is_empty() {
+        format!("{}...", prefix.trim_end())
+    } else {
+        format!("{trimmed}...")
+    }
+}
+
+/// Recursively compact `description` string values inside JSON Schema
+/// `properties` (and nested `items` / `additionalProperties` / combinators) to
+/// `<= COMPACT_PROPERTY_DESCRIPTION_MAX_CHARS` chars while leaving all other
+/// schema fields untouched.
+fn compact_schema_descriptions(schema: &mut Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+
+    if let Some(Value::String(desc)) = obj.get_mut("description") {
+        *desc = compact_description_text(desc, COMPACT_PROPERTY_DESCRIPTION_MAX_CHARS);
+    }
+
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        for prop_schema in props.values_mut() {
+            compact_schema_descriptions(prop_schema);
+        }
+    }
+
+    if let Some(items) = obj.get_mut("items") {
+        compact_schema_descriptions(items);
+    }
+
+    if let Some(addl) = obj.get_mut("additionalProperties") {
+        if addl.is_object() {
+            compact_schema_descriptions(addl);
+        }
+    }
+
+    for combinator in ["oneOf", "anyOf", "allOf"] {
+        if let Some(Value::Array(variants)) = obj.get_mut(combinator) {
+            for variant in variants.iter_mut() {
+                compact_schema_descriptions(variant);
+            }
+        }
     }
 }
 
