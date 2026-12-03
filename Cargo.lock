@@ -4608,6 +4608,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "selfware-mobile"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "hex",
+ "libc",
+ "once_cell",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"

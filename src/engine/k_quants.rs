@@ -23,6 +23,9 @@
 use anyhow::{bail, ensure, Result};
 
 use super::gguf_preflight::GgmlType;
+pub use super::quant_kernels::{
+    advise_weight_region_dontneed, detect_mobile_pcore_threads, parse_android_pcore_count,
+};
 use super::quant_kernels::{
     bf16_to_f32, dequantize_ptq1_0_block, dequantize_q2_0_block, dequantize_q4_0_block,
     dequantize_q8_0_block, dot_f32_slice, f16_to_f32, vec_dot_q2_0_f32, vec_dot_q4_0_f32,
@@ -10423,5 +10426,121 @@ mod tests {
             );
             assert!(black_box(outs_b8[0][0]).is_finite());
         }
+    }
+
+    #[test]
+    fn android_pcore_topology_parser_excludes_efficiency_cores() {
+        use crate::engine::hardware_probe::MobileThermalLevel;
+
+        // 1. Snapdragon 8 Gen 3 (1 Prime X4 + 5 Perf A720 + 2 Eff A520) -> 6 P-cores
+        let snapdragon_8_gen3 = [
+            (0usize, 410u32), // E-core (Cortex-A520)
+            (1, 410),         // E-core (Cortex-A520)
+            (2, 820),         // P-core (Cortex-A720)
+            (3, 820),         // P-core (Cortex-A720)
+            (4, 880),         // P-core (Cortex-A720)
+            (5, 880),         // P-core (Cortex-A720)
+            (6, 880),         // P-core (Cortex-A720)
+            (7, 1024),        // Prime (Cortex-X4)
+        ];
+        assert_eq!(
+            parse_android_pcore_count(&snapdragon_8_gen3, MobileThermalLevel::Nominal),
+            6
+        );
+        assert_eq!(
+            parse_android_pcore_count(&snapdragon_8_gen3, MobileThermalLevel::Fair),
+            6
+        );
+        assert_eq!(
+            parse_android_pcore_count(&snapdragon_8_gen3, MobileThermalLevel::Serious),
+            3
+        );
+        assert_eq!(
+            parse_android_pcore_count(&snapdragon_8_gen3, MobileThermalLevel::Critical),
+            1
+        );
+
+        // 2. Google Tensor G4 (1 Prime X4 + 3 Perf A720 + 4 Eff A520) -> 4 P-cores
+        let tensor_g4 = [
+            (0usize, 380u32), // E-core
+            (1, 380),         // E-core
+            (2, 380),         // E-core
+            (3, 380),         // E-core
+            (4, 820),         // P-core
+            (5, 820),         // P-core
+            (6, 820),         // P-core
+            (7, 1024),        // Prime
+        ];
+        assert_eq!(
+            parse_android_pcore_count(&tensor_g4, MobileThermalLevel::Nominal),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count(&tensor_g4, MobileThermalLevel::Fair),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count(&tensor_g4, MobileThermalLevel::Serious),
+            2
+        );
+        assert_eq!(
+            parse_android_pcore_count(&tensor_g4, MobileThermalLevel::Critical),
+            1
+        );
+
+        // 3. Exact 60% capacity boundary & u32-overflow-safe kHz frequencies
+        let boundary = [(0usize, 599u32), (1, 600), (2, 1000)];
+        assert_eq!(
+            parse_android_pcore_count(&boundary, MobileThermalLevel::Nominal),
+            2
+        );
+        assert_eq!(
+            parse_android_pcore_count(&boundary, MobileThermalLevel::Serious),
+            2
+        );
+        let large_u32 = [(0usize, u32::MAX / 2), (1, u32::MAX)];
+        assert_eq!(
+            parse_android_pcore_count(&large_u32, MobileThermalLevel::Nominal),
+            1
+        );
+
+        // 4. Uniform desktop / workstation cores (16x uniform) -> clamped to 1..=8
+        let desktop_16: Vec<(usize, u32)> = (0..16).map(|id| (id, 1024)).collect();
+        assert_eq!(
+            parse_android_pcore_count(&desktop_16, MobileThermalLevel::Nominal),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count(&desktop_16, MobileThermalLevel::Serious),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count(&desktop_16, MobileThermalLevel::Critical),
+            1
+        );
+
+        // 5. Degenerate / single-core / empty topologies never return 0 or exceed physical count
+        assert_eq!(
+            parse_android_pcore_count(&[], MobileThermalLevel::Nominal),
+            1
+        );
+        assert_eq!(
+            parse_android_pcore_count(&[(0, 0), (1, 0)], MobileThermalLevel::Serious),
+            1
+        );
+        assert_eq!(
+            parse_android_pcore_count(&[(0, 1024)], MobileThermalLevel::Serious),
+            1
+        );
+
+        // 6. Live host detector obeys mobile 1..=8 clamp and monotonic thermal throttling
+        let t_nom = detect_mobile_pcore_threads(MobileThermalLevel::Nominal);
+        let t_fair = detect_mobile_pcore_threads(MobileThermalLevel::Fair);
+        let t_ser = detect_mobile_pcore_threads(MobileThermalLevel::Serious);
+        let t_crit = detect_mobile_pcore_threads(MobileThermalLevel::Critical);
+        assert!((1..=8).contains(&t_nom));
+        assert_eq!(t_nom, t_fair);
+        assert!(t_ser <= t_nom && t_ser >= 1);
+        assert_eq!(t_crit, 1);
     }
 }

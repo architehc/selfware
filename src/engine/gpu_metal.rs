@@ -32,17 +32,259 @@
 //!   multi-token batched quantized prefill GEMM (`matvec_quant_multi_token` /
 //!   `encode_matvec_multi_token`), `matvec_quant_batch`, and [`MetalBatchEncoder`]
 //!   for zero-copy multi-op chaining in a single `MTLCommandBuffer`.
-//! - **Honest non-macOS portability**: on Linux/Windows
-//!   (`#[cfg(not(target_os = "macos"))]`), compiles cleanly with zero platform
-//!   link errors and reports [`MetalComputeBackend::is_available`] as `false`.
+//! - **Honest non-Apple portability**: on Linux/Android/Windows
+//!   (`#[cfg(not(any(target_os = "macos", target_os = "ios")))]`), compiles
+//!   cleanly with zero platform link errors and reports
+//!   [`MetalComputeBackend::is_available`] as `false`.
 
-#[cfg(any(target_os = "macos", test))]
-use anyhow::{bail, ensure, Result};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use super::gguf_preflight::GgmlType;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 use super::k_quants::row_byte_size;
+
+/// Maximum bounded spin/sleep drain duration waited by
+/// [`MetalLifecycleGuard::pause_gpu_for_background`] for in-flight Metal
+/// command buffers to complete before returning control to iOS background
+/// lifecycle callbacks.
+const MAX_BACKGROUND_DRAIN_WAIT: Duration = Duration::from_millis(150);
+
+/// Typed error returned when Metal GPU command submission is blocked by the
+/// application lifecycle guard (for example, while an iOS app is transitioning
+/// to or running in the background where Metal submission aborts the process
+/// with `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum MetalLifecycleError {
+    #[error("Metal GPU submission paused while application is backgrounded")]
+    BackgroundExecutionPaused,
+}
+
+struct MetalLifecycleState {
+    backgrounded: AtomicBool,
+    in_flight: AtomicUsize,
+}
+
+impl MetalLifecycleState {
+    const fn new() -> Self {
+        Self {
+            backgrounded: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+}
+
+static GLOBAL_METAL_LIFECYCLE: MetalLifecycleState = MetalLifecycleState::new();
+
+#[derive(Clone)]
+enum GuardStateRef {
+    Global,
+    Isolated(Arc<MetalLifecycleState>),
+}
+
+impl GuardStateRef {
+    #[inline]
+    fn state(&self) -> &MetalLifecycleState {
+        match self {
+            Self::Global => &GLOBAL_METAL_LIFECYCLE,
+            Self::Isolated(arc) => arc,
+        }
+    }
+}
+
+/// Process-safe Metal GPU execution lifecycle guard protecting iOS/macOS apps
+/// against background GPU submission crashes
+/// (`kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`).
+///
+/// Use [`MetalLifecycleGuard::global`] (or the module-level helper functions
+/// [`pause_gpu_for_background`], [`resume_gpu_from_background`],
+/// [`is_gpu_backgrounded`], [`in_flight_command_buffers`], and
+/// [`enter_command_buffer_scope`]) for process-wide coordination, or
+/// [`MetalLifecycleGuard::new`] for isolated instances in tests.
+#[derive(Clone)]
+pub struct MetalLifecycleGuard {
+    state: GuardStateRef,
+}
+
+impl std::fmt::Debug for MetalLifecycleGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = self.state.state();
+        f.debug_struct("MetalLifecycleGuard")
+            .field("backgrounded", &s.backgrounded.load(Ordering::Acquire))
+            .field("in_flight", &s.in_flight.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl Default for MetalLifecycleGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII scope guard tracking a single in-flight Metal command buffer.
+///
+/// Obtained via [`MetalLifecycleGuard::enter_command_buffer_scope`] or
+/// [`enter_command_buffer_scope`]. Automatically decrements the active
+/// in-flight command buffer count on `Drop`.
+pub struct CommandBufferGuard {
+    state: GuardStateRef,
+}
+
+impl std::fmt::Debug for CommandBufferGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandBufferGuard")
+            .field(
+                "in_flight",
+                &self.state.state().in_flight.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+impl Drop for CommandBufferGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.state.state().in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl MetalLifecycleGuard {
+    /// Create an isolated lifecycle guard (useful for unit tests and scoped
+    /// executors that must not interfere with the process-global guard).
+    pub fn new() -> Self {
+        Self {
+            state: GuardStateRef::Isolated(Arc::new(MetalLifecycleState::new())),
+        }
+    }
+
+    /// Return a handle to the process-wide Metal lifecycle guard checked by
+    /// every [`MetalComputeBackend`] and [`MetalBatchEncoder`] submission.
+    #[inline]
+    pub fn global() -> Self {
+        Self {
+            state: GuardStateRef::Global,
+        }
+    }
+
+    /// Atomically mark the GPU as backgrounded so new command buffer
+    /// submissions fail cleanly, then spin/wait (bounded to `<= 150 ms`) for
+    /// any currently in-flight command buffers to complete.
+    pub fn pause_gpu_for_background(&self) {
+        let _ = self.pause_gpu_for_background_with_timeout(MAX_BACKGROUND_DRAIN_WAIT);
+    }
+
+    /// Variant of [`Self::pause_gpu_for_background`] returning `true` if all
+    /// in-flight command buffers drained to zero within `max_wait` (capped at
+    /// `150 ms`).
+    pub fn pause_gpu_for_background_with_timeout(&self, max_wait: Duration) -> bool {
+        let s = self.state.state();
+        s.backgrounded.store(true, Ordering::SeqCst);
+
+        let budget = max_wait.min(MAX_BACKGROUND_DRAIN_WAIT);
+        let start = Instant::now();
+        let mut spins = 0u32;
+        loop {
+            if s.in_flight.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if start.elapsed() >= budget {
+                return s.in_flight.load(Ordering::SeqCst) == 0;
+            }
+            if spins < 32 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                let remaining = budget.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return s.in_flight.load(Ordering::SeqCst) == 0;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+        }
+    }
+
+    /// Mark the application as foregrounded again so Metal GPU submissions
+    /// may resume cleanly.
+    #[inline]
+    pub fn resume_gpu_from_background(&self) {
+        self.state
+            .state()
+            .backgrounded
+            .store(false, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when Metal GPU submissions are currently paused because
+    /// the application is backgrounded.
+    #[inline]
+    pub fn is_gpu_backgrounded(&self) -> bool {
+        self.state.state().backgrounded.load(Ordering::Acquire)
+    }
+
+    /// Number of Metal command buffers currently executing in flight.
+    #[inline]
+    pub fn in_flight_command_buffers(&self) -> usize {
+        self.state.state().in_flight.load(Ordering::Acquire)
+    }
+
+    /// Enter an RAII-tracked command buffer submission scope.
+    ///
+    /// Uses a `SeqCst` increment-then-verify handshake so a concurrent
+    /// [`Self::pause_gpu_for_background`] call is guaranteed either to observe
+    /// this command buffer as in-flight and wait for it to finish, or to cause
+    /// this call to roll back and return
+    /// [`MetalLifecycleError::BackgroundExecutionPaused`].
+    pub fn enter_command_buffer_scope(&self) -> Result<CommandBufferGuard> {
+        let s = self.state.state();
+        if s.backgrounded.load(Ordering::Acquire) {
+            return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+        }
+        s.in_flight.fetch_add(1, Ordering::SeqCst);
+        if s.backgrounded.load(Ordering::SeqCst) {
+            s.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+        }
+        Ok(CommandBufferGuard {
+            state: self.state.clone(),
+        })
+    }
+}
+
+/// Process-global helper: mark Metal GPU submissions paused for iOS/macOS
+/// background transition and drain in-flight command buffers (bounded `<= 150 ms`).
+pub fn pause_gpu_for_background() {
+    MetalLifecycleGuard::global().pause_gpu_for_background();
+}
+
+/// Process-global helper: allow Metal GPU submissions after returning to foreground.
+#[inline]
+pub fn resume_gpu_from_background() {
+    MetalLifecycleGuard::global().resume_gpu_from_background();
+}
+
+/// Process-global helper: returns `true` while Metal GPU submissions are paused.
+#[inline]
+pub fn is_gpu_backgrounded() -> bool {
+    MetalLifecycleGuard::global().is_gpu_backgrounded()
+}
+
+/// Process-global helper: count of currently in-flight Metal command buffers.
+#[inline]
+pub fn in_flight_command_buffers() -> usize {
+    MetalLifecycleGuard::global().in_flight_command_buffers()
+}
+
+/// Process-global helper: enter an RAII-tracked command buffer submission scope.
+pub fn enter_command_buffer_scope() -> Result<CommandBufferGuard> {
+    MetalLifecycleGuard::global().enter_command_buffer_scope()
+}
 
 mod sealed {
     pub trait Sealed {}
@@ -223,7 +465,7 @@ pub fn kv_q4_rot_head_bytes(head_dim: usize) -> usize {
 }
 
 /// Compute exact row byte length for any quantization type supported by Metal.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn metal_row_byte_size(qtype: GgmlType, in_cols: usize) -> Result<usize> {
     if qtype == GgmlType::Q1_0 {
         ensure!(
@@ -238,7 +480,7 @@ pub(crate) fn metal_row_byte_size(qtype: GgmlType, in_cols: usize) -> Result<usi
 }
 
 /// Validate matrix-vector dimensions and return `(row_bytes, total_weight_bytes, n_blocks)`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_matvec_geometry(
     qtype: GgmlType,
     region_len: usize,
@@ -285,7 +527,7 @@ fn validate_matvec_geometry(
     Ok((row_bytes, total_bytes, n_blocks))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_rmsnorm(x_len: usize, w_len: usize, out_len: usize, eps: f32) -> Result<()> {
     ensure!(x_len > 0, "Metal rmsnorm requires non-empty input");
     ensure!(
@@ -303,7 +545,7 @@ fn validate_rmsnorm(x_len: usize, w_len: usize, out_len: usize, eps: f32) -> Res
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_gate_mul(gate_len: usize, up_len: usize, out_len: usize, op_name: &str) -> Result<()> {
     ensure!(gate_len > 0, "Metal {op_name} requires non-empty input");
     ensure!(
@@ -320,7 +562,7 @@ fn validate_gate_mul(gate_len: usize, up_len: usize, out_len: usize, op_name: &s
 /// Round a dynamic threadgroup memory byte request up to a 16-byte multiple
 /// (required by Metal's `setThreadgroupMemoryLength:atIndex:` contract) and
 /// verify it fits within the queried device `max_tg_mem_bytes` limit.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn align_threadgroup_mem_16(bytes: usize, max_tg_mem_bytes: usize, label: &str) -> Result<usize> {
     let rounded = bytes
         .max(16)
@@ -334,12 +576,12 @@ fn align_threadgroup_mem_16(bytes: usize, max_tg_mem_bytes: usize, label: &str) 
     Ok(rounded)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn align_tg_mem_bytes(bytes: usize, label: &str) -> Result<usize> {
     align_threadgroup_mem_16(bytes, 32_768, label)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_hadamard(dim: usize, block_size: usize, signs_len: Option<usize>) -> Result<()> {
     // Metal's setThreadgroupMemoryLength:atIndex: requires a 16-byte multiple;
     // block_size == 2 would allocate 8 bytes, so minimum legal power-of-two block_size is 4.
@@ -365,7 +607,7 @@ fn validate_hadamard(dim: usize, block_size: usize, signs_len: Option<usize>) ->
 
 /// Validate a dense scalar tensor format (`F32`, `F16`, or `BF16`) read directly
 /// from a zero-copy `MetalWeightRegion` and return `(msl_type_code, elem_bytes)`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_dense_scalar_qtype(qtype: GgmlType, label: &str) -> Result<(u32, usize)> {
     match qtype {
         GgmlType::F32 => Ok((0, 4)),
@@ -380,7 +622,7 @@ fn validate_dense_scalar_qtype(qtype: GgmlType, label: &str) -> Result<(u32, usi
 
 /// Validate bounds and alignment for an `f32` slice at `byte_offset` inside a
 /// `MetalBuffer` of total length `buf_bytes`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn validate_f32_buf_slice(
     buf_bytes: usize,
     byte_offset: usize,
@@ -404,7 +646,7 @@ fn validate_f32_buf_slice(
 
 /// Validate bounds and alignment for an `f16` (`u16`) slice at `byte_offset`
 /// inside a `MetalBuffer` of total length `buf_bytes`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn validate_f16_buf_slice(
     buf_bytes: usize,
     byte_offset: usize,
@@ -429,7 +671,7 @@ fn validate_f16_buf_slice(
 /// Validate byte bounds for a packed byte (`u8`) slice (e.g. `RotatedQ4_0`
 /// 18-byte KV blocks) at `byte_offset` inside a `MetalBuffer` of length
 /// `buf_bytes`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn validate_u8_buf_slice(
     buf_bytes: usize,
     byte_offset: usize,
@@ -446,7 +688,7 @@ fn validate_u8_buf_slice(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_gdn_conv1d(conv_channels: usize, kernel_len: usize, conv_cursor: u32) -> Result<()> {
     ensure!(
         conv_channels > 0,
@@ -471,7 +713,7 @@ fn validate_gdn_conv1d(conv_channels: usize, kernel_len: usize, conv_cursor: u32
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_gdn_recurrent(
     num_k_heads: usize,
     num_v_heads: usize,
@@ -502,7 +744,7 @@ fn validate_gdn_recurrent(
     align_tg_mem_bytes(tg_bytes, "gdn_recurrent_step")
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_bonsai_full_attn(
     n_head: usize,
     n_kv_heads: usize,
@@ -534,7 +776,7 @@ fn validate_bonsai_full_attn(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_situ_glu_batch(
     k_used: usize,
     inter_dim: usize,
@@ -556,7 +798,7 @@ fn validate_situ_glu_batch(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_moe_weighted_sum(dim: usize, k_used: usize) -> Result<()> {
     ensure!(dim > 0, "Metal moe_weighted_sum requires dim > 0");
     ensure!(
@@ -566,7 +808,7 @@ fn validate_moe_weighted_sum(dim: usize, k_used: usize) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 #[allow(clippy::too_many_arguments)]
 fn validate_flash_attn_decode(
     n_head: usize,
@@ -611,7 +853,7 @@ fn validate_flash_attn_decode(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_kv_write_q4_rot(
     n_head_kv: usize,
     head_dim: usize,
@@ -634,7 +876,7 @@ fn validate_kv_write_q4_rot(
     Ok((padded_head_dim, rot_block_size))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 #[allow(clippy::too_many_arguments)]
 fn validate_gemma3_qkv_prep(
     n_head: usize,
@@ -658,7 +900,7 @@ fn validate_gemma3_qkv_prep(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_lfm3_shortconv(
     n_embd: usize,
     l_cache: usize,
@@ -689,7 +931,7 @@ fn validate_lfm3_shortconv(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 #[allow(clippy::too_many_arguments)]
 fn validate_lfm3_qkv_prep(
     n_head: usize,
@@ -722,7 +964,7 @@ fn validate_lfm3_qkv_prep(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn validate_lfm3_head_gate(n_total_heads: usize, head_dim: usize) -> Result<()> {
     ensure!(
         n_total_heads > 0 && head_dim > 0,
@@ -738,7 +980,7 @@ fn validate_lfm3_head_gate(n_total_heads: usize, head_dim: usize) -> Result<()> 
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 #[allow(clippy::too_many_arguments)]
 fn validate_multi_token_geometry(
     qtype: GgmlType,
@@ -780,10 +1022,10 @@ fn validate_multi_token_geometry(
 }
 
 // ============================================================================
-// macOS Implementation: Pure-Rust Objective-C / Metal Runtime FFI + MSL JIT
+// Apple Silicon (macOS & iOS) Implementation: Pure-Rust ObjC / Metal FFI + MSL
 // ============================================================================
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod imp {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr, CString};
@@ -794,13 +1036,14 @@ mod imp {
     use tracing::{debug, info, warn};
 
     use super::{
-        align_threadgroup_mem_16, kv_q4_rot_head_bytes, validate_bonsai_full_attn,
-        validate_dense_scalar_qtype, validate_f16_buf_slice, validate_f32_buf_slice,
-        validate_flash_attn_decode, validate_gate_mul, validate_gdn_conv1d, validate_gdn_recurrent,
-        validate_gemma3_qkv_prep, validate_hadamard, validate_kv_write_q4_rot,
-        validate_lfm3_head_gate, validate_lfm3_qkv_prep, validate_lfm3_shortconv,
-        validate_matvec_geometry, validate_moe_weighted_sum, validate_multi_token_geometry,
-        validate_rmsnorm, validate_situ_glu_batch, validate_u8_buf_slice, MetalDeviceInfo,
+        align_threadgroup_mem_16, enter_command_buffer_scope, is_gpu_backgrounded,
+        kv_q4_rot_head_bytes, validate_bonsai_full_attn, validate_dense_scalar_qtype,
+        validate_f16_buf_slice, validate_f32_buf_slice, validate_flash_attn_decode,
+        validate_gate_mul, validate_gdn_conv1d, validate_gdn_recurrent, validate_gemma3_qkv_prep,
+        validate_hadamard, validate_kv_write_q4_rot, validate_lfm3_head_gate,
+        validate_lfm3_qkv_prep, validate_lfm3_shortconv, validate_matvec_geometry,
+        validate_moe_weighted_sum, validate_multi_token_geometry, validate_rmsnorm,
+        validate_situ_glu_batch, validate_u8_buf_slice, MetalDeviceInfo, MetalLifecycleError,
         MetalMatvecJob, MetalPod,
     };
     use crate::engine::gguf_preflight::GgmlType;
@@ -988,6 +1231,13 @@ mod imp {
     #[inline]
     unsafe fn msg_bool_isize(obj: ObjcId, s: ObjcSel, arg: isize) -> bool {
         let f: unsafe extern "C" fn(ObjcId, ObjcSel, isize) -> i8 =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, s, arg) != 0
+    }
+
+    #[inline]
+    unsafe fn msg_bool_sel(obj: ObjcId, s: ObjcSel, arg: ObjcSel) -> bool {
+        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcSel) -> i8 =
             std::mem::transmute(objc_msgSend as *const ());
         f(obj, s, arg) != 0
     }
@@ -5626,6 +5876,11 @@ mod imp {
 
         /// End compute encoding, commit the `MTLCommandBuffer`, and wait for GPU
         /// completion, returning any Metal runtime error honestly.
+        ///
+        /// Checks the process-wide [`super::MetalLifecycleGuard`] before calling
+        /// `[MTLCommandBuffer commit]` so backgrounded iOS/macOS apps fail
+        /// cleanly instead of triggering
+        /// `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`.
         pub fn commit_and_wait(mut self) -> Result<()> {
             let _pool = AutoreleasePoolGuard::new();
             let sels = &self.backend.sels;
@@ -5636,6 +5891,7 @@ mod imp {
             if self.dispatches == 0 {
                 return Ok(());
             }
+            let _cb_guard = enter_command_buffer_scope()?;
             let cb = self.cmd_buf.as_ptr();
             // SAFETY: Valid committed command buffer; waited synchronously before returning.
             unsafe {
@@ -6396,6 +6652,9 @@ mod imp {
         /// Begin a single-command-buffer serial batch encoder for zero-copy
         /// dependent multi-op GPU pipelines (`rmsnorm` -> `matvec` -> `silu_mul` -> `matvec`).
         pub fn begin_batch(&self) -> Result<MetalBatchEncoder<'_>> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             let _pool = AutoreleasePoolGuard::new();
             // SAFETY: `commandBuffer` and `computeCommandEncoder` return autoreleased objects;
             // we immediately retain both into `OwnedObjc` so they outlive `_pool`.
@@ -6420,6 +6679,9 @@ mod imp {
         /// `gate/up`, or multiple MoE experts writing to disjoint output buffers)
         /// execute in parallel across all GPU cores with zero serial pipeline drain.
         pub fn begin_concurrent_batch(&self) -> Result<MetalBatchEncoder<'_>> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             let _pool = AutoreleasePoolGuard::new();
             // SAFETY: `commandBuffer` and `computeCommandEncoderWithDispatchType:` return
             // autoreleased objects; we immediately retain both into `OwnedObjc`.
@@ -6459,6 +6721,9 @@ mod imp {
             x: &[f32],
             out: &mut [f32],
         ) -> Result<()> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             let _ = validate_matvec_geometry(
                 qtype,
                 region.byte_len(),
@@ -6515,6 +6780,9 @@ mod imp {
         pub fn matvec_quant_batch(&self, jobs: &mut [MetalMatvecJob<'_>]) -> Result<()> {
             if jobs.is_empty() {
                 return Ok(());
+            }
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
             }
 
             // Validate every job up-front and compute deduplicated x / concatenated out offsets.
@@ -6631,6 +6899,9 @@ mod imp {
             x: &[f32],
             out: &mut [f32],
         ) -> Result<()> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             let _ = validate_multi_token_geometry(
                 qtype,
                 region.byte_len(),
@@ -6685,6 +6956,9 @@ mod imp {
 
         /// Execute `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]` on Metal GPU.
         pub fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             validate_rmsnorm(x.len(), weight.len(), out.len(), eps)?;
             let dim = x.len();
             let bytes = std::mem::size_of_val(x);
@@ -6725,6 +6999,9 @@ mod imp {
 
         /// Execute fused SwiGLU gate `out[i] = silu(gate[i]) * up[i]` on Metal GPU.
         pub fn silu_mul(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             validate_gate_mul(gate.len(), up.len(), out.len(), "silu_mul")?;
             let dim = gate.len();
             let bytes = std::mem::size_of_val(gate);
@@ -6765,6 +7042,9 @@ mod imp {
 
         /// Execute fused GeGLU gate `out[i] = gelu_tanh(gate[i]) * up[i]` on Metal GPU.
         pub fn geglu_mul(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             validate_gate_mul(gate.len(), up.len(), out.len(), "geglu_mul")?;
             let dim = gate.len();
             let bytes = std::mem::size_of_val(gate);
@@ -6812,6 +7092,9 @@ mod imp {
             block_size: usize,
             signs: Option<&[i32]>,
         ) -> Result<()> {
+            if is_gpu_backgrounded() {
+                return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
+            }
             validate_hadamard(data.len(), block_size, signs.map(|s| s.len()))?;
             let dim = data.len();
             let bytes = std::mem::size_of_val(data);
@@ -6856,11 +7139,21 @@ mod imp {
     // ------------------------------------------------------------------------
 
     unsafe fn query_device_info(device: ObjcId) -> MetalDeviceInfo {
+        let responds_sel = sel(c"respondsToSelector:");
         let name_ns = msg_id_0(device, sel(c"name"));
         let name = nsstring_to_rust(name_ns);
-        let has_unified_memory = msg_bool_0(device, sel(c"hasUnifiedMemory"));
-        let recommended_max_working_set_bytes =
-            msg_u64_0(device, sel(c"recommendedMaxWorkingSetSize"));
+        let has_unified_sel = sel(c"hasUnifiedMemory");
+        let has_unified_memory = if msg_bool_sel(device, responds_sel, has_unified_sel) {
+            msg_bool_0(device, has_unified_sel)
+        } else {
+            cfg!(target_os = "ios")
+        };
+        let rec_ws_sel = sel(c"recommendedMaxWorkingSetSize");
+        let recommended_max_working_set_bytes = if msg_bool_sel(device, responds_sel, rec_ws_sel) {
+            msg_u64_0(device, rec_ws_sel)
+        } else {
+            0
+        };
         let max_buffer_length = msg_usize_0(device, sel(c"maxBufferLength")) as u64;
         let max_tg = msg_mtl_size_0(device, sel(c"maxThreadsPerThreadgroup"));
         let supports_family_sel = sel(c"supportsFamily:");
@@ -12056,10 +12349,10 @@ kernel void matmul_mt_iq3_s(
 }
 
 // ============================================================================
-// Non-macOS Stub: Honest `Unavailable` Implementation (Zero Platform Link Errors)
+// Non-Apple Stub: Honest `Unavailable` Implementation (Zero Platform Link Errors)
 // ============================================================================
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod imp {
     use anyhow::{bail, Result};
 
@@ -12067,7 +12360,7 @@ mod imp {
     use crate::engine::gguf_preflight::GgmlType;
 
     const UNAVAILABLE_MSG: &str =
-        "Apple Metal GPU compute backend is unavailable on this platform (requires macOS)";
+        "Apple Metal GPU compute backend is unavailable on this platform (requires macOS or iOS)";
 
     /// Non-macOS placeholder for a Metal shared buffer (never constructed).
     pub struct MetalBuffer {
@@ -13133,14 +13426,115 @@ mod tests {
         assert!(validate_lfm3_head_gate(16, 0).is_err());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ios_background_gpu_guard_cancels_in_flight_work() {
+        use std::sync::{Arc, Barrier};
+
+        // Sanity-check global lifecycle guard helpers without backgrounding the
+        // process-global guard (parallel Metal tests run concurrently in `cargo test`).
+        assert!(!is_gpu_backgrounded());
+        {
+            let _global_scope =
+                enter_command_buffer_scope().expect("foreground global CB scope must succeed");
+            assert!(in_flight_command_buffers() >= 1);
+        }
+
+        // Exercise the complete pause -> drain -> reject -> resume lifecycle on an
+        // isolated guard instance.
+        let guard = MetalLifecycleGuard::new();
+        assert!(!guard.is_gpu_backgrounded());
+        assert_eq!(guard.in_flight_command_buffers(), 0);
+
+        // 1. Normal foreground command buffer scope acquisition + automatic drop.
+        {
+            let scope = guard
+                .enter_command_buffer_scope()
+                .expect("foreground enter_command_buffer_scope must succeed");
+            assert_eq!(guard.in_flight_command_buffers(), 1);
+            drop(scope);
+        }
+        assert_eq!(guard.in_flight_command_buffers(), 0);
+
+        // 2. Active in-flight command buffer is cleanly drained before pause returns.
+        let entered = Arc::new(Barrier::new(2));
+        let worker_guard = guard.clone();
+        let worker_entered = Arc::clone(&entered);
+        let worker = std::thread::spawn(move || {
+            let _cb = worker_guard
+                .enter_command_buffer_scope()
+                .expect("worker CB scope must succeed before pause");
+            worker_entered.wait();
+            std::thread::sleep(Duration::from_millis(25));
+        });
+
+        entered.wait();
+        assert_eq!(guard.in_flight_command_buffers(), 1);
+        let t0 = Instant::now();
+        guard.pause_gpu_for_background();
+        let drain_elapsed = t0.elapsed();
+        assert!(guard.is_gpu_backgrounded());
+        assert_eq!(
+            guard.in_flight_command_buffers(),
+            0,
+            "pause_gpu_for_background must wait for in-flight command buffer drain"
+        );
+        assert!(
+            drain_elapsed >= Duration::from_millis(15),
+            "expected pause_gpu_for_background to wait for worker completion, took {drain_elapsed:?}"
+        );
+        worker.join().expect("worker thread must complete cleanly");
+
+        // 3. New command buffer submissions fail cleanly with typed error while paused.
+        let err = guard
+            .enter_command_buffer_scope()
+            .expect_err("submission while backgrounded must fail cleanly");
+        assert_eq!(
+            err.downcast_ref::<MetalLifecycleError>(),
+            Some(&MetalLifecycleError::BackgroundExecutionPaused)
+        );
+        assert!(
+            err.to_string()
+                .contains("Metal GPU submission paused while application is backgrounded"),
+            "unexpected error message: {err}"
+        );
+        assert_eq!(guard.in_flight_command_buffers(), 0);
+
+        // 4. Resume foreground execution: submissions succeed again.
+        guard.resume_gpu_from_background();
+        assert!(!guard.is_gpu_backgrounded());
+        {
+            let _scope = guard
+                .enter_command_buffer_scope()
+                .expect("post-resume enter_command_buffer_scope must succeed");
+            assert_eq!(guard.in_flight_command_buffers(), 1);
+        }
+        assert_eq!(guard.in_flight_command_buffers(), 0);
+
+        // 5. Bounded wait cap (<= 150 ms) guarantees pause never deadlocks even if a CB hangs.
+        let stuck_guard = MetalLifecycleGuard::new();
+        let _stuck_cb = stuck_guard
+            .enter_command_buffer_scope()
+            .expect("stuck CB enters cleanly");
+        let stuck_t0 = Instant::now();
+        let drained = stuck_guard.pause_gpu_for_background_with_timeout(Duration::from_secs(5));
+        let stuck_elapsed = stuck_t0.elapsed();
+        assert!(!drained);
+        assert!(stuck_guard.is_gpu_backgrounded());
+        assert!(
+            stuck_elapsed >= Duration::from_millis(130)
+                && stuck_elapsed < Duration::from_millis(1_000),
+            "expected bounded <=150 ms drain wait, took {stuck_elapsed:?}"
+        );
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     #[test]
     fn non_macos_stub_reports_unavailable_honestly() {
         assert!(!MetalComputeBackend::is_available());
         assert!(MetalComputeBackend::try_new().is_err());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     mod macos_live_tests {
         use super::*;
         use crate::engine::gguf_loader::GgufModelFile;

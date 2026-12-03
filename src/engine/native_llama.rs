@@ -1964,6 +1964,20 @@ impl NativeLlamaEngine {
         self.reset_kv();
     }
 
+    /// Advise the OS kernel (`MADV_DONTNEED` on Unix) to release clean pages of
+    /// the underlying file-backed `mmap` weight slab so mobile hot-swaps
+    /// immediately return resident memory to iOS Jetsam / Android LMKD.
+    ///
+    /// Safe no-op returning `false` when weights are in-memory (`!is_mmap()`)
+    /// or on Windows.
+    pub fn advise_release_weight_pages(&self) -> bool {
+        if !self.gguf.is_mmap() {
+            return false;
+        }
+        let raw = self.gguf.raw_bytes();
+        super::k_quants::advise_weight_region_dontneed(raw.as_ptr(), raw.len())
+    }
+
     /// Recognized end-of-generation stop token IDs (`eos_id`, `<|eot_id|>`,
     /// `<|im_end|>`, `</s>`, etc.).
     pub fn stop_token_ids(&self) -> &[u32] {
@@ -3151,10 +3165,19 @@ fn resolve_native_thread_count(cfg: &LlamaConfig) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 12)
+    #[cfg(target_os = "android")]
+    {
+        super::k_quants::detect_mobile_pcore_threads(
+            super::hardware_probe::MobileThermalLevel::Nominal,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 12)
+    }
 }
 
 #[inline]
@@ -4394,7 +4417,7 @@ mod tests {
             .unwrap();
             assert_eq!(cpu.compute_backend(), ComputeBackendKind::CpuSimd);
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             {
                 match NativeLlamaEngine::from_gguf_with_kv_and_device(
                     GgufModelFile::from_bytes(bytes).unwrap(),
@@ -4472,7 +4495,7 @@ mod tests {
                 }
             }
 
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
                 let _ = (max_tol, min_cos);
                 cpu.forward_prefill_batch(&seq, 0, true).unwrap();

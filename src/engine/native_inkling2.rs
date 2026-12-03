@@ -2579,6 +2579,20 @@ impl NativeInkling2Engine {
         self.prefix_checkpoints.clear();
     }
 
+    /// Advise the OS kernel that clean mmap-backed weight pages are not needed
+    /// right now (`madvise(MADV_DONTNEED)` on Unix), returning resident memory
+    /// to iOS Jetsam / Android LMKD during background transitions.
+    ///
+    /// Safe no-op returning `false` when weights are in-memory (`!is_mmap()`)
+    /// or on Windows.
+    pub fn advise_release_weight_pages(&self) -> bool {
+        if !self.gguf.is_mmap() {
+            return false;
+        }
+        let raw = self.gguf.raw_bytes();
+        super::k_quants::advise_weight_region_dontneed(raw.as_ptr(), raw.len())
+    }
+
     /// Record a lossless prefix checkpoint while bounding retained count and
     /// heap footprint (always preserving the newest end-of-prompt checkpoint).
     fn record_prefix_checkpoint(&mut self, ckpt: KvPrefixCheckpoint) {
@@ -5920,10 +5934,19 @@ fn resolve_native_thread_count(cfg: &Inkling2Config) -> usize {
     if cfg.vocab_size_unpadded < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 12)
+    #[cfg(target_os = "android")]
+    {
+        super::k_quants::detect_mobile_pcore_threads(
+            super::hardware_probe::MobileThermalLevel::Nominal,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 12)
+    }
 }
 
 #[inline]

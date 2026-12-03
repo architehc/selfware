@@ -337,3 +337,8 @@ opt-level = 3
 inherits = "release"
 lto = false
 codegen-units = 16
+
+[workspace]
+members = [".", "crates/selfware-mobile"]
+default-members = ["."]
+resolver = "2"

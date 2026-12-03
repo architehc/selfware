@@ -33,11 +33,13 @@ WORKDIR /app
 # Copy manifests and the package build script first for better layer caching.
 # Omitting build.rs silently drops the git-SHA version metadata.
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates/selfware-mobile/Cargo.toml ./crates/selfware-mobile/Cargo.toml
 
 # Create dummy source files and directories to build dependencies
-RUN mkdir -p src/bin && \
+RUN mkdir -p src/bin crates/selfware-mobile/src && \
     echo "fn main() {}" > src/main.rs && \
     echo "// dummy lib" > src/lib.rs && \
+    echo "// dummy mobile lib" > crates/selfware-mobile/src/lib.rs && \
     echo "fn main() {}" > src/bin/vlm_gen_fixtures.rs && \
     echo "fn main() {}" > src/bin/vlm_bench_run.rs && \
     mkdir -p benches && \
@@ -47,10 +49,11 @@ RUN mkdir -p src/bin && \
     mkdir -p tests/integration && echo "" > tests/integration/mod.rs
 
 # Build dependencies only (this layer will be cached)
-RUN cargo build --release 2>/dev/null || true && rm -rf src benches tests
+RUN cargo build --release 2>/dev/null || true && rm -rf src benches tests crates
 
 # Copy the actual source code
 COPY src ./src
+COPY crates ./crates
 # scripts/ is required at build time: src/tools/page_controller.rs embeds the
 # Playwright bridge via `include_str!("../../scripts/playwright-bridge.js")`,
 # so the file must be in the build context or `cargo build` fails.

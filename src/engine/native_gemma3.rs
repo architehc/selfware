@@ -3079,6 +3079,20 @@ impl NativeGemma3Engine {
         self.reset_kv();
     }
 
+    /// Advise the OS kernel (`MADV_DONTNEED` on Unix) to release clean pages of
+    /// the underlying file-backed `mmap` weight slab so mobile hot-swaps
+    /// immediately return resident memory to iOS Jetsam / Android LMKD.
+    ///
+    /// Safe no-op returning `false` when weights are in-memory (`!is_mmap()`)
+    /// or on Windows.
+    pub fn advise_release_weight_pages(&self) -> bool {
+        if !self.gguf.is_mmap() {
+            return false;
+        }
+        let raw = self.gguf.raw_bytes();
+        super::k_quants::advise_weight_region_dontneed(raw.as_ptr(), raw.len())
+    }
+
     fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
         if let Some(md) = &self.metal_decode {
             md.can_truncate_prefix_losslessly(target_seq_len)
@@ -5213,10 +5227,19 @@ fn resolve_native_thread_count(cfg: &Gemma3Config) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 12)
+    #[cfg(target_os = "android")]
+    {
+        super::k_quants::detect_mobile_pcore_threads(
+            super::hardware_probe::MobileThermalLevel::Nominal,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 12)
+    }
 }
 
 #[inline]
@@ -5789,14 +5812,14 @@ mod tests {
                 NativeCausalModel::compute_backend(&metal_engine),
                 ComputeBackendKind::AppleMetal
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             assert!(
                 metal_engine
                     .gpu
                     .as_ref()
                     .expect("gpu executor")
                     .is_zero_copy(),
-                "mmap GGUF should register zero-copy UMA weight region on macOS"
+                "mmap GGUF should register zero-copy UMA weight region on macOS/iOS"
             );
 
             let metal_gen = metal_engine.generate("abc", &opts).expect("Metal generate");

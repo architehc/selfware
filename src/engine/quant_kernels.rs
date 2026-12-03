@@ -2512,6 +2512,187 @@ pub fn dequantize_kv_rotated_q4_0(packed: &[u8], block_size: usize) -> Result<Ve
     Ok(out)
 }
 
+// ============================================================================
+// Mobile big.LITTLE P-Core Topology Planner & `madvise` Weight Page Release
+// ============================================================================
+
+#[inline]
+fn apply_mobile_thermal_thread_cap(
+    base_pcores: usize,
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    use crate::engine::hardware_probe::MobileThermalLevel;
+    let clamped = base_pcores.clamp(1, 8);
+    match thermal {
+        MobileThermalLevel::Nominal | MobileThermalLevel::Fair => clamped,
+        MobileThermalLevel::Serious => (clamped / 2).max(2).min(clamped),
+        MobileThermalLevel::Critical => 1,
+    }
+}
+
+/// Pure, host-testable Android big.LITTLE P-core count planner.
+///
+/// Given `(cpu_id, capacity)` pairs read from Android
+/// `/sys/devices/system/cpu/cpu*/cpu_capacity` (or fallback
+/// `cpufreq/cpuinfo_max_freq`):
+/// - Finds `max_cap` and retains only Prime + Performance cores satisfying
+///   `cap * 100 >= max_cap * 60` (excluding slow Efficiency cores that stall
+///   parallel matvec barrier synchronization).
+/// - Clamps the mobile thread pool to `1..=8`.
+/// - Under [`MobileThermalLevel::Serious`](crate::engine::hardware_probe::MobileThermalLevel::Serious),
+///   halves the P-core count (minimum `2`, capped by available P-cores).
+/// - Under [`MobileThermalLevel::Critical`](crate::engine::hardware_probe::MobileThermalLevel::Critical),
+///   caps execution to `1` thread.
+pub fn parse_android_pcore_count(
+    cpu_capacities: &[(usize, u32)],
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    let max_cap = cpu_capacities
+        .iter()
+        .map(|&(_, cap)| cap)
+        .max()
+        .unwrap_or(0);
+    if max_cap == 0 {
+        return 1;
+    }
+    let threshold = u64::from(max_cap) * 60;
+    let pcores = cpu_capacities
+        .iter()
+        .filter(|&&(_, cap)| u64::from(cap) * 100 >= threshold)
+        .count();
+    apply_mobile_thermal_thread_cap(pcores, thermal)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn read_cpu_capacities_from_sysfs(sys_cpu_dir: &std::path::Path) -> Vec<(usize, u32)> {
+    let Ok(entries) = std::fs::read_dir(sys_cpu_dir) else {
+        return Vec::new();
+    };
+    let mut capacities = Vec::new();
+    let mut max_freqs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(id_str) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(cpu_id) = id_str.parse::<usize>() else {
+            continue;
+        };
+        let cpu_path = entry.path();
+        if let Ok(raw) = std::fs::read_to_string(cpu_path.join("cpu_capacity")) {
+            if let Ok(cap) = raw.trim().parse::<u32>() {
+                if cap > 0 {
+                    capacities.push((cpu_id, cap));
+                    continue;
+                }
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(cpu_path.join("cpufreq").join("cpuinfo_max_freq"))
+        {
+            if let Ok(freq) = raw.trim().parse::<u32>() {
+                if freq > 0 {
+                    max_freqs.push((cpu_id, freq));
+                }
+            }
+        }
+    }
+    let mut chosen = if !capacities.is_empty() {
+        capacities
+    } else {
+        max_freqs
+    };
+    chosen.sort_unstable_by_key(|&(id, _)| id);
+    chosen
+}
+
+/// Detect the recommended mobile Performance-core thread count for parallel
+/// quantized matvec execution under the given [`MobileThermalLevel`](crate::engine::hardware_probe::MobileThermalLevel).
+///
+/// On Android, inspects `/sys/devices/system/cpu/cpu*/cpu_capacity` (falling
+/// back to `cpufreq/cpuinfo_max_freq`) and delegates to
+/// [`parse_android_pcore_count`]. On other platforms, uses
+/// [`std::thread::available_parallelism`] clamped to `1..=8` with the same
+/// thermal throttling curve.
+pub fn detect_mobile_pcore_threads(
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    #[cfg(target_os = "android")]
+    {
+        let caps = read_cpu_capacities_from_sysfs(std::path::Path::new("/sys/devices/system/cpu"));
+        if !caps.is_empty() {
+            return parse_android_pcore_count(&caps, thermal);
+        }
+    }
+    let avail = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    apply_mobile_thermal_thread_cap(avail, thermal)
+}
+
+/// Advise the OS kernel (`libc::madvise(..., MADV_DONTNEED)` on Unix) that
+/// clean file-backed `mmap` pages in `[ptr .. ptr + len)` can be immediately
+/// reclaimed (for example when hot-swapping between FunctionGemma 270M and
+/// LFM3-1.7B GSQ-RCO under iOS Jetsam / Android LMKD memory pressure).
+///
+/// Operates strictly on the interior page-aligned subspan contained within
+/// `[ptr .. ptr + len)` so neighbouring allocations sharing partial leading or
+/// trailing pages are never disturbed. Returns `true` if `madvise` succeeded on
+/// at least one whole page, and `false` (safe no-op) on Windows, null pointers,
+/// or spans containing no complete OS page.
+///
+/// Note: Callers should pass only read-only file-backed `mmap` weight regions
+/// (never anonymous writable heap memory, which Linux zeroes on `MADV_DONTNEED`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn advise_weight_region_dontneed(ptr: *const u8, len: usize) -> bool {
+    #[cfg(unix)]
+    {
+        if ptr.is_null() || len == 0 {
+            return false;
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps <= 0 {
+            return false;
+        }
+        let page_size = ps as usize;
+        if !page_size.is_power_of_two() || len < page_size {
+            return false;
+        }
+        let start = ptr as usize;
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        let mask = page_size - 1;
+        let Some(aligned_start) = start.checked_add(mask).map(|v| v & !mask) else {
+            return false;
+        };
+        let aligned_end = end & !mask;
+        if aligned_end <= aligned_start {
+            return false;
+        }
+        let aligned_len = aligned_end - aligned_start;
+        // SAFETY: `[aligned_start .. aligned_start + aligned_len)` is a
+        // page-aligned interior subspan of `[ptr .. ptr + len)`. `madvise` with
+        // `MADV_DONTNEED` advises the kernel VM subsystem without dereferencing
+        // memory in userspace; invalid/unmapped addresses return an error code.
+        unsafe {
+            libc::madvise(
+                aligned_start as *mut libc::c_void,
+                aligned_len,
+                libc::MADV_DONTNEED,
+            ) == 0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ptr, len);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2918,5 +3099,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn advise_weight_region_dontneed_and_sysfs_capacity_parsing() {
+        use crate::engine::hardware_probe::MobileThermalLevel;
+
+        // 1. Null and tiny spans always safely no-op and return false.
+        assert!(!advise_weight_region_dontneed(std::ptr::null(), 65_536));
+        let tiny = [0xABu8; 64];
+        assert!(!advise_weight_region_dontneed(tiny.as_ptr(), 0));
+        assert!(!advise_weight_region_dontneed(tiny.as_ptr(), tiny.len()));
+
+        // 2. Real read-only file-backed mmap region returns true on Unix and preserves
+        //    file contents when subsequently faulted back in from disk.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("weights.bin");
+            let payload: Vec<u8> = (0..(64 * 1024usize))
+                .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+                .collect();
+            std::fs::write(&path, &payload).expect("write weight file");
+            let file = std::fs::File::open(&path).expect("open weight file");
+            let map_ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    payload.len(),
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(map_ptr, libc::MAP_FAILED, "mmap failed");
+
+            let advised = advise_weight_region_dontneed(map_ptr as *const u8, payload.len());
+            assert!(advised, "madvise MADV_DONTNEED should succeed on file mmap");
+
+            // Reading back after MADV_DONTNEED cleanly faults original file pages back.
+            let mapped_slice =
+                unsafe { std::slice::from_raw_parts(map_ptr as *const u8, payload.len()) };
+            assert_eq!(mapped_slice, payload.as_slice());
+
+            let rc = unsafe { libc::munmap(map_ptr, payload.len()) };
+            assert_eq!(rc, 0, "munmap failed");
+        }
+
+        // 3. Synthetic Android sysfs `/sys/devices/system/cpu` directory parsing
+        //    (both EAS `cpu_capacity` and `cpufreq/cpuinfo_max_freq` fallback).
+        let sys_dir = tempfile::tempdir().expect("sysfs tempdir");
+        // Ignore non-CPU directories like `cpufreq` / `cpuidle`.
+        std::fs::create_dir_all(sys_dir.path().join("cpuidle")).unwrap();
+        let sd8g3_caps = [
+            (0usize, 410u32),
+            (1, 410),
+            (2, 820),
+            (3, 820),
+            (4, 880),
+            (5, 880),
+            (6, 880),
+            (7, 1024),
+        ];
+        for (cpu_id, cap) in sd8g3_caps {
+            let dir = sys_dir.path().join(format!("cpu{cpu_id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpu_capacity"), format!("{cap}\n")).unwrap();
+        }
+        let parsed = read_cpu_capacities_from_sysfs(sys_dir.path());
+        assert_eq!(parsed, sd8g3_caps);
+        assert_eq!(
+            parse_android_pcore_count(&parsed, MobileThermalLevel::Nominal),
+            6
+        );
+
+        // Fallback to `cpufreq/cpuinfo_max_freq` when `cpu_capacity` is absent.
+        let freq_dir = tempfile::tempdir().expect("freq tempdir");
+        let tensor_g4_freqs = [
+            (0usize, 1_800_000u32),
+            (1, 1_800_000),
+            (2, 1_800_000),
+            (3, 1_800_000),
+            (4, 2_600_000),
+            (5, 2_600_000),
+            (6, 2_600_000),
+            (7, 3_100_000),
+        ];
+        for (cpu_id, khz) in tensor_g4_freqs {
+            let dir = freq_dir.path().join(format!("cpu{cpu_id}")).join("cpufreq");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpuinfo_max_freq"), format!("{khz}\n")).unwrap();
+        }
+        let parsed_freq = read_cpu_capacities_from_sysfs(freq_dir.path());
+        assert_eq!(parsed_freq, tensor_g4_freqs);
+        assert_eq!(
+            parse_android_pcore_count(&parsed_freq, MobileThermalLevel::Nominal),
+            4
+        );
     }
 }
