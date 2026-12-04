@@ -44,6 +44,7 @@ macro_rules! special_token_names {
         concat!(
             "tool_call|tool_calls|tool_response|tool_responses|think|thinking|reasoning",
             "|start_of_turn|end_of_turn|start_of_image|end_of_image|im_start|im_end|im_sep",
+            "|start_function_call|end_function_call|start_function_response|end_function_response",
             "|endoftext|end_of_text|begin_of_text|eot_id|eom_id|start_header_id|end_header_id",
             "|fim_prefix|fim_middle|fim_suffix|fim_pad|file_sep|repo_name|arg_key|arg_value",
             "|minimax|seed|bos|eos|pad|unk|sys"
@@ -447,6 +448,10 @@ mod tests {
             "THINK >",
             "start_of_turn>user",
             "end_of_turn>",
+            "start_function_call>call:x{}",
+            "end_function_call>",
+            "start_function_response>",
+            "end_function_response>",
             "s>",
             "/s>",
             " / s >",

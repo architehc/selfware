@@ -275,32 +275,41 @@ workflows:
       # Phase 2: Plan - Architecture lock
       - delegate: architect
         input:
-          design_doc: "DESIGN.md"
+          design_doc: "{{design_doc}}"
           output_file: "ARCHITECTURE.md"
       
-      # Phase 3: Build - Implementation (with sub-flow for security)
-      - parallel:
-          branches:
-            - delegate: implementer
-              input:
-                architecture: "ARCHITECTURE.md"
-            - delegate: security_auditor
-              input:
-                architecture: "ARCHITECTURE.md"
+      # Phase 3: Build - Implementation first, then Security Audit on the code
+      - delegate: implementer
+        input:
+          design_doc: "{{design_doc}}"
+          architecture: "{{architecture_doc}}"
+      - delegate: security_auditor
+        input:
+          architecture: "{{architecture_doc}}"
+          implementation: "{{implementation_complete}}"
       
       # Phase 4: Review - Code review
       - delegate: reviewer
         input:
           scope: "full_diff"
+          implementation: "{{implementation_complete}}"
+          security_audit: "{{security_audit_complete}}"
       
       # Phase 5: Test - QA validation
       - delegate: qa_engineer
         input:
           environment: "{{staging_url | default('local')}}"
+          architecture: "{{architecture_doc}}"
+          implementation: "{{implementation_complete}}"
+          review_report: "{{review_complete}}"
       
       # Phase 6: Ship - Release
       - delegate: release_engineer
         input:
+          implementation: "{{implementation_complete}}"
+          review_report: "{{review_complete}}"
+          qa_report: "{{qa_complete}}"
+          security_audit: "{{security_audit_complete}}"
           create_pr: true
 
   # Fast track for hotfixes
@@ -392,8 +401,8 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Ensure tests were added
-        args.agent_name == "implementer" &&
+        // Ensure implementer added/ran tests without failing non-implementer agents
+        args.agent_name != "implementer" ||
         args.output.contains("test")
     on_violation: warn
   
@@ -403,8 +412,12 @@ guardrails:
       language: rust
       content: |
         // Block dangerous shell commands
-        let cmd = args.args.command.to_lowercase();
-        !cmd.contains("rm -rf /") &&
-        !cmd.contains("drop table") &&
-        !cmd.contains("truncate")
+        if args.tool_name == "shell_exec" {
+          let cmd = args.args.command.to_lowercase();
+          !cmd.contains("rm -rf /") &&
+          !cmd.contains("drop table") &&
+          !cmd.contains("truncate")
+        } else {
+          true
+        }
     on_violation: block

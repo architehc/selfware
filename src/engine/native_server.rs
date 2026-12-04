@@ -33,7 +33,7 @@
 //!     [`crate::tool_parser::parse_tool_calls`] and real token-by-token SSE
 //!     streaming ending with `data: [DONE]`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -174,6 +174,14 @@ pub struct NativeChatMessage {
     pub role: String,
     /// Plain-text content of the message.
     pub content: String,
+    /// Optional function/participant name (used to render FunctionGemma
+    /// `<start_function_response>response:<name>{...}<end_function_response>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional OpenAI `tool_call_id` associating a `"tool"` response with its
+    /// originating assistant tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl NativeChatMessage {
@@ -182,7 +190,21 @@ impl NativeChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            name: None,
+            tool_call_id: None,
         }
+    }
+
+    /// Attach an explicit function or participant name to this message.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Attach a `tool_call_id` to this message.
+    pub fn with_tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
+        self.tool_call_id = Some(tool_call_id.into());
+        self
     }
 }
 
@@ -439,12 +461,24 @@ fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
             }
             "tool" => {
                 out.push_str("<start_of_turn>user\n");
-                if msg.content.contains("<start_function_response>") {
+                if msg
+                    .content
+                    .trim_start()
+                    .starts_with("<start_function_response>")
+                {
                     out.push_str(&msg.content);
                 } else {
-                    out.push_str("<start_function_response>response:tool{result:<escape>");
-                    write_fg_escaped(&mut out, &msg.content);
-                    out.push_str("<escape>}<end_function_response>");
+                    let fn_name = msg
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_safe_fg_tool_name(s))
+                        .unwrap_or("tool");
+                    out.push_str("<start_function_response>response:");
+                    out.push_str(fn_name);
+                    out.push_str("{result:");
+                    write_fg_string(&mut out, &msg.content);
+                    out.push_str("}<end_function_response>");
                 }
                 out.push_str("<end_of_turn>\n");
             }
@@ -467,7 +501,8 @@ fn write_functiongemma_declaration(out: &mut String, tool: &Value) {
     let Some(name) = func
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| is_safe_fg_tool_name(s))
     else {
         return;
     };
@@ -477,10 +512,10 @@ fn write_functiongemma_declaration(out: &mut String, tool: &Value) {
         .unwrap_or("");
 
     out.push_str("<start_function_declaration>declaration:");
-    out.push_str(name.trim());
-    out.push_str("{description:<escape>");
-    write_fg_escaped(out, description);
-    out.push_str("<escape>,parameters:");
+    out.push_str(name);
+    out.push_str("{description:");
+    write_fg_string(out, description);
+    out.push_str(",parameters:");
     match func.get("parameters") {
         Some(params) if !params.is_null() => write_fg_schema_value(out, params),
         _ => out.push_str("{}"),
@@ -488,11 +523,55 @@ fn write_functiongemma_declaration(out: &mut String, tool: &Value) {
     out.push_str("}<end_function_declaration>");
 }
 
-fn write_fg_escaped(out: &mut String, text: &str) {
-    if text.contains("<escape>") {
-        out.push_str(&text.replace("<escape>", "&lt;escape&gt;"));
-    } else {
+fn is_safe_fg_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && !contains_fg_special_tag(name)
+        && !name
+            .chars()
+            .any(|c| c == '{' || c == '}' || c.is_control() || c.is_whitespace())
+}
+
+fn contains_fg_special_tag(text: &str) -> bool {
+    text.contains("<escape>")
+        || text.contains("<start_of_turn>")
+        || text.contains("<end_of_turn>")
+        || text.contains("<start_function_call>")
+        || text.contains("<end_function_call>")
+        || text.contains("<start_function_declaration>")
+        || text.contains("<end_function_declaration>")
+        || text.contains("<start_function_response>")
+        || text.contains("<end_function_response>")
+        || text.contains("<bos>")
+        || text.contains("<eos>")
+}
+
+fn write_fg_string(out: &mut String, text: &str) {
+    if !contains_fg_special_tag(text) {
+        out.push_str("<escape>");
         out.push_str(text);
+        out.push_str("<escape>");
+    } else if let Ok(json_str) = serde_json::to_string(text) {
+        // Escape `<` as `\u003c` so `SpecialTokenTrie` never matches control
+        // tokens inside JSON-quoted values while `tool_parser` / `json.loads`
+        // decode `\u003c` losslessly back to `<`.
+        out.push_str(&json_str.replace('<', "\\u003c"));
+    } else {
+        out.push_str("\"\"");
+    }
+}
+
+fn is_fg_unquoted_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn write_fg_key(out: &mut String, key: &str) {
+    if is_fg_unquoted_key(key) {
+        out.push_str(key);
+    } else {
+        write_fg_string(out, key);
     }
 }
 
@@ -507,26 +586,35 @@ fn write_fg_schema_value(out: &mut String, val: &Value) {
         if idx > 0 {
             out.push(',');
         }
-        out.push_str(key);
+        write_fg_key(out, key);
         out.push(':');
         match key.as_str() {
-            "type" => {
-                if let Some(ty) = value.as_str() {
-                    out.push_str("<escape>");
-                    write_fg_escaped(out, &ty.to_ascii_uppercase());
-                    out.push_str("<escape>");
-                } else {
-                    write_fg_value(out, value);
+            "type" => match value {
+                Value::String(ty) => write_fg_string(out, &ty.to_ascii_uppercase()),
+                Value::Array(items) => {
+                    out.push('[');
+                    for (i_idx, item) in items.iter().enumerate() {
+                        if i_idx > 0 {
+                            out.push(',');
+                        }
+                        if let Some(ty) = item.as_str() {
+                            write_fg_string(out, &ty.to_ascii_uppercase());
+                        } else {
+                            write_fg_value(out, item);
+                        }
+                    }
+                    out.push(']');
                 }
-            }
-            "properties" => {
+                _ => write_fg_value(out, value),
+            },
+            "properties" | "$defs" | "definitions" | "patternProperties" | "dependentSchemas" => {
                 if let Some(props) = value.as_object() {
                     out.push('{');
                     for (p_idx, (prop_name, prop_schema)) in props.iter().enumerate() {
                         if p_idx > 0 {
                             out.push(',');
                         }
-                        out.push_str(prop_name);
+                        write_fg_key(out, prop_name);
                         out.push(':');
                         write_fg_schema_value(out, prop_schema);
                     }
@@ -535,7 +623,45 @@ fn write_fg_schema_value(out: &mut String, val: &Value) {
                     write_fg_value(out, value);
                 }
             }
-            "items" | "additionalProperties" if value.is_object() => {
+            "items" => match value {
+                Value::Object(_) => write_fg_schema_value(out, value),
+                Value::Array(items) => {
+                    out.push('[');
+                    for (i_idx, item) in items.iter().enumerate() {
+                        if i_idx > 0 {
+                            out.push(',');
+                        }
+                        write_fg_schema_value(out, item);
+                    }
+                    out.push(']');
+                }
+                _ => write_fg_value(out, value),
+            },
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                if let Some(items) = value.as_array() {
+                    out.push('[');
+                    for (i_idx, item) in items.iter().enumerate() {
+                        if i_idx > 0 {
+                            out.push(',');
+                        }
+                        write_fg_schema_value(out, item);
+                    }
+                    out.push(']');
+                } else {
+                    write_fg_value(out, value);
+                }
+            }
+            "additionalProperties"
+            | "additionalItems"
+            | "unevaluatedProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains"
+            | "propertyNames"
+                if value.is_object() =>
+            {
                 write_fg_schema_value(out, value);
             }
             _ => write_fg_value(out, value),
@@ -549,11 +675,7 @@ fn write_fg_value(out: &mut String, val: &Value) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            out.push_str("<escape>");
-            write_fg_escaped(out, s);
-            out.push_str("<escape>");
-        }
+        Value::String(s) => write_fg_string(out, s),
         Value::Array(items) => {
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
@@ -570,7 +692,7 @@ fn write_fg_value(out: &mut String, val: &Value) {
                 if idx > 0 {
                     out.push(',');
                 }
-                out.push_str(key);
+                write_fg_key(out, key);
                 out.push(':');
                 write_fg_value(out, value);
             }
@@ -1243,6 +1365,10 @@ struct OpenAiInputMessage {
     #[serde(default)]
     content: Value,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
     tool_calls: Option<Vec<Value>>,
 }
 
@@ -1431,18 +1557,28 @@ fn format_historical_tool_calls(arch: &str, tool_calls: &[Value]) -> String {
     let mut out = String::new();
     for call in tool_calls {
         let func = call.get("function").unwrap_or(call);
-        let Some(name) = func.get("name").and_then(Value::as_str) else {
+        let Some(name) = func
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let raw_args = func.get("arguments");
         let parsed_args = match raw_args {
             Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-                .unwrap_or_else(|_| Value::Object(Default::default())),
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| Value::Object(Default::default())),
             Some(v @ Value::Object(_)) => v.clone(),
             _ => Value::Object(Default::default()),
         };
 
         if is_gemma {
+            if !is_safe_fg_tool_name(name) {
+                continue;
+            }
             out.push_str("<start_function_call>call:");
             out.push_str(name);
             write_fg_value(&mut out, &parsed_args);
@@ -1461,29 +1597,69 @@ fn format_historical_tool_calls(arch: &str, tool_calls: &[Value]) -> String {
 }
 
 fn normalize_input_messages(arch: &str, input: &[OpenAiInputMessage]) -> Vec<NativeChatMessage> {
-    input
-        .iter()
-        .map(|msg| {
-            let mut text = extract_content_text(&msg.content);
-            if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
-                let rendered = format_historical_tool_calls(arch, calls);
-                if !rendered.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&rendered);
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::with_capacity(input.len());
+
+    for msg in input {
+        let mut text = extract_content_text(&msg.content);
+        if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
+            for call in calls {
+                let call_id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let func = call.get("function").unwrap_or(call);
+                let fn_name = func
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(id), Some(name)) = (call_id, fn_name) {
+                    call_id_to_name.insert(id.to_string(), name.to_string());
                 }
             }
-            NativeChatMessage {
-                role: msg.role.clone(),
-                content: text,
+            let rendered = format_historical_tool_calls(arch, calls);
+            if !rendered.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&rendered);
             }
-        })
-        .collect()
+        }
+
+        let tool_call_id = msg
+            .tool_call_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let resolved_name = msg
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_id_to_name.get(id).cloned())
+            });
+
+        out.push(NativeChatMessage {
+            role: msg.role.clone(),
+            content: text,
+            name: resolved_name,
+            tool_call_id,
+        });
+    }
+
+    out
 }
 
 fn contains_tool_call_marker(text: &str) -> bool {
     text.contains("<start_function_call>")
+        || text.contains("<end_function_call>")
         || text.contains("<tool_call>")
         || text.contains("<|content_invoke_tool_json|>")
         || text.contains("<tool>")
@@ -1688,10 +1864,13 @@ async fn chat_completions_handler(
     let messages = normalize_input_messages(&state.meta.architecture, &req.messages);
     let tools_supplied =
         !matches!(tool_choice, NativeToolChoice::None) && has_non_empty_tools(req.tools.as_ref());
-    let buffer_for_tool_extraction = matches!(
-        tool_choice,
-        NativeToolChoice::Required | NativeToolChoice::Function(_)
-    );
+    let sse_mode = match &tool_choice {
+        NativeToolChoice::None => SseToolExtractionMode::Skip,
+        NativeToolChoice::Required | NativeToolChoice::Function(_) => {
+            SseToolExtractionMode::FullBuffer
+        }
+        NativeToolChoice::Auto => SseToolExtractionMode::AutoLookahead { tools_supplied },
+    };
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
@@ -1762,7 +1941,7 @@ async fn chat_completions_handler(
             completion_id,
             created,
             response_model,
-            buffer_for_tool_extraction,
+            sse_mode,
         );
         return Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
@@ -1868,16 +2047,575 @@ async fn chat_completions_handler(
     (StatusCode::OK, Json(response)).into_response()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseToolExtractionMode {
+    Skip,
+    FullBuffer,
+    AutoLookahead { tools_supplied: bool },
+}
+
+const SSE_LT_TOOL_OPENERS: &[&str] = &[
+    "<start_function_call>",
+    "<end_function_call>",
+    "<tool_call>",
+    "<|content_invoke_tool_json|>",
+    "<tool>",
+    "<function=",
+    "<|tool_call_begin|>",
+    "<｜tool▁call▁begin｜>",
+    "<|DSML|invoke",
+    "<｜DSML｜invoke",
+    "<|open|>call ",
+    "<｜tool▁calls▁begin｜>",
+    "<|tool_calls_begin|>",
+    "<｜DSML｜function_calls>",
+    "<|DSML|function_calls>",
+    "<|open|>tools",
+];
+
+fn is_fg_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn find_bare_call_opener(buf: &str, prev_char_is_ident: bool) -> Option<usize> {
+    let mut cursor = 0usize;
+    while let Some(rel) = buf[cursor..].find("call:") {
+        let abs = cursor + rel;
+        let boundary_ok = if abs == 0 {
+            !prev_char_is_ident
+        } else {
+            buf[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| !is_fg_ident_char(prev))
+        };
+        if !boundary_ok {
+            cursor = abs + "call:".len();
+            continue;
+        }
+        let after_call = &buf[abs + "call:".len()..];
+        let name_len = after_call
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        let tool_name = &after_call[..name_len];
+        let valid_name = !tool_name.is_empty()
+            && (tool_name.as_bytes()[0].is_ascii_alphabetic() || tool_name.as_bytes()[0] == b'_');
+        if valid_name {
+            let after_name = &after_call[name_len..];
+            let ws_len = after_name.len() - after_name.trim_start().len();
+            if after_name[ws_len..].starts_with('{') {
+                return Some(abs);
+            }
+        }
+        cursor = abs + "call:".len();
+    }
+    None
+}
+
+fn find_auto_opener(buf: &str, prev_char_is_ident: bool) -> Option<usize> {
+    let lt_pos = SSE_LT_TOOL_OPENERS
+        .iter()
+        .filter_map(|marker| buf.find(marker))
+        .min();
+    match (lt_pos, find_bare_call_opener(buf, prev_char_is_ident)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn safe_flush_len_for_auto_lookahead(buf: &str, prev_char_is_ident: bool) -> usize {
+    let mut hold_from = buf.len();
+
+    let lt_scan_start = buf.floor_char_boundary(buf.len().saturating_sub(48));
+    for (rel, _) in buf[lt_scan_start..].match_indices('<') {
+        let abs = lt_scan_start + rel;
+        let suffix = &buf[abs..];
+        if SSE_LT_TOOL_OPENERS.iter().any(|op| op.starts_with(suffix)) {
+            hold_from = hold_from.min(abs);
+            break;
+        }
+    }
+
+    for prefix_len in (1..="call".len()).rev() {
+        if buf.len() >= prefix_len {
+            let abs = buf.len() - prefix_len;
+            if buf.is_char_boundary(abs) && "call:".starts_with(&buf[abs..]) {
+                let boundary_ok = if abs == 0 {
+                    !prev_char_is_ident
+                } else {
+                    buf[..abs]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !is_fg_ident_char(c))
+                };
+                if boundary_ok {
+                    hold_from = hold_from.min(abs);
+                }
+            }
+        }
+    }
+
+    let mut cursor = 0usize;
+    while let Some(rel) = buf[cursor..].find("call:") {
+        let abs = cursor + rel;
+        let boundary_ok = if abs == 0 {
+            !prev_char_is_ident
+        } else {
+            buf[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !is_fg_ident_char(c))
+        };
+        if boundary_ok {
+            let after_call = &buf[abs + "call:".len()..];
+            if after_call.is_empty() {
+                hold_from = hold_from.min(abs);
+            } else {
+                let name_len = after_call
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    .count();
+                let name = &after_call[..name_len];
+                let valid_name = !name.is_empty()
+                    && (name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_');
+                if valid_name && after_call[name_len..].trim().is_empty() {
+                    hold_from = hold_from.min(abs);
+                }
+            }
+        }
+        cursor = abs + "call:".len();
+    }
+
+    hold_from
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkdownFenceKind {
+    Backtick,
+    Tilde,
+}
+
+impl MarkdownFenceKind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Backtick => "```",
+            Self::Tilde => "~~~",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoLookaheadStep {
+    flush_len: usize,
+    enter_tool_capture: bool,
+    prev_char_is_ident: bool,
+    at_line_indent: bool,
+    in_fence: Option<MarkdownFenceKind>,
+}
+
+fn advance_auto_lookahead_tracking(slice: &str, prev_ident: &mut bool, line_indent: &mut bool) {
+    if let Some(last) = slice.chars().next_back() {
+        *prev_ident = is_fg_ident_char(last);
+    }
+    for ch in slice.chars() {
+        if ch == '\n' {
+            *line_indent = true;
+        } else if !ch.is_whitespace() {
+            *line_indent = false;
+        }
+    }
+}
+
+fn find_non_markdown_end(
+    buf: &str,
+    start: usize,
+    initial_line_indent: bool,
+    at_eof: bool,
+) -> usize {
+    let mut scan = start;
+    let mut scan_indent = initial_line_indent;
+    while scan < buf.len() {
+        let nl_rel = buf[scan..].find('\n');
+        let line_end = nl_rel.map(|i| scan + i + 1).unwrap_or(buf.len());
+        let line = &buf[scan..line_end];
+        if scan_indent {
+            let ws = line.len()
+                - line
+                    .trim_start_matches(|c: char| c.is_whitespace() && c != '\n')
+                    .len();
+            let after = &line[ws..];
+            if after.starts_with("```")
+                || after.starts_with("~~~")
+                || (nl_rel.is_none()
+                    && !at_eof
+                    && !after.is_empty()
+                    && ("```".starts_with(after) || "~~~".starts_with(after)))
+            {
+                return scan + ws;
+            }
+        }
+        if let Some(bt_rel) = line.find('`') {
+            return scan + bt_rel;
+        }
+        scan = line_end;
+        scan_indent = nl_rel.is_some();
+    }
+    buf.len()
+}
+
+fn step_auto_lookahead(
+    buf: &str,
+    mut prev_ident: bool,
+    mut line_indent: bool,
+    mut fence: Option<MarkdownFenceKind>,
+    at_eof: bool,
+) -> AutoLookaheadStep {
+    let mut pos = 0usize;
+    let mut enter_tool_capture = false;
+
+    while pos < buf.len() {
+        if let Some(fence_kind) = fence {
+            let marker = fence_kind.marker();
+            if !line_indent {
+                let line_end = buf[pos..]
+                    .find('\n')
+                    .map(|i| pos + i + 1)
+                    .unwrap_or(buf.len());
+                advance_auto_lookahead_tracking(
+                    &buf[pos..line_end],
+                    &mut prev_ident,
+                    &mut line_indent,
+                );
+                pos = line_end;
+                continue;
+            }
+
+            if let Some(nl_rel) = buf[pos..].find('\n') {
+                let line_end = pos + nl_rel + 1;
+                let line = &buf[pos..line_end];
+                let trimmed = line.trim_start();
+                if trimmed.starts_with(marker) {
+                    advance_auto_lookahead_tracking(line, &mut prev_ident, &mut line_indent);
+                    fence = None;
+                    pos = line_end;
+                    continue;
+                }
+                if crate::tool_parser::TOOL_CALL_OPENERS
+                    .iter()
+                    .any(|o| trimmed.starts_with(o))
+                {
+                    let mut scan = line_end;
+                    let mut closed_at = None;
+                    while scan < buf.len() {
+                        let next_nl = buf[scan..].find('\n');
+                        let next_end = next_nl.map(|i| scan + i + 1).unwrap_or(buf.len());
+                        let next_line = &buf[scan..next_end];
+                        if next_line.trim_start().starts_with(marker)
+                            && (next_nl.is_some() || at_eof)
+                        {
+                            closed_at = Some(next_end);
+                            break;
+                        }
+                        scan = next_end;
+                    }
+                    if let Some(close_end) = closed_at {
+                        advance_auto_lookahead_tracking(
+                            &buf[pos..close_end],
+                            &mut prev_ident,
+                            &mut line_indent,
+                        );
+                        fence = None;
+                        pos = close_end;
+                        continue;
+                    }
+                    if at_eof {
+                        enter_tool_capture = true;
+                    }
+                    break;
+                }
+                advance_auto_lookahead_tracking(line, &mut prev_ident, &mut line_indent);
+                pos = line_end;
+                continue;
+            }
+
+            let rest = &buf[pos..];
+            let trimmed = rest.trim_start();
+            if trimmed.is_empty() {
+                if at_eof {
+                    advance_auto_lookahead_tracking(rest, &mut prev_ident, &mut line_indent);
+                    pos = buf.len();
+                    continue;
+                }
+                break;
+            }
+            if trimmed.starts_with(marker) {
+                if at_eof {
+                    advance_auto_lookahead_tracking(rest, &mut prev_ident, &mut line_indent);
+                    fence = None;
+                    pos = buf.len();
+                    continue;
+                }
+                break;
+            }
+            if marker.starts_with(trimmed) {
+                if at_eof {
+                    advance_auto_lookahead_tracking(rest, &mut prev_ident, &mut line_indent);
+                    pos = buf.len();
+                    continue;
+                }
+                break;
+            }
+            if crate::tool_parser::TOOL_CALL_OPENERS
+                .iter()
+                .any(|o| trimmed.starts_with(o))
+            {
+                if at_eof {
+                    enter_tool_capture = true;
+                }
+                break;
+            }
+            if crate::tool_parser::TOOL_CALL_OPENERS
+                .iter()
+                .any(|o| o.starts_with(trimmed))
+            {
+                if at_eof {
+                    advance_auto_lookahead_tracking(rest, &mut prev_ident, &mut line_indent);
+                    pos = buf.len();
+                    continue;
+                }
+                break;
+            }
+            advance_auto_lookahead_tracking(rest, &mut prev_ident, &mut line_indent);
+            pos = buf.len();
+            continue;
+        }
+
+        let nl_rel = buf[pos..].find('\n');
+        let line_end = nl_rel.map(|i| pos + i + 1).unwrap_or(buf.len());
+        let line = &buf[pos..line_end];
+        let line_has_nl = nl_rel.is_some();
+
+        if line_indent {
+            let ws_len = line.len()
+                - line
+                    .trim_start_matches(|c: char| c.is_whitespace() && c != '\n')
+                    .len();
+            let after_ws = &line[ws_len..];
+            if after_ws.is_empty() || after_ws == "\n" {
+                advance_auto_lookahead_tracking(line, &mut prev_ident, &mut line_indent);
+                pos = line_end;
+                continue;
+            }
+            if after_ws.starts_with("```") {
+                advance_auto_lookahead_tracking(line, &mut prev_ident, &mut line_indent);
+                fence = Some(MarkdownFenceKind::Backtick);
+                pos = line_end;
+                continue;
+            }
+            if after_ws.starts_with("~~~") {
+                advance_auto_lookahead_tracking(line, &mut prev_ident, &mut line_indent);
+                fence = Some(MarkdownFenceKind::Tilde);
+                pos = line_end;
+                continue;
+            }
+            if !line_has_nl
+                && !at_eof
+                && ("~~~".starts_with(after_ws) || "```".starts_with(after_ws))
+            {
+                if ws_len > 0 {
+                    advance_auto_lookahead_tracking(
+                        &line[..ws_len],
+                        &mut prev_ident,
+                        &mut line_indent,
+                    );
+                    pos += ws_len;
+                }
+                break;
+            }
+        }
+
+        if let Some(bt_rel) = line.find('`') {
+            let before_bt = &buf[pos..pos + bt_rel];
+            if let Some(opener_rel) = find_auto_opener(before_bt, prev_ident) {
+                advance_auto_lookahead_tracking(
+                    &before_bt[..opener_rel],
+                    &mut prev_ident,
+                    &mut line_indent,
+                );
+                pos += opener_rel;
+                enter_tool_capture = true;
+                break;
+            }
+            advance_auto_lookahead_tracking(before_bt, &mut prev_ident, &mut line_indent);
+            pos += bt_rel;
+
+            let bytes = buf.as_bytes();
+            let open_start = pos;
+            let mut scan = pos;
+            while scan < line_end && bytes[scan] == b'`' {
+                scan += 1;
+            }
+            let run = scan - open_start;
+            if scan == line_end && !line_has_nl && !at_eof {
+                break;
+            }
+
+            let mut j = scan;
+            let mut closed: Option<usize> = None;
+            let mut uncertain_eof = false;
+            while j < line_end {
+                if bytes[j] == b'`' {
+                    let close_start = j;
+                    while j < line_end && bytes[j] == b'`' {
+                        j += 1;
+                    }
+                    if j - close_start == run {
+                        if j == line_end && !line_has_nl && !at_eof {
+                            uncertain_eof = true;
+                            break;
+                        }
+                        closed = Some(j);
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+
+            if let Some(close_end) = closed {
+                advance_auto_lookahead_tracking(
+                    &buf[open_start..close_end],
+                    &mut prev_ident,
+                    &mut line_indent,
+                );
+                pos = close_end;
+                continue;
+            }
+            if uncertain_eof || (!line_has_nl && !at_eof) {
+                break;
+            }
+            advance_auto_lookahead_tracking(
+                &buf[open_start..scan],
+                &mut prev_ident,
+                &mut line_indent,
+            );
+            pos = scan;
+            continue;
+        }
+
+        let no_md_end = find_non_markdown_end(buf, pos, line_indent, at_eof);
+        let plain = &buf[pos..no_md_end];
+        if let Some(opener_rel) = find_auto_opener(plain, prev_ident) {
+            advance_auto_lookahead_tracking(
+                &plain[..opener_rel],
+                &mut prev_ident,
+                &mut line_indent,
+            );
+            pos += opener_rel;
+            enter_tool_capture = true;
+            break;
+        }
+
+        let safe_len = if at_eof || no_md_end < buf.len() {
+            plain.len()
+        } else {
+            safe_flush_len_for_auto_lookahead(plain, prev_ident)
+        };
+        if safe_len > 0 {
+            advance_auto_lookahead_tracking(&plain[..safe_len], &mut prev_ident, &mut line_indent);
+            pos += safe_len;
+        }
+        if safe_len < plain.len() {
+            break;
+        }
+    }
+
+    AutoLookaheadStep {
+        flush_len: pos,
+        enter_tool_capture,
+        prev_char_is_ident: prev_ident,
+        at_line_indent: line_indent,
+        in_fence: fence,
+    }
+}
+
 struct SseStreamState {
     rx: mpsc::UnboundedReceiver<StreamTokenEvent>,
     _cancel_guard: CancelOnDrop,
     id: String,
     created: u64,
     model: String,
-    buffer_for_tool_extraction: bool,
+    mode: SseToolExtractionMode,
+    pending_buf: String,
+    prev_char_is_ident: bool,
+    at_line_indent: bool,
+    in_fence: Option<MarkdownFenceKind>,
+    in_tool_capture: bool,
     sent_role: bool,
     pending_events: VecDeque<Event>,
     finished: bool,
+}
+
+fn make_sse_content_chunk(st: &SseStreamState, content: &str) -> Value {
+    json!({
+        "id": st.id,
+        "object": "chat.completion.chunk",
+        "created": st.created,
+        "model": st.model,
+        "choices": [{
+            "index": 0,
+            "delta": { "content": content },
+            "finish_reason": Value::Null,
+        }],
+    })
+}
+
+fn queue_extracted_sse_chunks(
+    st: &mut SseStreamState,
+    raw_text: &str,
+    tools_supplied: bool,
+    finish_reason: &mut String,
+) {
+    let (content, tool_calls) = extract_openai_tool_calls(raw_text, tools_supplied);
+    if !content.is_empty() {
+        let content_chunk = make_sse_content_chunk(st, &content);
+        st.pending_events
+            .push_back(Event::default().data(content_chunk.to_string()));
+    }
+    if let Some(calls) = tool_calls {
+        *finish_reason = "tool_calls".to_string();
+        let delta_calls: Vec<Value> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, call)| {
+                json!({
+                    "index": idx,
+                    "id": call.id,
+                    "type": call.call_type,
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    }
+                })
+            })
+            .collect();
+        let tool_chunk = json!({
+            "id": st.id,
+            "object": "chat.completion.chunk",
+            "created": st.created,
+            "model": st.model,
+            "choices": [{
+                "index": 0,
+                "delta": { "tool_calls": delta_calls },
+                "finish_reason": Value::Null,
+            }],
+        });
+        st.pending_events
+            .push_back(Event::default().data(tool_chunk.to_string()));
+    }
 }
 
 fn build_sse_stream(
@@ -1886,7 +2624,7 @@ fn build_sse_stream(
     id: String,
     created: u64,
     model: String,
-    buffer_for_tool_extraction: bool,
+    mode: SseToolExtractionMode,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
     let initial = SseStreamState {
         rx,
@@ -1894,144 +2632,171 @@ fn build_sse_stream(
         id,
         created,
         model,
-        buffer_for_tool_extraction,
+        mode,
+        pending_buf: String::new(),
+        prev_char_is_ident: false,
+        at_line_indent: true,
+        in_fence: None,
+        in_tool_capture: false,
         sent_role: false,
         pending_events: VecDeque::new(),
         finished: false,
     };
 
     stream::unfold(initial, |mut st| async move {
-        if let Some(ev) = st.pending_events.pop_front() {
-            return Some((Ok(ev), st));
-        }
+        loop {
+            if let Some(ev) = st.pending_events.pop_front() {
+                return Some((Ok(ev), st));
+            }
 
-        if st.finished {
-            return None;
-        }
+            if st.finished {
+                return None;
+            }
 
-        if !st.sent_role {
-            st.sent_role = true;
-            let role_chunk = json!({
-                "id": st.id,
-                "object": "chat.completion.chunk",
-                "created": st.created,
-                "model": st.model,
-                "choices": [{
-                    "index": 0,
-                    "delta": { "role": "assistant" },
-                    "finish_reason": Value::Null,
-                }],
-            });
-            return Some((Ok(Event::default().data(role_chunk.to_string())), st));
-        }
-
-        match st.rx.recv().await {
-            Some(StreamTokenEvent::Piece(piece)) => {
-                let chunk = json!({
+            if !st.sent_role {
+                st.sent_role = true;
+                let role_chunk = json!({
                     "id": st.id,
                     "object": "chat.completion.chunk",
                     "created": st.created,
                     "model": st.model,
                     "choices": [{
                         "index": 0,
-                        "delta": { "content": piece },
+                        "delta": { "role": "assistant" },
                         "finish_reason": Value::Null,
                     }],
                 });
-                Some((Ok(Event::default().data(chunk.to_string())), st))
+                return Some((Ok(Event::default().data(role_chunk.to_string())), st));
             }
-            Some(StreamTokenEvent::Finished(res, prefix_cache_hit_tokens)) => {
-                let mut finish_reason = if res.finish_reason.trim().is_empty() {
-                    "stop".to_string()
-                } else {
-                    res.finish_reason.clone()
-                };
 
-                if st.buffer_for_tool_extraction {
-                    let (content, tool_calls) = extract_openai_tool_calls(&res.text, true);
-                    if !content.is_empty() {
-                        let content_chunk = json!({
-                            "id": st.id,
-                            "object": "chat.completion.chunk",
-                            "created": st.created,
-                            "model": st.model,
-                            "choices": [{
-                                "index": 0,
-                                "delta": { "content": content },
-                                "finish_reason": Value::Null,
-                            }],
-                        });
-                        st.pending_events
-                            .push_back(Event::default().data(content_chunk.to_string()));
+            match st.rx.recv().await {
+                Some(StreamTokenEvent::Piece(piece)) => match st.mode {
+                    SseToolExtractionMode::Skip => {
+                        let chunk = make_sse_content_chunk(&st, &piece);
+                        return Some((Ok(Event::default().data(chunk.to_string())), st));
                     }
-                    if let Some(calls) = tool_calls {
-                        finish_reason = "tool_calls".to_string();
-                        let delta_calls: Vec<Value> = calls
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, call)| {
-                                json!({
-                                    "index": idx,
-                                    "id": call.id,
-                                    "type": call.call_type,
-                                    "function": {
-                                        "name": call.function.name,
-                                        "arguments": call.function.arguments,
-                                    }
-                                })
-                            })
-                            .collect();
-                        let tool_chunk = json!({
-                            "id": st.id,
-                            "object": "chat.completion.chunk",
-                            "created": st.created,
-                            "model": st.model,
-                            "choices": [{
-                                "index": 0,
-                                "delta": { "tool_calls": delta_calls },
-                                "finish_reason": Value::Null,
-                            }],
-                        });
-                        st.pending_events
-                            .push_back(Event::default().data(tool_chunk.to_string()));
+                    SseToolExtractionMode::FullBuffer => {
+                        continue;
                     }
+                    SseToolExtractionMode::AutoLookahead { .. } => {
+                        st.pending_buf.push_str(&piece);
+                        if st.in_tool_capture {
+                            continue;
+                        }
+                        let step = step_auto_lookahead(
+                            &st.pending_buf,
+                            st.prev_char_is_ident,
+                            st.at_line_indent,
+                            st.in_fence,
+                            false,
+                        );
+                        st.prev_char_is_ident = step.prev_char_is_ident;
+                        st.at_line_indent = step.at_line_indent;
+                        st.in_fence = step.in_fence;
+                        if step.enter_tool_capture {
+                            st.in_tool_capture = true;
+                        }
+                        if step.flush_len > 0 {
+                            let flush: String = st.pending_buf.drain(..step.flush_len).collect();
+                            let chunk = make_sse_content_chunk(&st, &flush);
+                            return Some((Ok(Event::default().data(chunk.to_string())), st));
+                        }
+                        continue;
+                    }
+                },
+                Some(StreamTokenEvent::Finished(res, prefix_cache_hit_tokens)) => {
+                    let mut finish_reason = if res.finish_reason.trim().is_empty() {
+                        "stop".to_string()
+                    } else {
+                        res.finish_reason.clone()
+                    };
+
+                    match st.mode {
+                        SseToolExtractionMode::Skip => {}
+                        SseToolExtractionMode::FullBuffer => {
+                            queue_extracted_sse_chunks(
+                                &mut st,
+                                &res.text,
+                                true,
+                                &mut finish_reason,
+                            );
+                        }
+                        SseToolExtractionMode::AutoLookahead { tools_supplied } => {
+                            if !st.in_tool_capture && !st.pending_buf.is_empty() {
+                                let step = step_auto_lookahead(
+                                    &st.pending_buf,
+                                    st.prev_char_is_ident,
+                                    st.at_line_indent,
+                                    st.in_fence,
+                                    true,
+                                );
+                                st.prev_char_is_ident = step.prev_char_is_ident;
+                                st.at_line_indent = step.at_line_indent;
+                                st.in_fence = step.in_fence;
+                                if step.enter_tool_capture {
+                                    st.in_tool_capture = true;
+                                }
+                                if step.flush_len > 0 {
+                                    let flush: String =
+                                        st.pending_buf.drain(..step.flush_len).collect();
+                                    let content_chunk = make_sse_content_chunk(&st, &flush);
+                                    st.pending_events.push_back(
+                                        Event::default().data(content_chunk.to_string()),
+                                    );
+                                }
+                            }
+                            let buffered = std::mem::take(&mut st.pending_buf);
+                            if st.in_tool_capture {
+                                queue_extracted_sse_chunks(
+                                    &mut st,
+                                    &buffered,
+                                    tools_supplied,
+                                    &mut finish_reason,
+                                );
+                            } else if !buffered.is_empty() {
+                                let content_chunk = make_sse_content_chunk(&st, &buffered);
+                                st.pending_events
+                                    .push_back(Event::default().data(content_chunk.to_string()));
+                            }
+                        }
+                    }
+
+                    let final_chunk = json!({
+                        "id": st.id,
+                        "object": "chat.completion.chunk",
+                        "created": st.created,
+                        "model": st.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": build_usage(&res),
+                        "timings": build_timings(&res, prefix_cache_hit_tokens),
+                    });
+                    st.pending_events
+                        .push_back(Event::default().data(final_chunk.to_string()));
+                    st.pending_events.push_back(Event::default().data("[DONE]"));
+                    st.finished = true;
+                    let first = st.pending_events.pop_front().expect("queued SSE event");
+                    return Some((Ok(first), st));
                 }
-
-                let final_chunk = json!({
-                    "id": st.id,
-                    "object": "chat.completion.chunk",
-                    "created": st.created,
-                    "model": st.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": finish_reason,
-                    }],
-                    "usage": build_usage(&res),
-                    "timings": build_timings(&res, prefix_cache_hit_tokens),
-                });
-                st.pending_events
-                    .push_back(Event::default().data(final_chunk.to_string()));
-                st.pending_events.push_back(Event::default().data("[DONE]"));
-                st.finished = true;
-                let first = st.pending_events.pop_front().expect("queued SSE event");
-                Some((Ok(first), st))
-            }
-            Some(StreamTokenEvent::Error(err_msg)) => {
-                let err_chunk = json!({
-                    "error": {
-                        "message": err_msg,
-                        "type": "server_error",
-                        "code": "inference_error",
-                    }
-                });
-                st.pending_events.push_back(Event::default().data("[DONE]"));
-                st.finished = true;
-                Some((Ok(Event::default().data(err_chunk.to_string())), st))
-            }
-            None => {
-                st.finished = true;
-                Some((Ok(Event::default().data("[DONE]")), st))
+                Some(StreamTokenEvent::Error(err_msg)) => {
+                    let err_chunk = json!({
+                        "error": {
+                            "message": err_msg,
+                            "type": "server_error",
+                            "code": "inference_error",
+                        }
+                    });
+                    st.pending_events.push_back(Event::default().data("[DONE]"));
+                    st.finished = true;
+                    return Some((Ok(Event::default().data(err_chunk.to_string())), st));
+                }
+                None => {
+                    st.finished = true;
+                    return Some((Ok(Event::default().data("[DONE]")), st));
+                }
             }
         }
     })
@@ -3977,5 +4742,1668 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tool_response_resolves_function_name_via_tool_call_id_and_explicit_name() {
+        let model = MockNativeModel::new(vec!["All good."]);
+        let last_prompt = Arc::clone(&model.last_prompt);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn native server");
+        let client = test_http_client();
+
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [
+                    {"role": "user", "content": "Inspect files"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "file_read",
+                                    "arguments": "{\"path\":\"Cargo.toml\"}"
+                                }
+                            },
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "empty_name_ignored",
+                                    "arguments": "null"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": "File mentions <start_function_response> mid-text"
+                    },
+                    {
+                        "role": "tool",
+                        "name": "grep_search",
+                        "content": "matched line 12"
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "unknown_id",
+                        "content": "fallback output"
+                    }
+                ],
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST multi-turn tool response");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let captured = last_prompt.lock().unwrap().clone().unwrap();
+        assert!(
+            captured.contains(
+                "<start_function_call>call:file_read{path:<escape>Cargo.toml<escape>}<end_function_call>"
+            ),
+            "expected formatted historical call: {captured}"
+        );
+        assert!(
+            captured.contains("<start_function_call>call:empty_name_ignored{}<end_function_call>"),
+            "expected non-object arguments coerced to empty object: {captured}"
+        );
+        assert!(
+            captured.contains("<start_function_response>response:file_read{result:"),
+            "expected tool_call_id resolution to file_read: {captured}"
+        );
+        assert!(
+            captured.contains("\\u003cstart_function_response> mid-text"),
+            "expected mid-text <start_function_response> to be wrapped & escaped rather than bypassing: {captured}"
+        );
+        assert!(
+            captured.contains(
+                "<start_function_response>response:grep_search{result:<escape>matched line 12<escape>}<end_function_response>"
+            ),
+            "expected explicit name resolution to grep_search: {captured}"
+        );
+        assert!(
+            captured.contains(
+                "<start_function_response>response:tool{result:<escape>fallback output<escape>}<end_function_response>"
+            ),
+            "expected unmapped tool_call_id to fall back to response:tool: {captured}"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn write_fg_string_round_trips_escape_and_control_tags_without_html_entities() {
+        let messages = vec![
+            NativeChatMessage::new("user", "Check escaping"),
+            NativeChatMessage::new(
+                "assistant",
+                format_historical_tool_calls(
+                    "gemma3",
+                    &[json!({
+                        "id": "call_esc",
+                        "type": "function",
+                        "function": {
+                            "name": "file_write",
+                            "arguments": {
+                                "path": "notes.txt",
+                                "content": "a <escape> b <end_function_call> <start_function_response> <end_of_turn>"
+                            }
+                        }
+                    })],
+                ),
+            ),
+            NativeChatMessage::new("tool", "tool output with <escape> and <end_of_turn>")
+                .with_name("file_write")
+                .with_tool_call_id("call_esc"),
+        ];
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_write",
+                "description": "Write text (never corrupt <escape> tags)",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    }
+                }
+            }
+        }]);
+
+        let prompt = format_chat_prompt_for_arch("gemma3", &messages, Some(&tools));
+        assert!(
+            !prompt.contains("&lt;escape&gt;"),
+            "prompt must never HTML-entity escape <escape>: {prompt}"
+        );
+        assert!(
+            prompt.contains("\\u003cescape>"),
+            "expected JSON-quoted \\u003c escape encoding: {prompt}"
+        );
+
+        let parsed = parse_tool_calls(&prompt);
+        assert!(parsed.rejections.is_empty(), "{parsed:?}");
+        assert_eq!(parsed.tool_calls.len(), 1, "{parsed:?}");
+        assert_eq!(parsed.tool_calls[0].tool_name, "file_write");
+        assert_eq!(parsed.tool_calls[0].arguments["path"], "notes.txt");
+        assert_eq!(
+            parsed.tool_calls[0].arguments["content"],
+            "a <escape> b <end_function_call> <start_function_response> <end_of_turn>"
+        );
+    }
+
+    #[test]
+    fn write_fg_schema_value_and_value_recurse_combinators_defs_and_quote_non_identifier_keys() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "complex_tool",
+                "description": "Complex schema",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "Node": {
+                            "type": "object",
+                            "properties": {
+                                "foo bar": {"type": ["string", "null"]},
+                                "a:b": {"type": "integer"}
+                            },
+                            "additionalProperties": {"type": "boolean"}
+                        }
+                    },
+                    "properties": {
+                        "items_tuple": {
+                            "type": "array",
+                            "items": [{"type": "string"}, {"type": "number"}]
+                        },
+                        "choice": {
+                            "anyOf": [{"type": "string"}, {"type": "integer"}]
+                        },
+                        "one": {
+                            "oneOf": [{"type": "boolean"}]
+                        },
+                        "all": {
+                            "allOf": [{"type": "object", "properties": {"nested": {"type": "string"}}}]
+                        }
+                    },
+                    "if": {"properties": {"kind": {"type": "string"}}},
+                    "then": {"required": ["kind"]}
+                }
+            }
+        }]);
+
+        let prompt = format_chat_prompt_for_arch(
+            "gemma3",
+            &[NativeChatMessage::new("user", "Run complex_tool")],
+            Some(&tools),
+        );
+        assert!(prompt.contains("<escape>$defs<escape>:"));
+        assert!(prompt.contains(
+            "<escape>foo bar<escape>:{type:[<escape>STRING<escape>,<escape>NULL<escape>]}"
+        ));
+        assert!(prompt.contains("<escape>a:b<escape>:{type:<escape>INTEGER<escape>}"));
+        assert!(prompt.contains("additionalProperties:{type:<escape>BOOLEAN<escape>}"));
+        assert!(
+            prompt.contains("items:[{type:<escape>STRING<escape>},{type:<escape>NUMBER<escape>}]")
+        );
+        assert!(
+            prompt.contains("anyOf:[{type:<escape>STRING<escape>},{type:<escape>INTEGER<escape>}]")
+        );
+        assert!(prompt.contains("oneOf:[{type:<escape>BOOLEAN<escape>}]"));
+        assert!(prompt.contains(
+            "allOf:[{properties:{nested:{type:<escape>STRING<escape>}},type:<escape>OBJECT<escape>}]"
+        ));
+        assert!(prompt.contains("kind:{type:<escape>STRING<escape>}"));
+
+        let hist = format_historical_tool_calls(
+            "gemma3",
+            &[json!({
+                "id": "c1",
+                "type": "function",
+                "function": {
+                    "name": "complex_tool",
+                    "arguments": {
+                        "foo bar": "hello",
+                        "a:b": 42,
+                        "$ref": "#/defs/Node",
+                        "": "empty-key"
+                    }
+                }
+            })],
+        );
+        let parsed = parse_tool_calls(&hist);
+        assert!(parsed.rejections.is_empty(), "{parsed:?}");
+        assert_eq!(parsed.tool_calls.len(), 1, "{parsed:?}");
+        assert_eq!(parsed.tool_calls[0].arguments["foo bar"], "hello");
+        assert_eq!(parsed.tool_calls[0].arguments["a:b"], 42);
+        assert_eq!(parsed.tool_calls[0].arguments["$ref"], "#/defs/Node");
+        assert_eq!(parsed.tool_calls[0].arguments[""], "empty-key");
+    }
+
+    async fn collect_sse_events(resp: reqwest::Response) -> Vec<String> {
+        let raw_sse = resp.text().await.expect("read SSE stream");
+        raw_sse
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("data:")
+                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest).to_string())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_choice_auto_extracts_delta_tool_calls_across_split_chunks() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        }]);
+
+        // (a) `<start_function_call>` split across chunks with `tool_choice: "auto"`
+        {
+            let model = MockNativeModel::new(vec![
+                "<start_",
+                "function_call>call:file_read{path:<escape>Cargo.toml<escape>}<end_function_call>",
+            ]);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (a)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST stream (a)");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let events = collect_sse_events(resp).await;
+            assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+            let mut saw_tool_call = false;
+            let mut saw_finish_tool_calls = false;
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                let delta = &chunk["choices"][0]["delta"];
+                assert!(
+                    delta.get("content").is_none(),
+                    "must not leak raw markup into delta.content: {chunk}"
+                );
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    saw_tool_call = true;
+                    assert_eq!(tcs.len(), 1);
+                    assert_eq!(tcs[0]["function"]["name"], "file_read");
+                    let args: Value =
+                        serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(args["path"], "Cargo.toml");
+                }
+                if chunk["choices"][0]["finish_reason"] == "tool_calls" {
+                    saw_finish_tool_calls = true;
+                }
+            }
+            assert!(saw_tool_call);
+            assert!(saw_finish_tool_calls);
+            handle.shutdown().await;
+        }
+
+        // (b) prose before + multiple tool calls + omitted tool_choice (defaults to Auto)
+        {
+            let model = MockNativeModel::new(vec![
+                "Reading ",
+                "files now. ",
+                "<start_function_call>call:file_read{path:<escape>a.rs<escape>}<end_function_call>",
+                "call:file_read {path:<escape>b.rs<escape>}<end_function_call>",
+            ]);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (b)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read both"}],
+                    "tools": tools,
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST stream (b)");
+            let events = collect_sse_events(resp).await;
+            let mut content_text = String::new();
+            let mut tool_names = Vec::new();
+            let mut finish_reason = None;
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).unwrap();
+                if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                    content_text.push_str(c);
+                }
+                if let Some(tcs) = chunk["choices"][0]["delta"]["tool_calls"].as_array() {
+                    for (expected_idx, tc) in tcs.iter().enumerate() {
+                        assert_eq!(tc["index"], expected_idx);
+                        tool_names.push(tc["function"]["name"].as_str().unwrap().to_string());
+                    }
+                }
+                if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                    finish_reason = Some(fr.to_string());
+                }
+            }
+            assert_eq!(content_text, "Reading files now. ");
+            assert_eq!(tool_names, vec!["file_read", "file_read"]);
+            assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+            handle.shutdown().await;
+        }
+
+        // (c) plain prose with `tools` + `tool_choice: "auto"` streams incrementally
+        {
+            let model = MockNativeModel::new(vec!["Please ", "call ", "me ", "later."]);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (c)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Just chat"}],
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST stream (c)");
+            let events = collect_sse_events(resp).await;
+            assert!(events.len() >= 5, "expected incremental chunks: {events:?}");
+            let mut combined = String::new();
+            let mut finish_reason = None;
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).unwrap();
+                assert!(chunk["choices"][0]["delta"].get("tool_calls").is_none());
+                if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                    combined.push_str(c);
+                }
+                if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                    finish_reason = Some(fr.to_string());
+                }
+            }
+            assert_eq!(combined, "Please call me later.");
+            assert_eq!(finish_reason.as_deref(), Some("stop"));
+            handle.shutdown().await;
+        }
+
+        // (d) malformed/truncated `<start_function_call>` at EOF flushes cleanly as content
+        {
+            let model =
+                MockNativeModel::new(vec!["<start_function_call>call:file_read{path:<escape>a"]);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (d)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Truncated"}],
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST stream (d)");
+            let events = collect_sse_events(resp).await;
+            let mut combined = String::new();
+            let mut finish_reason = None;
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).unwrap();
+                assert!(chunk["choices"][0]["delta"].get("tool_calls").is_none());
+                if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                    combined.push_str(c);
+                }
+                if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                    finish_reason = Some(fr.to_string());
+                }
+            }
+            assert_eq!(
+                combined,
+                "<start_function_call>call:file_read{path:<escape>a"
+            );
+            assert_eq!(finish_reason.as_deref(), Some("stop"));
+            handle.shutdown().await;
+        }
+
+        // (e) `tool_choice: "none"` + `stream: true` passes raw markup in delta.content
+        {
+            let model = MockNativeModel::new(vec![
+                "<start_function_call>call:file_read{path:<escape>Cargo.toml<escape>}<end_function_call>",
+            ]);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (e)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "No tools"}],
+                    "tools": tools,
+                    "tool_choice": "none",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST stream (e)");
+            let events = collect_sse_events(resp).await;
+            let mut combined = String::new();
+            let mut finish_reason = None;
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).unwrap();
+                assert!(chunk["choices"][0]["delta"].get("tool_calls").is_none());
+                if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                    combined.push_str(c);
+                }
+                if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                    finish_reason = Some(fr.to_string());
+                }
+            }
+            assert!(combined.contains("call:file_read"));
+            assert_eq!(finish_reason.as_deref(), Some("stop"));
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_choice_auto_extracts_bare_call_without_declared_tools() {
+        // (a) Non-streaming and streaming parity on bare `call:...<end_function_call>` when `tools` is omitted
+        let pieces = vec![
+            "Sur",
+            "e: cal",
+            "l:file_re",
+            "ad{path:<escape>src/lib.rs<escape>}<end_functi",
+            "on_call>",
+        ];
+
+        {
+            let model = MockNativeModel::new(pieces.clone());
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (non-streaming)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read src/lib.rs"}],
+                    "tool_choice": "auto",
+                    "stream": false
+                }))
+                .send()
+                .await
+                .expect("POST non-stream");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let body: Value = resp.json().await.expect("parse non-stream JSON");
+            assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+            let tcs = body["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .expect("non-streaming tool_calls");
+            assert_eq!(tcs.len(), 1);
+            assert_eq!(tcs[0]["function"]["name"], "file_read");
+            let args: Value =
+                serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args["path"], "src/lib.rs");
+            handle.shutdown().await;
+        }
+
+        {
+            let model = MockNativeModel::new(pieces);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (streaming)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read src/lib.rs"}],
+                    "tool_choice": "auto",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST stream");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let events = collect_sse_events(resp).await;
+            assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+            let mut content_text = String::new();
+            let mut saw_tool_call = false;
+            let mut saw_finish_tool_calls = false;
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                let delta = &chunk["choices"][0]["delta"];
+                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                    content_text.push_str(c);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    saw_tool_call = true;
+                    assert_eq!(tcs.len(), 1);
+                    assert_eq!(tcs[0]["function"]["name"], "file_read");
+                    let args: Value =
+                        serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(args["path"], "src/lib.rs");
+                }
+                if chunk["choices"][0]["finish_reason"] == "tool_calls" {
+                    saw_finish_tool_calls = true;
+                }
+            }
+            assert!(
+                !content_text.contains("call:file_read")
+                    && !content_text.contains("<end_function_call>"),
+                "must not leak bare tool call markup into delta.content: {content_text:?}"
+            );
+            assert_eq!(content_text, "Sure: ");
+            assert!(saw_tool_call, "expected delta.tool_calls in stream");
+            assert!(
+                saw_finish_tool_calls,
+                "expected finish_reason=tool_calls in stream"
+            );
+            handle.shutdown().await;
+        }
+
+        // (b) Prose with `call: the user` and no declared tools streams incrementally without stalling
+        {
+            let model = MockNativeModel::new(vec!["Please ", "call: ", "the ", "user ", "now."]);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server (prose)");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Say prose"}],
+                    "tool_choice": "auto",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST prose");
+            let events = collect_sse_events(resp).await;
+            assert!(events.len() >= 6, "expected incremental chunks: {events:?}");
+            let mut combined = String::new();
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).unwrap();
+                assert!(chunk["choices"][0]["delta"].get("tool_calls").is_none());
+                if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                    combined.push_str(c);
+                }
+            }
+            assert_eq!(combined, "Please call: the user now.");
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_disconnect_aborts_generation_early_mid_tool_capture() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut pieces = vec![
+            "Reading ",
+            "<start_function_call>call:file_write{content:<escape>",
+        ];
+        pieces.extend(std::iter::repeat_n("chunk ", 200));
+
+        let mut model = MockNativeModel::new(pieces);
+        model.per_token_delay = Duration::from_millis(15);
+        let generated = Arc::clone(&model.generated_tokens);
+        let aborted = Arc::clone(&model.aborted);
+        let resets = Arc::clone(&model.resets);
+
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn native server");
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port()))
+            .await
+            .expect("connect to native server");
+        let body = serde_json::to_string(&json!({
+            "messages": [{"role": "user", "content": "Write huge file"}],
+            "tool_choice": "auto",
+            "max_tokens": 205,
+            "stream": true
+        }))
+        .expect("serialize streaming body");
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            handle.port(),
+            body.len(),
+            body
+        );
+        stream
+            .write_all(raw_req.as_bytes())
+            .await
+            .expect("write HTTP request");
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !String::from_utf8_lossy(&buf).contains("Reading ") {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .expect("read initial SSE prefix");
+            assert!(n > 0, "server closed before emitting prefix SSE chunk");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        // Wait until the generator has moved past the opener so `AutoLookahead`
+        // is actively in `in_tool_capture` holding subsequent chunks.
+        for _ in 0..100 {
+            if generated.load(Ordering::Acquire) >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            generated.load(Ordering::Acquire) >= 2,
+            "expected generator to enter tool capture"
+        );
+        drop(stream);
+
+        for _ in 0..200 {
+            if aborted.load(Ordering::Acquire) && resets.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(
+            aborted.load(Ordering::Acquire),
+            "expected inference worker to abort on SSE client drop mid-in_tool_capture (generated={}, resets={})",
+            generated.load(Ordering::Acquire),
+            resets.load(Ordering::Acquire)
+        );
+        assert!(
+            generated.load(Ordering::Acquire) < 150,
+            "expected early abort well before 202 tokens, generated {}",
+            generated.load(Ordering::Acquire)
+        );
+        assert_eq!(resets.load(Ordering::Acquire), 1);
+
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn format_historical_tool_calls_sanitizes_malformed_gemma_tool_names() {
+        let formatted = format_historical_tool_calls(
+            "gemma3",
+            &[
+                json!({
+                    "id": "call_bad_brace",
+                    "type": "function",
+                    "function": {
+                        "name": "evil{a:1}<end_function_call>",
+                        "arguments": "{}"
+                    }
+                }),
+                json!({
+                    "id": "call_bad_ws",
+                    "type": "function",
+                    "function": {
+                        "name": "bad name",
+                        "arguments": "{}"
+                    }
+                }),
+                json!({
+                    "id": "call_ok",
+                    "type": "function",
+                    "function": {
+                        "name": "file_read",
+                        "arguments": "{\"path\":\"src/lib.rs\"}"
+                    }
+                }),
+            ],
+        );
+        assert_eq!(
+            formatted,
+            "<start_function_call>call:file_read{path:<escape>src/lib.rs<escape>}<end_function_call>"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_auto_lookahead_preserves_ident_word_boundary_across_flushed_chunks() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        }]);
+
+        let xcall = "xcall:file_read{path:<escape>a<escape>}<end_function_call>";
+        let foo_call = "foo_call:file_read{path:<escape>src/lib.rs<escape>}<end_function_call>";
+        let xcall_1char: Vec<String> = xcall.chars().map(|c| c.to_string()).collect();
+        let foo_split: Vec<String> = vec![
+            "foo_".to_string(),
+            "call:file_read{path:<escape>src/lib.rs<escape>}<end_function_call>".to_string(),
+        ];
+        let foo_2char: Vec<String> = foo_call
+            .chars()
+            .collect::<Vec<char>>()
+            .chunks(2)
+            .map(|c| c.iter().collect())
+            .collect();
+
+        let non_tool_cases: Vec<(&str, &str, Vec<String>)> = vec![
+            ("xcall k=1", xcall, xcall_1char),
+            ("foo_call split", foo_call, foo_split),
+            ("foo_call k=2", foo_call, foo_2char),
+        ];
+
+        for (label, expected_text, pieces) in non_tool_cases {
+            for with_tools in [false, true] {
+                let mut payload_base = json!({
+                    "messages": [{"role": "user", "content": "Emit literal text"}],
+                    "tool_choice": "auto",
+                });
+                if with_tools {
+                    payload_base["tools"] = tools.clone();
+                }
+
+                // Non-streaming reference
+                let non_stream_content = {
+                    let model = MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                    let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                        .await
+                        .expect("spawn non-stream server");
+                    let client = test_http_client();
+                    let mut req = payload_base.clone();
+                    req["stream"] = json!(false);
+                    let resp = client
+                        .post(format!("{}/chat/completions", handle.base_url()))
+                        .json(&req)
+                        .send()
+                        .await
+                        .expect("POST non-stream");
+                    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                    let body: Value = resp.json().await.expect("parse non-stream JSON");
+                    assert_eq!(
+                        body["choices"][0]["finish_reason"], "stop",
+                        "{label} (with_tools={with_tools}): {body}"
+                    );
+                    assert!(
+                        body["choices"][0]["message"].get("tool_calls").is_none(),
+                        "{label} (with_tools={with_tools}): {body}"
+                    );
+                    let content = body["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    assert_eq!(content, expected_text, "{label} (with_tools={with_tools})");
+                    handle.shutdown().await;
+                    content
+                };
+
+                // Streaming parity check
+                {
+                    let model = MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                    let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                        .await
+                        .expect("spawn stream server");
+                    let client = test_http_client();
+                    let mut req = payload_base;
+                    req["stream"] = json!(true);
+                    let resp = client
+                        .post(format!("{}/chat/completions", handle.base_url()))
+                        .json(&req)
+                        .send()
+                        .await
+                        .expect("POST stream");
+                    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                    let events = collect_sse_events(resp).await;
+                    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+                    let mut stream_content = String::new();
+                    let mut finish_reason = None;
+                    for line in &events[..events.len() - 1] {
+                        let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                        let delta = &chunk["choices"][0]["delta"];
+                        assert!(
+                            delta.get("tool_calls").is_none(),
+                            "phantom tool_calls for {label} (with_tools={with_tools}): {chunk}"
+                        );
+                        if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                            stream_content.push_str(c);
+                        }
+                        if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                            finish_reason = Some(fr.to_string());
+                        }
+                    }
+                    assert_eq!(
+                        finish_reason.as_deref(),
+                        Some("stop"),
+                        "{label} (with_tools={with_tools})"
+                    );
+                    assert_eq!(
+                        stream_content, non_stream_content,
+                        "{label} (with_tools={with_tools})"
+                    );
+                    handle.shutdown().await;
+                }
+            }
+        }
+
+        // Valid boundaries after flushed ident chars: `<start_function_call>`, space reset, and non-ASCII `'é'`
+        let valid_cases = [
+            (
+                "foo_ followed by <start_function_call>",
+                vec![
+                    "foo_",
+                    "<start_function_call>call:file_read{path:<escape>a.rs<escape>}<end_function_call>",
+                ],
+                "foo_",
+            ),
+            (
+                "foo_ followed by space then bare call:",
+                vec![
+                    "foo_",
+                    " ",
+                    "call:file_read{path:<escape>a.rs<escape>}<end_function_call>",
+                ],
+                "foo_ ",
+            ),
+            (
+                "non-ASCII UTF-8 char before bare call:",
+                vec![
+                    "é",
+                    "call:file_read{path:<escape>a.rs<escape>}<end_function_call>",
+                ],
+                "é",
+            ),
+        ];
+
+        for (label, pieces, expected_prefix) in valid_cases {
+            let model = MockNativeModel::new(pieces);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn valid boundary server");
+            let client = test_http_client();
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read a.rs"}],
+                    "tool_choice": "auto",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST valid boundary stream");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let events = collect_sse_events(resp).await;
+
+            let mut content_text = String::new();
+            let mut tool_names = Vec::new();
+            let mut finish_reason = None;
+            for line in &events[..events.len() - 1] {
+                let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                let delta = &chunk["choices"][0]["delta"];
+                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                    content_text.push_str(c);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        tool_names.push(tc["function"]["name"].as_str().unwrap().to_string());
+                    }
+                }
+                if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                    finish_reason = Some(fr.to_string());
+                }
+            }
+            assert_eq!(content_text, expected_prefix, "{label}");
+            assert_eq!(tool_names, vec!["file_read"], "{label}");
+            assert_eq!(finish_reason.as_deref(), Some("tool_calls"), "{label}");
+            handle.shutdown().await;
+        }
+    }
+
+    fn chunk_chars(input: &str, k: usize) -> Vec<String> {
+        input
+            .chars()
+            .collect::<Vec<char>>()
+            .chunks(k)
+            .map(|c| c.iter().collect())
+            .collect()
+    }
+
+    fn simulate_auto_lookahead_stream(
+        pieces: &[String],
+        tools_supplied: bool,
+    ) -> (String, Vec<(String, Value)>, String) {
+        let mut pending_buf = String::new();
+        let mut prev_char_is_ident = false;
+        let mut at_line_indent = true;
+        let mut in_fence = None;
+        let mut in_tool_capture = false;
+        let mut content_out = String::new();
+
+        for piece in pieces {
+            pending_buf.push_str(piece);
+            if in_tool_capture {
+                continue;
+            }
+            let step = step_auto_lookahead(
+                &pending_buf,
+                prev_char_is_ident,
+                at_line_indent,
+                in_fence,
+                false,
+            );
+            prev_char_is_ident = step.prev_char_is_ident;
+            at_line_indent = step.at_line_indent;
+            in_fence = step.in_fence;
+            if step.enter_tool_capture {
+                in_tool_capture = true;
+            }
+            if step.flush_len > 0 {
+                let flush: String = pending_buf.drain(..step.flush_len).collect();
+                content_out.push_str(&flush);
+            }
+        }
+
+        if !in_tool_capture && !pending_buf.is_empty() {
+            let step = step_auto_lookahead(
+                &pending_buf,
+                prev_char_is_ident,
+                at_line_indent,
+                in_fence,
+                true,
+            );
+            if step.enter_tool_capture {
+                in_tool_capture = true;
+            }
+            if step.flush_len > 0 {
+                let flush: String = pending_buf.drain(..step.flush_len).collect();
+                content_out.push_str(&flush);
+            }
+        }
+
+        let mut calls_out = Vec::new();
+        let mut finish_reason = "stop".to_string();
+        if in_tool_capture {
+            let (tail_content, calls) = extract_openai_tool_calls(&pending_buf, tools_supplied);
+            content_out.push_str(&tail_content);
+            if let Some(calls) = calls {
+                finish_reason = "tool_calls".to_string();
+                for call in calls {
+                    let args: Value = serde_json::from_str(&call.function.arguments)
+                        .expect("valid JSON arguments");
+                    calls_out.push((call.function.name, args));
+                }
+            }
+        } else if !pending_buf.is_empty() {
+            content_out.push_str(&pending_buf);
+        }
+
+        (content_out, calls_out, finish_reason)
+    }
+
+    #[tokio::test]
+    async fn streaming_auto_lookahead_markdown_inline_backticks_do_not_execute_quoted_calls() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        }]);
+
+        let cases = [
+            (
+                "single_backtick_bare_call",
+                "Use `call:file_read{path:<escape>a<escape>}<end_function_call>` please.",
+            ),
+            (
+                "single_backtick_start_tag",
+                "Use `<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>` please.",
+            ),
+            (
+                "double_backtick_bare_call",
+                "Use ``call:file_read{path:<escape>a<escape>}<end_function_call>`` here.",
+            ),
+            (
+                "single_backtick_tool_call_json",
+                "Try `<tool_call>{\"name\":\"file_read\",\"arguments\":{\"path\":\"a\"}}</tool_call>` now.",
+            ),
+        ];
+
+        for (label, text) in cases {
+            for chunk_size in [1usize, 2, 5] {
+                let pieces = chunk_chars(text, chunk_size);
+                for with_tools in [false, true] {
+                    let mut payload_base = json!({
+                        "messages": [{"role": "user", "content": "Explain syntax"}],
+                        "tool_choice": "auto",
+                    });
+                    if with_tools {
+                        payload_base["tools"] = tools.clone();
+                    }
+
+                    // Non-streaming reference
+                    let non_stream_content = {
+                        let model =
+                            MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                            .await
+                            .expect("spawn non-stream server");
+                        let client = test_http_client();
+                        let mut req = payload_base.clone();
+                        req["stream"] = json!(false);
+                        let resp = client
+                            .post(format!("{}/chat/completions", handle.base_url()))
+                            .json(&req)
+                            .send()
+                            .await
+                            .expect("POST non-stream");
+                        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                        let body: Value = resp.json().await.expect("parse non-stream JSON");
+                        assert_eq!(
+                            body["choices"][0]["finish_reason"], "stop",
+                            "{label} k={chunk_size} tools={with_tools}: {body}"
+                        );
+                        assert!(
+                            body["choices"][0]["message"].get("tool_calls").is_none(),
+                            "{label} k={chunk_size} tools={with_tools}: {body}"
+                        );
+                        let content = body["choices"][0]["message"]["content"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        assert_eq!(content, text, "{label} k={chunk_size} tools={with_tools}");
+                        handle.shutdown().await;
+                        content
+                    };
+
+                    // Streaming parity
+                    {
+                        let model =
+                            MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                            .await
+                            .expect("spawn stream server");
+                        let client = test_http_client();
+                        let mut req = payload_base;
+                        req["stream"] = json!(true);
+                        let resp = client
+                            .post(format!("{}/chat/completions", handle.base_url()))
+                            .json(&req)
+                            .send()
+                            .await
+                            .expect("POST stream");
+                        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                        let events = collect_sse_events(resp).await;
+                        assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+                        let mut stream_content = String::new();
+                        let mut finish_reason = None;
+                        for line in &events[..events.len() - 1] {
+                            let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                            let delta = &chunk["choices"][0]["delta"];
+                            assert!(
+                                delta.get("tool_calls").is_none(),
+                                "phantom tool_calls for {label} k={chunk_size} tools={with_tools}: {chunk}"
+                            );
+                            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                                stream_content.push_str(c);
+                            }
+                            if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                                finish_reason = Some(fr.to_string());
+                            }
+                        }
+                        assert_eq!(
+                            finish_reason.as_deref(),
+                            Some("stop"),
+                            "{label} k={chunk_size} tools={with_tools}"
+                        );
+                        assert_eq!(
+                            stream_content, non_stream_content,
+                            "{label} k={chunk_size} tools={with_tools}"
+                        );
+                        handle.shutdown().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_auto_lookahead_markdown_fences_do_not_execute_quoted_calls() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        }]);
+
+        let cases = [
+            (
+                "backtick_fence_start_tag",
+                "```\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```",
+            ),
+            (
+                "xml_fence_tool_call",
+                "```xml\n<tool_call>{\"name\":\"file_read\",\"arguments\":{\"path\":\"a\"}}</tool_call>\n```",
+            ),
+            (
+                "tilde_fence_bare_call",
+                "~~~\ncall:file_read{path:<escape>a<escape>}<end_function_call>\n~~~",
+            ),
+            (
+                "unclosed_fence_bare_call",
+                "```\ncall:file_read{path:<escape>a<escape>}<end_function_call>",
+            ),
+        ];
+
+        for (label, text) in cases {
+            for chunk_size in [1usize, 2, 5] {
+                let pieces = chunk_chars(text, chunk_size);
+                for with_tools in [false, true] {
+                    let mut payload_base = json!({
+                        "messages": [{"role": "user", "content": "Show code block"}],
+                        "tool_choice": "auto",
+                    });
+                    if with_tools {
+                        payload_base["tools"] = tools.clone();
+                    }
+
+                    let non_stream_content = {
+                        let model =
+                            MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                            .await
+                            .expect("spawn non-stream server");
+                        let client = test_http_client();
+                        let mut req = payload_base.clone();
+                        req["stream"] = json!(false);
+                        let resp = client
+                            .post(format!("{}/chat/completions", handle.base_url()))
+                            .json(&req)
+                            .send()
+                            .await
+                            .expect("POST non-stream");
+                        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                        let body: Value = resp.json().await.expect("parse non-stream JSON");
+                        assert_eq!(
+                            body["choices"][0]["finish_reason"], "stop",
+                            "{label} k={chunk_size} tools={with_tools}: {body}"
+                        );
+                        assert!(
+                            body["choices"][0]["message"].get("tool_calls").is_none(),
+                            "{label} k={chunk_size} tools={with_tools}: {body}"
+                        );
+                        let content = body["choices"][0]["message"]["content"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        assert_eq!(content, text, "{label} k={chunk_size} tools={with_tools}");
+                        handle.shutdown().await;
+                        content
+                    };
+
+                    {
+                        let model =
+                            MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                            .await
+                            .expect("spawn stream server");
+                        let client = test_http_client();
+                        let mut req = payload_base;
+                        req["stream"] = json!(true);
+                        let resp = client
+                            .post(format!("{}/chat/completions", handle.base_url()))
+                            .json(&req)
+                            .send()
+                            .await
+                            .expect("POST stream");
+                        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                        let events = collect_sse_events(resp).await;
+                        assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+                        let mut stream_content = String::new();
+                        let mut finish_reason = None;
+                        for line in &events[..events.len() - 1] {
+                            let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                            let delta = &chunk["choices"][0]["delta"];
+                            assert!(
+                                delta.get("tool_calls").is_none(),
+                                "phantom tool_calls for {label} k={chunk_size} tools={with_tools}: {chunk}"
+                            );
+                            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                                stream_content.push_str(c);
+                            }
+                            if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                                finish_reason = Some(fr.to_string());
+                            }
+                        }
+                        assert_eq!(
+                            finish_reason.as_deref(),
+                            Some("stop"),
+                            "{label} k={chunk_size} tools={with_tools}"
+                        );
+                        assert_eq!(
+                            stream_content, non_stream_content,
+                            "{label} k={chunk_size} tools={with_tools}"
+                        );
+                        handle.shutdown().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_auto_lookahead_markdown_quoted_then_real_call_executes_only_real_call() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        }]);
+
+        let cases = [
+            (
+                "inline_bare_then_real_bare",
+                "Example: `call:file_read{path:<escape>a<escape>}<end_function_call>` now real: call:file_read{path:<escape>b<escape>}<end_function_call>",
+                "Example: `call:file_read{path:<escape>a<escape>}<end_function_call>` now real:",
+                "b",
+            ),
+            (
+                "inline_start_tag_then_real_start_tag",
+                "Example: `<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>`\n<start_function_call>call:file_read{path:<escape>b<escape>}<end_function_call>",
+                "Example: `<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>`",
+                "b",
+            ),
+            (
+                "fenced_start_tag_then_real_bare",
+                "```\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```\ncall:file_read{path:<escape>b<escape>}<end_function_call>",
+                "```\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```",
+                "b",
+            ),
+            (
+                "tilde_fence_then_real_start_tag",
+                "~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n~~~\n<start_function_call>call:file_read{path:<escape>b<escape>}<end_function_call>",
+                "~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n~~~",
+                "b",
+            ),
+        ];
+
+        for (label, text, expected_quoted_substr, expected_path) in cases {
+            for chunk_size in [1usize, 5] {
+                let pieces = chunk_chars(text, chunk_size);
+                for with_tools in [false, true] {
+                    let mut req = json!({
+                        "messages": [{"role": "user", "content": "Run real call"}],
+                        "tool_choice": "auto",
+                        "stream": true,
+                    });
+                    if with_tools {
+                        req["tools"] = tools.clone();
+                    }
+
+                    let model = MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                    let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                        .await
+                        .expect("spawn stream server");
+                    let client = test_http_client();
+                    let resp = client
+                        .post(format!("{}/chat/completions", handle.base_url()))
+                        .json(&req)
+                        .send()
+                        .await
+                        .expect("POST stream");
+                    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                    let events = collect_sse_events(resp).await;
+                    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+                    let mut stream_content = String::new();
+                    let mut extracted_paths = Vec::new();
+                    let mut finish_reason = None;
+                    for line in &events[..events.len() - 1] {
+                        let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                        let delta = &chunk["choices"][0]["delta"];
+                        if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                            stream_content.push_str(c);
+                        }
+                        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                            for tc in tcs {
+                                assert_eq!(tc["function"]["name"], "file_read");
+                                let args: Value = serde_json::from_str(
+                                    tc["function"]["arguments"].as_str().unwrap(),
+                                )
+                                .unwrap();
+                                extracted_paths.push(args["path"].as_str().unwrap().to_string());
+                            }
+                        }
+                        if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                            finish_reason = Some(fr.to_string());
+                        }
+                    }
+
+                    assert_eq!(
+                        finish_reason.as_deref(),
+                        Some("tool_calls"),
+                        "{label} k={chunk_size} tools={with_tools}"
+                    );
+                    assert_eq!(
+                        extracted_paths,
+                        vec![expected_path],
+                        "{label} k={chunk_size} tools={with_tools}"
+                    );
+                    assert!(
+                        stream_content.contains(expected_quoted_substr),
+                        "{label} k={chunk_size} tools={with_tools}: missing quoted example in {stream_content:?}"
+                    );
+                    assert!(
+                        !stream_content.contains(expected_path),
+                        "{label} k={chunk_size} tools={with_tools}: real call leaked into content {stream_content:?}"
+                    );
+                    handle.shutdown().await;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_lookahead_step_matches_non_streaming_across_markdown_permutations() {
+        let cases = [
+            "Use `call:file_read{path:<escape>a<escape>}<end_function_call>` please.",
+            "Use `<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>` please.",
+            "Use ``call:file_read{path:<escape>a<escape>}<end_function_call>`` here.",
+            "Use `` `call:file_read{path:<escape>a<escape>}<end_function_call>` `` nested.",
+            "Use `unclosed and ``closed`` call:file_read{path:<escape>a<escape>}<end_function_call>\n",
+            "Note `unclosed call:file_read{path:<escape>a<escape>}<end_function_call>",
+            "Note `unclosed `call:file_read{path:<escape>a<escape>}<end_function_call>",
+            "`foo`call:file_read{path:<escape>a<escape>}<end_function_call>",
+            "   ```\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n   ```",
+            "```\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```",
+            "```xml\n<tool_call>{\"name\":\"file_read\",\"arguments\":{\"path\":\"a\"}}</tool_call>\n```",
+            "~~~\ncall:file_read{path:<escape>a<escape>}<end_function_call>\n~~~",
+            "~~~\n```\ncall:file_read{path:<escape>a<escape>}<end_function_call>\n```\n~~~",
+            "```\ncall:file_read{path:<escape>a<escape>}<end_function_call>",
+            "```\nHere: <start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>",
+            "```\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>",
+            "```\n   <start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>",
+            "```\n<start_function_call>prose\n```\n<start_function_call>call:file_read{path:<escape>b<escape>}<end_function_call>",
+            "Example: `call:file_read{path:<escape>a<escape>}<end_function_call>` now real: call:file_read{path:<escape>b<escape>}<end_function_call>",
+            "<start_function_call>call:file_write{content:<escape>`hello`\\n```\\ncode\\n```<escape>}<end_function_call>",
+            "call:file_write\n  {content:<escape>`hello`<escape>}<end_function_call>",
+            "```foo```",
+            "~20 ~~\n~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n~~~",
+            "Hello ```not_fence\ncall:file_read{path:<escape>a<escape>}<end_function_call>\n```",
+            "Hello `foo\ncall:file_read{path:<escape>a<escape>}<end_function_call>`",
+            "Use `unclosed_call:file_read{path:<escape>a<escape>}<end_function_call>\n",
+            "Use call:file_read\n   ```\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```",
+            "```\n<start_function_call>prose\n   ```\n<start_function_call>call:file_read{path:<escape>b<escape>}<end_function_call>",
+            "```\n<start_function_call>prose `call:file_read{path:<escape>a<escape>}<end_function_call>`",
+            "```\n<start_function_call>prose\n`call:file_read{path:<escape>a<escape>}<end_function_call>`",
+            "~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```\ncall:file_write{path:<escape>b<escape>,content:<escape>x<escape>}<end_function_call>",
+            "~20 ~~\n~~~\n<start_function_call>prose `call:file_read{path:<escape>a<escape>}<end_function_call>`",
+            "~20 ~~\n~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```\ncall:file_write{path:<escape>b<escape>,content:<escape>x<escape>}<end_function_call>",
+        ];
+
+        for text in cases {
+            for tools_supplied in [false, true] {
+                let (ns_content, ns_calls) = extract_openai_tool_calls(text, tools_supplied);
+                let ns_call_pairs: Vec<(String, Value)> = ns_calls
+                    .as_ref()
+                    .map(|cs| {
+                        cs.iter()
+                            .map(|c| {
+                                (
+                                    c.function.name.clone(),
+                                    serde_json::from_str(&c.function.arguments).unwrap(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ns_finish = if ns_calls.is_some() {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+
+                for k in 1..=5 {
+                    let pieces = chunk_chars(text, k);
+                    let (st_content, st_calls, st_finish) =
+                        simulate_auto_lookahead_stream(&pieces, tools_supplied);
+                    assert_eq!(
+                        st_finish, ns_finish,
+                        "finish_reason mismatch for k={k} tools={tools_supplied} text={text:?}"
+                    );
+                    assert_eq!(
+                        st_calls, ns_call_pairs,
+                        "tool_calls mismatch for k={k} tools={tools_supplied} text={text:?}"
+                    );
+                    if ns_calls.is_none() {
+                        assert_eq!(
+                            st_content, ns_content,
+                            "content mismatch for k={k} tools={tools_supplied} text={text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_auto_lookahead_unclosed_fence_first_opener_parity() {
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "file_read",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "file_write",
+                    "description": "Write a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"}
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }
+        ]);
+
+        let cases = [
+            (
+                "case_d1_inline_bt",
+                "```\n<start_function_call>prose `call:file_read{path:<escape>a<escape>}<end_function_call>`",
+            ),
+            (
+                "case_d1_multiline_bt",
+                "```\n<start_function_call>prose\n`call:file_read{path:<escape>a<escape>}<end_function_call>`",
+            ),
+            (
+                "case_d2_unclosed_tilde_then_bt_fence",
+                "~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```\ncall:file_write{path:<escape>b<escape>,content:<escape>x<escape>}<end_function_call>",
+            ),
+            (
+                "midline_tilde_before_unclosed_tilde_d1",
+                "~20 ~~\n~~~\n<start_function_call>prose `call:file_read{path:<escape>a<escape>}<end_function_call>`",
+            ),
+            (
+                "midline_tilde_before_unclosed_tilde_d2",
+                "~20 ~~\n~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```\ncall:file_write{path:<escape>b<escape>,content:<escape>x<escape>}<end_function_call>",
+            ),
+        ];
+
+        for (label, text) in cases {
+            for chunk_size in 1..=5 {
+                let pieces = chunk_chars(text, chunk_size);
+                for with_tools in [false, true] {
+                    let mut payload_base = json!({
+                        "messages": [{"role": "user", "content": "Check unclosed fence parity"}],
+                        "tool_choice": "auto",
+                    });
+                    if with_tools {
+                        payload_base["tools"] = tools.clone();
+                    }
+
+                    // Non-streaming HTTP reference
+                    let (ns_finish, ns_calls, ns_content) = {
+                        let model =
+                            MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                            .await
+                            .expect("spawn non-stream server");
+                        let client = test_http_client();
+                        let mut req = payload_base.clone();
+                        req["stream"] = json!(false);
+                        let resp = client
+                            .post(format!("{}/chat/completions", handle.base_url()))
+                            .json(&req)
+                            .send()
+                            .await
+                            .expect("POST non-stream");
+                        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                        let body: Value = resp.json().await.expect("parse non-stream JSON");
+                        let finish = body["choices"][0]["finish_reason"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        let calls: Vec<(String, Value)> = body["choices"][0]["message"]
+                            .get("tool_calls")
+                            .and_then(Value::as_array)
+                            .map(|tcs| {
+                                tcs.iter()
+                                    .map(|tc| {
+                                        (
+                                            tc["function"]["name"].as_str().unwrap().to_string(),
+                                            serde_json::from_str(
+                                                tc["function"]["arguments"].as_str().unwrap(),
+                                            )
+                                            .unwrap(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let content = body["choices"][0]["message"]["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        handle.shutdown().await;
+                        (finish, calls, content)
+                    };
+
+                    // Live HTTP/SSE streaming parity
+                    {
+                        let model =
+                            MockNativeModel::new(pieces.iter().map(String::as_str).collect());
+                        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                            .await
+                            .expect("spawn stream server");
+                        let client = test_http_client();
+                        let mut req = payload_base;
+                        req["stream"] = json!(true);
+                        let resp = client
+                            .post(format!("{}/chat/completions", handle.base_url()))
+                            .json(&req)
+                            .send()
+                            .await
+                            .expect("POST stream");
+                        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                        let events = collect_sse_events(resp).await;
+                        assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+                        let mut stream_content = String::new();
+                        let mut stream_calls: Vec<(String, Value)> = Vec::new();
+                        let mut stream_finish = None;
+                        for line in &events[..events.len() - 1] {
+                            let chunk: Value = serde_json::from_str(line).expect("SSE JSON");
+                            let delta = &chunk["choices"][0]["delta"];
+                            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                                stream_content.push_str(c);
+                            }
+                            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                                for tc in tcs {
+                                    stream_calls.push((
+                                        tc["function"]["name"].as_str().unwrap().to_string(),
+                                        serde_json::from_str(
+                                            tc["function"]["arguments"].as_str().unwrap(),
+                                        )
+                                        .unwrap(),
+                                    ));
+                                }
+                            }
+                            if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+                                stream_finish = Some(fr.to_string());
+                            }
+                        }
+
+                        assert_eq!(
+                            stream_finish.as_deref(),
+                            Some(ns_finish.as_str()),
+                            "{label} k={chunk_size} tools={with_tools}"
+                        );
+                        assert_eq!(
+                            stream_calls, ns_calls,
+                            "{label} k={chunk_size} tools={with_tools}"
+                        );
+                        if ns_calls.is_empty() {
+                            assert_eq!(
+                                stream_content, ns_content,
+                                "{label} k={chunk_size} tools={with_tools}"
+                            );
+                        }
+                        handle.shutdown().await;
+                    }
+                }
+            }
+        }
     }
 }

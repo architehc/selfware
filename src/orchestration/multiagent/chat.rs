@@ -6,6 +6,7 @@
 //! completion** — no tools, no ReAct loop. Results are aggregated verbatim.
 
 use anyhow::{Context, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
@@ -20,6 +21,64 @@ use super::types::{
     AgentInstance, AgentResult, AgentStatus, MultiAgentEvent, MAX_CONCURRENT_AGENTS,
 };
 
+/// RAII cleanup guard ensuring any agent that emitted `AgentStarted` emits
+/// `AgentFailed` if its task is cancelled, aborted, or panics before settling.
+struct AgentCleanupGuard {
+    agent_id: usize,
+    started: Arc<AtomicBool>,
+    settled: Arc<AtomicBool>,
+    event_tx: Option<mpsc::Sender<MultiAgentEvent>>,
+}
+
+impl Drop for AgentCleanupGuard {
+    fn drop(&mut self) {
+        if self.started.load(Ordering::Acquire) && !self.settled.swap(true, Ordering::AcqRel) {
+            if let Some(ref tx) = self.event_tx {
+                let error = if std::thread::panicking() {
+                    "Agent task panicked".to_string()
+                } else {
+                    "Cancelled (fail-fast)".to_string()
+                };
+                let _ = tx.try_send(MultiAgentEvent::AgentFailed {
+                    agent_id: self.agent_id,
+                    error,
+                });
+            }
+        }
+    }
+}
+
+/// RAII reservation guard ensuring `BudgetGuard` reservations are always settled
+/// even if the agent task is cancelled, aborted, or panics.
+pub(super) struct ReservationGuard {
+    budget: BudgetGuard,
+    reserved: usize,
+    armed: bool,
+}
+
+impl ReservationGuard {
+    pub(super) fn new(budget: BudgetGuard, reserved: usize) -> Self {
+        Self {
+            budget,
+            reserved,
+            armed: true,
+        }
+    }
+
+    fn settle(mut self, usage: Option<&Usage>, fallback_tokens: usize) {
+        self.armed = false;
+        self.budget.settle(self.reserved, usage, fallback_tokens);
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.budget.settle(self.reserved, None, 0);
+        }
+    }
+}
+
 /// Multi-agent chat orchestrator
 ///
 /// NOTE: This struct uses `tokio::sync::RwLock` and `tokio::sync::Mutex`, which do NOT
@@ -27,11 +86,14 @@ use super::types::{
 /// recovery is not needed here.
 pub struct MultiAgentChat {
     pub(super) config: MultiAgentConfig,
+    pub(super) api_config: Config,
     pub(super) client: Arc<ApiClient>,
     pub(super) semaphore: Arc<Semaphore>,
     pub(super) agents: Arc<RwLock<Vec<AgentInstance>>>,
     pub(super) results: Arc<Mutex<Vec<AgentResult>>>,
     pub(super) event_tx: Option<mpsc::Sender<MultiAgentEvent>>,
+    pub(super) run_supervisor: Arc<crate::supervision::RunSupervisor>,
+    last_budget_tracker: std::sync::Mutex<Option<Arc<std::sync::Mutex<BudgetTracker>>>>,
 }
 
 impl MultiAgentChat {
@@ -47,12 +109,36 @@ impl MultiAgentChat {
 
         Ok(Self {
             config: agent_config,
+            api_config: api_config.clone(),
             client: Arc::new(client),
             semaphore: Arc::new(Semaphore::new(concurrency)),
             agents: Arc::new(RwLock::new(Vec::new())),
             results: Arc::new(Mutex::new(Vec::new())),
             event_tx: None,
+            run_supervisor: Arc::new(crate::supervision::RunSupervisor::with_max_concurrent(
+                concurrency,
+            )),
+            last_budget_tracker: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Return the currently reserved (unsettled) token count from the most
+    /// recent [`run_task`](Self::run_task) call. Should always be `0` once
+    /// `run_task` returns.
+    pub fn last_reserved_tokens(&self) -> usize {
+        let guard = self
+            .last_budget_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|tracker| {
+                tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reserved_tokens
+            })
+            .unwrap_or(0)
     }
 
     /// Set event sender for streaming events
@@ -200,6 +286,10 @@ impl MultiAgentChat {
             );
         }
         let budget = BudgetGuard::new(limits, resolved_max_tokens);
+        *self
+            .last_budget_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&budget.tracker));
 
         // Build a dedicated per-agent client only when sampling overrides
         // are actually set; otherwise reuse the base client (which already
@@ -238,6 +328,14 @@ impl MultiAgentChat {
             let budget = budget.clone();
 
             join_set.spawn(async move {
+                let started = Arc::new(AtomicBool::new(false));
+                let settled = Arc::new(AtomicBool::new(false));
+                let _cleanup = AgentCleanupGuard {
+                    agent_id,
+                    started: Arc::clone(&started),
+                    settled: Arc::clone(&settled),
+                    event_tx: event_tx.clone(),
+                };
                 tokio::select! {
                     _ = cancelled.notified() => {
                         // Aborted by policy
@@ -245,6 +343,7 @@ impl MultiAgentChat {
                     }
                     res = Self::run_single_agent(
                         agent_id, task, client, budget, semaphore, agents, results, timeout, event_tx,
+                        started, settled,
                     ) => {
                         if failure_policy == MultiAgentFailurePolicy::FailFast && res.is_err() {
                             cancelled.notify_waiters();
@@ -282,7 +381,6 @@ impl MultiAgentChat {
                 Err(e) => {
                     // Task panicked
                     tracing::error!("Agent task panicked: {}", e);
-                    eprintln!("Agent task panicked: {}", e);
                     if self.config.failure_policy == MultiAgentFailurePolicy::FailFast {
                         cancelled.notify_waiters();
                         // Abort all remaining in-flight tasks
@@ -332,6 +430,8 @@ impl MultiAgentChat {
         results: Arc<Mutex<Vec<AgentResult>>>,
         timeout: Duration,
         event_tx: Option<mpsc::Sender<MultiAgentEvent>>,
+        started: Arc<AtomicBool>,
+        settled: Arc<AtomicBool>,
     ) -> Result<()> {
         // Acquire semaphore permit
         let _permit = semaphore.acquire().await?;
@@ -363,7 +463,7 @@ impl MultiAgentChat {
         // recorded honestly but is NOT an error — it must not trip FailFast
         // and cancel sibling agents that are legitimately in flight.
         let reservation = match budget.try_reserve(prompt_tokens) {
-            Ok(res) => res,
+            Ok(res) => ReservationGuard::new(budget.clone(), res),
             Err(reason) => {
                 let mut agents = agents.write().await;
                 if let Some(agent) = agents.get_mut(agent_id) {
@@ -371,6 +471,7 @@ impl MultiAgentChat {
                 }
                 drop(agents);
                 tracing::info!("multi-chat: agent {} not launched: {}", agent_id, reason);
+                settled.store(true, Ordering::Release);
                 if let Some(ref tx) = event_tx {
                     let _ = tx.try_send(MultiAgentEvent::AgentFailed {
                         agent_id,
@@ -394,24 +495,28 @@ impl MultiAgentChat {
 
         // Emit start event
         if let Some(ref tx) = event_tx {
-            let _ = tx.try_send(MultiAgentEvent::AgentStarted {
-                agent_id,
-                name: agent_name.clone(),
-                task: task.clone(),
-            });
+            if tx
+                .try_send(MultiAgentEvent::AgentStarted {
+                    agent_id,
+                    name: agent_name.clone(),
+                    task: task.clone(),
+                })
+                .is_ok()
+            {
+                started.store(true, Ordering::Release);
+            }
         }
 
         // Call the API with timeout
         let mut result = tokio::time::timeout(
             timeout,
-            client.chat(messages.clone(), None, ThinkingMode::Disabled),
+            client.chat(messages.clone(), None, ThinkingMode::Enabled),
         )
         .await;
 
         // If a proxy/tunnel cut the non-streaming call (e.g. ngrok ERR_NGROK_3004
         // after 300s of silent reasoning), retry once via streamed `side_chat`
-        // with `thinking_off()` so SSE chunks keep the tunnel alive and the
-        // backend skips silent thinking tokens.
+        // so SSE chunks keep the tunnel alive without truncating configured max_tokens.
         if let Ok(Err(ref e)) = result {
             let is_gateway_timeout = e.chain().any(|cause| {
                 matches!(
@@ -423,13 +528,13 @@ impl MultiAgentChat {
                 let remaining = timeout.saturating_sub(start.elapsed());
                 if !remaining.is_zero() {
                     tracing::warn!(
-                        "multi-chat: agent {} hit gateway timeout ({}); retrying via streamed side_chat with thinking_off",
+                        "multi-chat: agent {} hit gateway timeout ({}); retrying via streamed side_chat",
                         agent_id,
                         e
                     );
                     let spec = crate::api::SideCall::new("multi_chat_gateway_recovery")
-                        .thinking_off()
-                        .max_tokens(crate::api::SideCall::DEFAULT_MAX_TOKENS)
+                        .thinking(ThinkingMode::Enabled)
+                        .max_tokens(client.config().max_tokens)
                         .time_cap_secs(remaining.as_secs().max(1))
                         .single_attempt();
                     result =
@@ -445,7 +550,17 @@ impl MultiAgentChat {
                 let content = response
                     .choices
                     .first()
-                    .map(|c| c.message.content.text().to_string())
+                    .map(|c| {
+                        let text = c.message.content.text_all();
+                        if !text.trim().is_empty() {
+                            text
+                        } else {
+                            c.reasoning_content
+                                .clone()
+                                .or_else(|| c.message.reasoning_content.clone())
+                                .unwrap_or_default()
+                        }
+                    })
                     .unwrap_or_default();
 
                 // Settle the budget reservation: drop the pessimistic estimate and
@@ -457,7 +572,7 @@ impl MultiAgentChat {
                 } else {
                     prompt_tokens + crate::token_count::estimate_content_tokens(&content)
                 };
-                budget.settle(reservation, Some(&response.usage), fallback_tokens);
+                reservation.settle(Some(&response.usage), fallback_tokens);
 
                 AgentResult {
                     agent_id,
@@ -471,7 +586,8 @@ impl MultiAgentChat {
                 }
             }
             Ok(Err(e)) => {
-                budget.settle(reservation, None, 0);
+                reservation.settle(None, 0);
+                settled.store(true, Ordering::Release);
                 if let Some(ref tx) = event_tx {
                     let _ = tx.try_send(MultiAgentEvent::AgentFailed {
                         agent_id,
@@ -490,7 +606,8 @@ impl MultiAgentChat {
                 }
             }
             Err(_) => {
-                budget.settle(reservation, None, 0);
+                reservation.settle(None, 0);
+                settled.store(true, Ordering::Release);
                 let error = "Request timed out".to_string();
                 if let Some(ref tx) = event_tx {
                     let _ = tx.try_send(MultiAgentEvent::AgentFailed {
@@ -536,6 +653,7 @@ impl MultiAgentChat {
         }
 
         // Emit completion event
+        settled.store(true, Ordering::Release);
         if let Some(ref tx) = event_tx {
             let _ = tx.try_send(MultiAgentEvent::AgentCompleted {
                 agent_id,

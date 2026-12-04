@@ -4951,3 +4951,37 @@ fn test_nonstandard_p1_diff_prefixes_cannot_bypass_symlink_or_protected_gates() 
         "apply_unified_diff must reject `--- x/src/safety/foo.rs`"
     );
 }
+
+#[test]
+fn test_read_mutation_targets_with_budget_scales_by_measured_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    let tmp = temp.path();
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    let big_rust = (1..=600)
+        .map(|i| format!("pub fn item_{i}(v: usize) -> usize {{ v + {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(tmp.join("src/big.rs"), &big_rust).unwrap();
+
+    let targets = super::super::MutationTargets {
+        prompt_logic: vec![PathBuf::from("src/big.rs")],
+        tool_code: vec![],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+
+    let tight = read_mutation_targets_with_budget(&targets, tmp, 500);
+    assert!(
+        tight.contains("[truncated at line"),
+        "tight token budget must truncate on line boundary: {tight}"
+    );
+    assert!(crate::token_count::estimate_content_tokens(&tight) <= 550);
+
+    let wide_budget = mutation_target_token_budget(131_072, 16_384, 2_048);
+    let wide = read_mutation_targets_with_budget(&targets, tmp, wide_budget);
+    assert!(
+        !wide.contains("[truncated at line"),
+        "131k window must include entire 600-line file without 45k char cap"
+    );
+    assert!(wide.contains("pub fn item_600("));
+}

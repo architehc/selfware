@@ -2001,9 +2001,27 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                 continue;
                             }
                         };
-                        let source = read_mutation_targets(&config.mutation_targets, &worktree);
                         let parent_info =
                             format_parent_refinement_context(&attempts_file, parent_id);
+                        let overhead_tokens =
+                            crate::token_count::estimate_content_tokens(&telemetry_prompt)
+                                .saturating_add(crate::token_count::estimate_content_tokens(
+                                    &history_prompt,
+                                ))
+                                .saturating_add(crate::token_count::estimate_content_tokens(
+                                    &parent_info,
+                                ))
+                                .saturating_add(1_536);
+                        let target_budget = mutation_target_token_budget(
+                            config.llm.context_length,
+                            config.llm.max_tokens,
+                            overhead_tokens,
+                        );
+                        let source = read_mutation_targets_with_budget(
+                            &config.mutation_targets,
+                            &worktree,
+                            target_budget,
+                        );
                         (source, parent_info, Some(worktree))
                     }
                     LegalAction::OpenRoot { .. } => {
@@ -2063,7 +2081,22 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                 continue;
                             }
                         };
-                        let source = read_mutation_targets(&config.mutation_targets, &worktree);
+                        let overhead_tokens =
+                            crate::token_count::estimate_content_tokens(&telemetry_prompt)
+                                .saturating_add(crate::token_count::estimate_content_tokens(
+                                    &history_prompt,
+                                ))
+                                .saturating_add(1_536);
+                        let target_budget = mutation_target_token_budget(
+                            config.llm.context_length,
+                            config.llm.max_tokens,
+                            overhead_tokens,
+                        );
+                        let source = read_mutation_targets_with_budget(
+                            &config.mutation_targets,
+                            &worktree,
+                            target_budget,
+                        );
                         (source, String::new(), Some(worktree))
                     }
                 };
@@ -3995,14 +4028,39 @@ async fn generate_single_action_hypothesis(
             .chain(config.mutation_targets.cognitive.iter())
             .cloned()
             .collect();
-        let selected = micro_mode::select_micro_targets(&all_paths, source_dir);
+        let system_prompt = micro_mode::build_micro_system_prompt(1);
+        let empty_user_prompt =
+            build_action_user_prompt(telemetry_prompt, history_prompt, "", parent_context);
+        let prompt_overhead = crate::token_count::estimate_content_tokens(&system_prompt)
+            .saturating_add(crate::token_count::estimate_content_tokens(
+                &empty_user_prompt,
+            ))
+            .saturating_add(256);
+        let output_reserve = config
+            .llm
+            .max_tokens
+            .min(config.llm.context_length.max(1_024) / 2);
+        let micro_budget = config
+            .llm
+            .context_length
+            .saturating_sub(prompt_overhead.saturating_add(output_reserve))
+            .max(128);
+        let selected =
+            micro_mode::select_micro_targets_with_budget(&all_paths, source_dir, micro_budget);
         let micro_context = if !selected.is_empty() {
             micro_mode::build_micro_context(&selected)
         } else {
-            source_context.to_string()
+            let (truncated, omitted_lines) =
+                truncate_lines_to_token_budget(source_context, micro_budget);
+            if omitted_lines > 0 {
+                format!(
+                    "{truncated}\n// ... [{omitted_lines} lines omitted to fit micro_budget={micro_budget} tokens]"
+                )
+            } else {
+                truncated
+            }
         };
 
-        let system_prompt = micro_mode::build_micro_system_prompt(1);
         let user_prompt = build_action_user_prompt(
             telemetry_prompt,
             history_prompt,
@@ -4048,8 +4106,19 @@ async fn generate_single_action_hypothesis(
     }
 }
 
-/// Max total source context characters
-const MAX_CONTEXT_CHARS: usize = 45_000;
+/// Compute measured token budget for mutation target source blocks from
+/// `context_length`, `max_tokens`, and non-source prompt overhead.
+pub fn mutation_target_token_budget(
+    context_length: usize,
+    max_tokens: usize,
+    prompt_overhead_tokens: usize,
+) -> usize {
+    let output_reserve = max_tokens.min(context_length / 2);
+    context_length
+        .saturating_sub(output_reserve)
+        .saturating_sub(prompt_overhead_tokens)
+        .max(256)
+}
 
 /// Extract function signatures from Rust source code
 fn extract_function_signatures(source: &str) -> Vec<String> {
@@ -4363,9 +4432,46 @@ pub(crate) fn load_failed_diff_shas(attempts_file: &Path) -> std::collections::H
     failed
 }
 
+fn truncate_lines_to_token_budget(numbered: &str, token_budget: usize) -> (String, usize) {
+    let lines: Vec<&str> = numbered.lines().collect();
+    if lines.is_empty() || token_budget == 0 {
+        return (String::new(), 0);
+    }
+    if crate::token_count::estimate_content_tokens(numbered) <= token_budget {
+        return (numbered.to_string(), lines.len());
+    }
+    let mut lo = 0usize;
+    let mut hi = lines.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = lines[..mid].join("\n");
+        if crate::token_count::estimate_content_tokens(&candidate) <= token_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        (String::new(), 0)
+    } else {
+        (lines[..lo].join("\n"), lo)
+    }
+}
+
 pub fn read_mutation_targets(targets: &super::MutationTargets, repo_root: &Path) -> String {
-    // Collect all files with their sizes, then sort smallest-first so we
-    // maximise the number of files sent in full within the context budget.
+    let default_llm = LlmConfig::default();
+    let budget =
+        mutation_target_token_budget(default_llm.context_length, default_llm.max_tokens, 2_048);
+    read_mutation_targets_with_budget(targets, repo_root, budget)
+}
+
+pub fn read_mutation_targets_with_budget(
+    targets: &super::MutationTargets,
+    repo_root: &Path,
+    token_budget: usize,
+) -> String {
+    // Collect all files with their measured token sizes, then sort smallest-first
+    // so we maximise the number of files sent in full within the token budget.
     let all_paths: Vec<&PathBuf> = targets
         .prompt_logic
         .iter()
@@ -4373,7 +4479,7 @@ pub fn read_mutation_targets(targets: &super::MutationTargets, repo_root: &Path)
         .chain(targets.cognitive.iter())
         .collect();
 
-    let mut file_entries: Vec<(&PathBuf, String, usize, Vec<String>)> = Vec::new();
+    let mut file_entries: Vec<(&PathBuf, String, usize, usize, Vec<String>)> = Vec::new();
     for file in &all_paths {
         // Contain the target inside the repo: an `[evolution]` config entry that
         // is absolute or uses `..` must not read arbitrary host files into the
@@ -4391,8 +4497,9 @@ pub fn read_mutation_targets(targets: &super::MutationTargets, repo_root: &Path)
         ) {
             Ok(contents) => {
                 let len = contents.len();
+                let tok = crate::token_count::estimate_content_tokens(&contents);
                 let signatures = extract_function_signatures(&contents);
-                file_entries.push((file, contents, len, signatures));
+                file_entries.push((file, contents, tok, len, signatures));
             }
             Err(e) => {
                 log_warning(&format!("Could not read {}: {}", file.display(), e));
@@ -4400,64 +4507,32 @@ pub fn read_mutation_targets(targets: &super::MutationTargets, repo_root: &Path)
         }
     }
 
-    // Sort by size ascending — small files go in full, big files get truncated
-    file_entries.sort_by_key(|(_, _, len, _)| *len);
+    // Sort by measured token count ascending (breaking ties by byte length)
+    file_entries.sort_by_key(|(_, _, tok, len, _)| (*tok, *len));
 
     let mut context = String::new();
     let mut files_full = 0usize;
     let mut files_truncated = 0usize;
     let mut total_signatures = 0usize;
 
-    // Add recent git changes at the top for context
+    // Add recent git changes at the top for context when within token budget
     if let Some(recent_changes) = get_recent_git_changes(repo_root, 10) {
-        context.push_str(&format!("## Recent Git Changes\n{}\n\n", recent_changes));
+        let git_block = format!("## Recent Git Changes\n{}\n\n", recent_changes);
+        if crate::token_count::estimate_content_tokens(&git_block) <= token_budget / 3 {
+            context.push_str(&git_block);
+        }
     }
 
-    for (file, contents, _len, signatures) in &file_entries {
-        let remaining = MAX_CONTEXT_CHARS.saturating_sub(context.len());
-        if remaining < 500 {
+    for (file, contents, content_tokens, _len, signatures) in &file_entries {
+        let used_tokens = crate::token_count::estimate_content_tokens(&context);
+        let remaining_tokens = token_budget.saturating_sub(used_tokens);
+        if remaining_tokens < 128 {
             log_warning(&format!(
-                "Context limit reached ({} chars, ~{} tokens), skipping remaining files",
-                context.len(),
-                crate::token_count::estimate_content_tokens(&context)
+                "Context token budget reached (~{} / {} tokens), skipping remaining files",
+                used_tokens, token_budget
             ));
             break;
         }
-
-        // Add line numbers to source — helps the LLM generate accurate @@ hunk headers
-        let numbered = add_line_numbers(contents);
-
-        // Budget for this file: overhead for the header + fences + signatures (~200 chars)
-        let sig_overhead = signatures.len() * 50;
-        let overhead = 200 + file.display().to_string().len() + sig_overhead;
-        let budget = remaining.saturating_sub(overhead);
-
-        let (display_content, was_truncated) = if numbered.len() <= budget {
-            (numbered, false)
-        } else {
-            // Truncate to budget on a line boundary
-            let truncated = truncate_to_line_boundary(&numbered, budget);
-            let total_lines = contents.lines().count();
-            let shown_lines = truncated.lines().count();
-            (
-                format!(
-                    "{}\n// ... [truncated at line {}/{}, {} total chars]",
-                    truncated,
-                    shown_lines,
-                    total_lines,
-                    contents.len()
-                ),
-                true,
-            )
-        };
-
-        if was_truncated {
-            files_truncated += 1;
-        } else {
-            files_full += 1;
-        }
-
-        total_signatures += signatures.len();
 
         // Add function signatures as a summary before the source
         let sig_summary = if !signatures.is_empty() {
@@ -4475,6 +4550,52 @@ pub fn read_mutation_targets(targets: &super::MutationTargets, repo_root: &Path)
         } else {
             String::new()
         };
+
+        let wrapper_probe = format!(
+            "\n### {}\n{}\n```rust\n\n```\n",
+            file.display(),
+            sig_summary
+        );
+        let overhead_tokens =
+            crate::token_count::estimate_content_tokens(&wrapper_probe).saturating_add(24);
+        if remaining_tokens <= overhead_tokens {
+            log_warning(&format!(
+                "Context token budget reached (~{} / {} tokens), skipping remaining files",
+                used_tokens, token_budget
+            ));
+            break;
+        }
+        let file_token_budget = remaining_tokens.saturating_sub(overhead_tokens);
+
+        // Add line numbers to source — helps the LLM generate accurate @@ hunk headers
+        let numbered = add_line_numbers(contents);
+        let numbered_tokens = crate::token_count::estimate_content_tokens(&numbered);
+
+        let (display_content, was_truncated) = if numbered_tokens <= file_token_budget {
+            (numbered, false)
+        } else {
+            let (truncated, shown_lines) =
+                truncate_lines_to_token_budget(&numbered, file_token_budget.saturating_sub(24));
+            if shown_lines == 0 {
+                break;
+            }
+            let total_lines = contents.lines().count();
+            (
+                format!(
+                    "{}\n// ... [truncated at line {}/{}, ~{} total tokens]",
+                    truncated, shown_lines, total_lines, content_tokens
+                ),
+                true,
+            )
+        };
+
+        if was_truncated {
+            files_truncated += 1;
+        } else {
+            files_full += 1;
+        }
+
+        total_signatures += signatures.len();
 
         context.push_str(&format!(
             "\n### {}\n{}\n```rust\n{}\n```\n",
@@ -4507,6 +4628,7 @@ fn add_line_numbers(source: &str) -> String {
 }
 
 /// Truncate a string to at most `max_chars` on a line boundary
+#[cfg_attr(not(test), allow(dead_code))]
 fn truncate_to_line_boundary(s: &str, max_chars: usize) -> &str {
     if s.len() <= max_chars {
         return s;
@@ -4640,13 +4762,31 @@ async fn call_llm(
         );
     }
 
+    let input_tokens = crate::token_count::estimate_content_tokens(system_prompt)
+        .saturating_add(crate::token_count::estimate_content_tokens(user_prompt))
+        .saturating_add(16);
+    if input_tokens.saturating_add(256) > llm.context_length {
+        return Err(format!(
+            "Evolution prompt (~{input_tokens} tokens) + min output (256) exceeds configured context_length ({})",
+            llm.context_length
+        ));
+    }
+    let available_output = llm.context_length.saturating_sub(input_tokens);
+    let effective_max_tokens = llm.max_tokens.min(available_output.max(256));
+    if effective_max_tokens < llm.max_tokens {
+        log_warning(&format!(
+            "Clamped evolution max_tokens from {} to {} to fit context_length {} (~{} input tokens)",
+            llm.max_tokens, effective_max_tokens, llm.context_length, input_tokens
+        ));
+    }
+
     let body = serde_json::json!({
         "model": llm.model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
         ],
-        "max_tokens": llm.max_tokens,
+        "max_tokens": effective_max_tokens,
         "temperature": llm.temperature,
         // Disable Qwen3's thinking mode to maximize output tokens for JSON
         "chat_template_kwargs": {"enable_thinking": false},

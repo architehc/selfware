@@ -10,12 +10,12 @@ description: |
 
 agents:
   test_runner:
-    model: claude-sonnet-4
+    model: default
     role: tester
     instruction: Execute test commands and verify outputs
     
   validator:
-    model: claude-sonnet-4
+    model: default
     role: validator
     instruction: Validate test results
 

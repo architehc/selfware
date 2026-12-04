@@ -112,6 +112,15 @@ fn test_memory_entry_parse() {
 
     assert!(MemoryEntry::parse("", &MemorySection::Facts).is_none());
     assert!(MemoryEntry::parse("## Header", &MemorySection::Facts).is_none());
+    assert!(
+        MemoryEntry::parse(
+            "I cannot consolidate these memories without additional context.",
+            &MemorySection::Facts
+        )
+        .is_none(),
+        "non-bullet LLM prose must never be coerced into a Facts entry"
+    );
+    assert!(MemoryEntry::parse("-   ", &MemorySection::Facts).is_none());
 }
 
 #[test]

@@ -688,7 +688,7 @@ def _translate_functiongemma_body_to_json(body: str) -> str:
             out.append(json.dumps(val))
 
     while i < n:
-        if trimmed[i].isspace():
+        if trimmed[i] in (" ", "\t", "\n", "\r", "\x0c"):
             i += 1
             continue
         if not stack:
@@ -714,7 +714,10 @@ def _translate_functiongemma_body_to_json(body: str) -> str:
                 stack[-1][1] = "colon"
             else:
                 start = i
-                while i < n and (trimmed[i].isalnum() or trimmed[i] in "_-."):
+                while i < n and (
+                    (trimmed[i].isascii() and trimmed[i].isalnum())
+                    or trimmed[i] in "_-."
+                ):
                     i += 1
                 key = trimmed[start:i]
                 if not key:
@@ -797,6 +800,75 @@ def _translate_functiongemma_body_to_json(body: str) -> str:
     return "".join(out)
 
 
+def _escape_raw_control_chars_in_json_strings(s: str) -> str | None:
+    """Escape raw control characters (including `\\` + raw `\\n`/`\\r`/`\\t`) inside JSON strings."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    changed = False
+
+    for ch in s:
+        if in_string:
+            if escaped:
+                escaped = False
+                if ch == "\n":
+                    out.append("\\")
+                    out.append("\\n")
+                    changed = True
+                elif ch == "\r":
+                    out.append("\\")
+                    out.append("\\r")
+                    changed = True
+                elif ch == "\t":
+                    out.append("\\")
+                    out.append("\\t")
+                    changed = True
+                elif ord(ch) < 0x20:
+                    out.append("\\")
+                    out.append(f"\\u{ord(ch):04x}")
+                    changed = True
+                else:
+                    out.append(ch)
+            else:
+                if ch == "\\":
+                    escaped = True
+                    out.append("\\")
+                elif ch == '"':
+                    in_string = False
+                    out.append('"')
+                elif ch == "\n":
+                    out.append("\\n")
+                    changed = True
+                elif ch == "\r":
+                    out.append("\\r")
+                    changed = True
+                elif ch == "\t":
+                    out.append("\\t")
+                    changed = True
+                elif ord(ch) < 0x20:
+                    out.append(f"\\u{ord(ch):04x}")
+                    changed = True
+                else:
+                    out.append(ch)
+        else:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+
+    return "".join(out) if changed else None
+
+
+def _parse_json_lenient(s: str) -> Any:
+    """Parse JSON strictly, falling back to escaping raw control chars in string literals."""
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        normalized = _escape_raw_control_chars_in_json_strings(s)
+        if normalized is not None:
+            return json.loads(normalized)
+        raise
+
+
 def parse_all_functiongemma_calls(content: str) -> list[tuple[str, dict[str, Any]]]:
     """Walk `content` left-to-right parsing FunctionGemma calls (with optional `<start_function_call>`)."""
     start_tag = "<start_function_call>"
@@ -824,37 +896,49 @@ def parse_all_functiongemma_calls(content: str) -> list[tuple[str, dict[str, Any
                 continue
             call_kw_pos = ws
         else:
-            if bc_pos > 0 and (content[bc_pos - 1].isalnum() or content[bc_pos - 1] == "_"):
+            if bc_pos > 0 and (
+                (content[bc_pos - 1].isascii() and content[bc_pos - 1].isalnum())
+                or content[bc_pos - 1] == "_"
+            ):
                 cursor = bc_pos + len("call:")
                 continue
             call_kw_pos = bc_pos
 
         name_start = call_kw_pos + len("call:")
         name_end = name_start
-        while name_end < n and (content[name_end].isalnum() or content[name_end] in "_-."):
+        while name_end < n and (
+            (content[name_end].isascii() and content[name_end].isalnum())
+            or content[name_end] in "_-."
+        ):
             name_end += 1
         tool_name = content[name_start:name_end]
-        if not tool_name or not (tool_name[0].isalpha() or tool_name[0] == "_"):
+        if not tool_name or not (
+            (tool_name[0].isascii() and tool_name[0].isalpha()) or tool_name[0] == "_"
+        ):
             cursor = name_start
             continue
 
-        extracted = _extract_functiongemma_braces(content[name_end:])
+        brace_pos = name_end
+        while brace_pos < n and content[brace_pos].isspace():
+            brace_pos += 1
+
+        extracted = _extract_functiongemma_braces(content[brace_pos:])
         if extracted is None:
-            cursor = name_end
+            cursor = brace_pos
             continue
         body, rel_after_brace = extracted
-        after_brace = name_end + rel_after_brace
+        after_brace = brace_pos + rel_after_brace
         ws_after = after_brace
         while ws_after < n and content[ws_after].isspace():
             ws_after += 1
         if not content.startswith(end_tag, ws_after):
-            cursor = name_end + 1
+            cursor = brace_pos + 1
             continue
 
         cursor = ws_after + len(end_tag)
         try:
             json_str = _translate_functiongemma_body_to_json(body)
-            parsed_fg = json.loads(json_str)
+            parsed_fg = _parse_json_lenient(json_str)
             if isinstance(parsed_fg, dict):
                 calls.append((tool_name, parsed_fg))
         except Exception:

@@ -36,8 +36,8 @@ pub use guardrails::{
 };
 pub use lowering::{lower_document, LoweredSwl};
 pub use parser::{
-    parse_document, validate_document, CodeBlock, CodeLanguage, ParseError, SwlDocument,
-    ValidationIssue, WorkflowType,
+    extract_workflow_order, parse_document, validate_document, CodeBlock, CodeLanguage, ParseError,
+    SwlDocument, ValidationIssue, WorkflowType,
 };
 pub use runtime::{
     AgentTelemetry, ExecutionContext, ExecutionEvent, ExecutionResult, ExecutionStatus,

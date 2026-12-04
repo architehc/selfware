@@ -200,6 +200,7 @@ fn test_agent_config_serde_roundtrip() {
         max_wall_secs: Some(600),
         max_cost_usd: Some(1.5),
         max_call_secs: Some(90),
+        max_subagent_depth: 3,
     };
 
     let json = serde_json::to_string(&cfg).unwrap();
@@ -229,6 +230,7 @@ fn test_agent_config_serde_roundtrip() {
     assert_eq!(back.max_wall_secs, Some(600));
     assert_eq!(back.max_cost_usd, Some(1.5));
     assert_eq!(back.max_call_secs, Some(90));
+    assert_eq!(back.max_subagent_depth, 3);
 }
 
 #[test]
@@ -273,6 +275,8 @@ fn test_agent_config_serde_empty_json_uses_defaults() {
     assert_eq!(back.max_wall_secs, None);
     assert_eq!(back.max_cost_usd, None);
     assert_eq!(back.max_call_secs, None);
+    assert_eq!(back.max_subagent_depth, default_max_subagent_depth());
+    assert_eq!(back.max_subagent_depth, 2);
 }
 
 #[test]

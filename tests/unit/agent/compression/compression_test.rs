@@ -1054,3 +1054,90 @@ async fn test_full_compact_preserves_task_anchor() {
     );
     server.stop().await;
 }
+
+#[test]
+fn test_micro_compact_keeps_long_json_tool_payloads_valid_json() {
+    let mut messages = vec![Message::system("System prompt")];
+    for i in 0..10 {
+        messages.push(Message::user(format!("Turn {i}")));
+        messages.push(Message::assistant(format!("Answer {i}")));
+    }
+
+    let call_id = "call_json_tool";
+    let mut call_msg = Message::assistant("");
+    call_msg.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: call_id.to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "shell_exec".to_string(),
+            arguments: r#"{"command":"cargo test"}"#.to_string(),
+        },
+    }]);
+    messages.push(call_msg);
+
+    let big_json = serde_json::json!({
+        "stdout": format!("START_OK\n{}\nTAIL_ASSERTION_FAILED", "log line\n".repeat(120)),
+        "exit_code": 1
+    })
+    .to_string();
+    assert!(big_json.chars().count() > 500);
+    messages.push(Message::tool(big_json, call_id));
+
+    // Push 5 more messages so the tool message sits outside the last 4 recent slots
+    // while remaining inside `recent` (last 22 messages).
+    for i in 0..5 {
+        messages.push(Message::user(format!("Recent user {i}")));
+    }
+
+    micro_compact(&mut messages);
+
+    let tool_msg = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+        .expect("tool message should remain in recent window");
+    let parsed: serde_json::Value = serde_json::from_str(tool_msg.content.text())
+        .expect("micro_compact must keep JSON tool payload valid JSON");
+    assert_eq!(
+        parsed[crate::agent::result_compaction::COMPACTED_RESULT_KEY],
+        "truncated"
+    );
+    assert_eq!(parsed["note"], "truncated by micro_compact");
+    let preview = parsed["preview"].as_str().unwrap();
+    assert!(preview.contains("START_OK"), "head missing: {preview}");
+    assert!(
+        preview.contains("TAIL_ASSERTION_FAILED"),
+        "tail missing: {preview}"
+    );
+}
+
+#[test]
+fn test_micro_compact_emits_honest_omission_banner() {
+    let mut messages = vec![Message::system("System prompt")];
+    for i in 0..16 {
+        messages.push(Message::user(format!("Question {i}")));
+        messages.push(Message::assistant(format!("Answer {i}")));
+    }
+    messages.push(Message::user("Final question"));
+
+    micro_compact(&mut messages);
+
+    let banner = messages
+        .iter()
+        .find(|m| m.content.text().starts_with("[MICRO-COMPACT:"))
+        .expect("expected MICRO-COMPACT summary message")
+        .content
+        .text()
+        .to_string();
+    assert!(
+        banner.contains("omitted without LLM summary"),
+        "banner must state messages were omitted without LLM summary: {banner}"
+    );
+    assert!(
+        banner.contains("Earlier conversation details are NOT in context"),
+        "banner must state omitted details are NOT in context: {banner}"
+    );
+    assert!(
+        !banner.contains("Key decisions and file edits preserved"),
+        "banner must never falsely claim decisions/edits were preserved: {banner}"
+    );
+}

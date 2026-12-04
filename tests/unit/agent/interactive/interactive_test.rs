@@ -1118,3 +1118,194 @@ fn listener_loop_drains_trapped_events_before_acknowledging_pause() {
         "nothing from the handoff window may be queued for later replay"
     );
 }
+
+#[test]
+fn listener_input_state_multiline_paste_chips_and_key_chords() {
+    let mut st = ListenerInputState::default();
+
+    // Empty / trailing-newline-only paste must stay silent (not show prompt)
+    assert_eq!(
+        st.on_event(&Event::Paste("\r\n\n".into()), false),
+        ListenerAction::None
+    );
+    assert!(!st.is_showing_prompt());
+
+    // Ctrl+J, Shift+Enter, Alt+Enter all insert newlines
+    assert_eq!(
+        st.on_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            false
+        ),
+        ListenerAction::RenderPrompt
+    );
+    assert_eq!(
+        st.on_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            false
+        ),
+        ListenerAction::RenderPrompt
+    );
+    assert_eq!(
+        st.on_event(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            false
+        ),
+        ListenerAction::RenderPrompt
+    );
+    assert_eq!(
+        st.on_event(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            false
+        ),
+        ListenerAction::RenderPrompt
+    );
+    assert_eq!(st.buffer(), "a\n\n\n");
+
+    // 4-line paste collapses into chip and Backspace deletes it atomically
+    assert_eq!(
+        st.on_event(&Event::Paste("l1\r\nl2\nl3\nl4\n".into()), false),
+        ListenerAction::RenderPrompt
+    );
+    assert_eq!(st.buffer(), "a\n\n\n[Pasted text #1 +3 lines]");
+    assert_eq!(
+        st.on_event(&key_event(KeyCode::Backspace), false),
+        ListenerAction::RenderPrompt
+    );
+    assert_eq!(st.buffer(), "a\n\n\n");
+
+    // Re-paste chip + submit -> lossless QueueMessage
+    assert_eq!(
+        st.on_event(&Event::Paste("x1\r\nx2\nx3\nx4\n".into()), false),
+        ListenerAction::RenderPrompt
+    );
+    assert_eq!(
+        st.on_event(&key_event(KeyCode::Enter), false),
+        ListenerAction::QueueMessage("a\n\n\nx1\nx2\nx3\nx4".into())
+    );
+    assert!(!looks_like_slash_command("/api\nGET /users"));
+    assert!(looks_like_slash_command("/mode yolo"));
+}
+
+#[test]
+fn esc_listener_loop_keeps_persistent_raw_and_bracketed_paste_and_queues_multiline_paste() {
+    let counts = Arc::new(std::sync::Mutex::new((0usize, 0usize, 0usize, 0usize)));
+    struct CountingSource {
+        events: std::collections::VecDeque<Event>,
+        counts: Arc<std::sync::Mutex<(usize, usize, usize, usize)>>,
+    }
+    impl InputEventSource for CountingSource {
+        fn poll_ready(&mut self, _timeout: Duration) -> std::io::Result<bool> {
+            if self.events.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "done",
+                ));
+            }
+            Ok(true)
+        }
+        fn read_event(&mut self) -> std::io::Result<Event> {
+            self.events
+                .pop_front()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "done"))
+        }
+        fn set_raw_mode(&mut self, enable: bool) -> std::io::Result<()> {
+            let mut c = self.counts.lock().unwrap();
+            if enable {
+                c.0 += 1;
+            } else {
+                c.1 += 1;
+            }
+            Ok(())
+        }
+        fn set_bracketed_paste(&mut self, enable: bool) -> std::io::Result<()> {
+            let mut c = self.counts.lock().unwrap();
+            if enable {
+                c.2 += 1;
+            } else {
+                c.3 += 1;
+            }
+            Ok(())
+        }
+    }
+
+    let (cancel, paused, ack, stop, queued) = loop_flags();
+    let events = std::collections::VecDeque::from([
+        Event::Paste("line1\r\nline2\n/notacommand\nexit\n".into()),
+        key_event(KeyCode::Enter),
+    ]);
+    let source = CountingSource {
+        events,
+        counts: Arc::clone(&counts),
+    };
+    let mut listener = EscListenerLoop::new(
+        source,
+        Arc::clone(&cancel),
+        paused,
+        ack,
+        stop,
+        Arc::clone(&queued),
+    );
+    let _ = listener.run();
+    drop(listener);
+    // Ensure single transition (no 50ms thrash across the 2 events)
+    let (raw_on, raw_off, paste_on, paste_off) = *counts.lock().unwrap();
+    assert_eq!(raw_on, 1);
+    assert_eq!(raw_off, 1);
+    assert_eq!(paste_on, 1);
+    assert_eq!(paste_off, 1);
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+    let q = queued.lock().unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].content, "line1\nline2\n/notacommand\nexit");
+}
+
+#[test]
+fn queued_drain_slash_guard_allows_multiline_pastes_and_paths_but_skips_slash_commands() {
+    for allowed in [
+        "/api/v1/users\nExplain 500",
+        "/fix\nHTTP 401",
+        "/tmp/foo.rs",
+        "  /api/v1/users\nExplain 500",
+    ] {
+        assert!(
+            !should_skip_queued_slash_command(allowed),
+            "queued message {allowed:?} must NOT be skipped"
+        );
+    }
+
+    for skipped in ["/status", "/unknown", "  /status", "/mode yolo"] {
+        assert!(
+            should_skip_queued_slash_command(skipped),
+            "queued slash command {skipped:?} MUST be skipped"
+        );
+    }
+
+    // Coalescing two rapid queued fragments starting with `/` must not be skipped.
+    let now = Instant::now();
+    let coalesced = coalesce_pending_messages(vec![
+        PendingMessage::new("/api/v1/users", PendingMessageOrigin::InteractiveQueue, now),
+        PendingMessage::new(
+            "Explain 500",
+            PendingMessageOrigin::InteractiveQueue,
+            now + Duration::from_millis(10),
+        ),
+    ]);
+    assert_eq!(coalesced.len(), 1);
+    assert_eq!(coalesced[0].content, "/api/v1/users\nExplain 500");
+    assert!(!should_skip_queued_slash_command(&coalesced[0].content));
+
+    for multiline in [
+        "/subagent list\nline2\nline3\nline4",
+        "/orchestrate task\nline2",
+        "/swarm task\nline2",
+    ] {
+        assert!(
+            !looks_like_slash_command(multiline),
+            "multiline paste {multiline:?} must NOT look like slash command"
+        );
+        assert!(
+            !should_skip_queued_slash_command(multiline),
+            "multiline paste {multiline:?} must NOT be skipped in queued drain"
+        );
+    }
+}

@@ -371,3 +371,40 @@ async fn test_lsp_client_handle_wires_safety_config_into_client() {
         wired.denied_paths
     );
 }
+
+#[tokio::test]
+async fn test_all_five_lsp_tools_error_on_oversized_file_instead_of_sending_empty_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let big_file = dir.path().join("oversized.rs");
+    std::fs::File::create(&big_file)
+        .unwrap()
+        .set_len(crate::tools::file::MAX_SOURCE_READ_SIZE + 1)
+        .unwrap();
+
+    let safety = SafetyConfig {
+        allowed_paths: vec!["/**".to_string()],
+        ..SafetyConfig::default()
+    };
+    let (goto_def, refs, syms, hover) =
+        create_lsp_tools(dir.path().to_path_buf(), Some(safety.clone()));
+    let (diag, _, _) = create_extra_lsp_tools(dir.path().to_path_buf(), Some(safety));
+
+    let file_str = big_file.to_str().unwrap();
+    let pos_args = json!({"file": file_str, "line": 0, "column": 0});
+    let file_args = json!({"file": file_str});
+
+    for (label, res) in [
+        ("goto_definition", goto_def.execute(pos_args.clone()).await),
+        ("find_references", refs.execute(pos_args.clone()).await),
+        ("document_symbols", syms.execute(file_args.clone()).await),
+        ("hover", hover.execute(pos_args).await),
+        ("diagnostics", diag.execute(file_args).await),
+    ] {
+        let err = res.expect_err(&format!("{label} must error on > 10 MiB file"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("too large") || msg.contains("Failed to read source file"),
+            "{label} unexpected error: {msg}"
+        );
+    }
+}

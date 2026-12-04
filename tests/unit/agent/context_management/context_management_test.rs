@@ -3854,3 +3854,298 @@ fn hard_clamp_and_trim_never_char_slice_xml_or_native_tool_results_below_stub_fl
     assert_eq!(img_xml_msgs[3].content.image_count(), 0);
     assert_valid_xml_tool_result(img_xml_msgs[3].content.text());
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn auto_load_skeletons_sorts_src_first_loads_beyond_30_and_reports_honest_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join("benches")).unwrap();
+    std::fs::write(dir.path().join("README.md"), "# docs\n").unwrap();
+
+    let server = MockLlmServer::builder().build().await;
+    let mut agent = make_test_agent(&server).await;
+    agent.context_map.update_budget(200_000, 0.75, 0.20, 0.05);
+
+    agent.context_map.register_tree_entry("README.md".into(), 7);
+    for i in (0..5).rev() {
+        let rel = format!("benches/bench_{i:02}.rs");
+        std::fs::write(
+            dir.path().join(&rel),
+            format!("pub fn bench_fn_{i}() {{}}\n"),
+        )
+        .unwrap();
+        agent.context_map.register_tree_entry(rel.into(), 32);
+    }
+    for i in (0..32).rev() {
+        let rel = format!("src/mod_{i:02}.rs");
+        std::fs::write(dir.path().join(&rel), format!("pub fn src_fn_{i}() {{}}\n")).unwrap();
+        agent.context_map.register_tree_entry(rel.into(), 32);
+    }
+
+    agent.auto_load_skeletons_for_review().await;
+    assert_eq!(
+        agent.context_map.stats().l2_count,
+        37,
+        "must load beyond the old hardcoded 30-file cap when budget permits"
+    );
+
+    let overview = agent.messages.last().unwrap().content.text();
+    assert!(
+        !overview.contains("You already have the full project structure"),
+        "must never claim full project structure when non-Rust files exist: {overview}"
+    );
+    assert!(
+        overview.contains("Loaded signatures for 37 of 37 Rust files (1 non-Rust files in workspace; 0 Rust files omitted for budget"),
+        "unexpected overview header: {overview}"
+    );
+    let first_src = overview.find("src/mod_00.rs").expect("src/mod_00.rs");
+    let second_src = overview.find("src/mod_01.rs").expect("src/mod_01.rs");
+    let first_bench = overview
+        .find("benches/bench_00.rs")
+        .expect("benches/bench_00.rs");
+    assert!(
+        first_src < second_src && second_src < first_bench,
+        "`src/` files must sort lexically ahead of non-`src/` Rust files"
+    );
+    server.stop().await;
+}
+
+#[test]
+fn finish_request_with_tail_uses_full_free_room_without_window_div_3_or_2k_preclamp() {
+    assert_eq!(
+        crate::agent::context::work_ledger_token_cap(160_000),
+        10_000
+    );
+
+    let big_ledger = format!(
+        "## Work ledger (survives context trimming)\n{}",
+        (0..220)
+            .map(|i| format!(
+                "- src/file_{i:03}.rs — whole file (120 lines), note: verified item_{i}\n"
+            ))
+            .collect::<String>()
+    );
+    let big_hint = (0..1_200)
+        .map(|i| format!("hint line {i:04}: alpha beta gamma delta epsilon\n"))
+        .collect::<String>();
+    let ledger_tokens = crate::token_count::estimate_content_tokens(&big_ledger);
+    let hint_tokens = crate::token_count::estimate_content_tokens(&big_hint);
+    assert!(
+        ledger_tokens > 2_500,
+        "precondition: ledger > old 2k cap ({ledger_tokens})"
+    );
+    assert!(
+        hint_tokens > 10_000,
+        "precondition: hint > 10k ({hint_tokens})"
+    );
+
+    // Budget = 28_000 -> old `window / 3` cap was 9_333, which used to truncate `big_hint`
+    // even when history only used ~50 tokens. Now full free room (~27_900) holds both intact.
+    let assembled = Agent::finish_request_with_tail_and_ledger(
+        vec![Message::system("sys"), Message::user("review")],
+        vec![big_hint.clone()],
+        &|_, cap| {
+            assert!(
+                cap > 20_000,
+                "ledger_for must see full free room, got {cap}"
+            );
+            Some(big_ledger.clone())
+        },
+        28_000,
+        None,
+        &crate::agent::context::PathKeys::default(),
+    )
+    .expect("fits in free room");
+
+    let tail = assembled.last().unwrap().content.text();
+    assert!(
+        !tail.contains("[turn context truncated to fit budget]"),
+        "hint should fit into actual free room without window/3 pre-clamping"
+    );
+    assert!(
+        tail.contains(&big_ledger),
+        "full >2k ledger must survive intact"
+    );
+}
+
+#[tokio::test]
+async fn soft_stubbing_does_not_fire_while_history_fits_in_max_context_tokens() {
+    let server = MockLlmServer::builder()
+        .with_response("Reviewed all intact results.")
+        .build()
+        .await;
+    let mut agent = make_test_agent(&server).await;
+    agent.messages = vec![
+        Message::system("sys"),
+        Message::user("Review all 5 modules thoroughly"),
+    ];
+
+    for i in 0..5 {
+        let id = format!("r_soft_{i}");
+        let mut call = Message::assistant("");
+        call.tool_calls = Some(vec![crate::api::types::ToolCall {
+            id: id.clone(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({ "path": format!("src/mod_{i}.rs") }).to_string(),
+            },
+        }]);
+        agent.messages.push(call);
+        let body: String = (0..1_100)
+            .map(|l| format!("pub fn item_{i}_{l}(v: usize) -> usize {{ v + {l} }}\n"))
+            .collect();
+        agent.messages.push(Message::tool(
+            serde_json::json!({ "content": body, "total_lines": 1100 }).to_string(),
+            id,
+        ));
+    }
+    agent.messages.push(Message::assistant("checked 5 files"));
+    agent.messages.push(Message::user("summarize"));
+
+    let tokens_before = crate::token_count::estimate_messages_tokens(&agent.messages);
+    // Size budget dynamically from measured `tokens_before` so `tokens_before` sits
+    // strictly above `0.75 * budget` AND strictly within `budget - turn_growth_reserve`.
+    let budget = tokens_before * 6 / 5;
+    agent.max_context_tokens = budget;
+    agent.compressor.set_token_budget(budget, 0.75);
+    assert!(
+        tokens_before > agent.compressor.compression_threshold()
+            && tokens_before + 4_096 <= budget,
+        "precondition: history ({tokens_before}) sits above 0.75 threshold ({}) yet within {budget} budget",
+        agent.compressor.compression_threshold()
+    );
+
+    let _ = agent.get_assistant_step_response(false).await.unwrap();
+
+    // Every single `file_read` tool result must remain intact (zero soft stubs).
+    for msg in agent.messages.iter().filter(|m| m.role == "tool") {
+        assert!(
+            !msg.content.text().contains("compacted_tool_result"),
+            "tool result was prematurely soft-stubbed while history fit in max_context_tokens: {}",
+            msg.content.text()
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn compact_profile_uses_full_schemas_above_16k_and_refreshes_on_threshold_crossing() {
+    let env = crate::test_support::EnvGuard::capture(&["SELFWARE_COMPACT_TOOLS"]);
+    env.set("SELFWARE_COMPACT_TOOLS", "1");
+
+    let server = MockLlmServer::builder().build().await;
+    let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    cfg.model = "mock-compact-crossing".to_string();
+    cfg.context_length = 65_536;
+    cfg.agent.native_function_calling = true;
+
+    let mut agent = Agent::new(cfg.clone()).await.unwrap();
+    let full_tool_search_desc = agent
+        .registry()
+        .get("tool_search")
+        .unwrap()
+        .description()
+        .chars()
+        .count();
+    assert!(
+        full_tool_search_desc > 120,
+        "expected tool_search description > 120 chars, got {full_tool_search_desc}"
+    );
+    let full_edit_schema = agent.registry().get("file_edit").unwrap().schema();
+
+    // Above 16k: `api_tools` (and prompt) must carry full untruncated descriptions & parameter schemas.
+    let above_defs = agent.api_tools().unwrap();
+    let above_ts = above_defs
+        .iter()
+        .find(|d| d.function.name == "tool_search")
+        .unwrap();
+    assert_eq!(
+        above_ts.function.description.chars().count(),
+        full_tool_search_desc,
+        ">16k compact profile must use full untruncated descriptions"
+    );
+    let above_edit = above_defs
+        .iter()
+        .find(|d| d.function.name == "file_edit")
+        .unwrap();
+    assert_eq!(
+        above_edit.function.parameters, full_edit_schema,
+        ">16k compact profile must preserve full parameter descriptions"
+    );
+    assert!(agent.messages[0].content.text().contains("tool_search"));
+
+    // Crossing down to <= 16_384 via `install_config` refreshes prompt and switches to compact_definitions.
+    let mut small_cfg = cfg.clone();
+    small_cfg.context_length = crate::agent::COMPACT_LOCAL_CONTEXT_THRESHOLD;
+    small_cfg.max_tokens = 2_048;
+    small_cfg.agent.native_function_calling = true;
+    agent.install_config(small_cfg).unwrap();
+    assert!(
+        !agent.messages[0].content.text().contains("More tools"),
+        "<=16k prompt must refresh and omit tool_search rule"
+    );
+
+    let small_defs = agent.api_tools().unwrap();
+    for def in &small_defs {
+        assert!(
+            def.function.description.chars().count() <= 120,
+            "<=16k compact profile must keep <=120-char compact descriptions"
+        );
+        if let Some(props) = def.function.parameters["properties"].as_object() {
+            for (_, pval) in props {
+                if let Some(pdesc) = pval["description"].as_str() {
+                    assert!(
+                        pdesc.chars().count() <= 80,
+                        "<=16k compact profile must keep <=80-char property descriptions: {pdesc}"
+                    );
+                }
+            }
+        }
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reconcile_step_token_usage_checks_prompt_floor_with_cached_tokens() {
+    let server = MockLlmServer::builder().build().await;
+    let mut agent = make_test_agent(&server).await;
+
+    let collapsed_meta = crate::api::types::ChatMetadata {
+        prompt_tokens: Some(40),
+        completion_tokens: Some(10),
+        total_tokens: Some(50),
+        accounted_usage: Some(crate::api::types::Usage {
+            prompt_tokens: 40,
+            completion_tokens: 10,
+            total_tokens: 50,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Exercises prompt-floor warning path (`40 < 2_000 / 2`) cleanly.
+    agent.reconcile_step_token_usage(Some(&collapsed_meta), 2_000, "ok", None);
+
+    // Disjoint cached_tokens (`prompt=100, cached=1_800, completion=20, total=1_920`) satisfies floor `1_900 >= 1_000`.
+    let disjoint_cached = crate::api::types::ChatMetadata {
+        prompt_tokens: Some(100),
+        completion_tokens: Some(20),
+        total_tokens: Some(1_920),
+        accounted_usage: Some(crate::api::types::Usage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 1_920,
+            prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+                cached_tokens: Some(1_800),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    agent.reconcile_step_token_usage(Some(&disjoint_cached), 2_000, "ok", None);
+
+    server.stop().await;
+}

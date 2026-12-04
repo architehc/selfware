@@ -33,7 +33,10 @@ use serde_json::Value;
 use super::compute_backend::{
     AmdWeightBacking, ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
 };
-use super::gguf_loader::{GgufModelFile, GgufTokenizer};
+use super::gguf_loader::{
+    sample_logits_with_scratch, GgufModelFile, GgufTokenizer, IncrementalTokenState,
+    RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
+};
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{kv_q4_rot_head_bytes, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
@@ -41,8 +44,8 @@ use super::k_quants::{
     dequantize_row, matvec_batch_q8_0, uses_q8_0_activation, vec_dot_row_q8_0, Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
-    DEFAULT_KV_PAGE_TOKENS,
+    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
+    KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_server::{
     format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
@@ -736,6 +739,7 @@ struct ScratchBuffers {
     rope_cos_global: Vec<f32>,
     rope_sin_global: Vec<f32>,
     logits: Vec<f32>,
+    sampling: SamplingScratch,
 }
 
 impl ScratchBuffers {
@@ -762,6 +766,7 @@ impl ScratchBuffers {
             rope_cos_global: vec![0.0f32; half_rope],
             rope_sin_global: vec![0.0f32; half_rope],
             logits: vec![0.0f32; cfg.vocab_size],
+            sampling: SamplingScratch::new(),
         }
     }
 }
@@ -1450,6 +1455,32 @@ fn cpu_matvec_batch(
     let w = &raw_file[mat.range.clone()];
     let x_used = &x_flat[..batch_size * mat.in_cols];
     let out_used = &mut out_flat[..batch_size * mat.out_rows];
+    if batch_size <= CPU_PREFILL_BATCH_SIZE {
+        let mut xs: [&[f32]; CPU_PREFILL_BATCH_SIZE] = [&[]; CPU_PREFILL_BATCH_SIZE];
+        let mut outs: [&mut [f32]; CPU_PREFILL_BATCH_SIZE] = Default::default();
+        for (dst, chunk) in xs[..batch_size]
+            .iter_mut()
+            .zip(x_used.chunks_exact(mat.in_cols))
+        {
+            *dst = chunk;
+        }
+        for (dst, chunk) in outs[..batch_size]
+            .iter_mut()
+            .zip(out_used.chunks_exact_mut(mat.out_rows))
+        {
+            *dst = chunk;
+        }
+        return matvec_batch_q8_0(
+            mat.qtype,
+            w,
+            mat.out_rows,
+            mat.in_cols,
+            &xs[..batch_size],
+            &mut outs[..batch_size],
+            isa,
+            num_threads,
+        );
+    }
     let xs: Vec<&[f32]> = x_used.chunks_exact(mat.in_cols).collect();
     let mut outs: Vec<&mut [f32]> = out_used.chunks_exact_mut(mat.out_rows).collect();
     matvec_batch_q8_0(
@@ -2573,8 +2604,11 @@ pub struct NativeGemma3Engine {
     kv_cache: KvCache,
     cached_prompt_tokens: Vec<u32>,
     cached_prefix_checkpoint: Option<Gemma3PrefixCheckpoint>,
+    token_cache: IncrementalTokenState,
     inv_freq_global: Vec<f64>,
     inv_freq_local: Vec<f64>,
+    rope_cache_local: RopeTableCache,
+    rope_cache_global: RopeTableCache,
     scratch: ScratchBuffers,
     prefill_scratch: PrefillBatchScratch,
     pool: MatvecPool,
@@ -2594,8 +2628,20 @@ impl NativeGemma3Engine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
+        Self::load_with_kv_opts(path, max_context, kv_precision, false)
+    }
+
+    /// Load and memory-map a Gemma 3 GGUF model from `path` with explicit
+    /// context-window provenance (`context_explicit`).
+    pub fn load_with_kv_opts(
+        path: &Path,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let gguf = GgufModelFile::open(path)?;
-        let mut engine = Self::from_gguf_with_kv(gguf, max_context, kv_precision)?;
+        let mut engine =
+            Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, context_explicit)?;
         if engine.model_id == "gemma3" {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if !stem.is_empty() {
@@ -2616,23 +2662,36 @@ impl NativeGemma3Engine {
     /// with an explicit or hardware-adaptive (`None`) [`KvPrecision`].
     ///
     /// When `kv_precision` is `None`, queries [`probe_hardware`] and
-    /// [`resolve_auto_kv_plan`] to pick [`KvPrecision::Q8_0`] when plenty of
-    /// RAM is available, step down to [`KvPrecision::RotatedQ4_0`] on tight
-    /// low-end RAM, and cap `max_context` rather than allowing an OOM.
+    /// [`resolve_auto_kv_plan_with_provenance`] to pick [`KvPrecision::Q8_0`]
+    /// when plenty of RAM is available, step down to
+    /// [`KvPrecision::RotatedQ4_0`] on tight low-end RAM, and cap `max_context`
+    /// rather than allowing an OOM (unless `context_explicit` is `true`).
     pub fn from_gguf_with_kv(
         gguf: GgufModelFile,
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
-        Self::from_gguf_with_kv_and_device(
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, false)
+    }
+
+    pub fn from_gguf_with_kv_opts(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_with_provenance(
             gguf,
             max_context,
             kv_precision,
             ComputeDevicePreference::resolve(None),
             resolve_metal_min_batch_ops(),
+            gemma3_metal_single_cb_enabled(),
+            context_explicit,
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_gguf_with_kv_and_device(
         gguf: GgufModelFile,
         max_context: usize,
@@ -2650,6 +2709,7 @@ impl NativeGemma3Engine {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_gguf_with_kv_and_device_inner(
         gguf: GgufModelFile,
         max_context: usize,
@@ -2658,7 +2718,41 @@ impl NativeGemma3Engine {
         gpu_min_batch_ops: usize,
         enable_metal_single_cb: bool,
     ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_with_provenance(
+            gguf,
+            max_context,
+            kv_precision,
+            device_pref,
+            gpu_min_batch_ops,
+            enable_metal_single_cb,
+            false,
+        )
+    }
+
+    fn from_gguf_with_kv_and_device_with_provenance(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        device_pref: ComputeDevicePreference,
+        gpu_min_batch_ops: usize,
+        enable_metal_single_cb: bool,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let mut config = Gemma3Config::from_gguf(&gguf, max_context)?;
+        if max_context > config.context_length_train {
+            if context_explicit {
+                bail!(
+                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
+                    config.context_length_train,
+                    config.context_length_train,
+                );
+            }
+            tracing::warn!(
+                requested_context = max_context,
+                effective_context = config.context_length_train,
+                "Clamping unpinned context window to model GGUF training context"
+            );
+        }
         ensure!(
             config.head_dim_k == config.head_dim_v,
             "NativeGemma3Engine paged KvCache requires head_dim_k ({}) == head_dim_v ({})",
@@ -2810,14 +2904,15 @@ impl NativeGemma3Engine {
                     4096
                 };
                 let weight_bytes = gguf.file_len() as u64;
-                let auto = resolve_auto_kv_plan(
+                let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
                     gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
+                    context_explicit,
                 )?;
-                if auto.mmap_streaming_fallback {
+                if auto.mmap_streaming_fallback || auto.effective_context < config.max_context {
                     tracing::warn!("Gemma3 native KV auto-sizing: {}", auto.reason);
                 }
                 (auto.precision, auto.effective_context)
@@ -2838,6 +2933,10 @@ impl NativeGemma3Engine {
         let inv_freq_local: Vec<f64> = (0..half_rope)
             .map(|i| base_l.powf(-(2.0 * i as f64) / rope_dim_f))
             .collect();
+
+        let rope_cap = config.max_context.min(DEFAULT_ROPE_CACHE_MAX_POS);
+        let rope_cache_local = RopeTableCache::new(half_rope, rope_cap);
+        let rope_cache_global = RopeTableCache::new(half_rope, rope_cap);
 
         let num_threads = resolve_native_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len());
@@ -2972,8 +3071,11 @@ impl NativeGemma3Engine {
             kv_cache,
             cached_prompt_tokens: Vec::new(),
             cached_prefix_checkpoint: None,
+            token_cache: IncrementalTokenState::default(),
             inv_freq_global,
             inv_freq_local,
+            rope_cache_local,
+            rope_cache_global,
             scratch,
             prefill_scratch,
             pool,
@@ -3072,6 +3174,7 @@ impl NativeGemma3Engine {
         }
         self.cached_prompt_tokens.clear();
         self.cached_prefix_checkpoint = None;
+        self.token_cache.clear();
     }
 
     /// Clear all KV caches before starting a fresh sequence (alias for [`Self::reset_kv`]).
@@ -3123,6 +3226,7 @@ impl NativeGemma3Engine {
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
         self.cached_prompt_tokens.clear();
         self.cached_prefix_checkpoint = None;
+        self.token_cache.clear();
         if pos == 0 {
             self.kv_cache.clear();
             if let Some(md) = &mut self.metal_decode {
@@ -3194,6 +3298,16 @@ impl NativeGemma3Engine {
     }
 
     fn forward_step(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<()> {
+        self.forward_step_with_logits_copy(token_id, pos, compute_logits, true)
+    }
+
+    fn forward_step_with_logits_copy(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        compute_logits: bool,
+        copy_metal_logits: bool,
+    ) -> Result<()> {
         let tok_idx = token_id as usize;
         ensure!(
             tok_idx < self.config.vocab_size,
@@ -3213,7 +3327,12 @@ impl NativeGemma3Engine {
                 .and_then(GpuComputeExecutor::as_metal)
                 .is_some()
         {
-            return self.forward_step_metal_single_cb(token_id, pos, compute_logits);
+            return self.forward_step_metal_single_cb(
+                token_id,
+                pos,
+                compute_logits,
+                copy_metal_logits,
+            );
         }
 
         let raw_file = self.gguf.raw_bytes();
@@ -3236,17 +3355,28 @@ impl NativeGemma3Engine {
             *v *= emb_scale;
         }
 
-        // Precompute RoPE cos/sin once per token for both local SWA and global layers.
-        let pos_f = pos as f64;
-        for (i, &inv_f) in self.inv_freq_local.iter().enumerate() {
-            let (s, c) = (pos_f * inv_f).sin_cos();
-            self.scratch.rope_sin_local[i] = s as f32;
-            self.scratch.rope_cos_local[i] = c as f32;
+        // Precompute/cache RoPE cos/sin once per position for both local SWA and global layers.
+        if !self
+            .rope_cache_local
+            .ensure_pos_standard(pos, &self.inv_freq_local)
+        {
+            let pos_f = pos as f64;
+            for (i, &inv_f) in self.inv_freq_local.iter().enumerate() {
+                let (s, c) = (pos_f * inv_f).sin_cos();
+                self.scratch.rope_sin_local[i] = s as f32;
+                self.scratch.rope_cos_local[i] = c as f32;
+            }
         }
-        for (i, &inv_f) in self.inv_freq_global.iter().enumerate() {
-            let (s, c) = (pos_f * inv_f).sin_cos();
-            self.scratch.rope_sin_global[i] = s as f32;
-            self.scratch.rope_cos_global[i] = c as f32;
+        if !self
+            .rope_cache_global
+            .ensure_pos_standard(pos, &self.inv_freq_global)
+        {
+            let pos_f = pos as f64;
+            for (i, &inv_f) in self.inv_freq_global.iter().enumerate() {
+                let (s, c) = (pos_f * inv_f).sin_cos();
+                self.scratch.rope_sin_global[i] = s as f32;
+                self.scratch.rope_cos_global[i] = c as f32;
+            }
         }
 
         // 2. Transformer blocks 0..n_layers.
@@ -3331,15 +3461,15 @@ impl NativeGemma3Engine {
 
             // 2b. Per-head Q/K RMSNorm + NeoX half-split RoPE.
             let (rope_cos, rope_sin) = if is_global {
-                (
+                self.rope_cache_global.get(pos).unwrap_or((
                     &self.scratch.rope_cos_global[..],
                     &self.scratch.rope_sin_global[..],
-                )
+                ))
             } else {
-                (
+                self.rope_cache_local.get(pos).unwrap_or((
                     &self.scratch.rope_cos_local[..],
                     &self.scratch.rope_sin_local[..],
-                )
+                ))
             };
 
             for h in 0..n_head {
@@ -3531,6 +3661,7 @@ impl NativeGemma3Engine {
         token_id: u32,
         pos: usize,
         compute_logits: bool,
+        copy_logits_to_scratch: bool,
     ) -> Result<()> {
         let (metal, weight_region) = self
             .gpu
@@ -3848,7 +3979,7 @@ impl NativeGemma3Engine {
         batch.commit_and_wait()?;
         md.record_written_pos(pos);
 
-        if compute_logits {
+        if compute_logits && copy_logits_to_scratch {
             let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
             self.scratch.logits.copy_from_slice(gpu_logits);
         }
@@ -3865,13 +3996,19 @@ impl NativeGemma3Engine {
         token_ids: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+        copy_logits_to_scratch: bool,
     ) -> Result<()> {
         let batch_size = token_ids.len();
         if batch_size == 0 {
             return Ok(());
         }
         if batch_size == 1 {
-            return self.forward_step_metal_single_cb(token_ids[0], start_pos, compute_last_logits);
+            return self.forward_step_metal_single_cb(
+                token_ids[0],
+                start_pos,
+                compute_last_logits,
+                copy_logits_to_scratch,
+            );
         }
         if batch_size > METAL_PREFILL_BATCH_SIZE {
             let mut offset = 0usize;
@@ -3882,6 +4019,7 @@ impl NativeGemma3Engine {
                     &token_ids[offset..offset + chunk_len],
                     start_pos + offset,
                     compute_last_logits && is_last,
+                    copy_logits_to_scratch,
                 )?;
                 offset += chunk_len;
             }
@@ -3944,20 +4082,18 @@ impl NativeGemma3Engine {
             let v_cache = gpu_layer.v_cache.as_ref().expect("GPU v_cache allocated");
 
             // 2a. Concurrent pre-attention RMSNorm across all B tokens.
-            for t in 0..batch_size {
-                let off = t * n_embd * f32_bytes;
-                batch.encode_rmsnorm_region(
-                    &pf.x,
-                    off,
-                    weight_region,
-                    layer.attn_norm_ref.byte_offset,
-                    layer.attn_norm_ref.qtype,
-                    &pf.norm,
-                    off,
-                    n_embd,
-                    rms_eps,
-                )?;
-            }
+            batch.encode_rmsnorm_region_batch(
+                &pf.x,
+                0,
+                weight_region,
+                layer.attn_norm_ref.byte_offset,
+                layer.attn_norm_ref.qtype,
+                &pf.norm,
+                0,
+                n_embd,
+                batch_size,
+                rms_eps,
+            )?;
             batch.memory_barrier()?;
 
             // 2b. Concurrent multi-token Q/K/V GEMM.
@@ -4195,39 +4331,35 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
-            for t in 0..batch_size {
-                let off = t * n_embd * f32_bytes;
-                batch.encode_rmsnorm_region(
-                    &pf.proj,
-                    off,
-                    weight_region,
-                    layer.post_attention_norm_ref.byte_offset,
-                    layer.post_attention_norm_ref.qtype,
-                    &pf.norm,
-                    off,
-                    n_embd,
-                    rms_eps,
-                )?;
-            }
+            batch.encode_rmsnorm_region_batch(
+                &pf.proj,
+                0,
+                weight_region,
+                layer.post_attention_norm_ref.byte_offset,
+                layer.post_attention_norm_ref.qtype,
+                &pf.norm,
+                0,
+                n_embd,
+                batch_size,
+                rms_eps,
+            )?;
             batch.memory_barrier()?;
             batch.encode_vec_add(&pf.x, 0, &pf.norm, 0, batch_size * n_embd)?;
             batch.memory_barrier()?;
 
             // 2f. Batched GEGLU FFN -> concurrent post_ffw_norm -> batched residual add.
-            for t in 0..batch_size {
-                let off = t * n_embd * f32_bytes;
-                batch.encode_rmsnorm_region(
-                    &pf.x,
-                    off,
-                    weight_region,
-                    layer.ffn_norm_ref.byte_offset,
-                    layer.ffn_norm_ref.qtype,
-                    &pf.norm,
-                    off,
-                    n_embd,
-                    rms_eps,
-                )?;
-            }
+            batch.encode_rmsnorm_region_batch(
+                &pf.x,
+                0,
+                weight_region,
+                layer.ffn_norm_ref.byte_offset,
+                layer.ffn_norm_ref.qtype,
+                &pf.norm,
+                0,
+                n_embd,
+                batch_size,
+                rms_eps,
+            )?;
             batch.memory_barrier()?;
             batch.encode_matvec_multi_token(
                 layer.ffn_gate.qtype,
@@ -4277,20 +4409,18 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
-            for t in 0..batch_size {
-                let off = t * n_embd * f32_bytes;
-                batch.encode_rmsnorm_region(
-                    &pf.proj,
-                    off,
-                    weight_region,
-                    layer.post_ffw_norm_ref.byte_offset,
-                    layer.post_ffw_norm_ref.qtype,
-                    &pf.norm,
-                    off,
-                    n_embd,
-                    rms_eps,
-                )?;
-            }
+            batch.encode_rmsnorm_region_batch(
+                &pf.proj,
+                0,
+                weight_region,
+                layer.post_ffw_norm_ref.byte_offset,
+                layer.post_ffw_norm_ref.qtype,
+                &pf.norm,
+                0,
+                n_embd,
+                batch_size,
+                rms_eps,
+            )?;
             batch.memory_barrier()?;
             batch.encode_vec_add(&pf.x, 0, &pf.norm, 0, batch_size * n_embd)?;
             if layer_idx + 1 < n_layers || compute_last_logits {
@@ -4339,7 +4469,7 @@ impl NativeGemma3Engine {
         batch.commit_and_wait()?;
         md.record_written_pos(start_pos + batch_size - 1);
 
-        if compute_last_logits {
+        if compute_last_logits && copy_logits_to_scratch {
             let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
             self.scratch.logits.copy_from_slice(gpu_logits);
         }
@@ -4355,18 +4485,24 @@ impl NativeGemma3Engine {
     /// `encode_matvec_multi_token` / `matvec_quant_multi_token` on Metal),
     /// while running RoPE + KV append + causal SWA/Full attention strictly
     /// per-token in causal order so outputs match token-by-token prefill.
-    fn forward_prefill_batch(
+    fn forward_prefill_batch_with_logits_copy(
         &mut self,
         token_ids: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+        copy_metal_logits: bool,
     ) -> Result<()> {
         let batch_size = token_ids.len();
         if batch_size == 0 {
             return Ok(());
         }
         if batch_size == 1 {
-            return self.forward_step(token_ids[0], start_pos, compute_last_logits);
+            return self.forward_step_with_logits_copy(
+                token_ids[0],
+                start_pos,
+                compute_last_logits,
+                copy_metal_logits,
+            );
         }
 
         let end_pos = start_pos
@@ -4396,6 +4532,7 @@ impl NativeGemma3Engine {
                 token_ids,
                 start_pos,
                 compute_last_logits,
+                copy_metal_logits,
             );
         }
 
@@ -4433,19 +4570,30 @@ impl NativeGemma3Engine {
             }
         }
 
-        // Precompute RoPE cos/sin for all B positions once.
+        // Precompute/cache RoPE cos/sin for all B positions once.
         for t in 0..batch_size {
-            let pos_f = (start_pos + t) as f64;
+            let pos = start_pos + t;
+            let pos_f = pos as f64;
             let base = t * half_rope;
-            for (i, &inv_f) in self.inv_freq_local.iter().enumerate() {
-                let (s, c) = (pos_f * inv_f).sin_cos();
-                self.prefill_scratch.rope_sin_local[base + i] = s as f32;
-                self.prefill_scratch.rope_cos_local[base + i] = c as f32;
+            if !self
+                .rope_cache_local
+                .ensure_pos_standard(pos, &self.inv_freq_local)
+            {
+                for (i, &inv_f) in self.inv_freq_local.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    self.prefill_scratch.rope_sin_local[base + i] = s as f32;
+                    self.prefill_scratch.rope_cos_local[base + i] = c as f32;
+                }
             }
-            for (i, &inv_f) in self.inv_freq_global.iter().enumerate() {
-                let (s, c) = (pos_f * inv_f).sin_cos();
-                self.prefill_scratch.rope_sin_global[base + i] = s as f32;
-                self.prefill_scratch.rope_cos_global[base + i] = c as f32;
+            if !self
+                .rope_cache_global
+                .ensure_pos_standard(pos, &self.inv_freq_global)
+            {
+                for (i, &inv_f) in self.inv_freq_global.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    self.prefill_scratch.rope_sin_global[base + i] = s as f32;
+                    self.prefill_scratch.rope_cos_global[base + i] = c as f32;
+                }
             }
         }
 
@@ -4530,15 +4678,15 @@ impl NativeGemma3Engine {
                 let pos = start_pos + t;
                 let rope_base = t * half_rope;
                 let (rope_cos, rope_sin) = if is_global {
-                    (
+                    self.rope_cache_global.get(pos).unwrap_or((
                         &self.prefill_scratch.rope_cos_global[rope_base..rope_base + half_rope],
                         &self.prefill_scratch.rope_sin_global[rope_base..rope_base + half_rope],
-                    )
+                    ))
                 } else {
-                    (
+                    self.rope_cache_local.get(pos).unwrap_or((
                         &self.prefill_scratch.rope_cos_local[rope_base..rope_base + half_rope],
                         &self.prefill_scratch.rope_sin_local[rope_base..rope_base + half_rope],
-                    )
+                    ))
                 };
 
                 let q_t = &mut self.prefill_scratch.q[t * q_dim..(t + 1) * q_dim];
@@ -4733,11 +4881,22 @@ impl NativeGemma3Engine {
     /// Prefill `token_ids` starting at `start_pos` in micro-batches (`B <= 8` on
     /// CPU, `B <= 16` on Apple Metal), computing logits only on the final token
     /// when `compute_last_logits` is `true`.
+    #[cfg(test)]
     fn prefill_tokens(
         &mut self,
         token_ids: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+    ) -> Result<()> {
+        self.prefill_tokens_with_logits_copy(token_ids, start_pos, compute_last_logits, true)
+    }
+
+    fn prefill_tokens_with_logits_copy(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+        copy_metal_logits: bool,
     ) -> Result<()> {
         if token_ids.is_empty() {
             return Ok(());
@@ -4761,9 +4920,19 @@ impl NativeGemma3Engine {
             let chunk_pos = start_pos + offset;
             let is_last_chunk = offset + chunk_len == token_ids.len();
             if chunk_len == 1 {
-                self.forward_step(chunk[0], chunk_pos, compute_last_logits && is_last_chunk)?;
+                self.forward_step_with_logits_copy(
+                    chunk[0],
+                    chunk_pos,
+                    compute_last_logits && is_last_chunk,
+                    copy_metal_logits,
+                )?;
             } else {
-                self.forward_prefill_batch(chunk, chunk_pos, compute_last_logits && is_last_chunk)?;
+                self.forward_prefill_batch_with_logits_copy(
+                    chunk,
+                    chunk_pos,
+                    compute_last_logits && is_last_chunk,
+                    copy_metal_logits,
+                )?;
             }
             offset += chunk_len;
         }
@@ -4812,6 +4981,40 @@ impl NativeGemma3Engine {
             .map(|(res, _, reused)| (res, reused))
     }
 
+    #[inline]
+    fn sample_active_logits(
+        &mut self,
+        opts: &NativeGenOptions,
+        rng: &mut SplitMix64,
+    ) -> Result<u32> {
+        if let Some(md) = &self.metal_decode {
+            if self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .is_some()
+            {
+                let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
+                return Ok(sample_logits_with_scratch(
+                    gpu_logits,
+                    opts.temperature,
+                    opts.top_k,
+                    opts.top_p,
+                    rng,
+                    &mut self.scratch.sampling,
+                ));
+            }
+        }
+        Ok(sample_logits_with_scratch(
+            &self.scratch.logits,
+            opts.temperature,
+            opts.top_k,
+            opts.top_p,
+            rng,
+            &mut self.scratch.sampling,
+        ))
+    }
+
     fn generate_streaming_inner<F>(
         &mut self,
         prompt: &str,
@@ -4822,7 +5025,19 @@ impl NativeGemma3Engine {
     where
         F: FnMut(&str) -> bool,
     {
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let (prompt_ids, new_token_cache) = if reuse_prefix {
+            let prev = if !self.cached_prompt_tokens.is_empty()
+                && !self.token_cache.prompt_text.is_empty()
+            {
+                Some((&self.token_cache, self.cached_prompt_tokens.as_slice()))
+            } else {
+                None
+            };
+            let (ids, state, _) = self.tokenizer.encode_incremental(prompt, prev);
+            (ids, Some(state))
+        } else {
+            (self.tokenizer.encode(prompt), None)
+        };
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
             prompt_ids.len() <= self.config.max_context,
@@ -4900,12 +5115,17 @@ impl NativeGemma3Engine {
         // skipping vocabulary logits until the final prompt token.
         let prefill_tokens_run = prompt_tokens - reuse_len;
         let prefill_start = Instant::now();
-        if let Err(err) = self.prefill_tokens(&prompt_ids[reuse_len..], reuse_len, true) {
+        if let Err(err) =
+            self.prefill_tokens_with_logits_copy(&prompt_ids[reuse_len..], reuse_len, true, false)
+        {
             self.reset_kv();
             return Err(err);
         }
         self.cached_prompt_tokens
             .extend_from_slice(&prompt_ids[reuse_len..]);
+        if let Some(state) = new_token_cache {
+            self.token_cache = state;
+        }
         debug_assert_eq!(self.cached_prompt_tokens.len(), prompt_tokens);
         debug_assert_eq!(self.cached_prompt_tokens.len(), self.live_seq_len());
 
@@ -4949,7 +5169,7 @@ impl NativeGemma3Engine {
             tok.is_eog(id) || extra.contains(&id)
         };
 
-        let mut next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
+        let mut next_tok = self.sample_active_logits(opts, &mut rng)?;
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -4977,7 +5197,7 @@ impl NativeGemma3Engine {
             if generated_ids.len() >= opts.max_tokens || pos >= self.config.max_context {
                 break;
             }
-            if let Err(err) = self.forward_step(next_tok, pos, true) {
+            if let Err(err) = self.forward_step_with_logits_copy(next_tok, pos, true, false) {
                 self.reset_kv();
                 return Err(err);
             }
@@ -4986,9 +5206,23 @@ impl NativeGemma3Engine {
             self.cached_prompt_tokens.push(next_tok);
             decode_steps += 1;
             pos += 1;
-            next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
+            next_tok = self.sample_active_logits(opts, &mut rng)?;
         }
         debug_assert_eq!(self.cached_prompt_tokens.len(), self.live_seq_len());
+
+        // Sync final Metal logits once at the end of generation (avoiding per-token
+        // 1.05 MB copies inside the decode loop) so `self.scratch.logits` remains accurate.
+        if let Some(md) = &self.metal_decode {
+            if self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_metal)
+                .is_some()
+            {
+                let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
+                self.scratch.logits.copy_from_slice(gpu_logits);
+            }
+        }
 
         if !callback_stopped
             && emitted_bytes < decoded_bytes.len()
@@ -5272,121 +5506,17 @@ fn gelu_tanh(x: f32) -> f32 {
     0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh())
 }
 
-/// Deterministic 64-bit SplitMix64 PRNG (zero external dependencies, bit-identical
-/// across platforms).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-        }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform float in `[0.0, 1.0)`.
-    #[inline]
-    fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
-    }
-}
-
+#[cfg(test)]
 fn sample_logits(logits: &[f32], opts: &NativeGenOptions, rng: &mut SplitMix64) -> u32 {
-    if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
-        }
-        return best_id as u32;
-    }
-
-    let inv_temp = 1.0 / opts.temperature;
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            if v.is_finite() {
-                Some((i, v * inv_temp))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    let k = if opts.top_k > 0 && opts.top_k < candidates.len() {
-        opts.top_k
-    } else {
-        candidates.len()
-    };
-    if k < candidates.len() {
-        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        candidates.truncate(k);
-    }
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_l = candidates[0].1;
-    let mut prob_sum = 0.0f32;
-    for (_, score) in &mut candidates {
-        let p = (*score - max_l).exp();
-        *score = p;
-        prob_sum += p;
-    }
-    if prob_sum <= 0.0 || !prob_sum.is_finite() {
-        return candidates[0].0 as u32;
-    }
-
-    let inv_sum = 1.0 / prob_sum;
-    for (_, p) in &mut candidates {
-        *p *= inv_sum;
-    }
-
-    let top_p = opts.top_p.clamp(1e-6, 1.0);
-    if top_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = 1usize;
-        for (idx, &(_, p)) in candidates.iter().enumerate() {
-            cum += p;
-            keep = idx + 1;
-            if cum >= top_p {
-                break;
-            }
-        }
-        candidates.truncate(keep);
-        let renorm: f32 = candidates.iter().map(|&(_, p)| p).sum();
-        if renorm > 0.0 {
-            let inv_r = 1.0 / renorm;
-            for (_, p) in &mut candidates {
-                *p *= inv_r;
-            }
-        }
-    }
-
-    let r = rng.next_f32();
-    let mut acc = 0.0f32;
-    for &(id, p) in &candidates {
-        acc += p;
-        if r < acc {
-            return id as u32;
-        }
-    }
-    candidates.last().map_or(0, |&(id, _)| id as u32)
+    let mut scratch = SamplingScratch::new();
+    sample_logits_with_scratch(
+        logits,
+        opts.temperature,
+        opts.top_k,
+        opts.top_p,
+        rng,
+        &mut scratch,
+    )
 }
 
 #[cfg(test)]
@@ -6889,5 +7019,89 @@ mod tests {
 
             drop(metal_eng);
         }
+    }
+
+    #[test]
+    fn gemma3_rope_cache_bits_and_stochastic_prefix_reuse_parity() {
+        let raw = build_micro_gemma3_bytes();
+        let mut engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw.clone()).expect("open micro gemma3"),
+            64,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init CPU engine");
+        let mut cold = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw).expect("open cold gemma3"),
+            64,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init cold engine");
+
+        // 1. Verify RopeTableCache bit-exactness across local + global bases after forward steps.
+        let _ = engine
+            .generate(
+                "abcdefgh",
+                &NativeGenOptions {
+                    max_tokens: 4,
+                    temperature: 0.7,
+                    top_k: 4,
+                    top_p: 0.9,
+                    seed: 1337,
+                    ..NativeGenOptions::default()
+                },
+            )
+            .expect("stochastic generate");
+        for pos in 0..8usize {
+            let pos_f = pos as f64;
+            if let Some((cos_l, sin_l)) = engine.rope_cache_local.get(pos) {
+                for (i, &inv_f) in engine.inv_freq_local.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    assert_eq!(cos_l[i].to_bits(), (c as f32).to_bits());
+                    assert_eq!(sin_l[i].to_bits(), (s as f32).to_bits());
+                }
+            }
+            if let Some((cos_g, sin_g)) = engine.rope_cache_global.get(pos) {
+                for (i, &inv_f) in engine.inv_freq_global.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    assert_eq!(cos_g[i].to_bits(), (c as f32).to_bits());
+                    assert_eq!(sin_g[i].to_bits(), (s as f32).to_bits());
+                }
+            }
+        }
+
+        // 2. Verify SamplingScratch capacity stability + stochastic multi-turn parity vs cold.
+        engine.reset_kv();
+        let p1 = "<bos>abcd";
+        let p2 = "<bos>abcdef";
+        let opts = NativeGenOptions {
+            max_tokens: 5,
+            temperature: 0.8,
+            top_k: 6,
+            top_p: 0.9,
+            seed: 99,
+            ..NativeGenOptions::default()
+        };
+        let mut nop = |_: &str| true;
+        let _ = engine
+            .generate_streaming_with_prefix_reuse(p1, &opts, &mut nop)
+            .expect("warm turn 1");
+        let cap_after_t1 = engine.scratch.sampling.candidates.capacity();
+        assert!(cap_after_t1 >= engine.config().vocab_size);
+        let (warm_t2, reused) = engine
+            .generate_streaming_with_prefix_reuse(p2, &opts, &mut nop)
+            .expect("warm turn 2");
+        assert!(reused > 0);
+        assert_eq!(
+            engine.scratch.sampling.candidates.capacity(),
+            cap_after_t1,
+            "SamplingScratch must never reallocate across decode turns"
+        );
+        let cold_t2 = cold.generate(p2, &opts).expect("cold turn 2");
+        assert_eq!(warm_t2.token_ids, cold_t2.token_ids);
+        assert_eq!(warm_t2.text, cold_t2.text);
     }
 }

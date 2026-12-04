@@ -4,9 +4,9 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub(crate) const MAX_ARTIFACTS: usize = 8;
-pub(crate) const MAX_ROUNDS: u8 = 3;
-pub(crate) const MAX_FINDINGS_PER_REPORT: usize = 12;
+pub(crate) const MAX_ARTIFACTS: usize = 256;
+pub(crate) const MAX_ROUNDS: u8 = 16;
+pub(crate) const MAX_FINDINGS_PER_REPORT: usize = 1_024;
 pub(crate) const MAX_MESSAGES_PER_REPORT: usize = 4;
 pub(crate) const MAX_MESSAGE_EVIDENCE: usize = 4;
 pub(crate) const MAX_TOTAL_MESSAGES: usize =
@@ -195,7 +195,7 @@ impl ActivationPlan {
             if route.from == route.to {
                 return Err(PlanError::SelfRoute(route.from.clone()));
             }
-            if self.assignment(&route.from).is_none() || self.assignment(&route.to).is_none() {
+            if !keys.contains(&route.from) || !keys.contains(&route.to) {
                 return Err(PlanError::InactiveRoute {
                     from: route.from.clone(),
                     to: route.to.clone(),
@@ -497,6 +497,8 @@ pub(crate) struct ArtifactRunReport {
     pub turns_analyzed: usize,
     pub evidence_matched_findings: usize,
     pub rejected_findings: usize,
+    #[serde(default)]
+    pub rejected_messages: usize,
     pub messages: Vec<PrimitiveMessage>,
     pub turns: Vec<WorkerTurnReport>,
     pub usage: UsageReport,
@@ -515,12 +517,14 @@ impl ArtifactRunReport {
         use std::fmt::Write as _;
         let _ = writeln!(
             out,
-            "Artifact harness: {:?}; {} of {} scheduled model calls analyzed ({} turn(s) planned); {} evidence-checked finding(s)",
+            "Artifact harness: {:?}; {} of {} scheduled model calls analyzed ({} turn(s) planned); {} evidence-checked finding(s) ({} rejected finding(s), {} rejected message(s))",
             self.status,
             self.turns_analyzed,
             self.calls_scheduled,
             self.turns_planned,
-            self.evidence_matched_findings
+            self.evidence_matched_findings,
+            self.rejected_findings,
+            self.rejected_messages
         );
         let _ = writeln!(
             out,
@@ -629,11 +633,12 @@ impl ArtifactRunReport {
                 let _ = writeln!(out, "  unavailable: {}", inline_text(error));
             }
         }
-        if !self.messages.is_empty() {
+        if !self.messages.is_empty() || self.rejected_messages > 0 {
             let _ = writeln!(
                 out,
-                "\nBrokered metadata messages: {} (no model prose, quote, or source excerpt forwarded)",
-                self.messages.len()
+                "\nBrokered metadata messages: {} accepted, {} rejected (no model prose, quote, or source excerpt forwarded)",
+                self.messages.len(),
+                self.rejected_messages
             );
         }
         if !self.plan.warnings.is_empty() {
@@ -665,6 +670,12 @@ fn write_turn_coverage(out: &mut String, turn: &WorkerTurnReport) {
             "  redacted findings: {}",
             turn.source.trust_gate_neutralized
         );
+    }
+    if turn.rejected_findings > 0 {
+        let _ = writeln!(out, "  rejected findings: {}", turn.rejected_findings);
+    }
+    if turn.rejected_messages > 0 {
+        let _ = writeln!(out, "  rejected messages: {}", turn.rejected_messages);
     }
 }
 

@@ -515,6 +515,10 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         // Hot reload — native dynamic library execution (high risk).
         "hot_reload" => ToolMetadata::custom(false, true, RiskLevel::High, false, true),
 
+        // Supervised subagent orchestration (spawns/steers/aborts subagents;
+        // list/status/logs/wait are treated as read-only by call-level policy).
+        "subagent" => ToolMetadata::custom(false, false, RiskLevel::Medium, false, false),
+
         // Unlisted tool: signal that no explicit classification exists.
         _ => return None,
     };
@@ -630,6 +634,17 @@ pub fn cargo_call_injects_flags(tool_name: &str, args: &Value) -> bool {
     })
 }
 
+/// Whether a `subagent` tool call is a pure read-only inspection (`list`,
+/// `status`, `logs`, or `wait`).
+pub fn subagent_call_is_read_only(tool_name: &str, args: &Value) -> bool {
+    tool_name == "subagent"
+        && args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|action| matches!(action, "list" | "status" | "logs" | "wait"))
+}
+
 /// Normal-mode confirmation decision for one concrete call (arguments known).
 ///
 /// Order:
@@ -638,6 +653,7 @@ pub fn cargo_call_injects_flags(tool_name: &str, args: &Value) -> bool {
 ///    call → no prompt (see [`crate::safety::permissions::ShellAllowRule`]);
 /// 3. tools listed in `safety.require_confirmation` → prompt;
 /// 4. plain-form verification calls ([`verification_call_auto_allowed`])
+///    and read-only `subagent` inspections (`list`/`status`/`logs`/`wait`)
 ///    → no prompt;
 /// 5. otherwise the metadata rule: explicitly classified read-only +
 ///    Low-risk tools run, everything else (writes, shell, network, installs,
@@ -657,7 +673,9 @@ pub fn normal_mode_call_needs_confirmation(
     if require_confirmation.iter().any(|t| t == tool_name) {
         return true;
     }
-    if verification_call_auto_allowed(tool_name, args) {
+    if verification_call_auto_allowed(tool_name, args)
+        || subagent_call_is_read_only(tool_name, args)
+    {
         return false;
     }
     normal_mode_needs_confirmation(tool_name, require_confirmation, grants)
@@ -674,6 +692,11 @@ pub fn normal_mode_call_needs_confirmation_without_verification(
     grants: &crate::safety::permissions::PermissionStore,
 ) -> bool {
     if grants.is_authorized(tool_name, None) || grants.shell_rule_allows(tool_name, args) {
+        return false;
+    }
+    if subagent_call_is_read_only(tool_name, args)
+        && !require_confirmation.iter().any(|t| t == tool_name)
+    {
         return false;
     }
     if verification_call_auto_allowed(tool_name, args) {

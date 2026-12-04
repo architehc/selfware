@@ -1646,3 +1646,84 @@ async fn live_e2e_background_model_switching_across_all_four_native_ggufs() {
 
     shutdown_native_boot_server_async().await;
 }
+
+#[test]
+fn resolve_boot_model_context_defaults_boot_assistant_to_32k() {
+    use super::{resolve_boot_model_context, FUNCTIONGEMMA_CTX_32K};
+
+    assert_eq!(
+        resolve_boot_model_context(Some("boot-assistant"), None),
+        FUNCTIONGEMMA_CTX_32K
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("BOOT-ASSISTANT"), None),
+        FUNCTIONGEMMA_CTX_32K
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("boot-assistant"), Some(0)),
+        FUNCTIONGEMMA_CTX_32K
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("boot-assistant"), Some(16_384)),
+        16_384
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("functiongemma-270m-it"), None),
+        FUNCTIONGEMMA_CTX_32K
+    );
+    assert_eq!(
+        resolve_boot_model_context(Some("functiongemma-270m-it-UD-Q6_K_XL.gguf"), None),
+        FUNCTIONGEMMA_CTX_32K
+    );
+}
+
+#[tokio::test]
+async fn download_model_spec_cleans_temp_file_on_timeout_cancellation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&[0x41u8; 512]).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("test-boot-model.gguf");
+    let url: &'static str =
+        Box::leak(format!("http://{addr}/test-boot-model.gguf").into_boxed_str());
+    let spec = super::BootModelSpec {
+        id: "test-boot-model",
+        file_name: "test-boot-model.gguf",
+        url,
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        size_bytes: 4096,
+        description: "Test partial temp cleanup",
+    };
+
+    let timed = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        super::download_model_spec(dir.path(), &dest, &spec),
+    )
+    .await;
+    assert!(timed.is_err(), "download should time out while stalled");
+
+    let leftover: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "TempFileGuard must clean up partial .tmp-* files on cancellation, found: {leftover:?}"
+    );
+    server.abort();
+}

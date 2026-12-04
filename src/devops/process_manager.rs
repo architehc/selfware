@@ -92,6 +92,9 @@ pub struct ManagedProcess {
     pub log_buffer: VecDeque<LogLine>,
     pub health_matched: bool,
     pub restart_count: u32,
+    pub total_lines_emitted: u64,
+    pub dropped_lines: u64,
+    pub lines_char_truncated: u64,
     /// Identifies this installation of an id so stale monitor/output tasks
     /// cannot mutate a later process that reused the same id.
     generation: u64,
@@ -100,6 +103,18 @@ pub struct ManagedProcess {
     /// replacement healthy.
     incarnation: u64,
     child_handle: Option<Arc<RwLock<Option<Child>>>>,
+}
+
+/// Snapshot of recent process logs together with ring-buffer truncation accounting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessLogsSnapshot {
+    pub logs: Vec<LogLine>,
+    pub buffered_lines: usize,
+    pub total_lines_emitted: u64,
+    pub dropped_lines: u64,
+    pub omitted_lines: u64,
+    pub lines_char_truncated: u64,
+    pub truncated: bool,
 }
 
 /// A line from process output
@@ -166,6 +181,9 @@ impl ManagedProcess {
             log_buffer: VecDeque::with_capacity(MAX_LOG_LINES),
             health_matched: false,
             restart_count: 0,
+            total_lines_emitted: 0,
+            dropped_lines: 0,
+            lines_char_truncated: 0,
             generation: 0,
             incarnation: 0,
             child_handle: None,
@@ -173,12 +191,19 @@ impl ManagedProcess {
     }
 
     fn add_log(&mut self, stream: LogStream, content: String) {
+        self.total_lines_emitted = self.total_lines_emitted.saturating_add(1);
         if self.log_buffer.len() >= MAX_LOG_LINES {
             self.log_buffer.pop_front();
+            self.dropped_lines = self.dropped_lines.saturating_add(1);
         }
         let content =
             if content.len() > MAX_LOG_LINE_LEN && !content.ends_with(LOG_TRUNCATED_SUFFIX) {
-                let mut truncated: String = content.chars().take(MAX_LOG_LINE_LEN).collect();
+                self.lines_char_truncated = self.lines_char_truncated.saturating_add(1);
+                let mut end = MAX_LOG_LINE_LEN.min(content.len());
+                while end > 0 && !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let mut truncated = content[..end].to_string();
                 truncated.push_str(LOG_TRUNCATED_SUFFIX);
                 truncated
             } else {
@@ -1319,12 +1344,17 @@ impl ProcessManager {
 
     /// Get logs for a specific process
     pub async fn logs(&self, id: &str, lines: usize) -> Result<Vec<LogLine>> {
+        Ok(self.logs_with_meta(id, lines).await?.logs)
+    }
+
+    /// Get logs for a specific process alongside ring-buffer and line-truncation metadata.
+    pub async fn logs_with_meta(&self, id: &str, lines: usize) -> Result<ProcessLogsSnapshot> {
         let processes = self.processes.read().await;
         let proc = processes
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("Process '{}' not found", id))?;
 
-        Ok(proc
+        let logs: Vec<LogLine> = proc
             .log_buffer
             .iter()
             .rev()
@@ -1333,7 +1363,25 @@ impl ProcessManager {
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .collect())
+            .collect();
+        let buffered_lines = proc.log_buffer.len();
+        let total_lines_emitted = proc.total_lines_emitted;
+        let dropped_lines = proc.dropped_lines;
+        let omitted_lines = total_lines_emitted.saturating_sub(logs.len() as u64);
+        let returned_char_truncated = logs
+            .iter()
+            .any(|line| line.content.ends_with(LOG_TRUNCATED_SUFFIX));
+        let truncated = omitted_lines > 0 || returned_char_truncated;
+
+        Ok(ProcessLogsSnapshot {
+            logs,
+            buffered_lines,
+            total_lines_emitted,
+            dropped_lines,
+            omitted_lines,
+            lines_char_truncated: proc.lines_char_truncated,
+            truncated,
+        })
     }
 
     /// Get a process summary

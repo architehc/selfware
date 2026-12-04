@@ -50,6 +50,9 @@ pub struct IntrospectResult {
     pub tokens_remaining: usize,
     /// Coverage statistics
     pub coverage: CoverageStats,
+    /// True if any file, symbol, directory depth, or readability bound made the outline partial.
+    #[serde(default)]
+    pub truncated: bool,
     /// Suggestions for better usage
     pub suggestions: Vec<String>,
     /// Files included in result, in relevance order
@@ -594,6 +597,7 @@ impl CodeIntrospect {
         let mut packed = packed;
         packed.coverage.dirs_not_walked = dirs_not_walked;
         packed.coverage.gitignore_applied = walked.gitignore_applied;
+        let truncated = packed.coverage.is_partial();
         let suggestions = self.generate_suggestions(&packed.coverage, &depth, args.query.is_some());
 
         Ok(IntrospectResult {
@@ -601,6 +605,7 @@ impl CodeIntrospect {
             tokens_used: packed.tokens_used,
             tokens_remaining: limit - packed.tokens_used,
             coverage: packed.coverage,
+            truncated,
             suggestions,
             files_included: packed.files,
         })
@@ -868,23 +873,29 @@ impl Tool for CodeQuery {
         // Collect files in scope (every discovered candidate is validated
         // against the same path policy before it is read).
         // Sorted: deterministic tie order for equal relevance.
-        let files = Self::collect_files(&scope_path, &safety).await?;
+        let walked = Self::collect_walk(&scope_path, &safety).await?;
+        let files = &walked.files;
 
         // Build query engine and search
         let mut engine = CodeQueryEngine::new();
         engine.set_discovered_sources(!exact_file);
-        engine.build_index(&files).await?;
+        engine.build_index(files).await?;
 
         let budget = TokenBudget::new(4000);
-        let results = engine.search(&args.query, &files, &budget).await?;
+        let results = engine.search(&args.query, files, &budget).await?;
 
         // Format results
         let mut output = Vec::new();
+        let mut body_read_failures = 0usize;
         for result in results.results.iter().take(args.max_results) {
             let file_lines: Option<Vec<String>> = if args.include_bodies {
-                query::read_query_source(&result.path, !exact_file)
+                let loaded = query::read_query_source(&result.path, !exact_file)
                     .await
-                    .map(|content| content.lines().map(str::to_string).collect())
+                    .map(|content| content.lines().map(str::to_string).collect());
+                if loaded.is_none() {
+                    body_read_failures = body_read_failures.saturating_add(1);
+                }
+                loaded
             } else {
                 None
             };
@@ -920,28 +931,42 @@ impl Tool for CodeQuery {
         // `max_results`), not on the packed set before it was cut.
         let returned_files = results.results.len().min(args.max_results);
         let tokens_used = estimate_content_tokens(&serde_json::to_string(&output)?);
+        let files_unreadable = results.files_unreadable.saturating_add(body_read_failures);
+        let incomplete_corpus =
+            walked.dirs_not_walked > 0 || files_unreadable > 0 || walked.gitignore_error.is_some();
+        let truncated = results.total_matches > returned_files
+            || results.budget_dropped_files > 0
+            || incomplete_corpus;
 
-        Ok(json!({
+        let mut response = json!({
             "query": args.query,
             "results": output,
             "total_matches": results.total_matches,
             "files_returned": returned_files,
             "tokens_used": tokens_used,
-        }))
+            "truncated": truncated,
+            "incomplete_corpus": incomplete_corpus,
+            "budget_dropped_files": results.budget_dropped_files,
+            "files_unreadable": files_unreadable,
+            "dirs_not_walked": walked.dirs_not_walked,
+        });
+        if let Some(err) = walked.gitignore_error {
+            response["gitignore_error"] = Value::String(err);
+        }
+        Ok(response)
     }
 }
 
 impl CodeQuery {
     /// The shared introspection walk (`walk::source_files`), with the same
     /// path-policy validation as `code_introspect`.
-    async fn collect_files(dir: &Path, safety: &SafetyConfig) -> Result<Vec<PathBuf>> {
+    async fn collect_walk(dir: &Path, safety: &SafetyConfig) -> Result<walk::SourceWalk> {
         let dir = dir.to_path_buf();
         let safety = safety.clone();
-        let walked = crate::tools::workspace_root::spawn_blocking(move || {
+        crate::tools::workspace_root::spawn_blocking(move || {
             walk::source_files(&dir, Some(&safety), MAX_WALK_DEPTH)
         })
-        .await??;
-        Ok(walked.files)
+        .await?
     }
 }
 

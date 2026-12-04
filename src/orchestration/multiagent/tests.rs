@@ -1174,11 +1174,13 @@ fn rust_step_down_and_budget_guard_match_lean_formal_table() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 #[cfg_attr(
     target_os = "windows",
     ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
 )]
 async fn test_run_task_recovers_from_gateway_timeout_via_streamed_side_chat() {
+    let _g = crate::test_support::ExecGuard::hold();
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -1255,4 +1257,103 @@ async fn test_run_task_recovers_from_gateway_timeout_via_streamed_side_chat() {
     }
 
     server.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_failfast_and_reservation_guard_settle_budget_on_abort_and_panic() {
+    let _g = crate::test_support::ExecGuard::hold();
+    use crate::testing::mock_api::MockResponse;
+
+    // 1. Direct ReservationGuard drop settles BudgetTracker::reserved_tokens to 0 on unwind/panic.
+    let guard = super::chat::BudgetGuard::new(
+        super::chat::BudgetLimits {
+            max_budget_tokens: Some(10_000),
+            max_cost_usd: None,
+        },
+        1024,
+    );
+    let reserved = guard.try_reserve(100).unwrap();
+    assert_eq!(guard.tracker.lock().unwrap().reserved_tokens, reserved);
+    {
+        let _raii = super::chat::ReservationGuard::new(guard.clone(), reserved);
+    }
+    assert_eq!(
+        guard.tracker.lock().unwrap().reserved_tokens,
+        0,
+        "dropping ReservationGuard without settle() must release reserved_tokens"
+    );
+
+    // 2. Live FailFast abort across concurrent agents settles last_reserved_tokens() to 0.
+    let server = MockLlmServer::builder()
+        .with_route(
+            "system architect",
+            vec![MockResponse::Error {
+                status: 500,
+                body: r#"{"error":"fast fail"}"#.to_string(),
+            }],
+            MockResponse::Error {
+                status: 500,
+                body: r#"{"error":"fast fail"}"#.to_string(),
+            },
+        )
+        .with_default_response(MockResponse::DelayedText {
+            text: "slow".to_string(),
+            latency_ms: 500,
+        })
+        .build()
+        .await;
+    let mut config = mock_fanout_config(format!("{}/v1", server.url()));
+    config.agent.max_budget_tokens = Some(100_000);
+    let agent_config = MultiAgentConfig {
+        failure_policy: MultiAgentFailurePolicy::FailFast,
+        ..Default::default()
+    }
+    .with_concurrency(4);
+    let chat = MultiAgentChat::new(&config, agent_config).unwrap();
+    let results = chat.run_task("hi").await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(chat.last_reserved_tokens(), 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_run_task_reasoning_content_fallback_and_non_disabled_thinking() {
+    let _g = crate::test_support::ExecGuard::hold();
+    use crate::testing::mock_api::MockResponse;
+
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::TextWithReasoning {
+            content: String::new(),
+            reasoning: "Reasoning-only answer".to_string(),
+        })
+        .build()
+        .await;
+    let config = mock_fanout_config(format!("{}/v1", server.url()));
+    let chat =
+        MultiAgentChat::new(&config, MultiAgentConfig::default().with_concurrency(2)).unwrap();
+    let results = chat
+        .run_task("Explain retry backoff concisely without touching files.")
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    for r in &results {
+        assert!(r.success);
+        assert_eq!(r.content, "Reasoning-only answer");
+    }
+    let bodies = server.captured_request_bodies().await;
+    assert!(
+        !bodies[0].contains("DO NOT use <think> blocks"),
+        "MultiAgentChat must NOT inject ThinkingMode::Disabled directive"
+    );
+    server.stop().await;
 }

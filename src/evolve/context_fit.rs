@@ -66,6 +66,35 @@ impl FitBudget {
         }
     }
 
+    /// Construct a [`FitBudget`] from measured prompt framing overhead rather
+    /// than the legacy `0.70` ratio and `context_length / 4` output cap:
+    /// - When `explicit_fit_ratio` is `Some(ratio)` (user explicitly configured
+    ///   `context_fit_ratio`), delegates to [`Self::new`].
+    /// - When `explicit_fit_ratio` is `None`, reserves
+    ///   `max_tokens.min(context_length / 2) + overhead_tokens` with `fit_ratio = 1.0`
+    ///   so [`Self::usable`] yields
+    ///   `context_length.saturating_sub(max_tokens.min(context_length / 2)).saturating_sub(overhead_tokens)`.
+    pub fn from_measured_overhead(
+        context_length: usize,
+        max_tokens: usize,
+        overhead_tokens: usize,
+        explicit_fit_ratio: Option<f64>,
+    ) -> Self {
+        if let Some(ratio) = explicit_fit_ratio {
+            Self::new(context_length, max_tokens, ratio)
+        } else {
+            let effective_output = max_tokens.min(context_length / 2);
+            let output_reserve = effective_output
+                .saturating_add(overhead_tokens)
+                .min(context_length);
+            Self {
+                context_length,
+                output_reserve,
+                fit_ratio: 1.0,
+            }
+        }
+    }
+
     /// Tokens the composed context may occupy.
     pub fn usable(&self) -> usize {
         (self.context_length.saturating_sub(self.output_reserve) as f64 * self.fit_ratio) as usize

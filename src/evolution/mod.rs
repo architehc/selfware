@@ -104,6 +104,8 @@ pub struct LlmConfig {
     pub api_key: Option<String>,
     /// Max response tokens (default 16384)
     pub max_tokens: usize,
+    /// Model context window in tokens (default 32768)
+    pub context_length: usize,
     /// Sampling temperature (default 0.7)
     pub temperature: f32,
 }
@@ -117,6 +119,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("max_tokens", &self.max_tokens)
+            .field("context_length", &self.context_length)
             .field("temperature", &self.temperature)
             .finish()
     }
@@ -129,6 +132,7 @@ impl Default for LlmConfig {
             model: String::from("default"),
             api_key: None,
             max_tokens: 16384,
+            context_length: crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH,
             temperature: 0.7,
         }
     }

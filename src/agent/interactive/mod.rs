@@ -11,6 +11,13 @@ use super::*;
 mod helpers;
 pub(crate) use helpers::*;
 
+/// Return `true` when a queued follow-up message should be skipped as a
+/// single-line slash command rather than sent to `run_task`.
+/// Multiline `/`-prefixed pastes and Unix paths (`/tmp/foo.rs`) return `false`.
+pub(crate) fn should_skip_queued_slash_command(content: &str) -> bool {
+    looks_like_slash_command(content.trim_start())
+}
+
 impl Agent {
     /// Start the interactive REPL loop (readline-based with tool-name autocomplete).
     ///
@@ -23,6 +30,8 @@ impl Agent {
         // task-local root (see `run_task`).
         let root = self.tools.workspace_root().clone();
         let result = crate::tools::workspace_root::scope(root, self.interactive_in_root()).await;
+        self.run_supervisor().abort_all().await;
+        self.run_supervisor().reap_terminal().await;
         // Session end on every way out of the REPL (exit command, Ctrl-D,
         // double Ctrl-C, or an I/O error): drain everything this session
         // still owns (kept resources included), then sweep any unregistered
@@ -248,698 +257,750 @@ impl Agent {
             };
 
             let input = input.trim();
+            let is_single_line = !input.contains(['\n', '\r']);
 
-            if is_exit_command(input) {
-                // Session-exit usage summary (claude prints usage on quit) —
-                // the same session fold as /cost, not the process-global
-                // main-loop counter (which disagreed with /cost).
-                if let Some(mut line) = self
-                    .session_usage()
-                    .render_quit_line(self.session_main_loop_tokens())
-                {
-                    if let Some(savings) = self.session_openrouter_savings() {
-                        line.push_str(&format!(" · {}", savings.summary_line()));
-                    }
-                    println!("{line}");
-                }
-                break;
-            }
-
-            // Shell escape: !command runs via shared shell_passthrough (same
-            // context capture + secret redaction + 4K cap as TUI and basic REPL)
-            if input.starts_with('!') {
-                let Some(cmd) = input.strip_prefix('!').map(str::trim) else {
-                    println!("{} Usage: !<command>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if cmd.is_empty() {
-                    println!("{} Usage: !<command>", "ℹ".bright_yellow());
-                } else {
-                    let rendered = self.shell_passthrough(cmd).await;
-                    println!("{rendered}");
-                }
-                continue;
-            }
-
-            if input == "/help" {
-                let colour = colored::control::SHOULD_COLORIZE.should_colorize();
-                let (border, reset) = if colour {
-                    ("\x1b[96m", "\x1b[0m")
-                } else {
-                    ("", "")
-                };
-                println!();
-                for line in crate::ui::components::frame_box(
-                    "SELFWARE COMMANDS",
-                    &helpers::repl_help_rows(),
-                    54,
-                    border,
-                    reset,
-                ) {
-                    println!("{line}");
-                }
-                println!();
-                continue;
-            }
-
-            if input == "/status" {
-                let mode_str = match self.execution_mode() {
-                    crate::config::ExecutionMode::Normal => "Normal",
-                    crate::config::ExecutionMode::AutoEdit => "Auto-Edit",
-                    crate::config::ExecutionMode::Yolo => "YOLO",
-                    crate::config::ExecutionMode::Daemon => "Daemon",
-                };
-                let active_tokens = self.estimate_messages_tokens();
-                println!("Messages in context: {}", self.messages.len());
-                println!("Memory entries: {}", self.memory.len());
-                println!(
-                    "Estimated tokens: {} / {}",
-                    active_tokens, self.max_context_tokens
-                );
-                println!(
-                    "Near limit: {}",
-                    active_tokens * 10 / 8 >= self.max_context_tokens
-                );
-                println!("Current step: {}", self.loop_control.current_step());
-                println!("Execution mode: {}", mode_str.bright_yellow());
-                continue;
-            }
-
-            if input == "/stats" {
-                self.show_session_stats().await;
-                continue;
-            }
-
-            if input == "/compress" {
-                match self.compress_context().await {
-                    Ok(saved) => {
-                        if saved > 0 {
-                            println!("{} Saved {} tokens", "✓".bright_green(), saved);
+            if is_single_line {
+                if is_exit_command(input) {
+                    // Session-exit usage summary (claude prints usage on quit) —
+                    // the same session fold as /cost, not the process-global
+                    // main-loop counter (which disagreed with /cost).
+                    if let Some(mut line) = self
+                        .session_usage()
+                        .render_quit_line(self.session_main_loop_tokens())
+                    {
+                        if let Some(savings) = self.session_openrouter_savings() {
+                            line.push_str(&format!(" · {}", savings.summary_line()));
                         }
+                        println!("{line}");
                     }
-                    Err(e) => println!("{} Compression error: {}", "❌".bright_red(), e),
+                    break;
                 }
-                continue;
-            }
 
-            if input.starts_with("/scan") {
-                let path_arg = input.strip_prefix("/scan").map(str::trim).unwrap_or(".");
-                if path_arg.is_empty() || path_arg == "help" {
-                    println!("{} Usage: /scan <path>", "i".bright_yellow());
-                    println!("  Index a folder or file for RAG semantic search.");
-                    println!("  Example: /scan ./src");
+                // Shell escape: !command runs via shared shell_passthrough (same
+                // context capture + secret redaction + 4K cap as TUI and basic REPL)
+                if input.starts_with('!') {
+                    let Some(cmd) = input.strip_prefix('!').map(str::trim) else {
+                        println!("{} Usage: !<command>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if cmd.is_empty() {
+                        println!("{} Usage: !<command>", "ℹ".bright_yellow());
+                    } else {
+                        let rendered = self.shell_passthrough(cmd).await;
+                        println!("{rendered}");
+                    }
                     continue;
                 }
-                self.handle_scan_command(path_arg).await;
-                continue;
-            }
 
-            if input == "/clear" {
-                self.messages.retain(|m| m.role == "system");
-                // Retaining by role keeps the system messages but NOT the
-                // previous task's per-turn state: the accumulated focus
-                // overlay on messages[0], current_task_context, and
-                // last_assistant_response would otherwise leak the old task
-                // into the next answer. Reset that state explicitly.
-                self.reset_session_for_clear();
-                self.memory.clear();
-                println!("Conversation cleared (system prompt retained)");
-                continue;
-            }
-
-            if input == "/tools" {
-                for tool in self.tools.list() {
-                    println!("  - {}: {}", tool.name(), tool.description());
-                }
-                continue;
-            }
-
-            if input == "/yolo" || input.starts_with("/yolo ") {
-                use crate::config::ExecutionMode;
-                let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
-                let target = match arg.to_ascii_lowercase().as_str() {
-                    "" | "toggle" => match self.execution_mode() {
-                        ExecutionMode::Yolo => Some(ExecutionMode::Normal),
-                        _ => Some(ExecutionMode::Yolo),
-                    },
-                    "on" | "true" | "1" | "enable" => Some(ExecutionMode::Yolo),
-                    "off" | "false" | "0" | "disable" | "normal" => Some(ExecutionMode::Normal),
-                    _ => None,
-                };
-                match target {
-                    Some(new_mode) => {
-                        self.set_execution_mode(new_mode);
-                        println!(
-                            "{} Mode: {}",
-                            "⚡".bright_yellow(),
-                            new_mode.description().bright_yellow()
-                        );
+                if input == "/help" {
+                    let colour = colored::control::SHOULD_COLORIZE.should_colorize();
+                    let (border, reset) = if colour {
+                        ("\x1b[96m", "\x1b[0m")
+                    } else {
+                        ("", "")
+                    };
+                    println!();
+                    for line in crate::ui::components::frame_box(
+                        "SELFWARE COMMANDS",
+                        &helpers::repl_help_rows(),
+                        54,
+                        border,
+                        reset,
+                    ) {
+                        println!("{line}");
                     }
-                    None => println!(
-                        "{} Usage: /yolo [on|off] — toggle or set YOLO mode",
-                        "ℹ".bright_yellow()
-                    ),
-                }
-                continue;
-            }
-
-            if input == "/mode" || input.starts_with("/mode ") {
-                let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
-                let target = if arg.is_empty() {
-                    Some(self.cycle_execution_mode())
-                } else {
-                    crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
-                        self.set_execution_mode(m);
-                    })
-                };
-                match target {
-                    Some(new_mode) => {
-                        println!(
-                            "{} Mode: {}",
-                            "🔄".bright_cyan(),
-                            new_mode.description().bright_yellow()
-                        );
-                    }
-                    None => println!(
-                        "{} Unknown mode '{}'. Valid modes: normal, auto-edit, yolo, daemon",
-                        "ℹ".bright_yellow(),
-                        arg
-                    ),
-                }
-                continue;
-            }
-
-            // Context management commands
-            if input == "/context" || input == "/ctx" {
-                self.show_context_stats();
-                continue;
-            }
-
-            if input == "/context clear" || input == "/ctx clear" {
-                self.clear_context();
-                println!("{} Context cleared", "🗑️".bright_green());
-                continue;
-            }
-
-            if input.starts_with("/context load ") || input.starts_with("/ctx load ") {
-                let Some(pattern) = input
-                    .strip_prefix("/context load ")
-                    .or_else(|| input.strip_prefix("/ctx load "))
-                    .map(str::trim)
-                else {
-                    println!("{} Usage: /context load <glob>", "ℹ".bright_yellow());
+                    println!();
                     continue;
-                };
-                match self.load_files_to_context(pattern).await {
-                    Ok(count) => println!(
-                        "{} Loaded {} files into context",
-                        "📂".bright_green(),
-                        count
-                    ),
-                    Err(e) => println!("{} Error loading files: {}", "❌".bright_red(), e),
                 }
-                continue;
-            }
 
-            if input == "/context reload" || input == "/ctx reload" {
-                match self.reload_context().await {
-                    Ok(count) => println!(
-                        "{} Reloaded {} files into context",
-                        "🔄".bright_green(),
-                        count
-                    ),
-                    Err(e) => println!("{} Error reloading: {}", "❌".bright_red(), e),
+                if input == "/status" {
+                    let mode_str = match self.execution_mode() {
+                        crate::config::ExecutionMode::Normal => "Normal",
+                        crate::config::ExecutionMode::AutoEdit => "Auto-Edit",
+                        crate::config::ExecutionMode::Yolo => "YOLO",
+                        crate::config::ExecutionMode::Daemon => "Daemon",
+                    };
+                    let active_tokens = self.estimate_messages_tokens();
+                    println!("Messages in context: {}", self.messages.len());
+                    println!("Memory entries: {}", self.memory.len());
+                    println!(
+                        "Estimated tokens: {} / {}",
+                        active_tokens, self.max_context_tokens
+                    );
+                    println!(
+                        "Near limit: {}",
+                        active_tokens * 10 / 8 >= self.max_context_tokens
+                    );
+                    println!("Current step: {}", self.loop_control.current_step());
+                    println!("Execution mode: {}", mode_str.bright_yellow());
+                    continue;
                 }
-                continue;
-            }
 
-            if input == "/context copy" || input == "/ctx copy" {
-                match self.copy_sources_to_clipboard().await {
-                    Ok(size) => {
-                        println!("{} Copied {} chars to clipboard", "📋".bright_green(), size)
+                if input == "/stats" {
+                    self.show_session_stats().await;
+                    continue;
+                }
+
+                if input == "/compress" {
+                    match self.compress_context().await {
+                        Ok(saved) => {
+                            if saved > 0 {
+                                println!("{} Saved {} tokens", "✓".bright_green(), saved);
+                            }
+                        }
+                        Err(e) => println!("{} Compression error: {}", "❌".bright_red(), e),
                     }
-                    Err(e) => println!("{} Error copying: {}", "❌".bright_red(), e),
+                    continue;
                 }
-                continue;
-            }
 
-            // === New slash commands ===
+                if input.starts_with("/scan") {
+                    let path_arg = input.strip_prefix("/scan").map(str::trim).unwrap_or(".");
+                    if path_arg.is_empty() || path_arg == "help" {
+                        println!("{} Usage: /scan <path>", "i".bright_yellow());
+                        println!("  Index a folder or file for RAG semantic search.");
+                        println!("  Example: /scan ./src");
+                        continue;
+                    }
+                    self.handle_scan_command(path_arg).await;
+                    continue;
+                }
 
-            if input == "/diff" {
-                match tokio::process::Command::new("git")
-                    .sanitized_git(self.tools.workspace_root().path(), GitScope::Internal)
-                    .in_root(self.tools.workspace_root())
-                    .args(["diff", "--stat"])
-                    .output()
-                    .await
-                {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        if stdout.trim().is_empty() {
-                            println!("{} No changes", "✓".bright_green());
-                        } else {
+                if input == "/clear" {
+                    self.messages.retain(|m| m.role == "system");
+                    // Retaining by role keeps the system messages but NOT the
+                    // previous task's per-turn state: the accumulated focus
+                    // overlay on messages[0], current_task_context, and
+                    // last_assistant_response would otherwise leak the old task
+                    // into the next answer. Reset that state explicitly.
+                    self.reset_session_for_clear();
+                    self.memory.clear();
+                    println!("Conversation cleared (system prompt retained)");
+                    continue;
+                }
+
+                if input == "/tools" {
+                    for tool in self.tools.list() {
+                        println!("  - {}: {}", tool.name(), tool.description());
+                    }
+                    continue;
+                }
+
+                if input == "/yolo" || input.starts_with("/yolo ") {
+                    use crate::config::ExecutionMode;
+                    let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
+                    let target = match arg.to_ascii_lowercase().as_str() {
+                        "" | "toggle" => match self.execution_mode() {
+                            ExecutionMode::Yolo => Some(ExecutionMode::Normal),
+                            _ => Some(ExecutionMode::Yolo),
+                        },
+                        "on" | "true" | "1" | "enable" => Some(ExecutionMode::Yolo),
+                        "off" | "false" | "0" | "disable" | "normal" => Some(ExecutionMode::Normal),
+                        _ => None,
+                    };
+                    match target {
+                        Some(new_mode) => {
+                            self.set_execution_mode(new_mode);
+                            println!(
+                                "{} Mode: {}",
+                                "⚡".bright_yellow(),
+                                new_mode.description().bright_yellow()
+                            );
+                        }
+                        None => println!(
+                            "{} Usage: /yolo [on|off] — toggle or set YOLO mode",
+                            "ℹ".bright_yellow()
+                        ),
+                    }
+                    continue;
+                }
+
+                if input == "/mode" || input.starts_with("/mode ") {
+                    let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
+                    let target = if arg.is_empty() {
+                        Some(self.cycle_execution_mode())
+                    } else {
+                        crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
+                            self.set_execution_mode(m);
+                        })
+                    };
+                    match target {
+                        Some(new_mode) => {
+                            println!(
+                                "{} Mode: {}",
+                                "🔄".bright_cyan(),
+                                new_mode.description().bright_yellow()
+                            );
+                        }
+                        None => println!(
+                            "{} Unknown mode '{}'. Valid modes: normal, auto-edit, yolo, daemon",
+                            "ℹ".bright_yellow(),
+                            arg
+                        ),
+                    }
+                    continue;
+                }
+
+                // Context management commands
+                if input == "/context" || input == "/ctx" {
+                    self.show_context_stats();
+                    continue;
+                }
+
+                if input == "/context clear" || input == "/ctx clear" {
+                    self.clear_context();
+                    println!("{} Context cleared", "🗑️".bright_green());
+                    continue;
+                }
+
+                if input.starts_with("/context load ") || input.starts_with("/ctx load ") {
+                    let Some(pattern) = input
+                        .strip_prefix("/context load ")
+                        .or_else(|| input.strip_prefix("/ctx load "))
+                        .map(str::trim)
+                    else {
+                        println!("{} Usage: /context load <glob>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    match self.load_files_to_context(pattern).await {
+                        Ok(count) => println!(
+                            "{} Loaded {} files into context",
+                            "📂".bright_green(),
+                            count
+                        ),
+                        Err(e) => println!("{} Error loading files: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/context reload" || input == "/ctx reload" {
+                    match self.reload_context().await {
+                        Ok(count) => println!(
+                            "{} Reloaded {} files into context",
+                            "🔄".bright_green(),
+                            count
+                        ),
+                        Err(e) => println!("{} Error reloading: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/context copy" || input == "/ctx copy" {
+                    match self.copy_sources_to_clipboard().await {
+                        Ok(size) => {
+                            println!("{} Copied {} chars to clipboard", "📋".bright_green(), size)
+                        }
+                        Err(e) => println!("{} Error copying: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                // === New slash commands ===
+
+                if input == "/diff" {
+                    match tokio::process::Command::new("git")
+                        .sanitized_git(self.tools.workspace_root().path(), GitScope::Internal)
+                        .in_root(self.tools.workspace_root())
+                        .args(["diff", "--stat"])
+                        .output()
+                        .await
+                    {
+                        Ok(out) => {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            if stdout.trim().is_empty() {
+                                println!("{} No changes", "✓".bright_green());
+                            } else {
+                                println!("{}", stdout);
+                            }
+                        }
+                        Err(e) => println!("{} git diff failed: {}", "✗".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/git" {
+                    match tokio::process::Command::new("git")
+                        .sanitized_git(self.tools.workspace_root().path(), GitScope::Internal)
+                        .in_root(self.tools.workspace_root())
+                        .args(["status", "--short", "--branch"])
+                        .output()
+                        .await
+                    {
+                        Ok(out) => {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
                             println!("{}", stdout);
                         }
+                        Err(e) => println!("{} git status failed: {}", "✗".bright_red(), e),
                     }
-                    Err(e) => println!("{} git diff failed: {}", "✗".bright_red(), e),
+                    continue;
                 }
-                continue;
-            }
 
-            if input == "/git" {
-                match tokio::process::Command::new("git")
-                    .sanitized_git(self.tools.workspace_root().path(), GitScope::Internal)
-                    .in_root(self.tools.workspace_root())
-                    .args(["status", "--short", "--branch"])
-                    .output()
-                    .await
-                {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        println!("{}", stdout);
-                    }
-                    Err(e) => println!("{} git status failed: {}", "✗".bright_red(), e),
+                // Worktree commands
+                if input.starts_with("/worktree") {
+                    self.handle_worktree_command(input).await;
+                    continue;
                 }
-                continue;
-            }
 
-            // Worktree commands
-            if input.starts_with("/worktree") {
-                self.handle_worktree_command(input).await;
-                continue;
-            }
+                if input == "/undo" {
+                    println!("{} {}", "↩".bright_green(), self.undo_last_edit().await);
+                    continue;
+                }
 
-            if input == "/undo" {
-                println!("{} {}", "↩".bright_green(), self.undo_last_edit().await);
-                continue;
-            }
+                if input == "/redo" {
+                    println!("{} {}", "↪".bright_green(), self.redo_last_edit().await);
+                    continue;
+                }
 
-            if input == "/redo" {
-                println!("{} {}", "↪".bright_green(), self.redo_last_edit().await);
-                continue;
-            }
-
-            if input == "/permissions" {
-                use crate::config::ExecutionMode;
-                let description = match self.config.execution_mode {
-                    ExecutionMode::Normal => "normal — asks for confirmation on mutating tools",
-                    ExecutionMode::AutoEdit => "auto-edit — auto-approves file operations",
-                    ExecutionMode::Yolo => "yolo — executes all tools without confirmation",
-                    ExecutionMode::Daemon => "daemon — permanent yolo",
-                };
-                println!("approval mode: {description}");
-                println!(
+                if input == "/permissions" {
+                    use crate::config::ExecutionMode;
+                    let description = match self.config.execution_mode {
+                        ExecutionMode::Normal => "normal — asks for confirmation on mutating tools",
+                        ExecutionMode::AutoEdit => "auto-edit — auto-approves file operations",
+                        ExecutionMode::Yolo => "yolo — executes all tools without confirmation",
+                        ExecutionMode::Daemon => "daemon — permanent yolo",
+                    };
+                    println!("approval mode: {description}");
+                    println!(
                     "change with: /mode (cycle), `-m normal|auto-edit|yolo`, `--yolo`, or SELFWARE_MODE env var"
                 );
-                continue;
-            }
-
-            if input == "/bug" {
-                println!("selfware bug report");
-                println!("- version: {}", env!("CARGO_PKG_VERSION"));
-                println!("- endpoint: {}", self.config.endpoint);
-                println!("- model: {}", self.config.model);
-                println!("- execution mode: {:?}", self.config.execution_mode);
-                println!(
-                    "- config: {}",
-                    self.config
-                        .loaded_config_path()
-                        .map(crate::config::display_config_path)
-                        .unwrap_or_else(|| "(defaults / env)".to_string())
-                );
-                continue;
-            }
-
-            if input == "/cost" {
-                // One measured session total (every task, main loop + side
-                // calls) with its breakdowns; cost only when the provider
-                // reported it — never from hard-coded per-token prices
-                // (UX field test, 0.9.0) nor from a second counter that
-                // disagreed with the total (0.9.1).
-                let mut lines = self
-                    .session_usage()
-                    .render_cost_lines(self.session_main_loop_tokens());
-                if let Some(savings) = self.session_openrouter_savings() {
-                    lines.push(savings.summary_line());
+                    continue;
                 }
-                println!();
-                for (i, line) in lines.iter().enumerate() {
-                    if i == 0 {
-                        println!("  {} {}", "📊".bright_cyan(), line);
-                    } else if i + 1 == lines.len() {
-                        println!("  {}", line.dimmed());
-                    } else {
-                        println!("  {line}");
-                    }
+
+                if input == "/bug" {
+                    println!("selfware bug report");
+                    println!("- version: {}", env!("CARGO_PKG_VERSION"));
+                    println!("- endpoint: {}", self.config.endpoint);
+                    println!("- model: {}", self.config.model);
+                    println!("- execution mode: {:?}", self.config.execution_mode);
+                    println!(
+                        "- config: {}",
+                        self.config
+                            .loaded_config_path()
+                            .map(crate::config::display_config_path)
+                            .unwrap_or_else(|| "(defaults / env)".to_string())
+                    );
+                    continue;
                 }
-                println!();
-                continue;
-            }
 
-            if input == "/model" {
-                println!();
-                println!("  {} Model Configuration", "🤖".bright_cyan());
-                println!("  Model:       {}", self.config.model.bright_white());
-                println!("  Endpoint:    {}", self.config.endpoint.bright_white());
-                println!(
-                    "  Max tokens:  {}",
-                    self.config.max_tokens.to_string().bright_white()
-                );
-                println!(
-                    "  Temperature: {}",
-                    self.config.temperature.to_string().bright_white()
-                );
-                println!(
-                    "  Streaming:   {}",
-                    if self.config.agent.streaming {
-                        "yes".bright_green()
-                    } else {
-                        "no".bright_red()
+                if input == "/cost" {
+                    // One measured session total (every task, main loop + side
+                    // calls) with its breakdowns; cost only when the provider
+                    // reported it — never from hard-coded per-token prices
+                    // (UX field test, 0.9.0) nor from a second counter that
+                    // disagreed with the total (0.9.1).
+                    let mut lines = self
+                        .session_usage()
+                        .render_cost_lines(self.session_main_loop_tokens());
+                    if let Some(savings) = self.session_openrouter_savings() {
+                        lines.push(savings.summary_line());
                     }
-                );
-                println!(
-                    "  Native FC:   {}",
-                    if self.effective_native_fc() {
-                        "yes".bright_green()
-                    } else {
-                        "no".bright_red()
+                    println!();
+                    for (i, line) in lines.iter().enumerate() {
+                        if i == 0 {
+                            println!("  {} {}", "📊".bright_cyan(), line);
+                        } else if i + 1 == lines.len() {
+                            println!("  {}", line.dimmed());
+                        } else {
+                            println!("  {line}");
+                        }
                     }
-                );
-                println!();
-                continue;
-            }
+                    println!();
+                    continue;
+                }
 
-            if let Some(name) = input.strip_prefix("/model ") {
-                let name = name.trim();
-                if name.is_empty() {
-                    println!("{}", crate::cli::model_status_text(self));
-                } else {
-                    match self.switch_model_with_local_boot(name).await {
+                if input == "/model" {
+                    println!();
+                    println!("  {} Model Configuration", "🤖".bright_cyan());
+                    println!("  Model:       {}", self.config.model.bright_white());
+                    println!("  Endpoint:    {}", self.config.endpoint.bright_white());
+                    println!(
+                        "  Max tokens:  {}",
+                        self.config.max_tokens.to_string().bright_white()
+                    );
+                    println!(
+                        "  Temperature: {}",
+                        self.config.temperature.to_string().bright_white()
+                    );
+                    println!(
+                        "  Streaming:   {}",
+                        if self.config.agent.streaming {
+                            "yes".bright_green()
+                        } else {
+                            "no".bright_red()
+                        }
+                    );
+                    println!(
+                        "  Native FC:   {}",
+                        if self.effective_native_fc() {
+                            "yes".bright_green()
+                        } else {
+                            "no".bright_red()
+                        }
+                    );
+                    println!();
+                    continue;
+                }
+
+                if let Some(name) = input.strip_prefix("/model ") {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        println!("{}", crate::cli::model_status_text(self));
+                    } else {
+                        match self.switch_model_with_local_boot(name).await {
                         Ok(previous) => println!(
                             "/model: session model switched {previous} → {name} (config file unchanged)"
                         ),
                         Err(e) => println!("/model failed: {e}"),
                     }
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            // Three-Layer Context Compression commands
-            if input == "/compact" {
-                // Default: AutoCompact
-                match self.compact_auto().await {
-                    Ok(metrics) => {
-                        println!("{} {}", "✓".bright_green(), metrics.summary());
-                    }
-                    Err(e) => {
-                        println!("{} AutoCompact failed: {}", "✗".bright_red(), e);
-                        println!("{} Falling back to MicroCompact...", "→".bright_yellow());
-                        let metrics = self.compact_micro();
-                        println!("{}", metrics.summary());
-                    }
-                }
-                continue;
-            }
-
-            if input == "/compact micro" {
-                let metrics = self.compact_micro();
-                println!("{} {}", "✓".bright_green(), metrics.summary());
-                continue;
-            }
-
-            if input == "/compact auto" {
-                match self.compact_auto().await {
-                    Ok(metrics) => {
-                        println!("{} {}", "✓".bright_green(), metrics.summary());
-                    }
-                    Err(e) => {
-                        println!("{} AutoCompact failed: {}", "✗".bright_red(), e);
-                    }
-                }
-                continue;
-            }
-
-            if input == "/compact full" {
-                match self.compact_full().await {
-                    Ok(metrics) => {
-                        println!("{} {}", "✓".bright_green(), metrics.summary());
-                    }
-                    Err(e) => {
-                        println!("{} FullCompact failed: {}", "✗".bright_red(), e);
-                    }
-                }
-                continue;
-            }
-
-            if input == "/compact stats" {
-                println!();
-                println!("{}", "📊 Context Compression Stats".bright_cyan());
-                println!("{}", self.compression_stats());
-                continue;
-            }
-
-            if input == "/verbose" {
-                let new_verbose = !output::is_verbose();
-                output::init(
-                    output::is_compact(),
-                    new_verbose,
-                    output::should_show_tokens(),
-                );
-                println!(
-                    "{} Verbose mode: {}",
-                    "⚙".bright_cyan(),
-                    if new_verbose {
-                        "ON".bright_green()
-                    } else {
-                        "OFF".bright_red()
-                    }
-                );
-                continue;
-            }
-
-            if input == "/last" {
-                match self.retrieve_last_tool_output() {
-                    Some(output) => {
-                        println!();
-                        println!(
-                            "  {} Last Tool: {} ({}ms)",
-                            ">>".bright_cyan(),
-                            output.tool_name.bright_white(),
-                            output.duration_ms.to_string().dimmed()
-                        );
-                        if !output.summary.is_empty() {
-                            println!("  Summary: {}", output.summary);
+                // Three-Layer Context Compression commands
+                if input == "/compact" {
+                    // Default: AutoCompact
+                    match self.compact_auto().await {
+                        Ok(metrics) => {
+                            println!("{} {}", "✓".bright_green(), metrics.summary());
                         }
-                        let status = if output.success {
-                            "success".bright_green()
+                        Err(e) => {
+                            println!("{} AutoCompact failed: {}", "✗".bright_red(), e);
+                            println!("{} Falling back to MicroCompact...", "→".bright_yellow());
+                            let metrics = self.compact_micro();
+                            println!("{}", metrics.summary());
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/compact micro" {
+                    let metrics = self.compact_micro();
+                    println!("{} {}", "✓".bright_green(), metrics.summary());
+                    continue;
+                }
+
+                if input == "/compact auto" {
+                    match self.compact_auto().await {
+                        Ok(metrics) => {
+                            println!("{} {}", "✓".bright_green(), metrics.summary());
+                        }
+                        Err(e) => {
+                            println!("{} AutoCompact failed: {}", "✗".bright_red(), e);
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/compact full" {
+                    match self.compact_full().await {
+                        Ok(metrics) => {
+                            println!("{} {}", "✓".bright_green(), metrics.summary());
+                        }
+                        Err(e) => {
+                            println!("{} FullCompact failed: {}", "✗".bright_red(), e);
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/compact stats" {
+                    println!();
+                    println!("{}", "📊 Context Compression Stats".bright_cyan());
+                    println!("{}", self.compression_stats());
+                    continue;
+                }
+
+                if input == "/verbose" {
+                    let new_verbose = !output::is_verbose();
+                    output::init(
+                        output::is_compact(),
+                        new_verbose,
+                        output::should_show_tokens(),
+                    );
+                    println!(
+                        "{} Verbose mode: {}",
+                        "⚙".bright_cyan(),
+                        if new_verbose {
+                            "ON".bright_green()
                         } else {
-                            "failed".bright_red()
-                        };
-                        println!("  Status:  {}", status);
-                        if let Some(code) = output.exit_code {
-                            println!("  Exit:    {}", code);
+                            "OFF".bright_red()
                         }
-                        if !output.full_output.is_empty() {
-                            println!("  {}", "Output:".dimmed());
-                            let lines: Vec<&str> = output.full_output.lines().collect();
-                            let show = lines.len().min(50);
-                            for line in &lines[..show] {
-                                println!("    {}", line);
+                    );
+                    continue;
+                }
+
+                if input == "/last" {
+                    match self.retrieve_last_tool_output() {
+                        Some(output) => {
+                            println!();
+                            println!(
+                                "  {} Last Tool: {} ({}ms)",
+                                ">>".bright_cyan(),
+                                output.tool_name.bright_white(),
+                                output.duration_ms.to_string().dimmed()
+                            );
+                            if !output.summary.is_empty() {
+                                println!("  Summary: {}", output.summary);
                             }
-                            if lines.len() > 50 {
-                                println!(
-                                    "    {} ({} more lines)",
-                                    "...".dimmed(),
-                                    lines.len() - 50
-                                );
+                            let status = if output.success {
+                                "success".bright_green()
+                            } else {
+                                "failed".bright_red()
+                            };
+                            println!("  Status:  {}", status);
+                            if let Some(code) = output.exit_code {
+                                println!("  Exit:    {}", code);
                             }
-                        }
-                        println!();
-                    }
-                    None => {
-                        println!("{} No tool output captured yet.", "i".bright_yellow());
-                    }
-                }
-                continue;
-            }
-
-            if input == "/debug" {
-                self.print_execution_debug();
-                continue;
-            }
-
-            if input == "/debug full" {
-                self.print_execution_debug_with_options(true);
-                continue;
-            }
-
-            if let Some(idx_str) = input.strip_prefix("/debug tool ") {
-                match idx_str.trim().parse::<usize>() {
-                    Ok(idx) => self.print_execution_debug_tool_detail(idx),
-                    Err(_) => println!("{} Usage: /debug tool <number>", "ℹ".bright_yellow()),
-                }
-                continue;
-            }
-
-            if input == "/debug state" {
-                self.print_task_state_debug();
-                continue;
-            }
-
-            if input == "/debug-log" {
-                self.print_session_debug_log().await;
-                continue;
-            }
-
-            if input == "/debug-log full" {
-                self.print_session_debug_log_with_options(true).await;
-                continue;
-            }
-
-            if input == "/config" {
-                println!();
-                println!("  {} Current Configuration", "⚙".bright_cyan());
-                let mode_str = match self.execution_mode() {
-                    crate::config::ExecutionMode::Normal => "Normal",
-                    crate::config::ExecutionMode::AutoEdit => "Auto-Edit",
-                    crate::config::ExecutionMode::Yolo => "YOLO",
-                    crate::config::ExecutionMode::Daemon => "Daemon",
-                };
-                println!("  Exec mode:   {}", mode_str.bright_yellow());
-                println!("  Model:       {}", self.config.model.bright_white());
-                println!(
-                    "  Max tokens:  {}",
-                    self.config.max_tokens.to_string().bright_white()
-                );
-                println!(
-                    "  Compact:     {}",
-                    if output::is_compact() { "yes" } else { "no" }
-                );
-                println!(
-                    "  Verbose:     {}",
-                    if output::is_verbose() { "yes" } else { "no" }
-                );
-                println!(
-                    "  Show tokens: {}",
-                    if output::should_show_tokens() {
-                        "yes"
-                    } else {
-                        "no"
-                    }
-                );
-                println!(
-                    "  Streaming:   {}",
-                    if self.config.agent.streaming {
-                        "yes"
-                    } else {
-                        "no"
-                    }
-                );
-                println!(
-                    "  Native FC:   {}",
-                    if self.effective_native_fc() {
-                        "yes"
-                    } else {
-                        "no"
-                    }
-                );
-                println!("  Max iters:   {}", self.config.agent.max_iterations);
-                println!();
-                continue;
-            }
-
-            if input == "/memory" {
-                let (entries, tokens, near_limit) = self.memory_stats();
-                println!("Memory entries: {}", entries);
-                println!("Estimated tokens: {}", tokens);
-                println!("Context window: {}", self.memory.context_window());
-                println!("Near limit: {}", near_limit);
-                if !self.memory.is_empty() {
-                    println!("\nRecent entries:");
-                    println!("{}", self.memory.summary(3));
-                }
-                continue;
-            }
-
-            if input == "/review" || input.starts_with("/review ") {
-                let file_path = input
-                    .strip_prefix("/review")
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(".");
-                match self.review(file_path).await {
-                    Ok(_) => self.after_task_run().await,
-                    Err(e) => println!("{} Error reviewing file: {}", "❌".bright_red(), e),
-                }
-                continue;
-            }
-
-            if input == "/analyze" || input.starts_with("/analyze ") {
-                let path = input
-                    .strip_prefix("/analyze")
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(".");
-                match self.analyze(path).await {
-                    Ok(_) => self.after_task_run().await,
-                    Err(e) => println!("{} Error analyzing: {}", "❌".bright_red(), e),
-                }
-                continue;
-            }
-
-            if input == "/doctor" {
-                let report = crate::doctor::run_doctor(None).await;
-                let issues: Vec<&str> = report
-                    .checks
-                    .iter()
-                    .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
-                    .map(|check| check.name.as_str())
-                    .collect();
-                if issues.is_empty() {
-                    println!("/doctor: all {} checks passed", report.checks.len());
-                } else {
-                    println!("/doctor: {} issue(s) — {}", issues.len(), issues.join(", "));
-                }
-                continue;
-            }
-
-            if input == "/mcp" {
-                println!("{}", crate::cli::mcp_servers_text(self.config()));
-                continue;
-            }
-
-            if input == "/agents" {
-                println!("{}", crate::cli::agents_status_text());
-                continue;
-            }
-
-            if input == "/resume" {
-                println!("{}", crate::cli::journal_entries_text(10));
-                println!("resume one with: /resume <task-id-prefix>");
-                continue;
-            }
-
-            if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
-                let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
-                let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
-                match entry {
-                    Some(entry) => {
-                        let task_id = entry.task_id.clone();
-                        let title = format!(
-                            "{}{}",
-                            crate::cli::journal_title(&entry.task_description, 48),
-                            entry.edited_suffix()
-                        );
-                        match Agent::resume(self.config.clone(), &task_id).await {
-                            Ok(resumed) => {
-                                let count = resumed.message_count();
-                                let resume_task = resumed.current_checkpoint.is_some();
-                                self.restore_resumed_state(resumed);
-                                if resume_task {
+                            if !output.full_output.is_empty() {
+                                println!("  {}", "Output:".dimmed());
+                                let lines: Vec<&str> = output.full_output.lines().collect();
+                                let show = lines.len().min(50);
+                                for line in &lines[..show] {
+                                    println!("    {}", line);
+                                }
+                                if lines.len() > 50 {
                                     println!(
+                                        "    {} ({} more lines)",
+                                        "...".dimmed(),
+                                        lines.len() - 50
+                                    );
+                                }
+                            }
+                            println!();
+                        }
+                        None => {
+                            println!("{} No tool output captured yet.", "i".bright_yellow());
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/debug" {
+                    self.print_execution_debug();
+                    continue;
+                }
+
+                if input == "/debug full" {
+                    self.print_execution_debug_with_options(true);
+                    continue;
+                }
+
+                if let Some(idx_str) = input.strip_prefix("/debug tool ") {
+                    match idx_str.trim().parse::<usize>() {
+                        Ok(idx) => self.print_execution_debug_tool_detail(idx),
+                        Err(_) => println!("{} Usage: /debug tool <number>", "ℹ".bright_yellow()),
+                    }
+                    continue;
+                }
+
+                if input == "/debug state" {
+                    self.print_task_state_debug();
+                    continue;
+                }
+
+                if input == "/debug-log" {
+                    self.print_session_debug_log().await;
+                    continue;
+                }
+
+                if input == "/debug-log full" {
+                    self.print_session_debug_log_with_options(true).await;
+                    continue;
+                }
+
+                if input == "/config" {
+                    println!();
+                    println!("  {} Current Configuration", "⚙".bright_cyan());
+                    let mode_str = match self.execution_mode() {
+                        crate::config::ExecutionMode::Normal => "Normal",
+                        crate::config::ExecutionMode::AutoEdit => "Auto-Edit",
+                        crate::config::ExecutionMode::Yolo => "YOLO",
+                        crate::config::ExecutionMode::Daemon => "Daemon",
+                    };
+                    println!("  Exec mode:   {}", mode_str.bright_yellow());
+                    println!("  Model:       {}", self.config.model.bright_white());
+                    println!(
+                        "  Max tokens:  {}",
+                        self.config.max_tokens.to_string().bright_white()
+                    );
+                    println!(
+                        "  Compact:     {}",
+                        if output::is_compact() { "yes" } else { "no" }
+                    );
+                    println!(
+                        "  Verbose:     {}",
+                        if output::is_verbose() { "yes" } else { "no" }
+                    );
+                    println!(
+                        "  Show tokens: {}",
+                        if output::should_show_tokens() {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    );
+                    println!(
+                        "  Streaming:   {}",
+                        if self.config.agent.streaming {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    );
+                    println!(
+                        "  Native FC:   {}",
+                        if self.effective_native_fc() {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    );
+                    println!("  Max iters:   {}", self.config.agent.max_iterations);
+                    println!();
+                    continue;
+                }
+
+                if input == "/memory" {
+                    let (entries, tokens, near_limit) = self.memory_stats();
+                    println!("Memory entries: {}", entries);
+                    println!("Estimated tokens: {}", tokens);
+                    println!("Context window: {}", self.memory.context_window());
+                    println!("Near limit: {}", near_limit);
+                    if !self.memory.is_empty() {
+                        println!("\nRecent entries:");
+                        println!("{}", self.memory.summary(3));
+                    }
+                    continue;
+                }
+
+                if input == "/review" || input.starts_with("/review ") {
+                    let file_path = input
+                        .strip_prefix("/review")
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(".");
+                    match self.review(file_path).await {
+                        Ok(_) => self.after_task_run().await,
+                        Err(e) => println!("{} Error reviewing file: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/analyze" || input.starts_with("/analyze ") {
+                    let path = input
+                        .strip_prefix("/analyze")
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(".");
+                    match self.analyze(path).await {
+                        Ok(_) => self.after_task_run().await,
+                        Err(e) => println!("{} Error analyzing: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/doctor" {
+                    let report = crate::doctor::run_doctor(None).await;
+                    let issues: Vec<&str> = report
+                        .checks
+                        .iter()
+                        .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
+                        .map(|check| check.name.as_str())
+                        .collect();
+                    if issues.is_empty() {
+                        println!("/doctor: all {} checks passed", report.checks.len());
+                    } else {
+                        println!("/doctor: {} issue(s) — {}", issues.len(), issues.join(", "));
+                    }
+                    continue;
+                }
+
+                if input == "/mcp" {
+                    println!("{}", crate::cli::mcp_servers_text(self.config()));
+                    continue;
+                }
+
+                if input == "/agents" {
+                    println!(
+                        "{}",
+                        crate::cli::subagent_cmd::agents_and_subagents_status_text(
+                            &self.run_supervisor()
+                        )
+                        .await
+                    );
+                    continue;
+                }
+
+                if input == "/subagent" || input.starts_with("/subagent ") {
+                    match crate::cli::subagent_cmd::parse_subagent_slash(input) {
+                        Ok(action) => {
+                            let rendered =
+                                crate::cli::subagent_cmd::execute_subagent_slash_command(
+                                    action,
+                                    &self.run_supervisor(),
+                                    self.config(),
+                                )
+                                .await;
+                            println!("{rendered}");
+                        }
+                        Err(e) => println!("{} {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/orchestrate" {
+                    println!(
+                        "{} Usage: /orchestrate <task> (spawns supervised tool-bearing subagents)",
+                        "ℹ".bright_yellow()
+                    );
+                    continue;
+                }
+
+                if let Some(task) = input.strip_prefix("/orchestrate ").map(str::trim) {
+                    if task.is_empty() {
+                        println!("{} Usage: /orchestrate <task>", "ℹ".bright_yellow());
+                        continue;
+                    }
+                    self.activate_tool("subagent");
+                    self.authorize_tool_session("subagent");
+                    let prompt = crate::cli::orchestrate_cmd::wrap_orchestrator_task_prompt(
+                        task,
+                        &[],
+                        self.max_subagent_depth(),
+                    );
+                    match self.run_task_with_queue(&prompt).await {
+                        Ok(_) => {}
+                        Err(e) => println!("{} Orchestration error: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/resume" {
+                    println!("{}", crate::cli::journal_entries_text(10));
+                    println!("resume one with: /resume <task-id-prefix>");
+                    continue;
+                }
+
+                if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
+                    let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
+                    let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
+                    match entry {
+                        Some(entry) => {
+                            let task_id = entry.task_id.clone();
+                            let title = format!(
+                                "{}{}",
+                                crate::cli::journal_title(&entry.task_description, 48),
+                                entry.edited_suffix()
+                            );
+                            match Agent::resume(self.config.clone(), &task_id).await {
+                                Ok(resumed) => {
+                                    let count = resumed.message_count();
+                                    let resume_task = resumed.current_checkpoint.is_some();
+                                    self.restore_resumed_state(resumed);
+                                    if resume_task {
+                                        println!(
                                         "resumed '{title}' ({count} messages) — continuing task"
                                     );
-                                    match self.continue_execution().await {
+                                        match self.continue_execution().await {
                                         Ok(()) => println!(
                                             "  task finished — continue chatting, or /resume to pick another"
                                         ),
@@ -947,823 +1008,844 @@ impl Agent {
                                             println!("/resume: task continuation failed: {e}")
                                         }
                                     }
-                                } else {
-                                    println!(
+                                    } else {
+                                        println!(
                                         "resumed '{title}' ({count} messages) — continue chatting"
                                     );
+                                    }
                                 }
+                                Err(e) => println!("/resume failed: {e}"),
                             }
-                            Err(e) => println!("/resume failed: {e}"),
                         }
+                        None => println!("no journal entry matching '{prefix}'"),
                     }
-                    None => println!("no journal entry matching '{prefix}'"),
-                }
-                continue;
-            }
-
-            if input == "/journal" {
-                println!("{}", crate::cli::journal_entries_text(10));
-                continue;
-            }
-
-            if input == "/garden" {
-                match crate::ui::garden::build_garden_from_path(".") {
-                    Ok(garden) => {
-                        let rendered = garden.render();
-                        for line in rendered.lines().take(24) {
-                            println!("{line}");
-                        }
-                    }
-                    Err(e) => println!("/garden failed: {e}"),
-                }
-                continue;
-            }
-
-            // ── /explain command ────────────────────────────────────
-            if input == "/explain" {
-                println!("{} Usage:", "ℹ".bright_yellow());
-                println!("  /explain <path>                  Explain code in a file");
-                println!("  /explain --level <level>         Set detail level (beginner|intermediate|advanced|expert)");
-                println!("  /explain --curriculum <dir>      Generate a learning curriculum from a directory");
-                continue;
-            }
-
-            if let Some(args) = input.strip_prefix("/explain ") {
-                self.handle_explain_command(args.trim()).await;
-                continue;
-            }
-
-            if input.starts_with("/plan ") {
-                let Some(task) = input.strip_prefix("/plan ").map(str::trim) else {
-                    println!("{} Usage: /plan <task>", "ℹ".bright_yellow());
                     continue;
-                };
-                let context = self.memory.summary(5);
-                let plan_prompt = Planner::create_plan(task, &context);
-                match self.run_task_with_queue(&plan_prompt).await {
-                    Ok(_) => {}
-                    Err(e) => println!("{} Error planning: {}", "❌".bright_red(), e),
                 }
-                continue;
-            }
 
-            if input == "/swarm" {
-                println!(
+                if input == "/journal" {
+                    println!("{}", crate::cli::journal_entries_text(10));
+                    continue;
+                }
+
+                if input == "/garden" {
+                    match crate::ui::garden::build_garden_from_path(".") {
+                        Ok(garden) => {
+                            let rendered = garden.render();
+                            for line in rendered.lines().take(24) {
+                                println!("{line}");
+                            }
+                        }
+                        Err(e) => println!("/garden failed: {e}"),
+                    }
+                    continue;
+                }
+
+                // ── /explain command ────────────────────────────────────
+                if input == "/explain" {
+                    println!("{} Usage:", "ℹ".bright_yellow());
+                    println!("  /explain <path>                  Explain code in a file");
+                    println!("  /explain --level <level>         Set detail level (beginner|intermediate|advanced|expert)");
+                    println!("  /explain --curriculum <dir>      Generate a learning curriculum from a directory");
+                    continue;
+                }
+
+                if let Some(args) = input.strip_prefix("/explain ") {
+                    self.handle_explain_command(args.trim()).await;
+                    continue;
+                }
+
+                if input.starts_with("/plan ") {
+                    let Some(task) = input.strip_prefix("/plan ").map(str::trim) else {
+                        println!("{} Usage: /plan <task>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if task.is_empty() {
+                        println!("{} Usage: /plan <task>", "ℹ".bright_yellow());
+                        continue;
+                    }
+                    let (expanded_task, included_files) = self.expand_file_references(task).await;
+                    if !included_files.is_empty() {
+                        println!(
+                            "{} Included {} file(s): {}",
+                            "📎".bright_cyan(),
+                            included_files.len(),
+                            included_files.join(", ")
+                        );
+                    }
+                    let plan_prompt = crate::cli::build_plan_task_prompt(&expanded_task);
+                    match self.run_task_with_queue(&plan_prompt).await {
+                        Ok(_) => {}
+                        Err(e) => println!("{} Error planning: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/swarm" {
+                    println!(
                     "{} Usage: /swarm <task> (uses Architect/Coder/Tester/Reviewer orchestration)",
                     "ℹ".bright_yellow()
                 );
-                continue;
-            }
-
-            if input.starts_with("/swarm ") {
-                let Some(task) = input.strip_prefix("/swarm ").map(str::trim) else {
-                    println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if task.is_empty() {
-                    println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
                     continue;
                 }
-                match self.run_swarm_with_queue(task).await {
-                    Ok(_) => {}
-                    Err(e) => println!("{} Swarm error: {}", "❌".bright_red(), e),
-                }
-                continue;
-            }
 
-            if input == "/queue" {
-                println!("{} Usage:", "📨".bright_cyan());
-                println!("  /queue <message>  — Enqueue a message");
-                println!("  /queue list       — Show queued messages");
-                println!("  /queue clear      — Clear all queued messages");
-                println!("  /queue drop <n>   — Remove message by index");
-                println!("  {} pending message(s)", self.pending_messages.len());
-                continue;
-            }
-
-            if input == "/queue list" {
-                let msgs = &self.pending_messages;
-                if msgs.is_empty() {
-                    println!("{} Queue is empty.", "📋".bright_cyan());
-                } else {
-                    println!("{} Queued messages ({}):", "📋".bright_cyan(), msgs.len());
-                    for (i, msg) in msgs.iter().enumerate() {
-                        let preview = preview_with_ellipsis(&msg.content, QUEUE_LIST_PREVIEW_BYTES);
-                        println!("  {}. {}", i + 1, preview,);
+                if input.starts_with("/swarm ") {
+                    let Some(task) = input.strip_prefix("/swarm ").map(str::trim) else {
+                        println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if task.is_empty() {
+                        println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
+                        continue;
                     }
+                    match self.run_swarm_with_queue(task).await {
+                        Ok(_) => {}
+                        Err(e) => println!("{} Swarm error: {}", "❌".bright_red(), e),
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            if input == "/queue clear" {
-                let count = self.pending_messages.len();
-                self.pending_messages.clear();
-                println!(
-                    "{} Cleared {} queued message(s).",
-                    "📋".bright_cyan(),
-                    count
-                );
-                continue;
-            }
+                if input == "/queue" {
+                    println!("{} Usage:", "📨".bright_cyan());
+                    println!("  /queue <message>  — Enqueue a message");
+                    println!("  /queue list       — Show queued messages");
+                    println!("  /queue clear      — Clear all queued messages");
+                    println!("  /queue drop <n>   — Remove message by index");
+                    println!("  {} pending message(s)", self.pending_messages.len());
+                    continue;
+                }
 
-            if let Some(idx_str) = input.strip_prefix("/queue drop ") {
-                if let Ok(idx) = idx_str.trim().parse::<usize>() {
-                    let idx = idx.saturating_sub(1); // 1-based to 0-based
-                    if idx < self.pending_messages.len() {
-                        let removed = self
-                            .pending_messages
-                            .remove(idx)
-                            .expect("index checked above");
-                        let preview =
-                            preview_with_ellipsis(&removed.content, QUEUE_DROP_PREVIEW_BYTES);
-                        println!(
-                            "{} Removed message {}: {}",
-                            "📋".bright_cyan(),
-                            idx + 1,
-                            preview,
-                        );
+                if input == "/queue list" {
+                    let msgs = &self.pending_messages;
+                    if msgs.is_empty() {
+                        println!("{} Queue is empty.", "📋".bright_cyan());
                     } else {
-                        println!(
-                            "{} Invalid index. Use '/queue list' to see messages.",
-                            "❌".bright_red()
-                        );
-                    }
-                } else {
-                    println!("{} Usage: /queue drop <number>", "ℹ".bright_yellow());
-                }
-                continue;
-            }
-
-            if input.starts_with("/queue ") {
-                let Some(msg) = input.strip_prefix("/queue ").map(str::trim) else {
-                    println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if msg.is_empty() {
-                    println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
-                } else {
-                    self.enqueue_pending_message(msg);
-                    println!(
-                        "{} Queued ({} pending)",
-                        "📨".bright_green(),
-                        self.pending_messages.len()
-                    );
-                }
-                continue;
-            }
-
-            // /vim - Toggle vim/emacs mode
-            if input == "/vim" {
-                match editor.toggle_vim_mode() {
-                    Ok(mode) => {
-                        let label = match mode {
-                            crate::input::InputMode::Vi => "Vi".bright_yellow(),
-                            crate::input::InputMode::Emacs => "Emacs".bright_green(),
-                        };
-                        println!("{} Input mode: {}", "⌨".bright_cyan(), label);
-                    }
-                    Err(e) => println!("{} Failed to toggle mode: {}", "✗".bright_red(), e),
-                }
-                continue;
-            }
-
-            // /copy - Copy last response to clipboard
-            if input == "/copy" {
-                if self.last_assistant_response.is_empty() {
-                    println!("{} No response to copy", "ℹ".bright_yellow());
-                } else {
-                    match Self::copy_text_to_clipboard(&self.last_assistant_response).await {
-                        Ok(()) => {
-                            let len = self.last_assistant_response.len();
-                            println!("{} Copied {} chars to clipboard", "📋".bright_green(), len);
+                        println!("{} Queued messages ({}):", "📋".bright_cyan(), msgs.len());
+                        for (i, msg) in msgs.iter().enumerate() {
+                            let preview =
+                                preview_with_ellipsis(&msg.content, QUEUE_LIST_PREVIEW_BYTES);
+                            println!("  {}. {}", i + 1, preview,);
                         }
-                        Err(e) => println!("{} Copy failed: {}", "✗".bright_red(), e),
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            // /restore or /timeline - List/restore edit checkpoints
-            if input == "/restore" || input == "/timeline" {
-                let timeline = self.edit_history.timeline();
-                if timeline.is_empty() {
-                    println!("{} No edit checkpoints available", "ℹ".bright_yellow());
-                } else {
-                    println!();
-                    println!("  {} Edit History", "⏪".bright_cyan());
-                    for (i, entry) in timeline.iter().enumerate() {
-                        let icon = if entry.is_current {
-                            "●".bright_green()
-                        } else {
-                            "○".bright_cyan()
-                        };
-                        println!(
-                            "  {} {} {} - {}",
-                            icon,
-                            format!("[{}]", i).bright_white(),
-                            entry
-                                .timestamp
-                                .with_timezone(&chrono::Local)
-                                .format("%H:%M:%S")
-                                .to_string()
-                                .dimmed(),
-                            entry.action.description().bright_white()
-                        );
-                    }
-                    println!();
+                if input == "/queue clear" {
+                    let count = self.pending_messages.len();
+                    self.pending_messages.clear();
                     println!(
-                        "  {} Use {} or {} to restore a checkpoint",
-                        "💡".bright_yellow(),
-                        "/restore <n>".bright_cyan(),
-                        "/timeline <n>".bright_cyan()
-                    );
-                    println!();
-                }
-                continue;
-            }
-
-            if input.starts_with("/restore ") || input.starts_with("/timeline ") {
-                let Some(idx_str) = input
-                    .strip_prefix("/restore ")
-                    .or_else(|| input.strip_prefix("/timeline "))
-                    .map(str::trim)
-                else {
-                    println!(
-                        "{} Usage: /restore <number> or /timeline <number>",
-                        "ℹ".bright_yellow()
+                        "{} Cleared {} queued message(s).",
+                        "📋".bright_cyan(),
+                        count
                     );
                     continue;
-                };
-                if let Ok(idx) = idx_str.parse::<usize>() {
-                    let timeline = self.edit_history.timeline();
-                    if idx < timeline.len() {
-                        let checkpoint_id = timeline[idx].id;
-                        if let Some(checkpoint) = self.edit_history.goto(checkpoint_id) {
-                            let outcomes =
-                                crate::session::edit_history::restore_checkpoint_guarded(
-                                    &checkpoint.files,
-                                )
-                                .await;
-                            self.cache_manager.clear_all().await;
-                            let summary = super::render_restore_outcomes(
-                                &format!("Restored checkpoint {}", idx),
-                                &checkpoint.action.description(),
-                                &outcomes,
+                }
+
+                if let Some(idx_str) = input.strip_prefix("/queue drop ") {
+                    if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                        let idx = idx.saturating_sub(1); // 1-based to 0-based
+                        if idx < self.pending_messages.len() {
+                            let removed = self
+                                .pending_messages
+                                .remove(idx)
+                                .expect("index checked above");
+                            let preview =
+                                preview_with_ellipsis(&removed.content, QUEUE_DROP_PREVIEW_BYTES);
+                            println!(
+                                "{} Removed message {}: {}",
+                                "📋".bright_cyan(),
+                                idx + 1,
+                                preview,
                             );
-                            let any_failed = outcomes.iter().any(|(_, o)| {
-                                matches!(
+                        } else {
+                            println!(
+                                "{} Invalid index. Use '/queue list' to see messages.",
+                                "❌".bright_red()
+                            );
+                        }
+                    } else {
+                        println!("{} Usage: /queue drop <number>", "ℹ".bright_yellow());
+                    }
+                    continue;
+                }
+
+                if input.starts_with("/queue ") {
+                    let Some(msg) = input.strip_prefix("/queue ").map(str::trim) else {
+                        println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if msg.is_empty() {
+                        println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
+                    } else {
+                        self.enqueue_pending_message(msg);
+                        println!(
+                            "{} Queued ({} pending)",
+                            "📨".bright_green(),
+                            self.pending_messages.len()
+                        );
+                    }
+                    continue;
+                }
+
+                // /vim - Toggle vim/emacs mode
+                if input == "/vim" {
+                    match editor.toggle_vim_mode() {
+                        Ok(mode) => {
+                            let label = match mode {
+                                crate::input::InputMode::Vi => "Vi".bright_yellow(),
+                                crate::input::InputMode::Emacs => "Emacs".bright_green(),
+                            };
+                            println!("{} Input mode: {}", "⌨".bright_cyan(), label);
+                        }
+                        Err(e) => println!("{} Failed to toggle mode: {}", "✗".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                // /copy - Copy last response to clipboard
+                if input == "/copy" {
+                    if self.last_assistant_response.is_empty() {
+                        println!("{} No response to copy", "ℹ".bright_yellow());
+                    } else {
+                        match Self::copy_text_to_clipboard(&self.last_assistant_response).await {
+                            Ok(()) => {
+                                let len = self.last_assistant_response.len();
+                                println!(
+                                    "{} Copied {} chars to clipboard",
+                                    "📋".bright_green(),
+                                    len
+                                );
+                            }
+                            Err(e) => println!("{} Copy failed: {}", "✗".bright_red(), e),
+                        }
+                    }
+                    continue;
+                }
+
+                // /restore or /timeline - List/restore edit checkpoints
+                if input == "/restore" || input == "/timeline" {
+                    let timeline = self.edit_history.timeline();
+                    if timeline.is_empty() {
+                        println!("{} No edit checkpoints available", "ℹ".bright_yellow());
+                    } else {
+                        println!();
+                        println!("  {} Edit History", "⏪".bright_cyan());
+                        for (i, entry) in timeline.iter().enumerate() {
+                            let icon = if entry.is_current {
+                                "●".bright_green()
+                            } else {
+                                "○".bright_cyan()
+                            };
+                            println!(
+                                "  {} {} {} - {}",
+                                icon,
+                                format!("[{}]", i).bright_white(),
+                                entry
+                                    .timestamp
+                                    .with_timezone(&chrono::Local)
+                                    .format("%H:%M:%S")
+                                    .to_string()
+                                    .dimmed(),
+                                entry.action.description().bright_white()
+                            );
+                        }
+                        println!();
+                        println!(
+                            "  {} Use {} or {} to restore a checkpoint",
+                            "💡".bright_yellow(),
+                            "/restore <n>".bright_cyan(),
+                            "/timeline <n>".bright_cyan()
+                        );
+                        println!();
+                    }
+                    continue;
+                }
+
+                if input.starts_with("/restore ") || input.starts_with("/timeline ") {
+                    let Some(idx_str) = input
+                        .strip_prefix("/restore ")
+                        .or_else(|| input.strip_prefix("/timeline "))
+                        .map(str::trim)
+                    else {
+                        println!(
+                            "{} Usage: /restore <number> or /timeline <number>",
+                            "ℹ".bright_yellow()
+                        );
+                        continue;
+                    };
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        let timeline = self.edit_history.timeline();
+                        if idx < timeline.len() {
+                            let checkpoint_id = timeline[idx].id;
+                            if let Some(checkpoint) = self.edit_history.goto(checkpoint_id) {
+                                let outcomes =
+                                    crate::session::edit_history::restore_checkpoint_guarded(
+                                        &checkpoint.files,
+                                    )
+                                    .await;
+                                self.cache_manager.clear_all().await;
+                                let summary = super::render_restore_outcomes(
+                                    &format!("Restored checkpoint {}", idx),
+                                    &checkpoint.action.description(),
+                                    &outcomes,
+                                );
+                                let any_failed = outcomes.iter().any(|(_, o)| {
+                                    matches!(
                                     o,
                                     crate::session::edit_history::RestoreOutcome::SkippedCorrupt
                                         | crate::session::edit_history::RestoreOutcome::WriteFailed
                                 )
-                            });
-                            let badge = if any_failed {
-                                "⚠".bright_yellow()
+                                });
+                                let badge = if any_failed {
+                                    "⚠".bright_yellow()
+                                } else {
+                                    "⏪".bright_green()
+                                };
+                                println!("{} {}", badge, summary);
                             } else {
-                                "⏪".bright_green()
-                            };
-                            println!("{} {}", badge, summary);
+                                println!("{} Failed to navigate to checkpoint", "✗".bright_red());
+                            }
                         } else {
-                            println!("{} Failed to navigate to checkpoint", "✗".bright_red());
+                            println!(
+                                "{} Invalid checkpoint index (max: {})",
+                                "✗".bright_red(),
+                                timeline.len().saturating_sub(1)
+                            );
                         }
                     } else {
+                        println!("{} Usage: /restore <number>", "ℹ".bright_yellow());
+                    }
+                    continue;
+                }
+
+                // /plan - Enter structured plan mode
+                if input == "/plan" {
+                    self.enter_plan_mode();
+                    self.set_plan_mode(true);
+                    println!();
+                    println!("{}", "🔍 Plan Mode Enabled".bright_cyan().bold());
+                    println!("{}", "─".repeat(50).bright_black());
+                    println!(
+                        "{} In planning mode, only read-only tools are available:",
+                        "ℹ".bright_yellow()
+                    );
+                    println!("   • file_read, grep_search, glob_find");
+                    println!("   • directory_tree, symbol_search, tool_search");
+                    println!();
+                    println!(
+                        "{} Type your request to analyze the codebase.",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "{} The agent will create a structured plan.",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "{} Use /execute to approve, or /modify to cancel.",
+                        "→".bright_black()
+                    );
+                    println!();
+                    continue;
+                }
+
+                // /execute - Approve plan and execute
+                if input == "/execute" {
+                    if !self.is_in_plan_mode() {
+                        println!("{} Not in plan mode. Use /plan first.", "ℹ".bright_yellow());
+                    } else if self.is_plan_approved() {
+                        println!("{} Plan is already being executed.", "ℹ".bright_yellow());
+                    } else {
+                        self.approve_plan();
+                        // Mirror the CLI harness (/execute): the tool-execution
+                        // gate keys off `self.plan_mode`, so clearing it here is
+                        // what actually lets the approved plan's tool calls run —
+                        // without it every call was echoed as "proposed but NOT
+                        // executed" until max_iterations.
+                        self.set_plan_mode(false);
+                        println!();
+                        println!("{}", "✅ Plan Approved".bright_green().bold());
+                        println!("{}", "─".repeat(50).bright_black());
+                        if let Some(plan) = self.get_plan() {
+                            println!("{}", plan.format().bright_white());
+                        }
                         println!(
-                            "{} Invalid checkpoint index (max: {})",
-                            "✗".bright_red(),
-                            timeline.len().saturating_sub(1)
+                            "{} The agent will now execute the plan.",
+                            "⚡".bright_yellow()
                         );
+                        println!();
                     }
-                } else {
-                    println!("{} Usage: /restore <number>", "ℹ".bright_yellow());
+                    continue;
                 }
-                continue;
-            }
 
-            // /plan - Enter structured plan mode
-            if input == "/plan" {
-                self.enter_plan_mode();
-                self.set_plan_mode(true);
-                println!();
-                println!("{}", "🔍 Plan Mode Enabled".bright_cyan().bold());
-                println!("{}", "─".repeat(50).bright_black());
-                println!(
-                    "{} In planning mode, only read-only tools are available:",
-                    "ℹ".bright_yellow()
-                );
-                println!("   • file_read, grep_search, glob_find");
-                println!("   • directory_tree, symbol_search, tool_search");
-                println!();
-                println!(
-                    "{} Type your request to analyze the codebase.",
-                    "→".bright_black()
-                );
-                println!(
-                    "{} The agent will create a structured plan.",
-                    "→".bright_black()
-                );
-                println!(
-                    "{} Use /execute to approve, or /modify to cancel.",
-                    "→".bright_black()
-                );
-                println!();
-                continue;
-            }
-
-            // /execute - Approve plan and execute
-            if input == "/execute" {
-                if !self.is_in_plan_mode() {
-                    println!("{} Not in plan mode. Use /plan first.", "ℹ".bright_yellow());
-                } else if self.is_plan_approved() {
-                    println!("{} Plan is already being executed.", "ℹ".bright_yellow());
-                } else {
-                    self.approve_plan();
-                    // Mirror the CLI harness (/execute): the tool-execution
-                    // gate keys off `self.plan_mode`, so clearing it here is
-                    // what actually lets the approved plan's tool calls run —
-                    // without it every call was echoed as "proposed but NOT
-                    // executed" until max_iterations.
-                    self.set_plan_mode(false);
-                    println!();
-                    println!("{}", "✅ Plan Approved".bright_green().bold());
-                    println!("{}", "─".repeat(50).bright_black());
-                    if let Some(plan) = self.get_plan() {
-                        println!("{}", plan.format().bright_white());
-                    }
-                    println!(
-                        "{} The agent will now execute the plan.",
-                        "⚡".bright_yellow()
-                    );
-                    println!();
-                }
-                continue;
-            }
-
-            // /modify - Exit plan mode without executing
-            if input == "/modify" {
-                if !self.is_in_plan_mode() {
-                    println!("{} Not in plan mode.", "ℹ".bright_yellow());
-                } else {
-                    self.clear_plan();
-                    // Same dual-flag correction as /execute: clear the
-                    // execution-gate bool, not just the plan manager.
-                    self.set_plan_mode(false);
-                    println!();
-                    println!("{}", "📝 Plan Cancelled".bright_yellow().bold());
-                    println!("{}", "─".repeat(50).bright_black());
-                    println!("{} Exited plan mode.", "ℹ".bright_yellow());
-                    println!(
-                        "{} You can now make new requests or enter /plan again.",
-                        "→".bright_black()
-                    );
-                    println!();
-                }
-                continue;
-            }
-
-            // /hooks - Show registered hooks
-            if input == "/hooks" {
-                if self.hook_registry.is_empty() {
-                    println!("{} No hooks registered", "ℹ".bright_yellow());
-                    println!(
-                        "  {} Add hooks in selfware.toml under [[hooks]]",
-                        "→".bright_black()
-                    );
-                } else {
-                    println!(
-                        "\n  {} Registered Hooks ({})",
-                        "🔗".bright_cyan(),
-                        self.hook_registry.len()
-                    );
-                    // We can't easily iterate hooks without exposing them,
-                    // so just show the count
-                    println!(
-                        "  {} {} hook(s) configured via selfware.toml",
-                        "→".bright_black(),
-                        self.hook_registry.len()
-                    );
-                    println!();
-                }
-                continue;
-            }
-
-            // /think - Toggle thinking mode
-            if input == "/think" || input.starts_with("/think ") {
-                let arg = input
-                    .strip_prefix("/think")
-                    .expect("checked by starts_with above")
-                    .trim();
-                match arg {
-                    "" | "toggle" => {
-                        // Toggle between Enabled and Disabled
-                        let current = self
-                            .config
-                            .extra_body
-                            .as_ref()
-                            .and_then(|eb| eb.get("enable_thinking"))
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true);
-                        let new_state = !current;
-                        let eb = self.config.extra_body.get_or_insert_with(Default::default);
-                        eb.insert(
-                            "enable_thinking".to_string(),
-                            serde_json::Value::Bool(new_state),
+                // /modify - Exit plan mode without executing
+                if input == "/modify" {
+                    if !self.is_in_plan_mode() {
+                        println!("{} Not in plan mode.", "ℹ".bright_yellow());
+                    } else {
+                        self.clear_plan();
+                        // Same dual-flag correction as /execute: clear the
+                        // execution-gate bool, not just the plan manager.
+                        self.set_plan_mode(false);
+                        println!();
+                        println!("{}", "📝 Plan Cancelled".bright_yellow().bold());
+                        println!("{}", "─".repeat(50).bright_black());
+                        println!("{} Exited plan mode.", "ℹ".bright_yellow());
+                        println!(
+                            "{} You can now make new requests or enter /plan again.",
+                            "→".bright_black()
                         );
-                        if new_state {
+                        println!();
+                    }
+                    continue;
+                }
+
+                // /hooks - Show registered hooks
+                if input == "/hooks" {
+                    if self.hook_registry.is_empty() {
+                        println!("{} No hooks registered", "ℹ".bright_yellow());
+                        println!(
+                            "  {} Add hooks in selfware.toml under [[hooks]]",
+                            "→".bright_black()
+                        );
+                    } else {
+                        println!(
+                            "\n  {} Registered Hooks ({})",
+                            "🔗".bright_cyan(),
+                            self.hook_registry.len()
+                        );
+                        // We can't easily iterate hooks without exposing them,
+                        // so just show the count
+                        println!(
+                            "  {} {} hook(s) configured via selfware.toml",
+                            "→".bright_black(),
+                            self.hook_registry.len()
+                        );
+                        println!();
+                    }
+                    continue;
+                }
+
+                // /think - Toggle thinking mode
+                if input == "/think" || input.starts_with("/think ") {
+                    let arg = input
+                        .strip_prefix("/think")
+                        .expect("checked by starts_with above")
+                        .trim();
+                    match arg {
+                        "" | "toggle" => {
+                            // Toggle between Enabled and Disabled
+                            let current = self
+                                .config
+                                .extra_body
+                                .as_ref()
+                                .and_then(|eb| eb.get("enable_thinking"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            let new_state = !current;
+                            let eb = self.config.extra_body.get_or_insert_with(Default::default);
+                            eb.insert(
+                                "enable_thinking".to_string(),
+                                serde_json::Value::Bool(new_state),
+                            );
+                            if new_state {
+                                println!("{} Thinking enabled", "🧠".bright_cyan());
+                            } else {
+                                println!(
+                                    "{} Thinking disabled (faster responses)",
+                                    "⚡".bright_green()
+                                );
+                            }
+                        }
+                        "on" => {
+                            let eb = self.config.extra_body.get_or_insert_with(Default::default);
+                            eb.insert("enable_thinking".to_string(), serde_json::Value::Bool(true));
                             println!("{} Thinking enabled", "🧠".bright_cyan());
-                        } else {
+                        }
+                        "off" => {
+                            let eb = self.config.extra_body.get_or_insert_with(Default::default);
+                            eb.insert(
+                                "enable_thinking".to_string(),
+                                serde_json::Value::Bool(false),
+                            );
                             println!(
                                 "{} Thinking disabled (faster responses)",
                                 "⚡".bright_green()
                             );
                         }
-                    }
-                    "on" => {
-                        let eb = self.config.extra_body.get_or_insert_with(Default::default);
-                        eb.insert("enable_thinking".to_string(), serde_json::Value::Bool(true));
-                        println!("{} Thinking enabled", "🧠".bright_cyan());
-                    }
-                    "off" => {
-                        let eb = self.config.extra_body.get_or_insert_with(Default::default);
-                        eb.insert(
-                            "enable_thinking".to_string(),
-                            serde_json::Value::Bool(false),
-                        );
-                        println!(
-                            "{} Thinking disabled (faster responses)",
-                            "⚡".bright_green()
-                        );
-                    }
-                    _ => {
-                        println!("{} Usage: /think [on|off|toggle]", "ℹ".bright_yellow());
-                    }
-                }
-                continue;
-            }
-
-            // /chat commands
-            if input.starts_with("/chat save ") {
-                let Some(name) = input.strip_prefix("/chat save ").map(str::trim) else {
-                    println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if name.is_empty() {
-                    println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
-                } else {
-                    match self
-                        .chat_store
-                        .save(name, &self.messages, &self.config.model)
-                    {
-                        Ok(crate::session::chat_store::ChatSaveStatus::Encrypted) => println!(
-                            "{} Chat '{}' saved with encryption",
-                            "💾".bright_green(),
-                            name
-                        ),
-                        Ok(crate::session::chat_store::ChatSaveStatus::Plaintext) => println!(
-                            "{} Chat '{}' saved in plaintext (encryption unavailable)",
-                            "⚠".bright_yellow(),
-                            name
-                        ),
-                        Err(e) => println!("{} Save failed: {}", "✗".bright_red(), e),
-                    }
-                }
-                continue;
-            }
-
-            if input.starts_with("/chat resume ") {
-                let Some(name) = input.strip_prefix("/chat resume ").map(str::trim) else {
-                    println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if name.is_empty() {
-                    println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
-                } else {
-                    match self.chat_store.load(name) {
-                        Ok(mut chat) => {
-                            self.sanitize_restored_tool_messages(&mut chat.messages, &[]);
-                            self.messages = chat.messages;
-
-                            // Restore memory system from recovered messages so that
-                            // memory stats, token counts, and context are consistent.
-                            self.memory.clear();
-                            for msg in &self.messages {
-                                if msg.role != "system" {
-                                    self.memory.add_message(msg);
-                                }
-                            }
-
-                            println!(
-                                "{} Resumed chat '{}' ({} messages, model: {})",
-                                "▶".bright_green(),
-                                name,
-                                self.messages.len(),
-                                chat.model.bright_white()
-                            );
+                        _ => {
+                            println!("{} Usage: /think [on|off|toggle]", "ℹ".bright_yellow());
                         }
-                        Err(e) => println!("{} Resume failed: {}", "✗".bright_red(), e),
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            if input == "/chat list" {
-                match self.chat_store.list() {
-                    Ok(chats) => {
-                        if chats.is_empty() {
-                            println!("{} No saved chats", "ℹ".bright_yellow());
-                        } else {
-                            println!();
-                            println!("  {} Saved Chats", "💬".bright_cyan());
-                            for chat in &chats {
+                // /chat commands
+                if input.starts_with("/chat save ") {
+                    let Some(name) = input.strip_prefix("/chat save ").map(str::trim) else {
+                        println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if name.is_empty() {
+                        println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
+                    } else {
+                        match self
+                            .chat_store
+                            .save(name, &self.messages, &self.config.model)
+                        {
+                            Ok(crate::session::chat_store::ChatSaveStatus::Encrypted) => println!(
+                                "{} Chat '{}' saved with encryption",
+                                "💾".bright_green(),
+                                name
+                            ),
+                            Ok(crate::session::chat_store::ChatSaveStatus::Plaintext) => println!(
+                                "{} Chat '{}' saved in plaintext (encryption unavailable)",
+                                "⚠".bright_yellow(),
+                                name
+                            ),
+                            Err(e) => println!("{} Save failed: {}", "✗".bright_red(), e),
+                        }
+                    }
+                    continue;
+                }
+
+                if input.starts_with("/chat resume ") {
+                    let Some(name) = input.strip_prefix("/chat resume ").map(str::trim) else {
+                        println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if name.is_empty() {
+                        println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
+                    } else {
+                        match self.chat_store.load(name) {
+                            Ok(mut chat) => {
+                                self.sanitize_restored_tool_messages(&mut chat.messages, &[]);
+                                self.messages = chat.messages;
+
+                                // Restore memory system from recovered messages so that
+                                // memory stats, token counts, and context are consistent.
+                                self.memory.clear();
+                                for msg in &self.messages {
+                                    if msg.role != "system" {
+                                        self.memory.add_message(msg);
+                                    }
+                                }
+
                                 println!(
-                                    "  {} {} ({} msgs, {}, {})",
-                                    "●".bright_cyan(),
-                                    chat.name.bright_white(),
-                                    chat.message_count,
-                                    chat.model.dimmed(),
-                                    chat.saved_at
-                                        .with_timezone(&chrono::Local)
-                                        .format("%Y-%m-%d %H:%M")
-                                        .to_string()
-                                        .dimmed()
+                                    "{} Resumed chat '{}' ({} messages, model: {})",
+                                    "▶".bright_green(),
+                                    name,
+                                    self.messages.len(),
+                                    chat.model.bright_white()
                                 );
                             }
-                            println!();
+                            Err(e) => println!("{} Resume failed: {}", "✗".bright_red(), e),
                         }
                     }
-                    Err(e) => println!("{} Error listing chats: {}", "✗".bright_red(), e),
-                }
-                continue;
-            }
-
-            if input.starts_with("/chat delete ") {
-                let Some(name) = input.strip_prefix("/chat delete ").map(str::trim) else {
-                    println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
                     continue;
-                };
-                if name.is_empty() {
-                    println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
-                } else {
-                    match self.chat_store.delete(name) {
-                        Ok(()) => println!("{} Chat '{}' deleted", "🗑️".bright_green(), name),
-                        Err(e) => println!("{} Delete failed: {}", "✗".bright_red(), e),
-                    }
-                }
-                continue;
-            }
-
-            if input == "/chat" {
-                println!();
-                println!("  {} Chat Commands", "💬".bright_cyan());
-                println!(
-                    "  {} /chat save <name>    Save current session",
-                    "→".bright_black()
-                );
-                println!(
-                    "  {} /chat resume <name>  Resume a saved chat",
-                    "→".bright_black()
-                );
-                println!(
-                    "  {} /chat list           List all saved chats",
-                    "→".bright_black()
-                );
-                println!(
-                    "  {} /chat delete <name>  Delete a saved chat",
-                    "→".bright_black()
-                );
-                println!();
-                continue;
-            }
-
-            // /dream - Memory consolidation (dream system)
-            if input == "/dream" || input == "/dream status" {
-                use crate::cognitive::dream::DreamConfig;
-                use crate::cognitive::dream_subprocess::get_dream_status;
-
-                let dream_config = DreamConfig::new();
-                let status = get_dream_status(&dream_config).await;
-
-                println!();
-                println!("  {} Dream System Status", "🌙".bright_cyan());
-                println!("  {}", "─".repeat(40).bright_black());
-
-                // Last dream info
-                if let Some(ts) = status.last_dream_timestamp {
-                    let dt = chrono::DateTime::from_timestamp(ts as i64, 0)
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%Y-%m-%d %H:%M")
-                                .to_string()
-                        })
-                        .unwrap_or_else(|| "Unknown".to_string());
-                    println!("  Last dream: {}", dt.bright_white());
-                } else {
-                    println!("  Last dream: {}", "Never".dimmed());
                 }
 
-                // Dream count
-                println!(
-                    "  Total dreams: {}",
-                    status.dream_count.to_string().bright_white()
-                );
-
-                // Sessions since last dream
-                println!(
-                    "  Sessions since last: {}",
-                    status.sessions_since_last_dream.to_string().bright_white()
-                );
-
-                // Until next dream
-                println!();
-                if status.is_running {
-                    println!(
-                        "  Status: {}",
-                        "🔄 Consolidation in progress".bright_yellow()
-                    );
-                } else if status.hours_until_next == 0 && status.sessions_until_next == 0 {
-                    println!("  Status: {}", "✓ Ready for next dream".bright_green());
-                } else {
-                    println!("  Until next dream:",);
-                    if status.hours_until_next > 0 {
-                        println!(
-                            "    {} hours remaining",
-                            status.hours_until_next.to_string().bright_yellow()
-                        );
-                    }
-                    if status.sessions_until_next > 0 {
-                        println!(
-                            "    {} sessions remaining",
-                            status.sessions_until_next.to_string().bright_yellow()
-                        );
-                    }
-                }
-
-                println!();
-                println!(
-                    "  {} Use {} to force consolidation",
-                    "💡".bright_yellow(),
-                    "/dream force".bright_cyan()
-                );
-                println!();
-                continue;
-            }
-
-            if input == "/dream force" {
-                use crate::cognitive::dream::DreamConfig;
-                use crate::cognitive::dream_subprocess::{
-                    run_dream_consolidation, AutoDreamConfig,
-                };
-
-                println!(
-                    "  {} Force-triggering dream consolidation...",
-                    "🌙".bright_cyan()
-                );
-
-                let cwd = crate::tools::workspace_root::current_path();
-                let project_key = cwd
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("default");
-                let auto_config = AutoDreamConfig::from_user_config();
-                let dream_config = DreamConfig::new();
-
-                match run_dream_consolidation(&cwd, project_key, &auto_config, &dream_config).await
-                {
-                    Ok(result) => {
-                        if result.success {
-                            println!();
-                            println!("  {} Dream completed successfully", "✓".bright_green());
-                            println!(
-                                "  Phases completed: {}",
-                                result.phases_completed.len().to_string().bright_white()
-                            );
-                            println!(
-                                "  Memories consolidated: {}",
-                                result.memories_consolidated.to_string().bright_white()
-                            );
-                            println!(
-                                "  Memories pruned: {}",
-                                result.memories_pruned.to_string().bright_white()
-                            );
-                            println!(
-                                "  Duration: {}s",
-                                result.duration_secs.to_string().bright_white()
-                            );
-                            if !result.errors.is_empty() {
+                if input == "/chat list" {
+                    match self.chat_store.list() {
+                        Ok(chats) => {
+                            if chats.is_empty() {
+                                println!("{} No saved chats", "ℹ".bright_yellow());
+                            } else {
                                 println!();
-                                println!("  {} Warnings:", "⚠".bright_yellow());
+                                println!("  {} Saved Chats", "💬".bright_cyan());
+                                for chat in &chats {
+                                    println!(
+                                        "  {} {} ({} msgs, {}, {})",
+                                        "●".bright_cyan(),
+                                        chat.name.bright_white(),
+                                        chat.message_count,
+                                        chat.model.dimmed(),
+                                        chat.saved_at
+                                            .with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M")
+                                            .to_string()
+                                            .dimmed()
+                                    );
+                                }
+                                println!();
+                            }
+                        }
+                        Err(e) => println!("{} Error listing chats: {}", "✗".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input.starts_with("/chat delete ") {
+                    let Some(name) = input.strip_prefix("/chat delete ").map(str::trim) else {
+                        println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if name.is_empty() {
+                        println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
+                    } else {
+                        match self.chat_store.delete(name) {
+                            Ok(()) => println!("{} Chat '{}' deleted", "🗑️".bright_green(), name),
+                            Err(e) => println!("{} Delete failed: {}", "✗".bright_red(), e),
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/chat" {
+                    println!();
+                    println!("  {} Chat Commands", "💬".bright_cyan());
+                    println!(
+                        "  {} /chat save <name>    Save current session",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "  {} /chat resume <name>  Resume a saved chat",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "  {} /chat list           List all saved chats",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "  {} /chat delete <name>  Delete a saved chat",
+                        "→".bright_black()
+                    );
+                    println!();
+                    continue;
+                }
+
+                // /dream - Memory consolidation (dream system)
+                if input == "/dream" || input == "/dream status" {
+                    use crate::cognitive::dream::DreamConfig;
+                    use crate::cognitive::dream_subprocess::get_dream_status;
+
+                    let dream_config = DreamConfig::new();
+                    let status = get_dream_status(&dream_config).await;
+
+                    println!();
+                    println!("  {} Dream System Status", "🌙".bright_cyan());
+                    println!("  {}", "─".repeat(40).bright_black());
+
+                    // Last dream info
+                    if let Some(ts) = status.last_dream_timestamp {
+                        let dt = chrono::DateTime::from_timestamp(ts as i64, 0)
+                            .map(|d| {
+                                d.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| "Unknown".to_string());
+                        println!("  Last dream: {}", dt.bright_white());
+                    } else {
+                        println!("  Last dream: {}", "Never".dimmed());
+                    }
+
+                    // Dream count
+                    println!(
+                        "  Total dreams: {}",
+                        status.dream_count.to_string().bright_white()
+                    );
+
+                    // Sessions since last dream
+                    println!(
+                        "  Sessions since last: {}",
+                        status.sessions_since_last_dream.to_string().bright_white()
+                    );
+
+                    // Until next dream
+                    println!();
+                    if status.is_running {
+                        println!(
+                            "  Status: {}",
+                            "🔄 Consolidation in progress".bright_yellow()
+                        );
+                    } else if status.hours_until_next == 0 && status.sessions_until_next == 0 {
+                        println!("  Status: {}", "✓ Ready for next dream".bright_green());
+                    } else {
+                        println!("  Until next dream:",);
+                        if status.hours_until_next > 0 {
+                            println!(
+                                "    {} hours remaining",
+                                status.hours_until_next.to_string().bright_yellow()
+                            );
+                        }
+                        if status.sessions_until_next > 0 {
+                            println!(
+                                "    {} sessions remaining",
+                                status.sessions_until_next.to_string().bright_yellow()
+                            );
+                        }
+                    }
+
+                    println!();
+                    println!(
+                        "  {} Use {} to force consolidation",
+                        "💡".bright_yellow(),
+                        "/dream force".bright_cyan()
+                    );
+                    println!();
+                    continue;
+                }
+
+                if input == "/dream force" {
+                    use crate::cognitive::dream::DreamConfig;
+                    use crate::cognitive::dream_subprocess::{
+                        run_dream_consolidation, AutoDreamConfig,
+                    };
+
+                    println!(
+                        "  {} Force-triggering dream consolidation...",
+                        "🌙".bright_cyan()
+                    );
+
+                    let cwd = crate::tools::workspace_root::current_path();
+                    let project_key = cwd
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("default");
+                    let auto_config = AutoDreamConfig::from_user_config();
+                    let dream_config = DreamConfig::new();
+
+                    match run_dream_consolidation(&cwd, project_key, &auto_config, &dream_config)
+                        .await
+                    {
+                        Ok(result) => {
+                            if result.success {
+                                println!();
+                                println!("  {} Dream completed successfully", "✓".bright_green());
+                                println!(
+                                    "  Phases completed: {}",
+                                    result.phases_completed.len().to_string().bright_white()
+                                );
+                                println!(
+                                    "  Memories consolidated: {}",
+                                    result.memories_consolidated.to_string().bright_white()
+                                );
+                                println!(
+                                    "  Memories pruned: {}",
+                                    result.memories_pruned.to_string().bright_white()
+                                );
+                                println!(
+                                    "  Duration: {}s",
+                                    result.duration_secs.to_string().bright_white()
+                                );
+                                if !result.errors.is_empty() {
+                                    println!();
+                                    println!("  {} Warnings:", "⚠".bright_yellow());
+                                    for error in &result.errors {
+                                        println!("    • {}", error.dimmed());
+                                    }
+                                }
+                            } else {
+                                println!();
+                                println!("  {} Dream failed", "✗".bright_red());
                                 for error in &result.errors {
-                                    println!("    • {}", error.dimmed());
+                                    println!("    • {}", error.bright_red());
                                 }
                             }
-                        } else {
                             println!();
-                            println!("  {} Dream failed", "✗".bright_red());
-                            for error in &result.errors {
-                                println!("    • {}", error.bright_red());
-                            }
                         }
-                        println!();
+                        Err(e) => {
+                            println!("  {} Dream error: {}", "✗".bright_red(), e);
+                        }
                     }
-                    Err(e) => {
-                        println!("  {} Dream error: {}", "✗".bright_red(), e);
-                    }
-                }
-                continue;
-            }
-
-            // /theme - Switch color theme
-            if input == "/theme" {
-                let themes = crate::ui::theme::available_themes();
-                let current = crate::ui::theme::current_theme_id();
-                println!();
-                println!("  {} Available Themes", "🎨".bright_cyan());
-                for name in &themes {
-                    let id = crate::ui::theme::theme_from_name(name);
-                    let marker = if id == Some(current) {
-                        "●".bright_green()
-                    } else {
-                        "○".dimmed()
-                    };
-                    println!("  {} {}", marker, name.bright_white());
-                }
-                println!();
-                println!(
-                    "  {} Use {} to switch",
-                    "💡".bright_yellow(),
-                    "/theme <name>".bright_cyan()
-                );
-                println!();
-                continue;
-            }
-
-            if input.starts_with("/theme ") {
-                let Some(name) = input.strip_prefix("/theme ").map(str::trim) else {
-                    println!("{} Usage: /theme <name>", "ℹ".bright_yellow());
                     continue;
-                };
-                match crate::ui::theme::theme_from_name(name) {
-                    Some(id) => {
-                        crate::ui::theme::set_theme(id);
-                        println!(
-                            "{} Theme set to: {}",
-                            "🎨".bright_green(),
-                            name.bright_white()
-                        );
-                    }
-                    None => {
-                        println!(
-                            "{} Unknown theme '{}'. Use /theme to see available themes.",
-                            "✗".bright_red(),
-                            name
-                        );
-                    }
                 }
-                continue;
-            }
 
-            // /skills - list discovered user skills
-            if input == "/skills" {
-                if skill_registry.is_empty() {
-                    println!("No skills found in ~/.selfware/skills or ./.selfware/skills");
-                } else {
-                    println!("Skills:");
-                    for skill in skill_registry.list() {
-                        println!("  /{:<12} - {}", skill.name, skill.description);
+                // /theme - Switch color theme
+                if input == "/theme" {
+                    let themes = crate::ui::theme::available_themes();
+                    let current = crate::ui::theme::current_theme_id();
+                    println!();
+                    println!("  {} Available Themes", "🎨".bright_cyan());
+                    for name in &themes {
+                        let id = crate::ui::theme::theme_from_name(name);
+                        let marker = if id == Some(current) {
+                            "●".bright_green()
+                        } else {
+                            "○".dimmed()
+                        };
+                        println!("  {} {}", marker, name.bright_white());
                     }
-                }
-                continue;
-            }
-
-            // /<skill-name> - inject a discovered user skill as instructions
-            if let Some(invocation) = input.strip_prefix('/') {
-                let mut parts = invocation.splitn(2, char::is_whitespace);
-                let name = parts.next().unwrap_or("");
-                let arguments = parts.next().unwrap_or("").trim();
-                if let Some(skill) = skill_registry.get(name) {
-                    let content = skill.render_with_trust_gate(arguments);
-                    self.messages.push(Message::system(format!(
-                        "The user invoked the /{} skill. Follow these instructions:\n\n{}",
-                        skill.name, content
-                    )));
-                    let status = if skill.verified {
-                        "loaded"
-                    } else {
-                        "loaded (UNVERIFIED)"
-                    };
+                    println!();
                     println!(
-                        "  Skill '{}' {} — instructions added to context.",
-                        skill.name, status
+                        "  {} Use {} to switch",
+                        "💡".bright_yellow(),
+                        "/theme <name>".bright_cyan()
                     );
+                    println!();
                     continue;
                 }
-            }
 
-            // Unknown slash command — reject with a pointer to the command
-            // list instead of forwarding it to the LLM as a paid chat
-            // message. Absolute paths (/tmp/foo.rs) fall through to chat.
-            if looks_like_slash_command(input) {
-                reject_unknown_slash_command(input);
-                continue;
+                if input.starts_with("/theme ") {
+                    let Some(name) = input.strip_prefix("/theme ").map(str::trim) else {
+                        println!("{} Usage: /theme <name>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    match crate::ui::theme::theme_from_name(name) {
+                        Some(id) => {
+                            crate::ui::theme::set_theme(id);
+                            println!(
+                                "{} Theme set to: {}",
+                                "🎨".bright_green(),
+                                name.bright_white()
+                            );
+                        }
+                        None => {
+                            println!(
+                                "{} Unknown theme '{}'. Use /theme to see available themes.",
+                                "✗".bright_red(),
+                                name
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                // /skills - list discovered user skills
+                if input == "/skills" {
+                    if skill_registry.is_empty() {
+                        println!("No skills found in ~/.selfware/skills or ./.selfware/skills");
+                    } else {
+                        println!("Skills:");
+                        for skill in skill_registry.list() {
+                            println!("  /{:<12} - {}", skill.name, skill.description);
+                        }
+                    }
+                    continue;
+                }
+
+                // /<skill-name> - inject a discovered user skill as instructions (single-line only)
+                if !input.contains(['\n', '\r']) {
+                    if let Some(invocation) = input.strip_prefix('/') {
+                        let mut parts = invocation.splitn(2, char::is_whitespace);
+                        let name = parts.next().unwrap_or("");
+                        let arguments = parts.next().unwrap_or("").trim();
+                        if let Some(skill) = skill_registry.get(name) {
+                            let content = skill.render_with_trust_gate(arguments);
+                            self.messages.push(Message::system(format!(
+                                "The user invoked the /{} skill. Follow these instructions:\n\n{}",
+                                skill.name, content
+                            )));
+                            let status = if skill.verified {
+                                "loaded"
+                            } else {
+                                "loaded (UNVERIFIED)"
+                            };
+                            println!(
+                                "  Skill '{}' {} — instructions added to context.",
+                                skill.name, status
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                // Unknown slash command — reject with a pointer to the command
+                // list instead of forwarding it to the LLM as a paid chat
+                // message. Absolute paths (/tmp/foo.rs) fall through to chat.
+                if looks_like_slash_command(input) {
+                    reject_unknown_slash_command(input);
+                    continue;
+                }
             }
 
             // Expand @file references in input (Qwen Code style)
@@ -1939,7 +2021,7 @@ impl Agent {
             let preview = preview_with_ellipsis(&queued.content, QUEUE_DRAIN_PREVIEW_BYTES);
             println!("{} Queued: {}", "📨".bright_cyan(), preview);
 
-            if queued.content.starts_with('/') {
+            if should_skip_queued_slash_command(&queued.content) {
                 // Slash commands typed mid-generation must NOT be sent raw
                 // to the LLM.  Skip them here; the user can re-enter them
                 // at the next prompt where the interactive command
@@ -1982,8 +2064,18 @@ impl Agent {
     }
 
     // ── /explain implementation ──────────────────────────────────────
-    pub(crate) async fn handle_explain_command(&mut self, args: &str) {
+    pub(crate) async fn handle_explain_command(&mut self, args: &str) -> Vec<String> {
         use crate::cognitive::learning::{CodeExplainer, ConceptExtractor, ExplainModeConfig};
+
+        let tui_active = crate::output::is_tui_active();
+        let mut lines: Vec<String> = Vec::new();
+        let mut emit = |styled: String| {
+            let plain = crate::ui::components::tui_safe_text(&styled);
+            if !tui_active {
+                println!("{styled}");
+            }
+            lines.push(plain);
+        };
 
         // /explain --level <level>
         if let Some(level_str) = args
@@ -1994,49 +2086,49 @@ impl Agent {
             match level_str.to_lowercase().as_str() {
                 "beginner" => {
                     self.explanation_level = ExplanationLevel::Beginner;
-                    println!(
+                    emit(format!(
                         "{} Explanation level set to {} ({})",
                         ">>".bright_cyan(),
                         "Beginner".bright_green(),
                         ExplanationLevel::Beginner.description()
-                    );
+                    ));
                 }
                 "intermediate" => {
                     self.explanation_level = ExplanationLevel::Intermediate;
-                    println!(
+                    emit(format!(
                         "{} Explanation level set to {} ({})",
                         ">>".bright_cyan(),
                         "Intermediate".bright_green(),
                         ExplanationLevel::Intermediate.description()
-                    );
+                    ));
                 }
                 "advanced" => {
                     self.explanation_level = ExplanationLevel::Advanced;
-                    println!(
+                    emit(format!(
                         "{} Explanation level set to {} ({})",
                         ">>".bright_cyan(),
                         "Advanced".bright_green(),
                         ExplanationLevel::Advanced.description()
-                    );
+                    ));
                 }
                 "expert" => {
                     self.explanation_level = ExplanationLevel::Expert;
-                    println!(
+                    emit(format!(
                         "{} Explanation level set to {} ({})",
                         ">>".bright_cyan(),
                         "Expert".bright_green(),
                         ExplanationLevel::Expert.description()
-                    );
+                    ));
                 }
                 _ => {
-                    println!(
+                    emit(format!(
                         "{} Unknown level '{}'. Use: beginner, intermediate, advanced, expert",
                         "!!".bright_red(),
                         level_str
-                    );
+                    ));
                 }
             }
-            return;
+            return lines;
         }
 
         // /explain --curriculum <dir>
@@ -2049,28 +2141,32 @@ impl Agent {
                 .workspace_root()
                 .anchor_path(std::path::Path::new(dir_str.trim()));
             if !tokio::fs::try_exists(&dir_path).await.unwrap_or(false) {
-                println!(
+                emit(format!(
                     "{} Directory not found: {}",
                     "!!".bright_red(),
                     dir_str.trim()
-                );
-                return;
+                ));
+                return lines;
             }
             if !tokio::fs::metadata(&dir_path)
                 .await
                 .map(|m| m.is_dir())
                 .unwrap_or(false)
             {
-                println!("{} Not a directory: {}", "!!".bright_red(), dir_str.trim());
-                return;
+                emit(format!(
+                    "{} Not a directory: {}",
+                    "!!".bright_red(),
+                    dir_str.trim()
+                ));
+                return lines;
             }
             if crate::safety::source_context::discovery_root_is_private(&dir_path) {
-                println!(
+                emit(format!(
                     "{} Refusing private discovery state: {}",
                     "!!".bright_red(),
                     dir_str.trim()
-                );
-                return;
+                ));
+                return lines;
             }
 
             let extractor = ConceptExtractor::new();
@@ -2105,59 +2201,65 @@ impl Agent {
             }
 
             if all_concepts.is_empty() {
-                println!(
+                emit(format!(
                     "{} No concepts found in {}",
                     "ℹ".bright_yellow(),
                     dir_str.trim()
-                );
-                return;
+                ));
+                return lines;
             }
 
             let curriculum = extractor
                 .generate_curriculum(&all_concepts, &format!("Curriculum: {}", dir_str.trim()));
 
-            println!();
-            println!(
+            if !tui_active {
+                println!();
+            }
+            emit(format!(
                 "  {} {}",
                 ">>".bright_cyan(),
                 curriculum.title.bright_white().bold()
-            );
-            println!(
+            ));
+            emit(format!(
                 "  {} Total estimated time: {} minutes",
                 ">>".bright_cyan(),
                 curriculum.total_minutes
-            );
-            println!(
+            ));
+            emit(format!(
                 "  {} Concepts found: {}",
                 ">>".bright_cyan(),
                 curriculum.concepts.len()
-            );
-            println!();
+            ));
+            if !tui_active {
+                println!();
+            }
 
             for lesson in curriculum.suggested_order() {
-                println!(
+                emit(format!(
                     "  {} Lesson {}: {}",
                     ">>".bright_cyan(),
                     lesson.order,
                     lesson.title.bright_green()
-                );
-                println!(
+                ));
+                emit(format!(
                     "     {} (~{} min)",
                     lesson.description.dimmed(),
                     lesson.estimated_minutes
-                );
+                ));
                 for cid in &lesson.concepts {
                     if let Some(concept) = curriculum.get_concept(cid) {
-                        println!(
+                        emit(format!(
                             "     - {} [{}]",
                             concept.name.bright_yellow(),
                             format!("{:?}", concept.difficulty).dimmed()
-                        );
+                        ));
                     }
                 }
-                println!();
+                if !tui_active {
+                    println!();
+                }
             }
-            return;
+            return lines;
         }
 
         // /explain <path> — explain a file
@@ -2166,12 +2268,12 @@ impl Agent {
             .workspace_root()
             .anchor_path(std::path::Path::new(args));
         if let Err(error) = self.validate_context_path(&file_path) {
-            println!("{} Cannot load file: {}", "!!".bright_red(), error);
-            return;
+            emit(format!("{} Cannot load file: {}", "!!".bright_red(), error));
+            return lines;
         }
         if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
-            println!("{} File not found: {}", "!!".bright_red(), args);
-            return;
+            emit(format!("{} File not found: {}", "!!".bright_red(), args));
+            return lines;
         }
 
         let content = match crate::tools::file::read_to_string_capped_async(
@@ -2182,8 +2284,8 @@ impl Agent {
         {
             Ok(c) => self.sanitize_context_data(&file_path, &c),
             Err(e) => {
-                println!("{} Cannot read file: {}", "!!".bright_red(), e);
-                return;
+                emit(format!("{} Cannot read file: {}", "!!".bright_red(), e));
+                return lines;
             }
         };
 
@@ -2194,54 +2296,75 @@ impl Agent {
         let mut explainer = CodeExplainer::new().with_config(config);
         let explanation = explainer.explain(&content);
 
-        println!();
-        println!(
+        if !tui_active {
+            println!();
+        }
+        emit(format!(
             "  {} Explaining: {}",
             ">>".bright_cyan(),
             args.bright_white().bold()
-        );
-        println!("  {} Level: {:?}", ">>".bright_cyan(), explanation.level);
-        println!();
+        ));
+        emit(format!(
+            "  {} Level: {:?}",
+            ">>".bright_cyan(),
+            explanation.level
+        ));
+        if !tui_active {
+            println!();
+        }
 
         if !explanation.concepts.is_empty() {
-            println!("  {} Concepts:", ">>".bright_cyan());
+            emit(format!("  {} Concepts:", ">>".bright_cyan()));
             for concept in &explanation.concepts {
-                println!("     - {}", concept.bright_yellow());
+                emit(format!("     - {}", concept.bright_yellow()));
             }
-            println!();
+            if !tui_active {
+                println!();
+            }
         }
 
         if !explanation.explanation.is_empty() {
-            println!("  {} Overview:", ">>".bright_cyan());
+            emit(format!("  {} Overview:", ">>".bright_cyan()));
             for line in explanation.explanation.lines() {
-                println!("     {}", line);
+                emit(format!("     {}", line));
             }
-            println!();
+            if !tui_active {
+                println!();
+            }
         }
 
         if !explanation.line_explanations.is_empty() {
-            println!("  {} Line-by-line:", ">>".bright_cyan());
+            emit(format!("  {} Line-by-line:", ">>".bright_cyan()));
             for le in &explanation.line_explanations {
-                println!(
+                emit(format!(
                     "     {:>4} | {}",
                     le.line_number.to_string().dimmed(),
                     le.code.trim()
-                );
-                println!("          {}", le.explanation.bright_green());
+                ));
+                emit(format!("          {}", le.explanation.bright_green()));
                 if !le.concepts.is_empty() {
-                    println!("          concepts: {}", le.concepts.join(", ").dimmed());
+                    emit(format!(
+                        "          concepts: {}",
+                        le.concepts.join(", ").dimmed()
+                    ));
                 }
             }
-            println!();
+            if !tui_active {
+                println!();
+            }
         }
 
         if !explanation.related_topics.is_empty() {
-            println!("  {} Related topics:", ">>".bright_cyan());
+            emit(format!("  {} Related topics:", ">>".bright_cyan()));
             for topic in &explanation.related_topics {
-                println!("     - {}", topic.bright_blue());
+                emit(format!("     - {}", topic.bright_blue()));
             }
-            println!();
+            if !tui_active {
+                println!();
+            }
         }
+
+        lines
     }
 
     // ── /worktree implementation ─────────────────────────────────────
@@ -2766,7 +2889,9 @@ impl Agent {
                 break;
             }
 
-            let input = input.trim();
+            let normalized = crate::input::paste::normalize_paste_payload(&input);
+            let input = normalized.trim();
+            let is_single_line = !input.contains(['\n', '\r']);
 
             // Skip empty lines in non-interactive mode to avoid spurious tasks
             if input.is_empty() {
@@ -2777,660 +2902,728 @@ impl Agent {
                 }
             }
 
-            if is_exit_command(input) {
-                if let Some(mut line) = self
-                    .session_usage()
-                    .render_quit_line(self.session_main_loop_tokens())
-                {
-                    if let Some(savings) = self.session_openrouter_savings() {
-                        line.push_str(&format!(" · {}", savings.summary_line()));
-                    }
-                    println!("{line}");
-                }
-                break;
-            }
-
-            if input == "/help" {
-                println!("Commands:");
-                println!("  /help           - Show this help");
-                println!("  /status         - Show agent status");
-                println!("  /memory         - Show memory statistics");
-                println!("  /clear          - Clear conversation history");
-                println!("  /tools          - List available tools");
-                println!("  /last           - Show the last tool output");
-                println!("  /debug          - Show current task debug state");
-                println!("  /debug full     - Show full args/results for the current task");
-                println!("  /debug tool <n> - Show one tool call with full details");
-                println!("  /debug state    - Show task-state memory");
-                println!("  /debug-log      - Show the persistent session log");
-                println!("  /debug-log full - Show full recent session log entries");
-                println!("  /scan <path>    - Index folder for RAG search");
-                println!("  /analyze <path> - Analyze codebase at path");
-                println!("  /review <file>  - Review code in file");
-                println!("  /explain <path> - Explain code in a file");
-                println!("  /plan <task>    - Create a plan for a task");
-                println!("  /swarm <task>   - Run task with dev swarm");
-                println!("  /queue <msg>    - Queue a message");
-                println!("  /queue list     - Show queued messages");
-                println!("  /queue clear    - Clear all queued messages");
-                println!("  /queue drop <n> - Remove message by index");
-                println!("  /quit           - Exit interactive mode (also /exit, /q, exit)");
-                println!();
-                println!("{}", crate::cli::slash_help_text());
-                continue;
-            }
-
-            if input == "/status" {
-                let active_tokens = self.estimate_messages_tokens();
-                println!("Messages in context: {}", self.messages.len());
-                println!("Memory entries: {}", self.memory.len());
-                println!(
-                    "Estimated tokens: {} / {}",
-                    active_tokens, self.max_context_tokens
-                );
-                println!(
-                    "Near limit: {}",
-                    active_tokens * 10 / 8 >= self.max_context_tokens
-                );
-                println!("Current step: {}", self.loop_control.current_step());
-                continue;
-            }
-
-            if input == "/stats" {
-                self.show_session_stats().await;
-                continue;
-            }
-
-            // /chat commands
-            if input.starts_with("/chat save ") {
-                let Some(name) = input.strip_prefix("/chat save ").map(str::trim) else {
-                    println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if name.is_empty() {
-                    println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
-                } else {
-                    match self
-                        .chat_store
-                        .save(name, &self.messages, &self.config.model)
+            if is_single_line {
+                if is_exit_command(input) {
+                    if let Some(mut line) = self
+                        .session_usage()
+                        .render_quit_line(self.session_main_loop_tokens())
                     {
-                        Ok(crate::session::chat_store::ChatSaveStatus::Encrypted) => println!(
-                            "{} Chat '{}' saved with encryption",
-                            "💾".bright_green(),
-                            name
-                        ),
-                        Ok(crate::session::chat_store::ChatSaveStatus::Plaintext) => println!(
-                            "{} Chat '{}' saved in plaintext (encryption unavailable)",
-                            "⚠".bright_yellow(),
-                            name
-                        ),
-                        Err(e) => println!("{} Save failed: {}", "✗".bright_red(), e),
-                    }
-                }
-                continue;
-            }
-
-            if input.starts_with("/chat resume ") {
-                let Some(name) = input.strip_prefix("/chat resume ").map(str::trim) else {
-                    println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if name.is_empty() {
-                    println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
-                } else {
-                    match self.chat_store.load(name) {
-                        Ok(mut chat) => {
-                            self.sanitize_restored_tool_messages(&mut chat.messages, &[]);
-                            self.messages = chat.messages;
-                            self.memory.clear();
-                            for msg in &self.messages {
-                                if msg.role != "system" {
-                                    self.memory.add_message(msg);
-                                }
-                            }
-                            println!(
-                                "{} Resumed chat '{}' ({} messages, model: {})",
-                                "▶".bright_green(),
-                                name,
-                                self.messages.len(),
-                                chat.model.bright_white()
-                            );
+                        if let Some(savings) = self.session_openrouter_savings() {
+                            line.push_str(&format!(" · {}", savings.summary_line()));
                         }
-                        Err(e) => println!("{} Resume failed: {}", "✗".bright_red(), e),
+                        println!("{line}");
                     }
+                    break;
                 }
-                continue;
-            }
 
-            if input == "/chat list" {
-                match self.chat_store.list() {
-                    Ok(chats) => {
-                        if chats.is_empty() {
-                            println!("{} No saved chats", "ℹ".bright_yellow());
-                        } else {
-                            println!();
-                            println!("  {} Saved Chats", "💬".bright_cyan());
-                            for chat in &chats {
+                if input == "/help" {
+                    println!("Commands:");
+                    println!("  /help           - Show this help");
+                    println!("  /status         - Show agent status");
+                    println!("  /memory         - Show memory statistics");
+                    println!("  /clear          - Clear conversation history");
+                    println!("  /tools          - List available tools");
+                    println!("  /last           - Show the last tool output");
+                    println!("  /debug          - Show current task debug state");
+                    println!("  /debug full     - Show full args/results for the current task");
+                    println!("  /debug tool <n> - Show one tool call with full details");
+                    println!("  /debug state    - Show task-state memory");
+                    println!("  /debug-log      - Show the persistent session log");
+                    println!("  /debug-log full - Show full recent session log entries");
+                    println!("  /scan <path>    - Index folder for RAG search");
+                    println!("  /analyze <path> - Analyze codebase at path");
+                    println!("  /review <file>  - Review code in file");
+                    println!("  /explain <path> - Explain code in a file");
+                    println!("  /plan <task>    - Create a plan for a task");
+                    println!("  /orchestrate <t>- Orchestrate a task with supervised subagents");
+                    println!("  /subagent <cmd> - Manage subagents (spawn|list|status|logs|pause|resume|steer|wait|abort|reap)");
+                    println!("  /swarm <task>   - Run task with dev swarm");
+                    println!("  /queue <msg>    - Queue a message");
+                    println!("  /queue list     - Show queued messages");
+                    println!("  /queue clear    - Clear all queued messages");
+                    println!("  /queue drop <n> - Remove message by index");
+                    println!("  /quit           - Exit interactive mode (also /exit, /q, exit)");
+                    println!();
+                    println!("{}", crate::cli::slash_help_text());
+                    continue;
+                }
+
+                if input == "/status" {
+                    let active_tokens = self.estimate_messages_tokens();
+                    println!("Messages in context: {}", self.messages.len());
+                    println!("Memory entries: {}", self.memory.len());
+                    println!(
+                        "Estimated tokens: {} / {}",
+                        active_tokens, self.max_context_tokens
+                    );
+                    println!(
+                        "Near limit: {}",
+                        active_tokens * 10 / 8 >= self.max_context_tokens
+                    );
+                    println!("Current step: {}", self.loop_control.current_step());
+                    continue;
+                }
+
+                if input == "/stats" {
+                    self.show_session_stats().await;
+                    continue;
+                }
+
+                // /chat commands
+                if input.starts_with("/chat save ") {
+                    let Some(name) = input.strip_prefix("/chat save ").map(str::trim) else {
+                        println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if name.is_empty() {
+                        println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
+                    } else {
+                        match self
+                            .chat_store
+                            .save(name, &self.messages, &self.config.model)
+                        {
+                            Ok(crate::session::chat_store::ChatSaveStatus::Encrypted) => println!(
+                                "{} Chat '{}' saved with encryption",
+                                "💾".bright_green(),
+                                name
+                            ),
+                            Ok(crate::session::chat_store::ChatSaveStatus::Plaintext) => println!(
+                                "{} Chat '{}' saved in plaintext (encryption unavailable)",
+                                "⚠".bright_yellow(),
+                                name
+                            ),
+                            Err(e) => println!("{} Save failed: {}", "✗".bright_red(), e),
+                        }
+                    }
+                    continue;
+                }
+
+                if input.starts_with("/chat resume ") {
+                    let Some(name) = input.strip_prefix("/chat resume ").map(str::trim) else {
+                        println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if name.is_empty() {
+                        println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
+                    } else {
+                        match self.chat_store.load(name) {
+                            Ok(mut chat) => {
+                                self.sanitize_restored_tool_messages(&mut chat.messages, &[]);
+                                self.messages = chat.messages;
+                                self.memory.clear();
+                                for msg in &self.messages {
+                                    if msg.role != "system" {
+                                        self.memory.add_message(msg);
+                                    }
+                                }
                                 println!(
-                                    "  {} {} ({} msgs, {}, {})",
-                                    "●".bright_cyan(),
-                                    chat.name.bright_white(),
-                                    chat.message_count,
-                                    chat.model.dimmed(),
-                                    chat.saved_at
-                                        .with_timezone(&chrono::Local)
-                                        .format("%Y-%m-%d %H:%M")
-                                        .to_string()
-                                        .dimmed()
+                                    "{} Resumed chat '{}' ({} messages, model: {})",
+                                    "▶".bright_green(),
+                                    name,
+                                    self.messages.len(),
+                                    chat.model.bright_white()
                                 );
                             }
-                            println!();
+                            Err(e) => println!("{} Resume failed: {}", "✗".bright_red(), e),
                         }
                     }
-                    Err(e) => println!("{} Error listing chats: {}", "✗".bright_red(), e),
-                }
-                continue;
-            }
-
-            if input.starts_with("/chat delete ") {
-                let Some(name) = input.strip_prefix("/chat delete ").map(str::trim) else {
-                    println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if name.is_empty() {
-                    println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
-                } else {
-                    match self.chat_store.delete(name) {
-                        Ok(()) => println!("{} Chat '{}' deleted", "🗑️".bright_green(), name),
-                        Err(e) => println!("{} Delete failed: {}", "✗".bright_red(), e),
-                    }
-                }
-                continue;
-            }
-
-            if input == "/chat" {
-                println!();
-                println!("  {} Chat Commands", "💬".bright_cyan());
-                println!(
-                    "  {} /chat save <name>    Save current session",
-                    "→".bright_black()
-                );
-                println!(
-                    "  {} /chat resume <name>  Resume a saved chat",
-                    "→".bright_black()
-                );
-                println!(
-                    "  {} /chat list           List all saved chats",
-                    "→".bright_black()
-                );
-                println!(
-                    "  {} /chat delete <name>  Delete a saved chat",
-                    "→".bright_black()
-                );
-                println!();
-                continue;
-            }
-
-            if input == "/clear" {
-                self.messages.retain(|m| m.role == "system");
-                // Same semantics as the reedline /clear: retaining by role is
-                // not enough — drop the focus overlay on messages[0] and the
-                // per-task state so the next answer starts clean.
-                self.reset_session_for_clear();
-                self.memory.clear();
-                println!("Conversation cleared (system prompt retained)");
-                continue;
-            }
-
-            if input == "/tools" {
-                for tool in self.tools.list() {
-                    println!("  - {}: {}", tool.name(), tool.description());
-                }
-                continue;
-            }
-
-            if input.starts_with("/scan") {
-                let path_arg = input.strip_prefix("/scan").map(str::trim).unwrap_or(".");
-                if path_arg.is_empty() || path_arg == "help" {
-                    println!("Usage: /scan <path>");
-                    println!("  Index a folder or file for RAG semantic search.");
                     continue;
                 }
-                self.handle_scan_command(path_arg).await;
-                continue;
-            }
 
-            if input == "/memory" {
-                let (entries, tokens, near_limit) = self.memory_stats();
-                println!("Memory entries: {}", entries);
-                println!("Estimated tokens: {}", tokens);
-                println!("Context window: {}", self.memory.context_window());
-                println!("Near limit: {}", near_limit);
-                if !self.memory.is_empty() {
-                    println!("\nRecent entries:");
-                    println!("{}", self.memory.summary(3));
-                }
-                continue;
-            }
-
-            if input == "/debug" {
-                self.print_execution_debug();
-                continue;
-            }
-
-            if input == "/debug full" {
-                self.print_execution_debug_with_options(true);
-                continue;
-            }
-
-            if let Some(idx_str) = input.strip_prefix("/debug tool ") {
-                match idx_str.trim().parse::<usize>() {
-                    Ok(idx) => self.print_execution_debug_tool_detail(idx),
-                    Err(_) => println!("{} Usage: /debug tool <number>", "ℹ".bright_yellow()),
-                }
-                continue;
-            }
-
-            if input == "/debug state" {
-                self.print_task_state_debug();
-                continue;
-            }
-
-            if input == "/debug-log" {
-                self.print_session_debug_log().await;
-                continue;
-            }
-
-            if input == "/debug-log full" {
-                self.print_session_debug_log_with_options(true).await;
-                continue;
-            }
-
-            if input == "/review" || input.starts_with("/review ") {
-                let file_path = input
-                    .strip_prefix("/review")
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(".");
-                match self.review(file_path).await {
-                    Ok(_) => self.after_task_run().await,
-                    Err(e) => println!("{} Error reviewing file: {}", "❌".bright_red(), e),
-                }
-                continue;
-            }
-
-            if input == "/analyze" || input.starts_with("/analyze ") {
-                let path = input
-                    .strip_prefix("/analyze")
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(".");
-                match self.analyze(path).await {
-                    Ok(_) => self.after_task_run().await,
-                    Err(e) => println!("{} Error analyzing: {}", "❌".bright_red(), e),
-                }
-                continue;
-            }
-
-            // ── /explain command (headless) ─────────────────────────
-            if input == "/explain" {
-                println!("{} Usage:", "ℹ".bright_yellow());
-                println!("  /explain <path>                  Explain code in a file");
-                println!("  /explain --level <level>         Set detail level (beginner|intermediate|advanced|expert)");
-                println!("  /explain --curriculum <dir>      Generate a learning curriculum from a directory");
-                continue;
-            }
-
-            if input.starts_with("/explain ") {
-                let args = input
-                    .strip_prefix("/explain ")
-                    .expect("checked by starts_with above")
-                    .trim();
-                self.handle_explain_command(args).await;
-                continue;
-            }
-
-            if input == "/plan" {
-                let enabled = self.toggle_plan_mode();
-                if enabled {
-                    println!("Plan mode ON — tool calls will be proposed but not executed");
-                } else {
-                    println!("Plan mode OFF — tool calls will execute normally");
-                }
-                continue;
-            }
-
-            if input.starts_with("/plan ") {
-                let Some(task) = input.strip_prefix("/plan ").map(str::trim) else {
-                    println!("{} Usage: /plan <task>", "ℹ".bright_yellow());
+                if input == "/chat list" {
+                    match self.chat_store.list() {
+                        Ok(chats) => {
+                            if chats.is_empty() {
+                                println!("{} No saved chats", "ℹ".bright_yellow());
+                            } else {
+                                println!();
+                                println!("  {} Saved Chats", "💬".bright_cyan());
+                                for chat in &chats {
+                                    println!(
+                                        "  {} {} ({} msgs, {}, {})",
+                                        "●".bright_cyan(),
+                                        chat.name.bright_white(),
+                                        chat.message_count,
+                                        chat.model.dimmed(),
+                                        chat.saved_at
+                                            .with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M")
+                                            .to_string()
+                                            .dimmed()
+                                    );
+                                }
+                                println!();
+                            }
+                        }
+                        Err(e) => println!("{} Error listing chats: {}", "✗".bright_red(), e),
+                    }
                     continue;
-                };
-                let context = self.memory.summary(5);
-                let plan_prompt = Planner::create_plan(task, &context);
-                match self.run_task_with_queue(&plan_prompt).await {
-                    Ok(_) => {}
-                    Err(e) => println!("{} Error planning: {}", "❌".bright_red(), e),
                 }
-                continue;
-            }
 
-            if input == "/swarm" {
-                println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
-                continue;
-            }
-
-            if input.starts_with("/swarm ") {
-                let Some(task) = input.strip_prefix("/swarm ").map(str::trim) else {
-                    println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if task.is_empty() {
-                    println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
-                } else {
-                    match self.run_swarm_with_queue(task).await {
-                        Ok(_) => {}
-                        Err(e) => println!("{} Swarm error: {}", "❌".bright_red(), e),
-                    }
-                }
-                continue;
-            }
-
-            if input == "/queue" {
-                println!("{} Usage:", "📨".bright_cyan());
-                println!("  /queue <message>  — Enqueue a message");
-                println!("  /queue list       — Show queued messages");
-                println!("  /queue clear      — Clear all queued messages");
-                println!("  /queue drop <n>   — Remove message by index");
-                println!("  {} pending message(s)", self.pending_messages.len());
-                continue;
-            }
-
-            if input == "/queue list" {
-                let msgs = &self.pending_messages;
-                if msgs.is_empty() {
-                    println!("{} Queue is empty.", "📋".bright_cyan());
-                } else {
-                    println!("{} Queued messages ({}):", "📋".bright_cyan(), msgs.len());
-                    for (i, msg) in msgs.iter().enumerate() {
-                        let preview = preview_with_ellipsis(&msg.content, QUEUE_LIST_PREVIEW_BYTES);
-                        println!("  {}. {}", i + 1, preview,);
-                    }
-                }
-                continue;
-            }
-
-            if input == "/queue clear" {
-                let count = self.pending_messages.len();
-                self.pending_messages.clear();
-                println!(
-                    "{} Cleared {} queued message(s).",
-                    "📋".bright_cyan(),
-                    count
-                );
-                continue;
-            }
-
-            if let Some(idx_str) = input.strip_prefix("/queue drop ") {
-                if let Ok(idx) = idx_str.trim().parse::<usize>() {
-                    let idx = idx.saturating_sub(1); // 1-based to 0-based
-                    if idx < self.pending_messages.len() {
-                        let removed = self
-                            .pending_messages
-                            .remove(idx)
-                            .expect("index checked above");
-                        let preview =
-                            preview_with_ellipsis(&removed.content, QUEUE_DROP_PREVIEW_BYTES);
-                        println!(
-                            "{} Removed message {}: {}",
-                            "📋".bright_cyan(),
-                            idx + 1,
-                            preview,
-                        );
-                    } else {
-                        println!(
-                            "{} Invalid index. Use '/queue list' to see messages.",
-                            "❌".bright_red()
-                        );
-                    }
-                } else {
-                    println!("{} Usage: /queue drop <number>", "ℹ".bright_yellow());
-                }
-                continue;
-            }
-
-            if input.starts_with("/queue ") {
-                let Some(msg) = input.strip_prefix("/queue ").map(str::trim) else {
-                    println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
-                    continue;
-                };
-                if msg.is_empty() {
-                    println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
-                } else {
-                    self.enqueue_pending_message(msg);
-                    println!(
-                        "{} Queued ({} pending)",
-                        "📨".bright_green(),
-                        self.pending_messages.len()
-                    );
-                }
-                continue;
-            }
-
-            // /skills - list discovered user skills
-            if input == "/skills" {
-                if skill_registry.is_empty() {
-                    println!("No skills found in ~/.selfware/skills or ./.selfware/skills");
-                } else {
-                    println!("Skills:");
-                    for skill in skill_registry.list() {
-                        println!("  /{:<12} - {}", skill.name, skill.description);
-                    }
-                }
-                continue;
-            }
-
-            // /<skill-name> - inject a discovered user skill as instructions
-            if let Some(invocation) = input.strip_prefix('/') {
-                let mut parts = invocation.splitn(2, char::is_whitespace);
-                let name = parts.next().unwrap_or("");
-                let arguments = parts.next().unwrap_or("").trim();
-                if let Some(skill) = skill_registry.get(name) {
-                    let content = skill.render_with_trust_gate(arguments);
-                    self.messages.push(Message::system(format!(
-                        "The user invoked the /{} skill. Follow these instructions:\n\n{}",
-                        skill.name, content
-                    )));
-                    let status = if skill.verified {
-                        "loaded"
-                    } else {
-                        "loaded (UNVERIFIED)"
+                if input.starts_with("/chat delete ") {
+                    let Some(name) = input.strip_prefix("/chat delete ").map(str::trim) else {
+                        println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
+                        continue;
                     };
+                    if name.is_empty() {
+                        println!("{} Usage: /chat delete <name>", "ℹ".bright_yellow());
+                    } else {
+                        match self.chat_store.delete(name) {
+                            Ok(()) => println!("{} Chat '{}' deleted", "🗑️".bright_green(), name),
+                            Err(e) => println!("{} Delete failed: {}", "✗".bright_red(), e),
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/chat" {
+                    println!();
+                    println!("  {} Chat Commands", "💬".bright_cyan());
                     println!(
-                        "  Skill '{}' {} — instructions added to context.",
-                        skill.name, status
+                        "  {} /chat save <name>    Save current session",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "  {} /chat resume <name>  Resume a saved chat",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "  {} /chat list           List all saved chats",
+                        "→".bright_black()
+                    );
+                    println!(
+                        "  {} /chat delete <name>  Delete a saved chat",
+                        "→".bright_black()
+                    );
+                    println!();
+                    continue;
+                }
+
+                if input == "/clear" {
+                    self.messages.retain(|m| m.role == "system");
+                    // Same semantics as the reedline /clear: retaining by role is
+                    // not enough — drop the focus overlay on messages[0] and the
+                    // per-task state so the next answer starts clean.
+                    self.reset_session_for_clear();
+                    self.memory.clear();
+                    println!("Conversation cleared (system prompt retained)");
+                    continue;
+                }
+
+                if input == "/tools" {
+                    for tool in self.tools.list() {
+                        println!("  - {}: {}", tool.name(), tool.description());
+                    }
+                    continue;
+                }
+
+                if input.starts_with("/scan") {
+                    let path_arg = input.strip_prefix("/scan").map(str::trim).unwrap_or(".");
+                    if path_arg.is_empty() || path_arg == "help" {
+                        println!("Usage: /scan <path>");
+                        println!("  Index a folder or file for RAG semantic search.");
+                        continue;
+                    }
+                    self.handle_scan_command(path_arg).await;
+                    continue;
+                }
+
+                if input == "/memory" {
+                    let (entries, tokens, near_limit) = self.memory_stats();
+                    println!("Memory entries: {}", entries);
+                    println!("Estimated tokens: {}", tokens);
+                    println!("Context window: {}", self.memory.context_window());
+                    println!("Near limit: {}", near_limit);
+                    if !self.memory.is_empty() {
+                        println!("\nRecent entries:");
+                        println!("{}", self.memory.summary(3));
+                    }
+                    continue;
+                }
+
+                if input == "/debug" {
+                    self.print_execution_debug();
+                    continue;
+                }
+
+                if input == "/debug full" {
+                    self.print_execution_debug_with_options(true);
+                    continue;
+                }
+
+                if let Some(idx_str) = input.strip_prefix("/debug tool ") {
+                    match idx_str.trim().parse::<usize>() {
+                        Ok(idx) => self.print_execution_debug_tool_detail(idx),
+                        Err(_) => println!("{} Usage: /debug tool <number>", "ℹ".bright_yellow()),
+                    }
+                    continue;
+                }
+
+                if input == "/debug state" {
+                    self.print_task_state_debug();
+                    continue;
+                }
+
+                if input == "/debug-log" {
+                    self.print_session_debug_log().await;
+                    continue;
+                }
+
+                if input == "/debug-log full" {
+                    self.print_session_debug_log_with_options(true).await;
+                    continue;
+                }
+
+                if input == "/review" || input.starts_with("/review ") {
+                    let file_path = input
+                        .strip_prefix("/review")
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(".");
+                    match self.review(file_path).await {
+                        Ok(_) => self.after_task_run().await,
+                        Err(e) => println!("{} Error reviewing file: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/analyze" || input.starts_with("/analyze ") {
+                    let path = input
+                        .strip_prefix("/analyze")
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(".");
+                    match self.analyze(path).await {
+                        Ok(_) => self.after_task_run().await,
+                        Err(e) => println!("{} Error analyzing: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                // ── /explain command (headless) ─────────────────────────
+                if input == "/explain" {
+                    println!("{} Usage:", "ℹ".bright_yellow());
+                    println!("  /explain <path>                  Explain code in a file");
+                    println!("  /explain --level <level>         Set detail level (beginner|intermediate|advanced|expert)");
+                    println!("  /explain --curriculum <dir>      Generate a learning curriculum from a directory");
+                    continue;
+                }
+
+                if input.starts_with("/explain ") {
+                    let args = input
+                        .strip_prefix("/explain ")
+                        .expect("checked by starts_with above")
+                        .trim();
+                    self.handle_explain_command(args).await;
+                    continue;
+                }
+
+                if input == "/plan" {
+                    let enabled = self.toggle_plan_mode();
+                    if enabled {
+                        println!("Plan mode ON — tool calls will be proposed but not executed");
+                    } else {
+                        println!("Plan mode OFF — tool calls will execute normally");
+                    }
+                    continue;
+                }
+
+                if input.starts_with("/plan ") {
+                    let Some(task) = input.strip_prefix("/plan ").map(str::trim) else {
+                        println!("{} Usage: /plan <task>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if task.is_empty() {
+                        println!("{} Usage: /plan <task>", "ℹ".bright_yellow());
+                        continue;
+                    }
+                    let (expanded_task, included_files) = self.expand_file_references(task).await;
+                    if !included_files.is_empty() {
+                        println!(
+                            "{} Included {} file(s): {}",
+                            "📎".bright_cyan(),
+                            included_files.len(),
+                            included_files.join(", ")
+                        );
+                    }
+                    let plan_prompt = crate::cli::build_plan_task_prompt(&expanded_task);
+                    match self.run_task_with_queue(&plan_prompt).await {
+                        Ok(_) => {}
+                        Err(e) => println!("{} Error planning: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/swarm" {
+                    println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
+                    continue;
+                }
+
+                if input.starts_with("/swarm ") {
+                    let Some(task) = input.strip_prefix("/swarm ").map(str::trim) else {
+                        println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if task.is_empty() {
+                        println!("{} Usage: /swarm <task>", "ℹ".bright_yellow());
+                    } else {
+                        match self.run_swarm_with_queue(task).await {
+                            Ok(_) => {}
+                            Err(e) => println!("{} Swarm error: {}", "❌".bright_red(), e),
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/queue" {
+                    println!("{} Usage:", "📨".bright_cyan());
+                    println!("  /queue <message>  — Enqueue a message");
+                    println!("  /queue list       — Show queued messages");
+                    println!("  /queue clear      — Clear all queued messages");
+                    println!("  /queue drop <n>   — Remove message by index");
+                    println!("  {} pending message(s)", self.pending_messages.len());
+                    continue;
+                }
+
+                if input == "/queue list" {
+                    let msgs = &self.pending_messages;
+                    if msgs.is_empty() {
+                        println!("{} Queue is empty.", "📋".bright_cyan());
+                    } else {
+                        println!("{} Queued messages ({}):", "📋".bright_cyan(), msgs.len());
+                        for (i, msg) in msgs.iter().enumerate() {
+                            let preview =
+                                preview_with_ellipsis(&msg.content, QUEUE_LIST_PREVIEW_BYTES);
+                            println!("  {}. {}", i + 1, preview,);
+                        }
+                    }
+                    continue;
+                }
+
+                if input == "/queue clear" {
+                    let count = self.pending_messages.len();
+                    self.pending_messages.clear();
+                    println!(
+                        "{} Cleared {} queued message(s).",
+                        "📋".bright_cyan(),
+                        count
                     );
                     continue;
                 }
-            }
 
-            // Shell passthrough (gemini/aider `!cmd`) — the smoke test that
-            // found this hole: a piped `!git log` became an agent task and
-            // burned turns. Same shared runner as the TUI/interactive paths.
-            if let Some(cmd) = input.strip_prefix('!').map(str::trim) {
-                if cmd.is_empty() {
-                    println!("{} Usage: !<command>", "ℹ".bright_yellow());
+                if let Some(idx_str) = input.strip_prefix("/queue drop ") {
+                    if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                        let idx = idx.saturating_sub(1); // 1-based to 0-based
+                        if idx < self.pending_messages.len() {
+                            let removed = self
+                                .pending_messages
+                                .remove(idx)
+                                .expect("index checked above");
+                            let preview =
+                                preview_with_ellipsis(&removed.content, QUEUE_DROP_PREVIEW_BYTES);
+                            println!(
+                                "{} Removed message {}: {}",
+                                "📋".bright_cyan(),
+                                idx + 1,
+                                preview,
+                            );
+                        } else {
+                            println!(
+                                "{} Invalid index. Use '/queue list' to see messages.",
+                                "❌".bright_red()
+                            );
+                        }
+                    } else {
+                        println!("{} Usage: /queue drop <number>", "ℹ".bright_yellow());
+                    }
                     continue;
                 }
-                let rendered = self.shell_passthrough(cmd).await;
-                println!("{rendered}");
-                continue;
-            }
 
-            // Session slash commands (harness-alignment rounds E/E2) — the
-            // basic loop shares the cli render helpers, one routing table.
-            if input == "/compact" {
-                let before = self.messages.len();
-                let target = self.compaction_threshold();
-                self.compress_to_structured_summary(target);
-                println!(
+                if input.starts_with("/queue ") {
+                    let Some(msg) = input.strip_prefix("/queue ").map(str::trim) else {
+                        println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    if msg.is_empty() {
+                        println!("{} Usage: /queue <message>", "ℹ".bright_yellow());
+                    } else {
+                        self.enqueue_pending_message(msg);
+                        println!(
+                            "{} Queued ({} pending)",
+                            "📨".bright_green(),
+                            self.pending_messages.len()
+                        );
+                    }
+                    continue;
+                }
+
+                // /skills - list discovered user skills
+                if input == "/skills" {
+                    if skill_registry.is_empty() {
+                        println!("No skills found in ~/.selfware/skills or ./.selfware/skills");
+                    } else {
+                        println!("Skills:");
+                        for skill in skill_registry.list() {
+                            println!("  /{:<12} - {}", skill.name, skill.description);
+                        }
+                    }
+                    continue;
+                }
+
+                // /<skill-name> - inject a discovered user skill as instructions (single-line only)
+                if !input.contains(['\n', '\r']) {
+                    if let Some(invocation) = input.strip_prefix('/') {
+                        let mut parts = invocation.splitn(2, char::is_whitespace);
+                        let name = parts.next().unwrap_or("");
+                        let arguments = parts.next().unwrap_or("").trim();
+                        if let Some(skill) = skill_registry.get(name) {
+                            let content = skill.render_with_trust_gate(arguments);
+                            self.messages.push(Message::system(format!(
+                                "The user invoked the /{} skill. Follow these instructions:\n\n{}",
+                                skill.name, content
+                            )));
+                            let status = if skill.verified {
+                                "loaded"
+                            } else {
+                                "loaded (UNVERIFIED)"
+                            };
+                            println!(
+                                "  Skill '{}' {} — instructions added to context.",
+                                skill.name, status
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                // Shell passthrough (gemini/aider `!cmd`) — the smoke test that
+                // found this hole: a piped `!git log` became an agent task and
+                // burned turns. Same shared runner as the TUI/interactive paths.
+                if let Some(cmd) = input.strip_prefix('!').map(str::trim) {
+                    if cmd.is_empty() {
+                        println!("{} Usage: !<command>", "ℹ".bright_yellow());
+                        continue;
+                    }
+                    let rendered = self.shell_passthrough(cmd).await;
+                    println!("{rendered}");
+                    continue;
+                }
+
+                // Session slash commands (harness-alignment rounds E/E2) — the
+                // basic loop shares the cli render helpers, one routing table.
+                if input == "/compact" {
+                    let before = self.messages.len();
+                    let target = self.compaction_threshold();
+                    self.compress_to_structured_summary(target);
+                    println!(
                     "/compact: context compression pass complete — {} → {} messages (target ~{} tokens)",
                     before,
                     self.messages.len(),
                     target
                 );
-                continue;
-            }
-            if input == "/cost" {
-                for line in self
-                    .session_usage()
-                    .render_cost_lines(self.session_main_loop_tokens())
-                {
-                    println!("{line}");
+                    continue;
                 }
-                if let Some(savings) = self.session_openrouter_savings() {
-                    println!("OpenRouter:      {}", savings.summary_line());
+                if input == "/cost" {
+                    for line in self
+                        .session_usage()
+                        .render_cost_lines(self.session_main_loop_tokens())
+                    {
+                        println!("{line}");
+                    }
+                    if let Some(savings) = self.session_openrouter_savings() {
+                        println!("OpenRouter:      {}", savings.summary_line());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if input == "/model" {
-                println!("{}", crate::cli::model_status_text(self));
-                continue;
-            }
-            if let Some(name) = input.strip_prefix("/model ") {
-                let name = name.trim();
-                if name.is_empty() {
+                if input == "/model" {
                     println!("{}", crate::cli::model_status_text(self));
-                } else {
-                    match self.switch_model_with_local_boot(name).await {
+                    continue;
+                }
+                if let Some(name) = input.strip_prefix("/model ") {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        println!("{}", crate::cli::model_status_text(self));
+                    } else {
+                        match self.switch_model_with_local_boot(name).await {
                         Ok(previous) => println!(
                             "/model: session model switched {previous} → {name} (config file unchanged)"
                         ),
                         Err(e) => println!("/model failed: {e}"),
                     }
-                }
-                continue;
-            }
-            if input == "/doctor" {
-                let report = crate::doctor::run_doctor(None).await;
-                let issues: Vec<&str> = report
-                    .checks
-                    .iter()
-                    .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
-                    .map(|check| check.name.as_str())
-                    .collect();
-                if issues.is_empty() {
-                    println!("/doctor: all {} checks passed", report.checks.len());
-                } else {
-                    println!("/doctor: {} issue(s) — {}", issues.len(), issues.join(", "));
-                }
-                continue;
-            }
-            if input == "/mcp" {
-                println!("{}", crate::cli::mcp_servers_text(self.config()));
-                continue;
-            }
-            if input == "/permissions" {
-                println!("{}", crate::cli::permissions_text(self));
-                continue;
-            }
-            if input == "/yolo" || input.starts_with("/yolo ") {
-                use crate::config::ExecutionMode;
-                let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
-                let target = match arg.to_ascii_lowercase().as_str() {
-                    "" | "toggle" => match self.execution_mode() {
-                        ExecutionMode::Yolo => Some(ExecutionMode::Normal),
-                        _ => Some(ExecutionMode::Yolo),
-                    },
-                    "on" | "true" | "1" | "enable" => Some(ExecutionMode::Yolo),
-                    "off" | "false" | "0" | "disable" | "normal" => Some(ExecutionMode::Normal),
-                    _ => None,
-                };
-                match target {
-                    Some(new_mode) => {
-                        self.set_execution_mode(new_mode);
-                        println!("Mode: {}", new_mode.description());
                     }
-                    None => println!("Usage: /yolo [on|off] — toggle or set YOLO mode"),
+                    continue;
                 }
-                continue;
-            }
-            if input == "/mode" || input.starts_with("/mode ") {
-                let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
-                let target = if arg.is_empty() {
-                    Some(self.cycle_execution_mode())
-                } else {
-                    crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
-                        self.set_execution_mode(m);
-                    })
-                };
-                match target {
-                    Some(new_mode) => println!("Mode: {}", new_mode.description()),
-                    None => println!(
-                        "Unknown mode '{}'. Valid modes: normal, auto-edit, yolo, daemon",
-                        arg
-                    ),
+                if input == "/doctor" {
+                    let report = crate::doctor::run_doctor(None).await;
+                    let issues: Vec<&str> = report
+                        .checks
+                        .iter()
+                        .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
+                        .map(|check| check.name.as_str())
+                        .collect();
+                    if issues.is_empty() {
+                        println!("/doctor: all {} checks passed", report.checks.len());
+                    } else {
+                        println!("/doctor: {} issue(s) — {}", issues.len(), issues.join(", "));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if input == "/bug" {
-                println!("{}", crate::cli::bug_report_text(self));
-                continue;
-            }
-            if input == "/agents" {
-                println!("{}", crate::cli::agents_status_text());
-                continue;
-            }
-            if input == "/undo" {
-                println!("{}", self.undo_last_edit().await);
-                continue;
-            }
-            if input == "/redo" {
-                println!("{}", self.redo_last_edit().await);
-                continue;
-            }
-            if input == "/resume" {
-                println!("{}", crate::cli::journal_entries_text(10));
-                println!("resume one with: /resume <task-id-prefix>");
-                continue;
-            }
-            if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
-                let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
-                let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
-                match entry {
-                    Some(entry) => {
-                        let task_id = entry.task_id.clone();
-                        let title = format!(
-                            "{}{}",
-                            crate::cli::journal_title(&entry.task_description, 48),
-                            entry.edited_suffix()
-                        );
-                        match Agent::resume(self.config.clone(), &task_id).await {
-                            Ok(resumed) => {
-                                let count = resumed.message_count();
-                                // Agent::resume only returns a checkpoint-backed agent,
-                                // so the continuation path below is the rule, not the
-                                // exception (the chat-only branch is defensive).
-                                let resume_task = resumed.current_checkpoint.is_some();
-                                // Targeted restore INTO this live session: the
-                                // checkpoint's task state (messages, loop control,
-                                // checkpoint, cumulative budgets, guard counters)
-                                // replaces the pre-resume chat state, but the REPL's
-                                // own handles survive — the edit-history timeline,
-                                // TUI event/stream wiring, the session-log file
-                                // handle, and the Ctrl+C/ESC tokens this loop
-                                // captured at startup. The old `*self = resumed` swap
-                                // dropped all of them.
-                                self.restore_resumed_state(resumed);
-                                if resume_task {
-                                    println!(
+                if input == "/mcp" {
+                    println!("{}", crate::cli::mcp_servers_text(self.config()));
+                    continue;
+                }
+                if input == "/permissions" {
+                    println!("{}", crate::cli::permissions_text(self));
+                    continue;
+                }
+                if input == "/yolo" || input.starts_with("/yolo ") {
+                    use crate::config::ExecutionMode;
+                    let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
+                    let target = match arg.to_ascii_lowercase().as_str() {
+                        "" | "toggle" => match self.execution_mode() {
+                            ExecutionMode::Yolo => Some(ExecutionMode::Normal),
+                            _ => Some(ExecutionMode::Yolo),
+                        },
+                        "on" | "true" | "1" | "enable" => Some(ExecutionMode::Yolo),
+                        "off" | "false" | "0" | "disable" | "normal" => Some(ExecutionMode::Normal),
+                        _ => None,
+                    };
+                    match target {
+                        Some(new_mode) => {
+                            self.set_execution_mode(new_mode);
+                            println!("Mode: {}", new_mode.description());
+                        }
+                        None => println!("Usage: /yolo [on|off] — toggle or set YOLO mode"),
+                    }
+                    continue;
+                }
+                if input == "/mode" || input.starts_with("/mode ") {
+                    let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
+                    let target = if arg.is_empty() {
+                        Some(self.cycle_execution_mode())
+                    } else {
+                        crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
+                            self.set_execution_mode(m);
+                        })
+                    };
+                    match target {
+                        Some(new_mode) => println!("Mode: {}", new_mode.description()),
+                        None => println!(
+                            "Unknown mode '{}'. Valid modes: normal, auto-edit, yolo, daemon",
+                            arg
+                        ),
+                    }
+                    continue;
+                }
+                if input == "/bug" {
+                    println!("{}", crate::cli::bug_report_text(self));
+                    continue;
+                }
+                if input == "/agents" {
+                    println!(
+                        "{}",
+                        crate::cli::subagent_cmd::agents_and_subagents_status_text(
+                            &self.run_supervisor()
+                        )
+                        .await
+                    );
+                    continue;
+                }
+
+                if input == "/subagent" || input.starts_with("/subagent ") {
+                    match crate::cli::subagent_cmd::parse_subagent_slash(input) {
+                        Ok(action) => {
+                            let rendered =
+                                crate::cli::subagent_cmd::execute_subagent_slash_command(
+                                    action,
+                                    &self.run_supervisor(),
+                                    self.config(),
+                                )
+                                .await;
+                            println!("{rendered}");
+                        }
+                        Err(e) => println!("{} {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+
+                if input == "/orchestrate" {
+                    println!(
+                        "{} Usage: /orchestrate <task> (spawns supervised tool-bearing subagents)",
+                        "ℹ".bright_yellow()
+                    );
+                    continue;
+                }
+
+                if let Some(task) = input.strip_prefix("/orchestrate ").map(str::trim) {
+                    if task.is_empty() {
+                        println!("{} Usage: /orchestrate <task>", "ℹ".bright_yellow());
+                        continue;
+                    }
+                    self.activate_tool("subagent");
+                    self.authorize_tool_session("subagent");
+                    let prompt = crate::cli::orchestrate_cmd::wrap_orchestrator_task_prompt(
+                        task,
+                        &[],
+                        self.max_subagent_depth(),
+                    );
+                    match self.run_task_with_queue(&prompt).await {
+                        Ok(_) => {}
+                        Err(e) => println!("{} Orchestration error: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+                if input == "/undo" {
+                    println!("{}", self.undo_last_edit().await);
+                    continue;
+                }
+                if input == "/redo" {
+                    println!("{}", self.redo_last_edit().await);
+                    continue;
+                }
+                if input == "/resume" {
+                    println!("{}", crate::cli::journal_entries_text(10));
+                    println!("resume one with: /resume <task-id-prefix>");
+                    continue;
+                }
+                if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
+                    let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
+                    let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
+                    match entry {
+                        Some(entry) => {
+                            let task_id = entry.task_id.clone();
+                            let title = format!(
+                                "{}{}",
+                                crate::cli::journal_title(&entry.task_description, 48),
+                                entry.edited_suffix()
+                            );
+                            match Agent::resume(self.config.clone(), &task_id).await {
+                                Ok(resumed) => {
+                                    let count = resumed.message_count();
+                                    // Agent::resume only returns a checkpoint-backed agent,
+                                    // so the continuation path below is the rule, not the
+                                    // exception (the chat-only branch is defensive).
+                                    let resume_task = resumed.current_checkpoint.is_some();
+                                    // Targeted restore INTO this live session: the
+                                    // checkpoint's task state (messages, loop control,
+                                    // checkpoint, cumulative budgets, guard counters)
+                                    // replaces the pre-resume chat state, but the REPL's
+                                    // own handles survive — the edit-history timeline,
+                                    // TUI event/stream wiring, the session-log file
+                                    // handle, and the Ctrl+C/ESC tokens this loop
+                                    // captured at startup. The old `*self = resumed` swap
+                                    // dropped all of them.
+                                    self.restore_resumed_state(resumed);
+                                    if resume_task {
+                                        println!(
                                         "resumed '{title}' ({count} messages) — continuing task"
                                     );
-                                    // Re-arm the stored task through the same public
-                                    // entry point the CLI `--continue` / `resume <id>`
-                                    // paths use: re-bases the task clock, arms the
-                                    // LoopMode::Resume execution loop, and runs the
-                                    // loop to completion before returning to chat.
-                                    match self.continue_execution().await {
+                                        // Re-arm the stored task through the same public
+                                        // entry point the CLI `--continue` / `resume <id>`
+                                        // paths use: re-bases the task clock, arms the
+                                        // LoopMode::Resume execution loop, and runs the
+                                        // loop to completion before returning to chat.
+                                        match self.continue_execution().await {
                                         Ok(()) => println!(
                                             "  task finished — continue chatting, or /resume to pick another"
                                         ),
@@ -3438,42 +3631,43 @@ impl Agent {
                                             println!("/resume: task continuation failed: {e}")
                                         }
                                     }
-                                } else {
-                                    println!(
+                                    } else {
+                                        println!(
                                         "resumed '{title}' ({count} messages) — continue chatting"
                                     );
+                                    }
                                 }
+                                Err(e) => println!("/resume failed: {e}"),
                             }
-                            Err(e) => println!("/resume failed: {e}"),
                         }
+                        None => println!("no journal entry matching '{prefix}'"),
                     }
-                    None => println!("no journal entry matching '{prefix}'"),
+                    continue;
                 }
-                continue;
-            }
-            if input == "/journal" {
-                println!("{}", crate::cli::journal_entries_text(10));
-                continue;
-            }
-            if input == "/garden" {
-                match crate::ui::garden::build_garden_from_path(".") {
-                    Ok(garden) => {
-                        let rendered = garden.render();
-                        for line in rendered.lines().take(24) {
-                            println!("{line}");
+                if input == "/journal" {
+                    println!("{}", crate::cli::journal_entries_text(10));
+                    continue;
+                }
+                if input == "/garden" {
+                    match crate::ui::garden::build_garden_from_path(".") {
+                        Ok(garden) => {
+                            let rendered = garden.render();
+                            for line in rendered.lines().take(24) {
+                                println!("{line}");
+                            }
                         }
+                        Err(e) => println!("/garden failed: {e}"),
                     }
-                    Err(e) => println!("/garden failed: {e}"),
+                    continue;
                 }
-                continue;
-            }
 
-            // Unknown slash command — reject with a pointer to the command
-            // list instead of forwarding it to the LLM as a paid chat
-            // message. Absolute paths (/tmp/foo.rs) fall through to chat.
-            if looks_like_slash_command(input) {
-                reject_unknown_slash_command(input);
-                continue;
+                // Unknown slash command — reject with a pointer to the command
+                // list instead of forwarding it to the LLM as a paid chat
+                // message. Absolute paths (/tmp/foo.rs) fall through to chat.
+                if looks_like_slash_command(input) {
+                    reject_unknown_slash_command(input);
+                    continue;
+                }
             }
 
             // Display truncated preview and confirm for large pastes (interactive only)
@@ -3527,7 +3721,7 @@ impl Agent {
 
             // @path attachments (claude/gemini parity), same shared expander
             // as the TUI loop.
-            let attachments = crate::cli::expand_attachments(input);
+            let attachments = crate::cli::expand_attachments_for_agent(self, input);
             let task_owned;
             let task = if attachments.is_empty() {
                 input
@@ -3585,9 +3779,19 @@ impl Agent {
     }
 
     /// Handle the `/scan <path>` command: build a RAG index for the given path.
-    pub(crate) async fn handle_scan_command(&mut self, path_arg: &str) {
+    pub(crate) async fn handle_scan_command(&mut self, path_arg: &str) -> Vec<String> {
         use crate::analysis::vector_store::{EmbeddingBackend, TfIdfEmbeddingProvider};
         use crate::cognitive::rag::{RagConfig, RagEngine};
+
+        let tui_active = crate::output::is_tui_active();
+        let mut lines: Vec<String> = Vec::new();
+        let mut emit = |styled: String| {
+            let plain = crate::ui::components::tui_safe_text(&styled);
+            if !tui_active {
+                println!("{styled}");
+            }
+            lines.push(plain);
+        };
 
         let scan_path = std::path::Path::new(path_arg);
         let scan_path = if scan_path.is_relative() {
@@ -3597,15 +3801,19 @@ impl Agent {
         };
 
         if !tokio::fs::try_exists(&scan_path).await.unwrap_or(false) {
-            println!(
+            emit(format!(
                 "{} Path not found: {}",
                 "x".bright_red(),
                 scan_path.display()
-            );
-            return;
+            ));
+            return lines;
         }
 
-        println!("{} Scanning {}...", ">>".bright_cyan(), scan_path.display());
+        emit(format!(
+            "{} Scanning {}...",
+            ">>".bright_cyan(),
+            scan_path.display()
+        ));
 
         // Build config with priority-aware extensions
         let config = RagConfig {
@@ -3689,7 +3897,7 @@ impl Agent {
                     .sum();
                 let doc_files = stats.total_files.saturating_sub(source_files);
 
-                println!(
+                emit(format!(
                     "{} Indexed {} files ({} source, {} docs), {} chunks, ~{}K tokens in {}ms",
                     "ok".bright_green(),
                     stats.total_files,
@@ -3698,15 +3906,16 @@ impl Agent {
                     stats.total_chunks,
                     stats.total_tokens / 1000,
                     stats.build_time_ms,
-                );
+                ));
 
                 // Store engine on agent for retrieval
                 self.rag_engine = Some(Arc::new(tokio::sync::RwLock::new(engine)));
             }
             Err(e) => {
-                println!("{} Scan failed: {}", "x".bright_red(), e);
+                emit(format!("{} Scan failed: {}", "x".bright_red(), e));
             }
         }
+        lines
     }
 
     /// Targeted state restoration for `/resume <prefix>` — the ONE helper

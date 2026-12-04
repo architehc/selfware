@@ -233,6 +233,7 @@ fn render_text_does_not_misstate_incomplete_census_cause() {
         turns_analyzed: 0,
         evidence_matched_findings: 0,
         rejected_findings: 0,
+        rejected_messages: 0,
         messages: Vec::new(),
         turns: Vec::new(),
         usage: UsageReport {
@@ -282,6 +283,7 @@ fn render_text_prints_analyzed_line_range_and_redaction_count() {
         turns_analyzed: 1,
         evidence_matched_findings: 0,
         rejected_findings: 0,
+        rejected_messages: 0,
         messages: Vec::new(),
         turns: vec![WorkerTurnReport {
             artifact: "artifact-001".to_string(),

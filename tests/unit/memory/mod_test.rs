@@ -380,8 +380,20 @@ fn test_memory_summary_with_short_content() {
     memory.add_message(&Message::user("Hi"));
 
     let summary = memory.summary(1);
-    // Short content shouldn't be truncated
-    assert!(summary.contains("Hi..."));
+    // Short content (<= 50 chars) shouldn't carry a "..." truncation marker
+    assert!(summary.ends_with(": Hi"), "unexpected summary: {summary}");
+    assert!(
+        !summary.contains("..."),
+        "short content must not claim truncation: {summary}"
+    );
+
+    // Boundary check: 50 chars exact has no "...", 51 chars has "..."
+    let mut boundary_mem = AgentMemory::new(&config).unwrap();
+    boundary_mem.add_message(&Message::user("x".repeat(50)));
+    assert!(!boundary_mem.summary(1).ends_with("..."));
+    boundary_mem.clear();
+    boundary_mem.add_message(&Message::user("x".repeat(51)));
+    assert!(boundary_mem.summary(1).ends_with("..."));
 }
 
 #[test]

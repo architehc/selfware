@@ -32,12 +32,10 @@ use uuid::Uuid;
 const CONTROL_FD: std::os::fd::RawFd = 3;
 
 /// Maximum output size returned per command (bytes).
-const MAX_OUTPUT_BYTES: usize = 10_240;
+const MAX_OUTPUT_BYTES: usize = 32_768;
 
-/// Maximum number of stderr lines retained per command. Output beyond this
-/// is still drained (so the child never blocks on a full stderr pipe) but
-/// discarded, so a verbose child can't grow memory without limit.
-const MAX_STDERR_LINES: usize = 200;
+/// Maximum number of stderr lines retained per command (head+tail).
+const MAX_STDERR_LINES: usize = 500;
 
 /// Maximum number of concurrent sessions.
 const MAX_SESSIONS: usize = 5;
@@ -110,8 +108,9 @@ pub struct PtySession {
     cols: u16,
     rows: u16,
     /// Snapshot of the last command's combined output so `action: "read"` can
-    /// inspect the latest terminal buffer even on non-Unix per-command spawns.
-    last_output: String,
+    /// inspect the latest terminal buffer even on non-Unix per-command spawns,
+    /// preserving truncation honesty and byte counts.
+    last_output: CapturedReadSnapshot,
 }
 
 impl PtySession {
@@ -274,7 +273,7 @@ impl PtySession {
             last_activity: now,
             cols: 80,
             rows: 24,
-            last_output: String::new(),
+            last_output: CapturedReadSnapshot::default(),
         };
 
         // Synchronize the trusted Unix supervisor before accepting commands.
@@ -342,12 +341,7 @@ impl PtySession {
 
         if let Some(new_cwd) = self.persistent_cd_target(cmd)? {
             self.cwd = new_cwd;
-            return Ok(CommandOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-                timed_out: false,
-            });
+            return Ok(CommandOutput::empty(0, false));
         }
         self.cwd = self.canonicalize_safe_cwd(&self.cwd)?;
 
@@ -390,8 +384,10 @@ impl PtySession {
         let deadline = Instant::now() + timeout;
         let mut stdout_bytes = Vec::with_capacity(MAX_OUTPUT_BYTES.min(8192));
         let mut stdout_truncated = false;
+        let mut stdout_total_bytes: u64 = 0;
         let mut stderr_bytes = Vec::with_capacity(MAX_OUTPUT_BYTES.min(8192));
         let mut stderr_truncated = false;
+        let mut stderr_total_bytes: u64 = 0;
         let exit_code: i32;
         let mut control_line = String::new();
 
@@ -418,8 +414,10 @@ impl PtySession {
                     .report_timeout(
                         stdout_bytes,
                         stdout_truncated,
+                        stdout_total_bytes,
                         stderr_bytes,
                         stderr_truncated,
+                        stderr_total_bytes,
                     )
                     .await);
             }
@@ -429,8 +427,10 @@ impl PtySession {
                     .report_timeout(
                         stdout_bytes,
                         stdout_truncated,
+                        stdout_total_bytes,
                         stderr_bytes,
                         stderr_truncated,
+                        stderr_total_bytes,
                     )
                     .await);
             }
@@ -450,8 +450,10 @@ impl PtySession {
                     return Ok(self.report_timeout(
                         stdout_bytes,
                         stdout_truncated,
+                        stdout_total_bytes,
                         stderr_bytes,
                         stderr_truncated,
+                        stderr_total_bytes,
                     ).await);
                 }
                 res = self.control.read_line(&mut control_line) => {
@@ -484,11 +486,12 @@ impl PtySession {
                             bail!("PTY shell output closed before command completion");
                         }
                         Ok(read) => {
-                            append_bounded(
+                            append_bounded_tracked(
                                 &mut stdout_bytes,
                                 &stdout_chunk[..read],
                                 MAX_OUTPUT_BYTES,
                                 &mut stdout_truncated,
+                                &mut stdout_total_bytes,
                             );
                         }
                         Err(e) => {
@@ -505,11 +508,12 @@ impl PtySession {
                             stderr_open = false;
                         }
                         Ok(read) => {
-                            append_bounded(
+                            append_bounded_tracked(
                                 &mut stderr_bytes,
                                 &stderr_chunk[..read],
                                 MAX_OUTPUT_BYTES,
                                 &mut stderr_truncated,
+                                &mut stderr_total_bytes,
                             );
                         }
                     }
@@ -520,31 +524,35 @@ impl PtySession {
         // The control socket and stdout are separate pipes, so the exit status
         // may be observed just before the final output bytes. Briefly drain
         // both output streams after completion.
-        self.drain_stdout_into(&mut stdout_bytes, &mut stdout_truncated)
-            .await;
+        self.drain_stdout_into(
+            &mut stdout_bytes,
+            &mut stdout_truncated,
+            &mut stdout_total_bytes,
+        )
+        .await;
 
         // Drain any stderr that's accumulated since completion (e.g. a
         // background writer still holding the pipe).
-        self.drain_stderr_into(&mut stderr_bytes, &mut stderr_truncated)
-            .await;
+        self.drain_stderr_into(
+            &mut stderr_bytes,
+            &mut stderr_truncated,
+            &mut stderr_total_bytes,
+        )
+        .await;
 
-        let stdout_str = format_captured_output(&stdout_bytes, stdout_truncated, None);
-        let stderr_str =
-            format_captured_output(&stderr_bytes, stderr_truncated, Some(MAX_STDERR_LINES));
-        self.last_output = if stderr_str.is_empty() {
-            stdout_str.clone()
-        } else if stdout_str.is_empty() {
-            format!("[stderr] {stderr_str}")
-        } else {
-            format!("{stdout_str}\n[stderr] {stderr_str}")
-        };
+        let stdout_fmt =
+            format_captured_output_meta(&stdout_bytes, stdout_truncated, stdout_total_bytes, None);
+        let stderr_fmt = format_captured_output_meta(
+            &stderr_bytes,
+            stderr_truncated,
+            stderr_total_bytes,
+            Some(MAX_STDERR_LINES),
+        );
+        self.last_output = build_read_snapshot(&stdout_fmt, &stderr_fmt);
 
-        Ok(CommandOutput {
-            stdout: stdout_str,
-            stderr: stderr_str,
-            exit_code,
-            timed_out: false,
-        })
+        Ok(CommandOutput::from_formatted(
+            stdout_fmt, stderr_fmt, exit_code, false,
+        ))
     }
 
     fn persistent_cd_target(&self, command: &str) -> Result<Option<std::path::PathBuf>> {
@@ -610,12 +618,7 @@ impl PtySession {
 
         if let Some(new_cwd) = self.persistent_cd_target(cmd)? {
             self.cwd = new_cwd;
-            return Ok(CommandOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-                timed_out: false,
-            });
+            return Ok(CommandOutput::empty(0, false));
         }
         self.cwd = self.canonicalize_safe_cwd(&self.cwd)?;
 
@@ -665,8 +668,18 @@ impl PtySession {
             .stderr
             .take()
             .context("Failed to capture command stderr")?;
-        let mut stdout_task = tokio::spawn(drain_bounded(stdout, MAX_OUTPUT_BYTES + 1));
-        let mut stderr_task = tokio::spawn(drain_bounded(stderr, MAX_OUTPUT_BYTES + 1));
+        let stdout_shared = Arc::new(std::sync::Mutex::new((Vec::new(), false, 0_u64)));
+        let stderr_shared = Arc::new(std::sync::Mutex::new((Vec::new(), false, 0_u64)));
+        let mut stdout_task = tokio::spawn(drain_bounded(
+            stdout,
+            MAX_OUTPUT_BYTES,
+            Arc::clone(&stdout_shared),
+        ));
+        let mut stderr_task = tokio::spawn(drain_bounded(
+            stderr,
+            MAX_OUTPUT_BYTES,
+            Arc::clone(&stderr_shared),
+        ));
         let timeout = Duration::from_secs(timeout_secs.min(3600));
         let status = match tokio::time::timeout(timeout, child.wait()).await {
             Ok(result) => result.context("Failed waiting for command shell")?,
@@ -676,55 +689,61 @@ impl PtySession {
                 let _ = child.wait().await;
                 stdout_task.abort();
                 stderr_task.abort();
-                return Ok(CommandOutput {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: -1,
-                    timed_out: true,
-                });
+                let (so, so_trunc, so_total) = take_shared_drain(&stdout_shared);
+                let (se, se_trunc, se_total) = take_shared_drain(&stderr_shared);
+                let stdout_fmt = format_captured_output_meta(&so, so_trunc, so_total, None);
+                let stderr_fmt =
+                    format_captured_output_meta(&se, se_trunc, se_total, Some(MAX_STDERR_LINES));
+                self.last_output = build_read_snapshot(&stdout_fmt, &stderr_fmt);
+                return Ok(CommandOutput::from_formatted(
+                    stdout_fmt, stderr_fmt, -1, true,
+                ));
             }
         };
         process_guard.disarm();
 
         // A background descendant can inherit a pipe after the direct shell
         // exits. Give final output a short drain window, then stop the readers
-        // rather than letting an inherited handle hang the tool forever.
-        let stdout = match tokio::time::timeout(Duration::from_millis(100), &mut stdout_task).await
-        {
-            Ok(Ok(Ok(bytes))) => bytes,
-            Ok(Ok(Err(error))) => return Err(error).context("Failed reading command stdout"),
-            Ok(Err(error)) => return Err(error).context("Command stdout reader failed"),
-            Err(_) => {
-                stdout_task.abort();
-                Vec::new()
-            }
-        };
-        let stderr = match tokio::time::timeout(Duration::from_millis(100), &mut stderr_task).await
-        {
-            Ok(Ok(Ok(bytes))) => bytes,
-            Ok(Ok(Err(error))) => return Err(error).context("Failed reading command stderr"),
-            Ok(Err(error)) => return Err(error).context("Command stderr reader failed"),
-            Err(_) => {
-                stderr_task.abort();
-                Vec::new()
-            }
-        };
+        // rather than letting an inherited handle hang the tool forever,
+        // preserving whatever bytes were already captured and marking truncated.
+        let (stdout, stdout_truncated, stdout_total_bytes) =
+            match tokio::time::timeout(Duration::from_millis(100), &mut stdout_task).await {
+                Ok(Ok(Ok(res))) => res,
+                Ok(Ok(Err(error))) => return Err(error).context("Failed reading command stdout"),
+                Ok(Err(error)) => return Err(error).context("Command stdout reader failed"),
+                Err(_) => {
+                    stdout_task.abort();
+                    let (so, _, so_total) = take_shared_drain(&stdout_shared);
+                    (so, true, so_total)
+                }
+            };
+        let (stderr, stderr_truncated, stderr_total_bytes) =
+            match tokio::time::timeout(Duration::from_millis(100), &mut stderr_task).await {
+                Ok(Ok(Ok(res))) => res,
+                Ok(Ok(Err(error))) => return Err(error).context("Failed reading command stderr"),
+                Ok(Err(error)) => return Err(error).context("Command stderr reader failed"),
+                Err(_) => {
+                    stderr_task.abort();
+                    let (se, _, se_total) = take_shared_drain(&stderr_shared);
+                    (se, true, se_total)
+                }
+            };
 
-        let stdout_str = format_bounded_output(&stdout);
-        let stderr_str = format_bounded_output(&stderr);
-        self.last_output = if stderr_str.is_empty() {
-            stdout_str.clone()
-        } else if stdout_str.is_empty() {
-            format!("[stderr] {stderr_str}")
-        } else {
-            format!("{stdout_str}\n[stderr] {stderr_str}")
-        };
-        Ok(CommandOutput {
-            stdout: stdout_str,
-            stderr: stderr_str,
-            exit_code: status.code().unwrap_or(-1),
-            timed_out: false,
-        })
+        let stdout_fmt =
+            format_captured_output_meta(&stdout, stdout_truncated, stdout_total_bytes, None);
+        let stderr_fmt = format_captured_output_meta(
+            &stderr,
+            stderr_truncated,
+            stderr_total_bytes,
+            Some(MAX_STDERR_LINES),
+        );
+        self.last_output = build_read_snapshot(&stdout_fmt, &stderr_fmt);
+        Ok(CommandOutput::from_formatted(
+            stdout_fmt,
+            stderr_fmt,
+            status.code().unwrap_or(-1),
+            false,
+        ))
     }
 
     /// Report a timeout after terminating the stuck child process tree, so a
@@ -734,20 +753,26 @@ impl PtySession {
         &mut self,
         mut stdout: Vec<u8>,
         mut stdout_truncated: bool,
+        mut stdout_total_bytes: u64,
         mut stderr: Vec<u8>,
         mut stderr_truncated: bool,
+        mut stderr_total_bytes: u64,
     ) -> CommandOutput {
         self.terminate_stuck_child().await;
-        self.drain_stdout_into(&mut stdout, &mut stdout_truncated)
+        self.drain_stdout_into(&mut stdout, &mut stdout_truncated, &mut stdout_total_bytes)
             .await;
-        self.drain_stderr_into(&mut stderr, &mut stderr_truncated)
+        self.drain_stderr_into(&mut stderr, &mut stderr_truncated, &mut stderr_total_bytes)
             .await;
-        CommandOutput {
-            stdout: format_captured_output(&stdout, stdout_truncated, None),
-            stderr: format_captured_output(&stderr, stderr_truncated, Some(MAX_STDERR_LINES)),
-            exit_code: -1,
-            timed_out: true,
-        }
+        let stdout_fmt =
+            format_captured_output_meta(&stdout, stdout_truncated, stdout_total_bytes, None);
+        let stderr_fmt = format_captured_output_meta(
+            &stderr,
+            stderr_truncated,
+            stderr_total_bytes,
+            Some(MAX_STDERR_LINES),
+        );
+        self.last_output = build_read_snapshot(&stdout_fmt, &stderr_fmt);
+        CommandOutput::from_formatted(stdout_fmt, stderr_fmt, -1, true)
     }
 
     /// Terminate a stuck child process tree after a command times out.
@@ -830,73 +855,109 @@ impl PtySession {
     }
 
     /// Collect output lines into a single string, stripping ANSI codes and
-    /// truncating to the maximum size.
+    /// truncating with head+tail preservation to the maximum size.
     #[cfg(test)]
     fn collect_output(lines: &[String]) -> String {
         let raw = lines.join("\n");
         let cleaned = strip_ansi(&raw);
         if cleaned.len() > MAX_OUTPUT_BYTES {
-            let truncated: String = cleaned.chars().take(MAX_OUTPUT_BYTES).collect();
+            let head_len = MAX_OUTPUT_BYTES / 3;
+            let tail_len = MAX_OUTPUT_BYTES - head_len;
+            let mut head_end = head_len.min(cleaned.len());
+            while head_end > 0 && !cleaned.is_char_boundary(head_end) {
+                head_end -= 1;
+            }
+            let mut tail_start = cleaned.len().saturating_sub(tail_len);
+            while tail_start < cleaned.len() && !cleaned.is_char_boundary(tail_start) {
+                tail_start += 1;
+            }
+            if tail_start < head_end {
+                tail_start = head_end;
+            }
             format!(
-                "{}\n... [output truncated at {} bytes]",
-                truncated, MAX_OUTPUT_BYTES
+                "{}\n... [output truncated at {} bytes] ...\n{}",
+                &cleaned[..head_end],
+                MAX_OUTPUT_BYTES,
+                &cleaned[tail_start..]
             )
         } else {
             cleaned
         }
     }
 
-    /// Drain any available stderr without blocking.
-    async fn drain_stderr(&mut self) -> String {
+    /// Drain any available stderr without blocking, returning structured formatting metadata.
+    async fn drain_stderr_meta(&mut self) -> FormattedStream {
         let mut bytes = Vec::with_capacity(MAX_OUTPUT_BYTES.min(8192));
         let mut truncated = false;
-        self.drain_stderr_into(&mut bytes, &mut truncated).await;
-        format_captured_output(&bytes, truncated, Some(MAX_STDERR_LINES))
+        let mut total_bytes = 0_u64;
+        self.drain_stderr_into(&mut bytes, &mut truncated, &mut total_bytes)
+            .await;
+        format_captured_output_meta(&bytes, truncated, total_bytes, Some(MAX_STDERR_LINES))
     }
 
-    async fn drain_stderr_into(&mut self, bytes: &mut Vec<u8>, truncated: &mut bool) {
+    async fn drain_stderr_into(
+        &mut self,
+        bytes: &mut Vec<u8>,
+        truncated: &mut bool,
+        total_bytes: &mut u64,
+    ) {
         drain_available(
             &mut self.stderr,
             bytes,
             truncated,
+            total_bytes,
             Duration::from_millis(50),
         )
         .await;
     }
 
-    async fn drain_stdout_into(&mut self, bytes: &mut Vec<u8>, truncated: &mut bool) {
+    async fn drain_stdout_into(
+        &mut self,
+        bytes: &mut Vec<u8>,
+        truncated: &mut bool,
+        total_bytes: &mut u64,
+    ) {
         drain_available(
             &mut self.stdout,
             bytes,
             truncated,
+            total_bytes,
             Duration::from_millis(50),
         )
         .await;
     }
 
-    /// Read any pending output without sending a command.
-    pub async fn read_output(&mut self) -> Result<String> {
+    /// Read any pending output without sending a command, preserving truncation metadata.
+    pub async fn read_output_snapshot(&mut self) -> Result<CapturedReadSnapshot> {
         self.last_activity = Instant::now();
         let mut stdout_bytes = Vec::with_capacity(MAX_OUTPUT_BYTES.min(8192));
         let mut stdout_truncated = false;
+        let mut stdout_total_bytes = 0_u64;
         drain_available(
             &mut self.stdout,
             &mut stdout_bytes,
             &mut stdout_truncated,
+            &mut stdout_total_bytes,
             Duration::from_millis(100),
         )
         .await;
 
-        let stderr = self.drain_stderr().await;
-        let mut output = format_captured_output(&stdout_bytes, stdout_truncated, None);
-        if !stderr.is_empty() {
-            output.push_str("\n[stderr] ");
-            output.push_str(&stderr);
-        }
-        if output.is_empty() && !self.last_output.is_empty() {
+        let stdout_fmt =
+            format_captured_output_meta(&stdout_bytes, stdout_truncated, stdout_total_bytes, None);
+        let stderr_fmt = self.drain_stderr_meta().await;
+        let snapshot = build_read_snapshot(&stdout_fmt, &stderr_fmt);
+        if snapshot.text.is_empty()
+            && !snapshot.truncated
+            && (!self.last_output.text.is_empty() || self.last_output.truncated)
+        {
             return Ok(std::mem::take(&mut self.last_output));
         }
-        Ok(output)
+        Ok(snapshot)
+    }
+
+    /// Read any pending output text without sending a command.
+    pub async fn read_output(&mut self) -> Result<String> {
+        Ok(self.read_output_snapshot().await?.text)
     }
 
     /// Update the stored terminal dimensions.
@@ -1004,12 +1065,99 @@ impl Drop for PtySession {
     }
 }
 
+/// Snapshot of output returned by `pty_shell` `read`, preserving truncation honesty.
+#[derive(Debug, Clone, Default)]
+pub struct CapturedReadSnapshot {
+    pub text: String,
+    pub truncated: bool,
+    pub total_bytes: u64,
+    pub omitted_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct FormattedStream {
+    text: String,
+    truncated: bool,
+    total_bytes: u64,
+    omitted_bytes: u64,
+}
+
+fn build_read_snapshot(
+    stdout_fmt: &FormattedStream,
+    stderr_fmt: &FormattedStream,
+) -> CapturedReadSnapshot {
+    let text = if stderr_fmt.text.is_empty() {
+        stdout_fmt.text.clone()
+    } else if stdout_fmt.text.is_empty() {
+        format!("[stderr] {}", stderr_fmt.text)
+    } else {
+        format!("{}\n[stderr] {}", stdout_fmt.text, stderr_fmt.text)
+    };
+    CapturedReadSnapshot {
+        text,
+        truncated: stdout_fmt.truncated || stderr_fmt.truncated,
+        total_bytes: stdout_fmt
+            .total_bytes
+            .saturating_add(stderr_fmt.total_bytes),
+        omitted_bytes: stdout_fmt
+            .omitted_bytes
+            .saturating_add(stderr_fmt.omitted_bytes),
+    }
+}
+
 /// Output from a single command execution.
 pub struct CommandOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
     pub timed_out: bool,
+    pub truncated: bool,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub stdout_total_bytes: u64,
+    pub stderr_total_bytes: u64,
+    pub stdout_omitted_bytes: u64,
+    pub stderr_omitted_bytes: u64,
+}
+
+impl CommandOutput {
+    fn empty(exit_code: i32, timed_out: bool) -> Self {
+        Self {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code,
+            timed_out,
+            truncated: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            stdout_omitted_bytes: 0,
+            stderr_omitted_bytes: 0,
+        }
+    }
+
+    fn from_formatted(
+        stdout: FormattedStream,
+        stderr: FormattedStream,
+        exit_code: i32,
+        timed_out: bool,
+    ) -> Self {
+        let truncated = stdout.truncated || stderr.truncated;
+        Self {
+            stdout: stdout.text,
+            stderr: stderr.text,
+            exit_code,
+            timed_out,
+            truncated,
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+            stdout_total_bytes: stdout.total_bytes,
+            stderr_total_bytes: stderr.total_bytes,
+            stdout_omitted_bytes: stdout.omitted_bytes,
+            stderr_omitted_bytes: stderr.omitted_bytes,
+        }
+    }
 }
 
 /// Strip ANSI escape sequences from text.
@@ -1017,16 +1165,102 @@ fn strip_ansi(s: &str) -> String {
     ANSI_RE.replace_all(s, "").into_owned()
 }
 
+/// Trim an incomplete multi-byte UTF-8 sequence at the end of `slice` so slicing
+/// at a raw byte cap (`head_cap`) never turns a valid multi-byte codepoint into `U+FFFD`.
+fn utf8_trim_incomplete_end(slice: &[u8]) -> &[u8] {
+    if slice.is_empty() {
+        return slice;
+    }
+    let max_back = slice.len().min(3);
+    for back in 1..=max_back {
+        let idx = slice.len() - back;
+        let b = slice[idx];
+        if (b & 0x80) == 0 {
+            return slice;
+        }
+        if (b & 0xC0) != 0x80 {
+            let expected_len = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                1
+            };
+            if back < expected_len {
+                return &slice[..idx];
+            }
+            return slice;
+        }
+    }
+    slice
+}
+
+/// Skip orphaned UTF-8 continuation bytes (`0x80..0xBF`) at the start of `slice`
+/// when a rolling tail slice landed mid-codepoint.
+fn utf8_trim_leading_continuations(slice: &[u8]) -> &[u8] {
+    let skip = slice
+        .iter()
+        .take(3)
+        .take_while(|&&b| (b & 0xC0) == 0x80)
+        .count();
+    &slice[skip..]
+}
+
+#[cfg(test)]
 fn append_bounded(kept: &mut Vec<u8>, chunk: &[u8], limit: usize, truncated: &mut bool) {
-    let remaining = limit.saturating_sub(kept.len());
-    kept.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-    *truncated |= chunk.len() > remaining;
+    let mut total_bytes = kept.len() as u64;
+    append_bounded_tracked(kept, chunk, limit, truncated, &mut total_bytes);
+}
+
+fn append_bounded_tracked(
+    kept: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+    truncated: &mut bool,
+    total_bytes: &mut u64,
+) {
+    *total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+    if limit == 0 || chunk.is_empty() {
+        *truncated |= !chunk.is_empty();
+        return;
+    }
+    if !*truncated && kept.len() + chunk.len() <= limit {
+        kept.extend_from_slice(chunk);
+        return;
+    }
+    *truncated = true;
+    let head_cap = limit / 3;
+    let tail_cap = limit.saturating_sub(head_cap);
+    if kept.len() < head_cap {
+        let need = head_cap - kept.len();
+        let take = need.min(chunk.len());
+        kept.extend_from_slice(&chunk[..take]);
+        let rest = &chunk[take..];
+        if tail_cap > 0 && !rest.is_empty() {
+            let tail_take = rest.len().min(tail_cap);
+            kept.extend_from_slice(&rest[rest.len() - tail_take..]);
+        }
+        return;
+    }
+    if tail_cap == 0 {
+        kept.truncate(head_cap);
+        return;
+    }
+    let mut combined_tail = Vec::with_capacity(kept.len().saturating_sub(head_cap) + chunk.len());
+    combined_tail.extend_from_slice(&kept[head_cap..]);
+    combined_tail.extend_from_slice(chunk);
+    let keep_from = combined_tail.len().saturating_sub(tail_cap);
+    kept.truncate(head_cap);
+    kept.extend_from_slice(&combined_tail[keep_from..]);
 }
 
 async fn drain_available<R>(
     reader: &mut R,
     kept: &mut Vec<u8>,
     truncated: &mut bool,
+    total_bytes: &mut u64,
     window: Duration,
 ) where
     R: tokio::io::AsyncRead + Unpin,
@@ -1040,40 +1274,135 @@ async fn drain_available<R>(
         }
         match tokio::time::timeout(remaining, reader.read(&mut chunk)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(read)) => append_bounded(kept, &chunk[..read], MAX_OUTPUT_BYTES, truncated),
+            Ok(Ok(read)) => append_bounded_tracked(
+                kept,
+                &chunk[..read],
+                MAX_OUTPUT_BYTES,
+                truncated,
+                total_bytes,
+            ),
         }
     }
 }
 
+fn format_lines_head_tail(text: &str, max_lines: usize) -> (String, bool, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return (text.to_string(), false, text.len());
+    }
+    let head_count = max_lines / 3;
+    let tail_count = max_lines.saturating_sub(head_count);
+    let head = lines[..head_count].join("\n");
+    let tail = lines[lines.len().saturating_sub(tail_count)..].join("\n");
+    let kept_bytes = head.len().saturating_add(tail.len());
+    (
+        format!(
+            "{}\n... [stderr truncated at {} lines] ...\n{}",
+            head, max_lines, tail
+        ),
+        true,
+        kept_bytes,
+    )
+}
+
+#[cfg(test)]
 fn format_captured_output(bytes: &[u8], byte_truncated: bool, max_lines: Option<usize>) -> String {
+    format_captured_output_meta(bytes, byte_truncated, bytes.len() as u64, max_lines).text
+}
+
+fn format_captured_output_meta(
+    bytes: &[u8],
+    byte_truncated: bool,
+    total_bytes: u64,
+    max_lines: Option<usize>,
+) -> FormattedStream {
+    let total_bytes = total_bytes.max(bytes.len() as u64);
+    let head_cap = MAX_OUTPUT_BYTES / 3;
+    if byte_truncated && bytes.len() > head_cap {
+        let head_raw = utf8_trim_incomplete_end(&bytes[..head_cap]);
+        let tail_raw = utf8_trim_leading_continuations(&bytes[head_cap..]);
+        let head_clean = strip_ansi(&String::from_utf8_lossy(head_raw));
+        let tail_clean = strip_ansi(&String::from_utf8_lossy(tail_raw));
+        let head_trimmed = head_clean.trim_end_matches(['\r', '\n']);
+        let tail_trimmed = tail_clean.trim_matches(['\r', '\n']);
+        let (head_out, tail_out) = if let Some(max_lines) = max_lines {
+            let head_keep = (max_lines / 3).max(1);
+            let tail_keep = max_lines.saturating_sub(head_keep).max(1);
+            let h: Vec<&str> = head_trimmed.lines().take(head_keep).collect();
+            let t_all: Vec<&str> = tail_trimmed.lines().collect();
+            let t_start = t_all.len().saturating_sub(tail_keep);
+            (h.join("\n"), t_all[t_start..].join("\n"))
+        } else {
+            (head_trimmed.to_string(), tail_trimmed.to_string())
+        };
+        let kept_bytes = (head_out.len() + tail_out.len()) as u64;
+        return FormattedStream {
+            text: format!(
+                "{}\n... [output truncated at {} bytes] ...\n{}",
+                head_out, MAX_OUTPUT_BYTES, tail_out
+            ),
+            truncated: true,
+            total_bytes,
+            omitted_bytes: total_bytes.saturating_sub(kept_bytes),
+        };
+    }
+
     let cleaned = strip_ansi(&String::from_utf8_lossy(bytes));
     let cleaned = cleaned.trim_end_matches(['\r', '\n']);
-    let mut line_truncated = false;
-    let output = if let Some(max_lines) = max_lines {
-        let mut lines = cleaned.lines();
-        let output = lines
-            .by_ref()
-            .take(max_lines)
-            .collect::<Vec<_>>()
-            .join("\n");
-        line_truncated = lines.next().is_some();
-        output
+    if let Some(max_lines) = max_lines {
+        let (output, line_truncated, kept_bytes) = format_lines_head_tail(cleaned, max_lines);
+        if byte_truncated {
+            let text = if output.is_empty() {
+                format!("... [output truncated at {} bytes]", MAX_OUTPUT_BYTES)
+            } else {
+                format!(
+                    "{}\n... [output truncated at {} bytes]",
+                    output, MAX_OUTPUT_BYTES
+                )
+            };
+            return FormattedStream {
+                text,
+                truncated: true,
+                total_bytes,
+                omitted_bytes: total_bytes.saturating_sub(kept_bytes as u64),
+            };
+        }
+        if line_truncated {
+            return FormattedStream {
+                text: output,
+                truncated: true,
+                total_bytes,
+                omitted_bytes: total_bytes.saturating_sub(kept_bytes as u64),
+            };
+        }
+        FormattedStream {
+            text: output,
+            truncated: false,
+            total_bytes,
+            omitted_bytes: 0,
+        }
+    } else if byte_truncated {
+        let text = if cleaned.is_empty() {
+            format!("... [output truncated at {} bytes]", MAX_OUTPUT_BYTES)
+        } else {
+            format!(
+                "{}\n... [output truncated at {} bytes]",
+                cleaned, MAX_OUTPUT_BYTES
+            )
+        };
+        FormattedStream {
+            text,
+            truncated: true,
+            total_bytes,
+            omitted_bytes: total_bytes.saturating_sub(cleaned.len() as u64),
+        }
     } else {
-        cleaned.to_string()
-    };
-    if byte_truncated {
-        format!(
-            "{}\n... [output truncated at {} bytes]",
-            output, MAX_OUTPUT_BYTES
-        )
-    } else if line_truncated {
-        format!(
-            "{}\n... [stderr truncated at {} lines]",
-            output,
-            max_lines.unwrap_or(MAX_STDERR_LINES)
-        )
-    } else {
-        output
+        FormattedStream {
+            text: cleaned.to_string(),
+            truncated: false,
+            total_bytes,
+            omitted_bytes: 0,
+        }
     }
 }
 
@@ -1118,30 +1447,34 @@ fn parse_nonunix_standalone_cd(command: &str) -> Option<Option<String>> {
 }
 
 #[cfg(not(unix))]
-async fn drain_bounded<R>(mut reader: R, limit: usize) -> std::io::Result<Vec<u8>>
+fn take_shared_drain(shared: &std::sync::Mutex<(Vec<u8>, bool, u64)>) -> (Vec<u8>, bool, u64) {
+    match shared.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn drain_bounded<R>(
+    mut reader: R,
+    limit: usize,
+    shared: Arc<std::sync::Mutex<(Vec<u8>, bool, u64)>>,
+) -> std::io::Result<(Vec<u8>, bool, u64)>
 where
     R: AsyncRead + Unpin,
 {
-    let mut kept = Vec::with_capacity(limit.min(8192));
     let mut buffer = [0_u8; 8192];
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
             break;
         }
-        let remaining = limit.saturating_sub(kept.len());
-        kept.extend_from_slice(&buffer[..read.min(remaining)]);
+        if let Ok(mut guard) = shared.lock() {
+            let (ref mut kept, ref mut truncated, ref mut total_bytes) = *guard;
+            append_bounded_tracked(kept, &buffer[..read], limit, truncated, total_bytes);
+        }
     }
-    Ok(kept)
-}
-
-#[cfg(not(unix))]
-fn format_bounded_output(bytes: &[u8]) -> String {
-    format_captured_output(
-        &bytes[..bytes.len().min(MAX_OUTPUT_BYTES)],
-        bytes.len() > MAX_OUTPUT_BYTES,
-        None,
-    )
+    Ok(take_shared_drain(&shared))
 }
 
 #[cfg(unix)]
@@ -1616,7 +1949,14 @@ impl PtyShellTool {
             "stdout": result.stdout,
             "stderr": result.stderr,
             "exit_code": result.exit_code,
-            "timed_out": result.timed_out
+            "timed_out": result.timed_out,
+            "truncated": result.truncated,
+            "stdout_truncated": result.stdout_truncated,
+            "stderr_truncated": result.stderr_truncated,
+            "stdout_total_bytes": result.stdout_total_bytes,
+            "stderr_total_bytes": result.stderr_total_bytes,
+            "stdout_omitted_bytes": result.stdout_omitted_bytes,
+            "stderr_omitted_bytes": result.stderr_omitted_bytes
         }))
     }
 
@@ -1634,11 +1974,14 @@ impl PtyShellTool {
             .context(format!("No session found with id: {}", session_id))?;
         let mut session = shared.lock().await;
 
-        let output = session.read_output().await?;
+        let snapshot = session.read_output_snapshot().await?;
 
         Ok(serde_json::json!({
             "session_id": session_id,
-            "output": output
+            "output": snapshot.text,
+            "truncated": snapshot.truncated,
+            "total_bytes": snapshot.total_bytes,
+            "omitted_bytes": snapshot.omitted_bytes
         }))
     }
 

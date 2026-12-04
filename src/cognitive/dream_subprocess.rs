@@ -266,9 +266,17 @@ pub async fn run_dream_consolidation(
     // Phase 2: Gather - Collect memories from last 5 sessions
     info!("Dream Phase 2: Gather Recent Signal");
     let memories = match gather_phase(&session_files, 5).await {
-        Ok(mem) => {
-            debug!("Gathered {} memories", mem.len());
-            phases_completed.push(DreamPhase::Gather);
+        Ok((mem, gather_errors)) => {
+            debug!(
+                "Gathered {} memories ({} gather error(s))",
+                mem.len(),
+                gather_errors.len()
+            );
+            if gather_errors.is_empty() {
+                phases_completed.push(DreamPhase::Gather);
+            } else {
+                errors.extend(gather_errors);
+            }
             mem
         }
         Err(e) => {
@@ -292,14 +300,28 @@ pub async fn run_dream_consolidation(
             None
         }
     };
-    let consolidated_count = consolidation
-        .as_deref()
-        .map(count_consolidated_entries)
-        .unwrap_or(0);
 
-    // Phase 4: Prune & Index - merge consolidated output, cap size, re-index
-    info!("Dream Phase 4: Prune & Index");
-    let pruned_count =
+    // Honest success (Lean PA5): when gather found memories and consolidation
+    // failed, both counters MUST be zero (`consolidate_failure_zeros_counters`)
+    // and any error in `errors` withholds success (`nonzero_errors_never_green`).
+    let consolidate_failed = !memories.is_empty() && consolidation.is_none();
+    let consolidated_count = if consolidate_failed {
+        0
+    } else {
+        consolidation
+            .as_deref()
+            .map(count_consolidated_entries)
+            .unwrap_or(0)
+    };
+
+    // Phase 4: Prune & Index - merge consolidated output, cap size, re-index.
+    // Skipped (and zeroed) when consolidation failed so stale entries are never
+    // pruned while new session memories failed to consolidate.
+    let pruned_count = if consolidate_failed {
+        debug!("Skipping Prune & Index phase because Consolidate failed");
+        0
+    } else {
+        info!("Dream Phase 4: Prune & Index");
         match prune_and_index_phase(project_key, dream_config, consolidation.as_deref()).await {
             Ok(count) => {
                 debug!("Pruned {} memories", count);
@@ -311,30 +333,38 @@ pub async fn run_dream_consolidation(
                 errors.push(format!("Prune & Index: {}", e));
                 0
             }
-        };
+        }
+    };
 
     let duration = start_time.elapsed().as_secs();
-    // Honest success: when the gather phase found memories but the
-    // consolidation LLM call FAILED, the dream did not do its job — report
-    // failure instead of the old "success with a discarded LLM response".
-    // With nothing to consolidate, the housekeeping phases alone suffice.
-    let consolidate_failed = !memories.is_empty() && consolidation.is_none();
-    let success = !consolidate_failed && errors.is_empty();
+    let mut success = !consolidate_failed && errors.is_empty();
 
-    // Update persisted state. Do NOT blindly unlink `dream.lock` here: lock
-    // ownership belongs to the caller's `DreamLockGuard` (which releases once
-    // with generation checking after this function returns).
+    // Update persisted state ONLY when the dream run succeeded with zero errors.
+    // Never advance `last_dream_timestamp`, `sessions_since_last_dream`, or
+    // `dream_count` when `!success` (e.g. skipped > 10 MiB session file, LLM
+    // error, or prune error). Lock ownership belongs to `DreamLockGuard`.
     let state_dir = dream_config.state_path();
-    if let Ok(mut state) = DreamState::load(&state_dir) {
-        if success {
-            state.last_dream_timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            state.sessions_since_last_dream = 0;
-            state.dream_count += 1;
+    match DreamState::load(&state_dir) {
+        Ok(mut state) => {
+            if success {
+                state.last_dream_timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                state.sessions_since_last_dream = 0;
+                state.dream_count += 1;
+                if let Err(e) = state.save(&state_dir) {
+                    error!("Dream state save failed: {}", e);
+                    errors.push(format!("State save: {}", e));
+                    success = false;
+                }
+            }
         }
-        let _ = state.save(&state_dir);
+        Err(e) => {
+            error!("Dream state load failed: {}", e);
+            errors.push(format!("State load: {}", e));
+            success = false;
+        }
     }
 
     info!(
@@ -368,9 +398,7 @@ async fn orient_phase(project_path: &Path) -> Result<Vec<PathBuf>> {
     if is_real_dir {
         let mut entries = tokio::fs::read_dir(&selfware_dir).await?;
         while let Some(entry) = entries.next_entry().await? {
-            let Ok(ft) = entry.file_type().await else {
-                continue;
-            };
+            let ft = entry.file_type().await?;
             if !ft.is_file() || ft.is_symlink() {
                 continue;
             }
@@ -403,11 +431,17 @@ async fn orient_phase(project_path: &Path) -> Result<Vec<PathBuf>> {
     Ok(session_files)
 }
 
-/// Phase 2: Gather - Collect memories from recent sessions
-async fn gather_phase(session_files: &[PathBuf], max_sessions: usize) -> Result<Vec<MemoryEntry>> {
+/// Phase 2: Gather - Collect memories from recent sessions, returning both
+/// gathered entries and explicit `"Gather: ..."` errors for any oversized
+/// (`> 10 MiB` `FileTooLarge`) or unreadable session file.
+async fn gather_phase(
+    session_files: &[PathBuf],
+    max_sessions: usize,
+) -> Result<(Vec<MemoryEntry>, Vec<String>)> {
     use crate::cognitive::dream::MemorySection;
 
     let mut all_memories = Vec::new();
+    let mut gather_errors = Vec::new();
 
     for file in session_files.iter().take(max_sessions) {
         debug!("Gathering from session file: {:?}", file);
@@ -421,6 +455,11 @@ async fn gather_phase(session_files: &[PathBuf], max_sessions: usize) -> Result<
             Ok(c) => c,
             Err(e) => {
                 warn!("Failed to read session file {:?}: {}", file, e);
+                gather_errors.push(format!(
+                    "Gather: failed to read session file {}: {}",
+                    file.display(),
+                    e
+                ));
                 continue;
             }
         };
@@ -457,7 +496,7 @@ async fn gather_phase(session_files: &[PathBuf], max_sessions: usize) -> Result<
         }
     }
 
-    Ok(all_memories)
+    Ok((all_memories, gather_errors))
 }
 
 /// Phase 3: Consolidate - Run LLM to merge similar memories
@@ -507,16 +546,36 @@ async fn consolidate_phase(memories: &[MemoryEntry], config: &AutoDreamConfig) -
         )
         .await?;
 
-    let content = response
-        .choices
-        .first()
-        .map(|c| c.message.content.text().to_string())
-        .unwrap_or_default();
+    let choice = response.choices.first().ok_or_else(|| {
+        anyhow!(
+            "consolidation LLM ({}) returned no completion choices",
+            config.model
+        )
+    })?;
+    if choice
+        .finish_reason
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("length"))
+    {
+        return Err(anyhow!(
+            "consolidation LLM ({}) truncated output at max_tokens (finish_reason=length)",
+            config.model
+        ));
+    }
+    let content = choice.message.content.text().to_string();
 
     if content.trim().is_empty() {
         return Err(anyhow!(
             "consolidation LLM ({}) returned empty content",
             config.model
+        ));
+    }
+
+    if count_consolidated_entries(&content) == 0 {
+        return Err(anyhow!(
+            "consolidation LLM ({}) returned 0 consolidated bullet entries for {} input memories",
+            config.model,
+            memories.len()
         ));
     }
 
@@ -540,7 +599,9 @@ fn count_consolidated_entries(content: &str) -> usize {
             in_section = true;
             continue;
         }
-        if in_section && trimmed.starts_with("- ") {
+        if in_section
+            && MemoryEntry::parse(line, &crate::cognitive::dream::MemorySection::Facts).is_some()
+        {
             count += 1;
         }
     }

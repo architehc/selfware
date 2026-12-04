@@ -253,17 +253,31 @@ pub(crate) fn broad_discovery_file_is_safe(path: &Path) -> bool {
 }
 
 /// Read one implicitly discovered corpus file as UTF-8 from a single
-/// descriptor checked by [`open_broad_discovery_regular`].
-pub(crate) fn read_broad_discovery_utf8(path: &Path) -> std::io::Result<String> {
+/// descriptor checked by [`open_broad_discovery_regular`], capped at
+/// [`crate::tools::file::MAX_SOURCE_READ_SIZE`] (`10 MiB`), returning the
+/// typed error (`ToolError::FileTooLarge` or `std::io::Error`) for callers
+/// that distinguish oversized skips from binary/permission failures.
+pub(crate) fn read_broad_discovery_utf8_detailed(path: &Path) -> anyhow::Result<String> {
     if path_contains_private_discovery_state(path) {
-        return Err(broad_discovery_refusal(
-            "broad discovery refuses private discovery state",
-        ));
+        return Err(
+            broad_discovery_refusal("broad discovery refuses private discovery state").into(),
+        );
     }
-    let mut file = open_broad_discovery_regular(path)?;
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut file, &mut buf)?;
-    Ok(buf)
+    let file = open_broad_discovery_regular(path)?;
+    crate::tools::file::read_handle_to_string_capped(file, crate::tools::file::MAX_SOURCE_READ_SIZE)
+}
+
+/// Read one implicitly discovered corpus file as UTF-8 from a single
+/// descriptor checked by [`open_broad_discovery_regular`], capped at
+/// [`crate::tools::file::MAX_SOURCE_READ_SIZE`].
+#[cfg(test)]
+pub(crate) fn read_broad_discovery_utf8(path: &Path) -> std::io::Result<String> {
+    read_broad_discovery_utf8_detailed(path).map_err(|err| {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            return std::io::Error::new(io_err.kind(), io_err.to_string());
+        }
+        std::io::Error::other(err)
+    })
 }
 
 /// Encode an untrusted display label (most commonly a filesystem path) for

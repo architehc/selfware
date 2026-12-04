@@ -67,3 +67,33 @@ fn render_formats_status_lines() {
     let c = BootCheck::skip("boot model file", "not downloaded");
     assert_eq!(c.render(), "[SKIP] boot model file — not downloaded");
 }
+
+#[test]
+fn retarget_default_config_clears_deepseek_profile_limits() {
+    let mut cfg = crate::config::Config::default();
+    assert_eq!(cfg.model, "deepseek-v4.1-flash");
+    assert_eq!(cfg.max_tokens, 65_536);
+
+    super::retarget_default_config_to_boot_assistant(&mut cfg);
+    assert_eq!(cfg.model, crate::boot::model::SHIPPED_BOOT_MODEL_ID);
+    assert_eq!(
+        cfg.context_length,
+        crate::boot::model::FUNCTIONGEMMA_CTX_32K
+    );
+    assert_eq!(cfg.max_tokens, 4_096);
+    assert!((cfg.temperature - 0.1).abs() < f32::EPSILON);
+    assert!(cfg.agent.native_function_calling);
+    assert!(cfg.validate().is_ok());
+
+    // Explicit user context_length must survive FunctionGemma retargeting.
+    let mut explicit_cfg = crate::config::Config {
+        context_length: 131_072,
+        ..Default::default()
+    };
+    explicit_cfg.sources.set(
+        "context_length",
+        crate::config::ConfigSource::ConfigFile(std::path::PathBuf::from("selfware.toml")),
+    );
+    super::retarget_default_config_to_boot_assistant(&mut explicit_cfg);
+    assert_eq!(explicit_cfg.context_length, 131_072);
+}

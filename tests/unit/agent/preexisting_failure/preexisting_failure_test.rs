@@ -793,3 +793,46 @@ async fn c24_mock_run_without_a_baseline_says_so_and_ends_before_the_iteration_c
         "ended well before the iteration cap"
     );
 }
+
+#[test]
+fn truncated_diagnostics_over_200_errors_return_unknown_instead_of_preexisting() {
+    // 200 pre-existing errors in baseline; current has the same 200 errors PLUS
+    // a new regression at #201. Because `diagnostic_lines` caps at 200, `new`
+    // in the first 200 is empty — `attribute` MUST return `Unknown`, never
+    // waving #201 through as `PreExisting`.
+    let baseline_out: String = (1..=200)
+        .map(|i| format!("error[E0308]: baseline mismatch {i}\n  --> src/f_{i}.rs:1:1\n"))
+        .collect();
+    let mut current_out = baseline_out.clone();
+    current_out.push_str("error[E0599]: brand new regression 201\n  --> src/new_bug.rs:9:1\n");
+
+    let (kept, truncated) = diagnostic_lines_with_truncation(&current_out);
+    assert_eq!(kept.len(), 200);
+    assert!(truncated);
+
+    let baseline = BaselineRun::Ran {
+        passed: false,
+        diagnostics: normalized_counts(&diagnostic_lines(&baseline_out), &[]),
+    };
+    let current_counts = normalized_counts(&diagnostic_lines(&current_out), &[]);
+    let verdict = attribute(&current_counts, &baseline);
+    assert!(
+        matches!(verdict, Attribution::Unknown { .. }),
+        "truncated diagnostics with empty diff in first 200 must be Unknown, got: {verdict:?}"
+    );
+    assert!(!verdict.is_preexisting());
+
+    // Conversely, if a new error already appears within the first 200 lines,
+    // `attribute` still reports `Attribution::New`.
+    let mut early_new =
+        String::from("error[E0599]: brand new early error\n  --> src/new_bug.rs:1:1\n");
+    early_new.push_str(&baseline_out);
+    let early_verdict = attribute(
+        &normalized_counts(&diagnostic_lines(&early_new), &[]),
+        &baseline,
+    );
+    assert!(
+        matches!(early_verdict, Attribution::New { .. }),
+        "visible new error in first 200 still attributes as New: {early_verdict:?}"
+    );
+}

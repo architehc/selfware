@@ -207,16 +207,36 @@ pub async fn prune_stale_selfware_worktrees(repo_dir: &Path) -> Result<PruneOutc
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    if out.stdout_truncated {
+        anyhow::bail!(
+            "git worktree list --porcelain exceeded {} bytes ({} total bytes) and was truncated; refusing to prune stale worktrees from a partial list",
+            MAX_WORKTREE_GIT_OUTPUT_BYTES,
+            out.stdout_total_bytes
+        );
+    }
     let entries = parse_worktree_list(&String::from_utf8_lossy(&out.stdout));
     let ledger: Vec<PathBuf> = match git_common_dir(repo_dir).await {
         Ok(common) => {
-            crate::tools::file::read_to_string_capped_async(&common.join(CREATED_LEDGER), 64 * 1024)
-                .await
-                .unwrap_or_default()
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(PathBuf::from)
-                .collect()
+            let ledger_path = common.join(CREATED_LEDGER);
+            match crate::tools::file::read_to_string_capped_async(&ledger_path, 64 * 1024).await {
+                Ok(text) => text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(PathBuf::from)
+                    .collect(),
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    Vec::new()
+                }
+                Err(err) => {
+                    return Err(err.context(
+                        "Refusing to prune stale worktrees because selfware-created-worktrees ledger could not be read completely",
+                    ));
+                }
+            }
         }
         Err(_) => Vec::new(),
     };
@@ -686,7 +706,18 @@ impl Tool for ListWorktreesTool {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let worktrees = parse_worktree_list(&stdout);
+        // If porcelain output hit the byte cap, trim back to the last complete
+        // stanza boundary (`\n\n`) so a half-written trailing stanza is not
+        // returned with missing branch/prunable flags.
+        let parse_slice = if output.stdout_truncated {
+            stdout
+                .rfind("\n\n")
+                .map(|idx| &stdout[..idx + 2])
+                .unwrap_or("")
+        } else {
+            &stdout
+        };
+        let worktrees = parse_worktree_list(parse_slice);
 
         // Check if this agent's workspace root is currently in a worktree
         let current_worktree = root
@@ -696,7 +727,10 @@ impl Tool for ListWorktreesTool {
         Ok(serde_json::json!({
             "worktrees": worktrees,
             "count": worktrees.len(),
-            "current_worktree": current_worktree
+            "current_worktree": current_worktree,
+            "truncated": output.stdout_truncated,
+            "total_bytes": output.stdout_total_bytes,
+            "omitted_bytes": output.stdout_total_bytes.saturating_sub(parse_slice.len() as u64)
         }))
     }
 

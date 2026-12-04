@@ -285,18 +285,21 @@ workflows:
           branches:
             - delegate: threat_modeler
               input:
-                strategy_doc: "SECURITY_STRATEGY.md"
+                strategy_doc: "{{security_strategy}}"
             - delegate: owasp_specialist
               input:
-                strategy_doc: "SECURITY_STRATEGY.md"
+                strategy_doc: "{{security_strategy}}"
             - delegate: code_security_reviewer
               input:
-                strategy_doc: "SECURITY_STRATEGY.md"
+                strategy_doc: "{{security_strategy}}"
       
       # Phase 3: Consolidate findings
       - delegate: security_validator
         input:
           mode: "consolidate"
+          threat_model: "{{threat_model}}"
+          owasp_findings: "{{owasp_findings}}"
+          code_security_review: "{{code_security_review}}"
           output_file: "SECURITY_AUDIT_REPORT.md"
 
   # Quick security scan - fast assessment
@@ -415,9 +418,13 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Require validator signoff for production
-        let signoff = args.state.security_signoff.clone();
-        signoff.contains("APPROVED") || !args.state.audit_passed
+        // Require validator signoff for full audit and deployment gate workflows
+        if args.workflow_name == "full_audit" || args.workflow_name == "deployment_gate" {
+          let signoff = args.state.security_signoff.clone();
+          signoff.contains("APPROVED")
+        } else {
+          true
+        }
     on_violation: block
   
   - name: no_secrets_in_output

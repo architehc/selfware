@@ -171,6 +171,27 @@ impl Agent {
         success: bool,
         result_str: &str,
     ) {
+        if success && name == "subagent" {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(result_str) {
+                let delegated = val
+                    .get("mutating_tool_calls")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or_else(|| {
+                        val.get("outcomes")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|o| {
+                                        o.get("mutating_tool_calls").and_then(|v| v.as_u64())
+                                    })
+                                    .sum::<u64>() as usize
+                            })
+                            .unwrap_or(0)
+                    });
+                self.record_delegated_mutating_calls(delegated);
+            }
+        }
         if success && tool_call_is_mutating(name, args) {
             self.note_mutating_tool_call();
             // A check that the classifier counts as mutating (`tsc`) does
@@ -514,7 +535,33 @@ impl Agent {
             .map(|failed| failed.summary.clone());
     }
 
-    fn current_task_tool_policy_violation(&self, tool_name: &str) -> Option<String> {
+    pub(super) fn current_task_tool_policy_violation(&self, tool_name: &str) -> Option<String> {
+        if self.read_only_mode {
+            let is_read_only = crate::safety::tool_metadata::classify_tool_metadata(tool_name)
+                .is_some_and(|m| m.read_only);
+            if !is_read_only {
+                return Some(format!(
+                    "Task tool policy violation: `{}` is not allowed because this subagent is running in read-only mode.",
+                    tool_name
+                ));
+            }
+        }
+        if let Some(ref allowed) = self.allowed_tools {
+            if !allowed.contains(tool_name) {
+                let mut sorted: Vec<&str> = allowed.iter().map(String::as_str).collect();
+                sorted.sort_unstable();
+                let allowed_list = sorted
+                    .into_iter()
+                    .map(|tool| format!("`{}`", tool))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!(
+                    "Task tool policy violation: `{}` is not in this subagent's allowed tool set ({}).",
+                    tool_name, allowed_list
+                ));
+            }
+        }
+
         let task = self.learning_context();
         if task.trim().is_empty() || task == "general" {
             return None;
@@ -623,7 +670,7 @@ impl Agent {
         // Hard-abort BEFORE the per-call rejection bookkeeping: an error
         // return must not leave tool results recorded for calls that were
         // never adjudicated.
-        if guard_count >= 3 && self.mutating_tool_call_count() == 0 {
+        if guard_count >= 3 && self.total_mutating_tool_calls() == 0 {
             anyhow::bail!(
                 "READ_LOOP_NO_EDIT: progress guard blocked read-only tools {} times after {} consecutive read-only steps, with 0 mutating tools",
                 guard_count,
@@ -1354,12 +1401,13 @@ impl Agent {
             return None;
         }
         let history_tokens = crate::token_count::estimate_messages_tokens(&self.messages);
-        let history_budget = self
-            .max_context_tokens
-            .saturating_sub(Self::request_tail_token_cap(self.max_context_tokens));
-        if history_tokens > history_budget {
-            return None;
-        }
+        let ledger_cap = super::context::work_ledger_token_cap(self.max_context_tokens);
+        let ledger_reserve = self
+            .compressor
+            .render_work_ledger_for(ledger_cap, &self.messages)
+            .and_then(|l| Self::build_request_tail(Vec::new(), Some(l), self.max_context_tokens))
+            .map(|t| super::context::estimate_message_tokens(&Message::user(t)) + 8)
+            .unwrap_or(0);
 
         let args = serde_json::from_str::<Value>(args_str).unwrap_or_default();
         let mut key_parts = key.split('\u{1f}');
@@ -1399,7 +1447,19 @@ impl Agent {
         if let Some(total) = total_lines {
             note["total_lines"] = total;
         }
-        Some(note.to_string())
+        let note_str = note.to_string();
+        let note_tokens = super::context::estimate_message_tokens(&Message::tool(
+            note_str.clone(),
+            "reread_probe",
+        ));
+        if history_tokens
+            .saturating_add(note_tokens)
+            .saturating_add(ledger_reserve)
+            > self.max_context_tokens
+        {
+            return None;
+        }
+        Some(note_str)
     }
 
     /// Record a whole-file `file_read` that delivered content (all of it or
@@ -2057,24 +2117,25 @@ impl Agent {
             }
         }
 
-        // For file_edit failures (old_str not found), escalate the workflow:
-        // 1. Force a file_read of the target so the model sees current content
-        // 2. Tell the model to use file_write instead of file_edit
-        // This prevents the 315-retry death spiral from the logs.
-        if tool_name == "file_edit" {
+        // For file_edit match failures (`old_str` not found / multiple matches /
+        // missing target file), escalate with bounded, sanitized context instead
+        // of blind retries — never instructing `file_write` on an existing or
+        // unreadable file, and never escalating syntax/safety/policy errors.
+        if tool_name == "file_edit" && Self::is_file_edit_match_failure(&failure) {
             if let Ok(args) = serde_json::from_str::<serde_json::Value>(args_str) {
                 if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                    // If this exact edit was already escalated once, suppress the
-                    // repeat WITHOUT re-reading and re-injecting the whole file —
-                    // the model already has the content (EDIT-RETRY-REINJECT).
+                    let safe_path = crate::safety::source_context::quote_untrusted_label(path);
+                    let safe_reason = crate::safety::source_context::quote_untrusted_label(
+                        failure.error_preview.trim(),
+                    );
                     if self.escalated_edit_args_hashes.contains(&args_hash) {
                         let short = format!(
                             "<selfware_system_directive>\n\
-                             file_edit for {} keeps failing (old_str not found) and you were \
-                             already given the full file content. Use file_write to replace the \
-                             ENTIRE file now — do not retry file_edit.\n\
-                             </selfware_system_directive>",
-                            path
+                             Repeated identical `file_edit` for {safe_path} failed ({safe_reason}). \
+                             Do NOT retry the same `old_str`. Inspect the needed target lines via \
+                             `file_read` with `line_range` and apply a targeted `file_edit` using \
+                             exact verbatim surrounding lines (without line-number prefixes).\n\
+                             </selfware_system_directive>"
                         );
                         self.push_tool_result_message(
                             use_native_fc,
@@ -2102,20 +2163,16 @@ impl Agent {
                         .recent_failed_tool_attempts
                         .iter()
                         .filter(|a| {
-                            a.tool_name == "file_edit" && a.error_preview.contains("not found")
+                            a.tool_name == "file_edit" && Self::is_file_edit_match_failure(a)
                         })
                         .count();
 
                     info!(
-                        "file_edit failed on '{}' ({} prior edit failures) — escalating to file_write",
+                        "file_edit match failure on '{}' ({} prior edit failures) — providing targeted edit window",
                         path, edit_fail_count
                     );
 
-                    // Force-read the file so the model sees current content.
-                    // Read directly (no try_exists pre-check) so a stat error
-                    // can't masquerade as a missing file; cap the injection at
-                    // ESCALATION_CONTENT_CHAR_BUDGET so large targets can't
-                    // bloat the message history without bound.
+                    let old_str = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
                     let anchored = self
                         .tools
                         .workspace_root()
@@ -2129,58 +2186,77 @@ impl Agent {
                         )
                         .await
                     };
-                    let read_result = match file_read {
+
+                    let (escalation, log_tag) = match file_read {
                         Ok(content) => {
-                            let lines = content.lines().count();
-                            if content.chars().count() > ESCALATION_CONTENT_CHAR_BUDGET {
-                                let kept = truncate_chars(&content, ESCALATION_CONTENT_CHAR_BUDGET);
-                                let kept_lines = kept.lines().count();
-                                format!(
-                                    "Current content of {} ({} lines, truncated to the first {} — over the {}-char escalation budget):\n{}",
-                                    path,
-                                    lines,
-                                    kept_lines,
+                            let (excerpt, start_line, end_line, total_lines, was_truncated) =
+                                Self::build_numbered_edit_window(
+                                    &content,
+                                    old_str,
                                     ESCALATION_CONTENT_CHAR_BUDGET,
-                                    kept
+                                );
+                            let sanitized_excerpt = self
+                                .sanitize_context_data(&anchored, &excerpt)
+                                .replace("</file_excerpt>", "&lt;/file_excerpt&gt;")
+                                .replace(
+                                    "<selfware_system_directive>",
+                                    "&lt;selfware_system_directive&gt;",
+                                )
+                                .replace(
+                                    "</selfware_system_directive>",
+                                    "&lt;/selfware_system_directive&gt;",
+                                );
+                            let header = if was_truncated {
+                                format!(
+                                    "Numbered excerpt of {safe_path} (lines {start_line}-{end_line} of {total_lines}, \
+                                     truncated around best match to fit the {ESCALATION_CONTENT_CHAR_BUDGET}-char escalation budget):"
                                 )
                             } else {
                                 format!(
-                                    "Current content of {} ({} lines):\n{}",
-                                    path, lines, content
+                                    "Numbered content of {safe_path} (lines {start_line}-{end_line} of {total_lines}):"
                                 )
-                            }
+                            };
+                            let msg = format!(
+                                "{header}\n\
+                                 <file_excerpt path={safe_path} lines=\"{start_line}-{end_line}\" total_lines=\"{total_lines}\" truncated=\"{was_truncated}\">\n\
+                                 {sanitized_excerpt}\n\
+                                 </file_excerpt>\n\n\
+                                 <selfware_system_directive>\n\
+                                 `file_edit` failed on {safe_path} ({safe_reason}). \
+                                 Inspect any other needed lines via `file_read` (`line_range`) and \
+                                 apply a targeted `file_edit` whose `old_str` matches the file \
+                                 verbatim and uniquely (do NOT copy `N | ` line-number prefixes).\n\
+                                 </selfware_system_directive>"
+                            );
+                            (msg, "escalated_edit_window")
                         }
                         Err(e)
                             if e.downcast_ref::<std::io::Error>()
                                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
                         {
-                            format!("File {} does not exist. Use file_write to create it.", path)
+                            let msg = format!(
+                                "<selfware_system_directive>\n\
+                                 `file_edit` failed because {safe_path} does not exist. \
+                                 Use `file_write` to create this new file instead of `file_edit`.\n\
+                                 </selfware_system_directive>"
+                            );
+                            (msg, "escalated_missing_file_to_write")
                         }
-                        Err(e) => format!("Could not read {}: {}", path, e),
+                        Err(e) => {
+                            let safe_err = crate::safety::source_context::quote_untrusted_label(
+                                &e.to_string(),
+                            );
+                            let msg = format!(
+                                "<selfware_system_directive>\n\
+                                 `file_edit` failed on {safe_path} ({safe_reason}), and reading \
+                                 the file for context failed ({safe_err}). Do NOT overwrite the \
+                                 file blindly; inspect target ranges via `file_read` (`line_range`) \
+                                 or `grep_search`, then apply a targeted `file_edit`.\n\
+                                 </selfware_system_directive>"
+                            );
+                            (msg, "escalated_edit_unreadable")
+                        }
                     };
-
-                    let write_example = if self.config.agent.native_function_calling {
-                        format!(
-                            "Invoke `file_write` with `{{\"path\": \"{}\", \"content\": \"FULL FILE CONTENT HERE\"}}` via native function calling.",
-                            path
-                        )
-                    } else {
-                        format!(
-                            "<tool>\n<name>file_write</name>\n\
-                             <arguments>{{\"path\": \"{}\", \"content\": \"FULL FILE CONTENT HERE\"}}</arguments>\n\
-                             </tool>",
-                            path
-                        )
-                    };
-                    let escalation = format!(
-                        "<selfware_system_directive>\n\
-                         file_edit FAILED because old_str was not found in the file.\n\
-                         {}\n\n\
-                         DO NOT retry file_edit. Use file_write to REPLACE THE ENTIRE FILE:\n\n\
-                         {}\n\
-                         </selfware_system_directive>",
-                        read_result, write_example
-                    );
                     self.push_tool_result_message(
                         use_native_fc,
                         call_id,
@@ -2190,14 +2266,7 @@ impl Agent {
                         &escalation,
                     )
                     .await;
-                    self.log_tool_call(
-                        tool_name,
-                        args_str,
-                        "escalated_to_file_write",
-                        false,
-                        start_time,
-                        false,
-                    );
+                    self.log_tool_call(tool_name, args_str, log_tag, false, start_time, false);
                     self.consecutive_suppressions += 1;
                     return true;
                 }
@@ -2240,6 +2309,160 @@ impl Agent {
         );
         self.consecutive_suppressions += 1;
         true
+    }
+
+    /// True only when a `file_edit` failure is an actual match/missing-file
+    /// failure (`old_str not found`, `EditStringNotFound`, `EditStringMultiple`,
+    /// or missing target file), never syntax, schema, safety, or policy rejections.
+    pub(super) fn is_file_edit_match_failure(failure: &FailedToolAttempt) -> bool {
+        if matches!(
+            failure.failure_kind,
+            "safety" | "policy" | "schema" | "syntax" | "permission"
+        ) {
+            return false;
+        }
+        let lower = failure.error_preview.to_ascii_lowercase();
+        if lower.contains("syntax validation failed")
+            || lower.contains("safety")
+            || lower.contains("protected")
+            || lower.contains("permission denied")
+            || lower.contains("no-op edit")
+            || (lower.contains("display artifact") && !lower.contains("not found"))
+        {
+            return false;
+        }
+        lower.contains("not found")
+            || lower.contains("editstringnotfound")
+            || lower.contains("editstringmultiple")
+            || (lower.contains("old_str matches ") && lower.contains("expected exactly 1"))
+            || lower.contains("no such file")
+            || lower.contains("does not exist")
+    }
+
+    /// Build a 1-based numbered excerpt window centered around the best-matching
+    /// lines for `old_str`, staying within `char_budget` chars.
+    /// Returns `(numbered_excerpt, start_line_1based, end_line_1based, total_lines, truncated)`.
+    pub(crate) fn build_numbered_edit_window(
+        content: &str,
+        old_str: &str,
+        char_budget: usize,
+    ) -> (String, usize, usize, usize, bool) {
+        let lines: Vec<&str> = content.lines().collect();
+        let total_lines = lines.len();
+        if total_lines == 0 {
+            return (String::new(), 0, 0, 0, false);
+        }
+
+        let format_range = |lo: usize, hi: usize| -> String {
+            lines[lo..hi]
+                .iter()
+                .enumerate()
+                .map(|(offset, line)| format!("{:>5} | {}", lo + offset + 1, line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        if content.chars().count() <= char_budget {
+            let full = format_range(0, total_lines);
+            if full.chars().count() <= char_budget {
+                return (full, 1, total_lines, total_lines, false);
+            }
+        }
+
+        // Score file lines against non-empty trimmed lines/tokens from `old_str`
+        // to center the excerpt around the closest match.
+        let needle_lines: Vec<&str> = old_str
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.len() >= 3)
+            .take(16)
+            .collect();
+        let needle_tokens: Vec<String> = old_str
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| t.len() >= 4)
+            .take(24)
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+
+        let mut best_idx = 0usize;
+        let mut best_score = 0usize;
+        if !needle_lines.is_empty() || !needle_tokens.is_empty() {
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut score = 0usize;
+                for nl in &needle_lines {
+                    if trimmed == *nl {
+                        score += 100;
+                    } else if trimmed.contains(nl) || nl.contains(trimmed) {
+                        score += 35;
+                    }
+                }
+                if !needle_tokens.is_empty() {
+                    let lower = trimmed.to_ascii_lowercase();
+                    for tok in &needle_tokens {
+                        if lower.contains(tok.as_str()) {
+                            score += 5;
+                        }
+                    }
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_idx = idx;
+                }
+            }
+        }
+
+        let mut win_start = best_idx;
+        let mut win_end = (best_idx + 1).min(total_lines);
+        let first_line_formatted = format_range(win_start, win_end);
+        if first_line_formatted.chars().count() > char_budget {
+            let clipped: String = first_line_formatted.chars().take(char_budget).collect();
+            return (clipped, win_start + 1, win_end, total_lines, true);
+        }
+        let mut current_chars = first_line_formatted.chars().count();
+        let max_window_lines = 200usize;
+        loop {
+            let mut grew = false;
+            if win_end - win_start >= max_window_lines {
+                break;
+            }
+            if win_start > 0 {
+                let cand_line = format!("{:>5} | {}\n", win_start, lines[win_start - 1]);
+                let add = cand_line.chars().count();
+                if current_chars + add <= char_budget {
+                    win_start -= 1;
+                    current_chars += add;
+                    grew = true;
+                }
+            }
+            if win_end - win_start >= max_window_lines {
+                break;
+            }
+            if win_end < total_lines {
+                let cand_line = format!("\n{:>5} | {}", win_end + 1, lines[win_end]);
+                let add = cand_line.chars().count();
+                if current_chars + add <= char_budget {
+                    win_end += 1;
+                    current_chars += add;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let truncated = win_start > 0 || win_end < total_lines;
+        (
+            format_range(win_start, win_end),
+            win_start + 1,
+            win_end,
+            total_lines,
+            truncated,
+        )
     }
 
     /// Tools that are safe to execute concurrently (read-only, no side effects).
@@ -3553,13 +3776,23 @@ impl Agent {
                 // never follows symlinks and rejects private coding-agent
                 // state both as a selected root and below a broader root.
                 let root = super::current_project_root();
-                let paths = context_bulk_read_paths(&root, pattern, max_files);
+                let (paths, census) =
+                    context_bulk_read_paths_with_census(&root, pattern, max_files);
 
                 let total_files = paths.len();
                 let (loaded, skipped, tokens) = self.parallel_bulk_read(paths).await;
+                let truncated = census.total_matched_files > total_files
+                    || census.walk_errors > 0
+                    || census.walk_capped
+                    || skipped > 0;
 
                 serde_json::json!({
                     "matched_files": total_files,
+                    "total_matched_files": census.total_matched_files,
+                    "omitted_matched_files": census.total_matched_files.saturating_sub(total_files),
+                    "walk_errors": census.walk_errors,
+                    "walk_capped": census.walk_capped,
+                    "truncated": truncated,
                     "loaded": loaded,
                     "skipped": skipped,
                     "tokens_added": tokens,
@@ -3714,7 +3947,10 @@ impl Agent {
 
     /// Execute tool_search - search for deferred tools and activate them.
     /// This allows the LLM to discover tools on demand, reducing context window usage.
-    async fn execute_tool_search(&mut self, args: &serde_json::Value) -> serde_json::Value {
+    pub(super) async fn execute_tool_search(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> serde_json::Value {
         use crate::tools::tool_search::ToolSearchResult;
 
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -3724,6 +3960,8 @@ impl Agent {
                 "error": "query parameter is required",
                 "found_tools": [],
                 "count": 0,
+                "total_matches": 0,
+                "truncated": false,
             });
         }
 
@@ -3734,12 +3972,15 @@ impl Agent {
             .unwrap_or(5)
             .clamp(1, 20);
 
-        // Search for tools in the registry
-        let results: Vec<ToolSearchResult> = self.tools.search(query, limit);
+        // Search all matching tools in the registry so truncation is reported honestly.
+        let all_matches: Vec<ToolSearchResult> = self.tools.search(query, usize::MAX);
+        let total_matches = all_matches.len();
+        let results: Vec<ToolSearchResult> = all_matches.into_iter().take(limit).collect();
 
         // Activate the found tools (make them available for use)
         let mut activated = Vec::new();
         for result in &results {
+            self.compact_discovered_tools.insert(result.name.clone());
             if !result.is_critical && !self.tools.is_activated(&result.name) {
                 self.tools.activate(&result.name);
                 activated.push(result.name.clone());
@@ -3762,10 +4003,14 @@ impl Agent {
 
         let total_tools = self.tools.total_count();
         let activated_tools = self.tools.activated_count();
+        let count = found_tools.len();
+        let truncated = total_matches > count;
 
         serde_json::json!({
             "found_tools": found_tools,
-            "count": found_tools.len(),
+            "count": count,
+            "total_matches": total_matches,
+            "truncated": truncated,
             "query": query,
             "newly_activated": activated,
             "total_tools_available": total_tools,
@@ -5076,35 +5321,43 @@ impl Agent {
             }
         }
 
+        let is_spill_read =
+            success && tool_name == "file_read" && is_tool_results_spill_path(args_str);
+        let tool_result_budget = max_tool_result_tokens(self.max_context_tokens);
+
         // A whole-file read larger than the room left before compaction is
         // delivered as its first chunk that fits (numbered, as a ranged read,
         // with the whole file's symbol index), not as content that the next
         // compaction is guaranteed to stub (val083 c24: 10 of 11 file reads
         // reached the model already stubbed or cut).
-        let chunked = if success && tool_name == "file_read" {
+        let chunked = if success && tool_name == "file_read" && !is_spill_read {
             self.chunk_whole_read_for_context(args_str, result)
         } else {
             None
         };
+        let spill_formatted = if is_spill_read {
+            format_spill_read_for_context(args_str, result, tool_result_budget)
+        } else {
+            None
+        };
         let full_result = result;
-        let result: &str = chunked.as_deref().unwrap_or(result);
+        let result: &str = spill_formatted
+            .as_deref()
+            .or(chunked.as_deref())
+            .unwrap_or(result);
 
         // Budget check: if the result exceeds the per-result token budget,
         // spill the raw data to disk and store a structured summary + reference.
-        // Applies to BOTH success AND error results — an oversized error was
-        // previously stored verbatim, which could blow the context-token budget
-        // (an OOM surface). summarize_and_spill keeps head+tail, so trailing
-        // failure markers still survive.
+        // Never spill a `file_read` that is already inspecting `.selfware/tool_results/`,
+        // breaking the infinite re-spill loop.
         let estimated_result_tokens = crate::token_count::estimate_content_tokens(result);
-        // A spilled result reaches the model only as a summary: it never
-        // counts as delivered content for the unchanged re-read note.
-        let spilled = estimated_result_tokens > MAX_TOOL_RESULT_TOKENS;
+        let spilled = !is_spill_read && estimated_result_tokens > tool_result_budget;
         let result_to_store = {
             let estimated_tokens = estimated_result_tokens;
             if spilled {
                 info!(
                     "Tool result from '{}' is {} tokens (budget {}), summarizing with disk reference",
-                    tool_name, estimated_tokens, MAX_TOOL_RESULT_TOKENS
+                    tool_name, estimated_tokens, tool_result_budget
                 );
                 summarize_and_spill(tool_name, call_id, result, estimated_tokens).await
             } else {
@@ -5439,24 +5692,41 @@ fn context_glob_scan_root_is_real(root: &std::path::Path, scan_root: &std::path:
     true
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct ContextBulkCensus {
+    total_matched_files: usize,
+    walk_errors: usize,
+    walk_capped: bool,
+}
+
 /// Expand a context bulk-read glob without `glob`'s symlink-following walk.
 /// Returned paths are project-relative, regular, non-symlink files.
+#[cfg(test)]
 fn context_bulk_read_paths(
     root: &std::path::Path,
     pattern: &str,
     max_files: usize,
 ) -> Vec<std::path::PathBuf> {
+    context_bulk_read_paths_with_census(root, pattern, max_files).0
+}
+
+fn context_bulk_read_paths_with_census(
+    root: &std::path::Path,
+    pattern: &str,
+    max_files: usize,
+) -> (Vec<std::path::PathBuf>, ContextBulkCensus) {
+    let mut census = ContextBulkCensus::default();
     if max_files == 0 {
-        return Vec::new();
+        return (Vec::new(), census);
     }
     let Some(scan_root) = context_glob_scan_root(root, pattern) else {
-        return Vec::new();
+        return (Vec::new(), census);
     };
     if !context_glob_scan_root_is_real(root, &scan_root) {
-        return Vec::new();
+        return (Vec::new(), census);
     }
     let Ok(glob) = glob::Pattern::new(pattern) else {
-        return Vec::new();
+        return (Vec::new(), census);
     };
     let options = glob::MatchOptions {
         case_sensitive: true,
@@ -5469,14 +5739,25 @@ fn context_bulk_read_paths(
     // any entry, so one hostile wide directory could defeat this caller's
     // advertised file bound. A max-heap makes the result deterministic with
     // O(max_files) retained paths regardless of directory width.
+    const MAX_BULK_SCAN_ENTRIES: usize = 10_000;
     let mut paths = std::collections::BinaryHeap::new();
-    for entry in walkdir::WalkDir::new(scan_root)
+    for (scanned_entries, entry_res) in walkdir::WalkDir::new(scan_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(retain_context_bulk_entry)
-        .filter_map(Result::ok)
-        .take(10_000)
+        .enumerate()
     {
+        if scanned_entries >= MAX_BULK_SCAN_ENTRIES {
+            census.walk_capped = true;
+            break;
+        }
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(_) => {
+                census.walk_errors = census.walk_errors.saturating_add(1);
+                continue;
+            }
+        };
         if !entry.file_type().is_file() || entry.path_is_symlink() {
             continue;
         }
@@ -5484,6 +5765,7 @@ fn context_bulk_read_paths(
             continue;
         };
         if glob.matches_path_with(relative, options) {
+            census.total_matched_files = census.total_matched_files.saturating_add(1);
             let relative = relative.to_path_buf();
             if paths.len() < max_files {
                 paths.push(relative);
@@ -5493,7 +5775,7 @@ fn context_bulk_read_paths(
             }
         }
     }
-    paths.into_sorted_vec()
+    (paths.into_sorted_vec(), census)
 }
 
 #[cfg(test)]

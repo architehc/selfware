@@ -232,6 +232,7 @@ fn is_overview_line(line: &str) -> bool {
     t.is_empty()
         || t.starts_with("// ")
         || t.starts_with("## Codebase Overview")
+        || t.starts_with("Loaded signatures for ")
         || t.starts_with("You already have the full project structure")
         || (t.starts_with('L')
             && t[1..]

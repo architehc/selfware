@@ -2470,3 +2470,41 @@ async fn test_directory_tree_excludes_denied_child_paths() {
         "denied child directory and its contents must not appear in directory_tree: {entries:?}"
     );
 }
+
+#[tokio::test]
+async fn test_directory_tree_reports_truncated_and_omitted_subdirs_at_max_depth() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::create_dir_all(temp_dir.path().join("non_empty").join("nested")).unwrap();
+    fs::write(
+        temp_dir
+            .path()
+            .join("non_empty")
+            .join("nested")
+            .join("leaf.txt"),
+        "ok",
+    )
+    .unwrap();
+    fs::create_dir_all(temp_dir.path().join("empty_leaf")).unwrap();
+
+    let tool = DirectoryTree::with_safety_config(permissive_safety_config());
+    let shallow = tool
+        .execute(serde_json::json!({
+            "path": temp_dir.path().to_str().unwrap(),
+            "max_depth": 1
+        }))
+        .await
+        .unwrap();
+    assert_eq!(shallow["truncated"], true, "{shallow}");
+    assert_eq!(shallow["omitted_subdirs"], 1, "{shallow}");
+    assert_eq!(shallow["walk_errors"], 0, "{shallow}");
+
+    let deep = tool
+        .execute(serde_json::json!({
+            "path": temp_dir.path().to_str().unwrap(),
+            "max_depth": 4
+        }))
+        .await
+        .unwrap();
+    assert_eq!(deep["truncated"], false, "{deep}");
+    assert_eq!(deep["omitted_subdirs"], 0, "{deep}");
+}

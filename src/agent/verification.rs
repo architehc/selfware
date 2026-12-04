@@ -2283,7 +2283,7 @@ impl Agent {
         committed_paths_since_baseline(&root, checkpoint.task_start_head.as_deref()).await
     }
 
-    async fn mutation_completion_gate(&self) -> Option<String> {
+    pub(super) async fn mutation_completion_gate(&self) -> Option<String> {
         // Read-only task with zero mutations: the deliverable is the report
         // itself, so no diff/source-edit demand may fire (4-model read-only
         // study: NoSourceEdit killed review sessions that correctly never
@@ -2483,7 +2483,7 @@ impl Agent {
                     ),
                 ));
             }
-        } else if self.mutating_tool_call_count() == 0 {
+        } else if self.total_mutating_tool_calls() == 0 {
             return Some(
                 "EmptyDiff: this task requires a code change, but no mutating tool has succeeded. \
                  Edit a source file before completing."
@@ -3886,10 +3886,13 @@ impl Agent {
     /// Bounded evidence for the requirements audit: each changed file's diff
     /// against the task's start commit (else `HEAD`), or its current contents
     /// when git has no base for it, cut to
-    /// `REQUIREMENTS_AUDIT_EVIDENCE_MAX_TOKENS` by `bound_audit_evidence`.
+    /// `REQUIREMENTS_AUDIT_EVIDENCE_MAX_TOKENS` by `bound_audit_evidence_detailed`.
     /// Every cut is marked "not shown" so the auditor can tell an absent
     /// line from an omitted one.
-    pub(super) async fn requirements_audit_evidence(&self, files_changed: &[String]) -> String {
+    pub(super) async fn requirements_audit_evidence_detailed(
+        &self,
+        files_changed: &[String],
+    ) -> BoundedAuditEvidence {
         let workspace = self.tools.workspace_root();
         let root = workspace.path();
         let task_start = self
@@ -3911,35 +3914,45 @@ impl Agent {
         let mut seen = std::collections::HashSet::new();
         let mut files = Vec::new();
         for path in files_changed {
-            if !seen.insert(path.as_str()) {
+            let anchored = workspace.anchor_path(Path::new(path));
+            if !seen.insert(anchored.clone()) {
                 continue;
             }
             if files.len() >= REQUIREMENTS_AUDIT_EVIDENCE_MAX_FILES {
-                files.push(AuditFileEvidence::note(
+                files.push(AuditFileEvidence::truncated_note(
                     path,
                     "not shown: over the per-audit file limit",
+                    format!(
+                        "changed-file evidence capped at {REQUIREMENTS_AUDIT_EVIDENCE_MAX_FILES} files"
+                    ),
                 ));
                 continue;
             }
-            let anchored = workspace.anchor_path(Path::new(path));
             if self.validate_context_path(&anchored).is_err() {
-                files.push(AuditFileEvidence::note(
+                files.push(AuditFileEvidence::truncated_note(
                     path,
                     "not shown: outside the paths this agent may read",
+                    format!(
+                        "{} omitted (outside readable paths)",
+                        crate::safety::source_context::quote_untrusted_label(path)
+                    ),
                 ));
                 continue;
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                files.push(AuditFileEvidence::note(
+                files.push(AuditFileEvidence::truncated_note(
                     path,
                     "not shown: evidence gathering hit its time cap",
+                    format!(
+                        "evidence gathering exceeded {REQUIREMENTS_AUDIT_GIT_CAP_SECS}s time cap"
+                    ),
                 ));
                 continue;
             }
             files.push(audit_file_evidence(&root, &base, &base_label, path, &anchored, left).await);
         }
-        bound_audit_evidence(&files, REQUIREMENTS_AUDIT_EVIDENCE_MAX_TOKENS)
+        bound_audit_evidence_detailed(&files, REQUIREMENTS_AUDIT_EVIDENCE_MAX_TOKENS)
     }
 
     pub(super) async fn requirements_audit(&self, instruction: &str) -> Option<String> {
@@ -3950,7 +3963,8 @@ impl Agent {
             .find(|m| m.role == "assistant")
             .map(|m| m.content.text_all())
             .unwrap_or_default();
-        let files_changed: Vec<String> = self
+        let workspace = self.tools.workspace_root();
+        let mut files_changed: Vec<String> = self
             .current_checkpoint
             .as_ref()
             .map(|cp| {
@@ -3967,18 +3981,68 @@ impl Agent {
             })
             .unwrap_or_default();
 
+        // Merge git diff / untracked deliverables so shell-written outputs are
+        // included in audit evidence. Guarded so synthetic in-memory unit-test
+        // checkpoints that never entered a task workspace or captured a
+        // baseline do not sweep unrelated dirty files from the host checkout.
+        let workspace_entered = std::env::current_dir()
+            .ok()
+            .and_then(|d| d.canonicalize().ok())
+            != workspace.path().canonicalize().ok();
+        let has_non_file_tool_call = self.current_checkpoint.as_ref().is_some_and(|cp| {
+            cp.task_start_head.is_some()
+                || cp.tool_calls.iter().any(|tc| {
+                    tc.success && !super::tool_dispatch::tool_call_writes_file(&tc.tool_name)
+                })
+        });
+        if self.baseline_dirty_paths().is_some()
+            || self.shell_write_evidence()
+            || workspace_entered
+            || has_non_file_tool_call
+        {
+            if let Some(diff_paths) = crate::tools::workspace_root::scope(
+                workspace.clone(),
+                self.diff_paths_for_completion_gate(),
+            )
+            .await
+            {
+                let mut seen_anchored: std::collections::HashSet<std::path::PathBuf> =
+                    files_changed
+                        .iter()
+                        .map(|p| workspace.anchor_path(Path::new(p)))
+                        .collect();
+                for path in diff_paths {
+                    let anchored = workspace.anchor_path(Path::new(&path));
+                    if seen_anchored.insert(anchored) {
+                        files_changed.push(path);
+                    }
+                }
+            }
+        }
+
         // The auditor used to see file NAMES only, so it could not tell a
         // correct change from a broken one and blocked on its own
         // uncertainty (val083 ts F1: "Cannot confirm ... without seeing the
         // file" about a `describe` already returning the exact format).
-        let evidence = self.requirements_audit_evidence(&files_changed).await;
-        let messages = build_requirements_audit_prompt(
+        let evidence_outcome = self
+            .requirements_audit_evidence_detailed(&files_changed)
+            .await;
+        let window = if self.config.context_length > 0 {
+            self.config.context_length
+        } else {
+            self.max_context_tokens
+        };
+        let reserve = REQUIREMENTS_AUDIT_MAX_TOKENS.min(window / 2);
+        let prompt_token_budget = (window.saturating_mul(9) / 10).saturating_sub(reserve);
+        let built_prompt = build_requirements_audit_prompt_within(
             instruction,
             &summary,
             &files_changed,
             self.input_census_note.as_deref(),
-            Some(&evidence),
+            Some(&evidence_outcome.text),
+            prompt_token_budget,
         );
+        let messages = built_prompt.messages;
         // Bounded side call (streamed, small output budget, lowered
         // reasoning effort, hard wall cap): sent non-streaming with the
         // session's xhigh/64k settings it sat silent past ngrok's 300 s
@@ -4026,13 +4090,42 @@ impl Agent {
             .map(|c| c.message.content.text_all())
             .unwrap_or_default();
         let audit = parse_requirements_audit(&text);
+        let mut partial_reasons = Vec::new();
+        for reason in evidence_outcome
+            .reasons
+            .iter()
+            .chain(built_prompt.reasons.iter())
+        {
+            if !partial_reasons.contains(reason) {
+                partial_reasons.push(reason.clone());
+            }
+        }
+        if let RequirementsAudit::Unaddressed(ref items) = audit {
+            let unverified_count = items
+                .iter()
+                .filter(|item| {
+                    !audit_finding_is_summary_only(item) && audit_finding_is_unverified(item)
+                })
+                .count();
+            if unverified_count > 0 {
+                partial_reasons.push(format!(
+                    "{unverified_count} finding(s) unverified by auditor"
+                ));
+            }
+        }
         // Visible one-line verdict: the info!/warn! logs below never reach a
         // `run`-mode user, so without this marker the audit is unverifiable.
         // An unparseable answer is no verdict: recorded as NOT performed.
+        // Truncated audit inputs or [UNVERIFIED] auditor findings record as
+        // PARTIAL so clean ✅ is withheld (AGENTS.md Rule 3).
         self.record_requirements_audit(match &audit {
             RequirementsAudit::Unparseable => RequirementsAuditStatus::NotPerformed(
                 "auditor answer unparseable (no AUDIT: verdict line)".to_string(),
             ),
+            other if !partial_reasons.is_empty() => RequirementsAuditStatus::Partial {
+                verdict: other.marker_label(),
+                reasons: partial_reasons,
+            },
             other => RequirementsAuditStatus::Performed(other.marker_label()),
         });
         match audit {
@@ -5087,16 +5180,41 @@ pub(crate) fn final_requirements_audit_status(
     recorded: Option<RequirementsAuditStatus>,
     findings: &[AuditFinding],
 ) -> Option<RequirementsAuditStatus> {
+    let count = |status: FindingStatus| findings.iter().filter(|f| f.status == status).count();
     match recorded {
         Some(RequirementsAuditStatus::Performed(verdict)) if !findings.is_empty() => {
-            let count =
-                |status: FindingStatus| findings.iter().filter(|f| f.status == status).count();
             Some(RequirementsAuditStatus::FindingsLedger {
                 verdict,
                 resolved: count(FindingStatus::Resolved),
                 wontfix: count(FindingStatus::Wontfix),
                 open: count(FindingStatus::Open),
             })
+        }
+        Some(RequirementsAuditStatus::Partial { verdict, reasons }) if !findings.is_empty() => {
+            let resolved = count(FindingStatus::Resolved);
+            let wontfix = count(FindingStatus::Wontfix);
+            let open = count(FindingStatus::Open);
+            if open > 0 {
+                let caveat = if reasons.is_empty() {
+                    format!("{verdict} (PARTIAL)")
+                } else {
+                    format!("{verdict} (PARTIAL — {})", reasons.join("; "))
+                };
+                Some(RequirementsAuditStatus::FindingsLedger {
+                    verdict: caveat,
+                    resolved,
+                    wontfix,
+                    open,
+                })
+            } else {
+                let total = resolved + wontfix;
+                Some(RequirementsAuditStatus::Partial {
+                    verdict: format!(
+                        "all {total} finding(s) closed ({resolved} RESOLVED, {wontfix} WONTFIX; initial verdict: {verdict})"
+                    ),
+                    reasons,
+                })
+            }
         }
         other => other,
     }
@@ -5286,16 +5404,42 @@ pub(crate) struct AuditFileEvidence {
     pub label: String,
     /// Unified diff or file text; empty for a note-only entry.
     pub body: String,
+    /// True when this file's evidence was cut or skipped due to a byte/token
+    /// cap, policy refusal, timeout, or non-NotFound I/O error (`false` on
+    /// `ErrorKind::NotFound` when a file was intentionally deleted).
+    pub truncated: bool,
+    /// Short human reason when `truncated` is true.
+    pub truncation_reason: Option<String>,
 }
 
 impl AuditFileEvidence {
-    fn note(path: &str, label: &str) -> Self {
+    fn missing_note(path: &str, label: &str) -> Self {
         Self {
             path: path.to_string(),
             label: label.to_string(),
             body: String::new(),
+            truncated: false,
+            truncation_reason: None,
         }
     }
+
+    fn truncated_note(path: &str, label: &str, reason: String) -> Self {
+        Self {
+            path: path.to_string(),
+            label: label.to_string(),
+            body: String::new(),
+            truncated: true,
+            truncation_reason: Some(reason),
+        }
+    }
+}
+
+/// Bounded changed-file evidence together with completeness metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedAuditEvidence {
+    pub text: String,
+    pub truncated: bool,
+    pub reasons: Vec<String>,
 }
 
 /// Gather one file's evidence: its `git diff` against `base`, or, when git
@@ -5309,7 +5453,8 @@ async fn audit_file_evidence(
     anchored: &Path,
     time_left: std::time::Duration,
 ) -> AuditFileEvidence {
-    let diff = tokio::time::timeout(
+    let mut git_diff_timed_out = false;
+    let diff = match tokio::time::timeout(
         time_left,
         tokio::process::Command::new("git")
             .sanitized_git(root, GitScope::Internal)
@@ -5320,18 +5465,28 @@ async fn audit_file_evidence(
             .output_grouped(),
     )
     .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|out| out.status.success())
-    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    {
+        Ok(res) => res
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()),
+        Err(_) => {
+            git_diff_timed_out = true;
+            None
+        }
+    };
     if let Some(diff) = diff.as_ref().filter(|d| !d.trim().is_empty()) {
         return AuditFileEvidence {
             path: path.to_string(),
             label: base_label.to_string(),
             body: diff.clone(),
+            truncated: false,
+            truncation_reason: None,
         };
     }
-    let label = if diff.is_some() {
+    let label = if git_diff_timed_out {
+        "current contents: git diff timed out before completion"
+    } else if diff.is_some() {
         "current contents: git shows no tracked change (new or untracked file)"
     } else {
         "current contents: no git base to diff against"
@@ -5340,19 +5495,61 @@ async fn audit_file_evidence(
         Ok(bytes) => {
             let cut = bytes.len().min(REQUIREMENTS_AUDIT_EVIDENCE_MAX_READ_BYTES);
             let mut body = String::from_utf8_lossy(&bytes[..cut]).into_owned();
-            if cut < bytes.len() {
+            let file_cut = cut < bytes.len();
+            let truncated = file_cut || git_diff_timed_out;
+            let truncation_reason = if file_cut {
                 body.push_str(&format!(
                     "\n[not shown: the remaining {} bytes of this file]\n",
                     bytes.len() - cut
                 ));
-            }
+                Some(format!(
+                    "{} truncated at {} bytes ({} bytes omitted)",
+                    crate::safety::source_context::quote_untrusted_label(path),
+                    REQUIREMENTS_AUDIT_EVIDENCE_MAX_READ_BYTES,
+                    bytes.len() - cut
+                ))
+            } else if git_diff_timed_out {
+                body.push_str(
+                    "\n[not shown: git diff timed out; showing current file snapshot only]\n",
+                );
+                Some(format!(
+                    "{} git diff timed out",
+                    crate::safety::source_context::quote_untrusted_label(path)
+                ))
+            } else {
+                None
+            };
             AuditFileEvidence {
                 path: path.to_string(),
                 label: label.to_string(),
                 body,
+                truncated,
+                truncation_reason,
             }
         }
-        Err(_) => AuditFileEvidence::note(path, "not shown: the file does not exist now"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if git_diff_timed_out {
+                AuditFileEvidence::truncated_note(
+                    path,
+                    "not shown: git diff timed out on deleted/absent file",
+                    format!(
+                        "{} git diff timed out before deletion diff could be collected",
+                        crate::safety::source_context::quote_untrusted_label(path)
+                    ),
+                )
+            } else {
+                AuditFileEvidence::missing_note(path, "not shown: the file does not exist now")
+            }
+        }
+        Err(e) => AuditFileEvidence::truncated_note(
+            path,
+            "not shown: could not read file",
+            format!(
+                "{} could not be read ({})",
+                crate::safety::source_context::quote_untrusted_label(path),
+                e.kind()
+            ),
+        ),
     }
 }
 
@@ -5393,70 +5590,311 @@ fn take_lines_within(text: &str, budget: usize) -> (String, usize) {
     (kept, 0)
 }
 
-/// Bound the audit evidence to `cap` measured tokens.
-///
-/// Whole when it fits. Otherwise each file gets a fair share of what is left
-/// (unused share rolls over to the files after it), filled hunk by hunk; the
-/// hunk that does not fit is excerpted from its `@@` line down, and every
-/// cut is marked "not shown" with what was left out.
-pub(crate) fn bound_audit_evidence(files: &[AuditFileEvidence], cap: usize) -> String {
-    use crate::token_count::estimate_content_tokens as tokens;
-    // Room kept for the "not shown" markers a cut appends.
-    const MARKER_RESERVE: usize = 48;
-    let mut out = String::new();
-    let mut remaining = cap;
-    for (i, file) in files.iter().enumerate() {
-        let share = remaining / (files.len() - i);
-        let mut section = format!(
-            "=== {} ({}) ===\n",
-            crate::safety::source_context::quote_untrusted_label(&file.path),
-            file.label
-        );
-        let mut used = tokens(&section);
-        let units = split_evidence_units(&file.body);
-        for (j, unit) in units.iter().enumerate() {
-            let t = tokens(unit);
-            if used + t <= share {
-                section.push_str(unit);
-                used += t;
-                continue;
-            }
-            let (kept, dropped) =
-                take_lines_within(unit, share.saturating_sub(used + MARKER_RESERVE));
-            used += tokens(&kept);
-            section.push_str(&kept);
-            if dropped > 0 {
-                section.push_str(&format!(
-                    "[not shown: {dropped} more line(s) here, over the {cap}-token evidence budget]\n"
-                ));
-            }
-            let rest = units.len() - j - 1;
-            if rest > 0 {
-                section.push_str(&format!(
-                    "[not shown: {rest} more hunk(s) of {}]\n",
-                    crate::safety::source_context::quote_untrusted_label(&file.path)
-                ));
-            }
-            break;
+#[derive(Debug, Clone)]
+struct RenderedAuditSection {
+    header: String,
+    body_lines: Vec<String>,
+    dropped_lines_in_cut_unit: usize,
+    dropped_hunks: usize,
+    quoted_path: String,
+    was_cut: bool,
+}
+
+impl RenderedAuditSection {
+    fn render(&self, cap: usize) -> String {
+        let mut s = self.header.clone();
+        for line in &self.body_lines {
+            s.push_str(line);
         }
-        let mut used = tokens(&section);
-        if used > remaining {
-            section = take_lines_within(&section, remaining).0;
-            used = tokens(&section);
+        if self.was_cut && !s.ends_with('\n') {
+            s.push('\n');
         }
-        remaining = remaining.saturating_sub(used);
-        out.push_str(&section);
+        if self.dropped_lines_in_cut_unit > 0 {
+            s.push_str(&format!(
+                "[not shown: {} more line(s) here, over the {cap}-token evidence budget]\n",
+                self.dropped_lines_in_cut_unit
+            ));
+        }
+        if self.dropped_hunks > 0 {
+            s.push_str(&format!(
+                "[not shown: {} more hunk(s) of {}]\n",
+                self.dropped_hunks, self.quoted_path
+            ));
+        }
+        s
     }
-    // Sums of per-part estimates are not exactly the estimate of the whole;
-    // the cap is on the whole.
-    if tokens(&out) > cap {
-        out = take_lines_within(&out, cap).0;
+}
+
+fn render_all_audit_sections(
+    sections: &[RenderedAuditSection],
+    omitted_tail_files: usize,
+    cap: usize,
+) -> String {
+    let mut out = String::new();
+    for sec in sections {
+        out.push_str(&sec.render(cap));
+    }
+    if omitted_tail_files > 0 {
+        let detailed = format!(
+            "[not shown: {omitted_tail_files} changed file(s) omitted, over the {cap}-token evidence budget]\n"
+        );
+        if sections.is_empty() && crate::token_count::estimate_content_tokens(&detailed) > cap {
+            out.push_str("[not shown: evidence omitted over token cap]\n");
+        } else {
+            out.push_str(&detailed);
+        }
     }
     out
 }
 
-/// Build the bounded audit request. The instruction is truncated at 8k chars —
-/// the audit must stay cheap (one small call per task).
+/// Bound the audit evidence to `cap` measured tokens while ALWAYS preserving
+/// `[not shown: ...]` footer markers when any hunk, line, or file is omitted.
+#[cfg(test)]
+pub(crate) fn bound_audit_evidence(files: &[AuditFileEvidence], cap: usize) -> String {
+    bound_audit_evidence_detailed(files, cap).text
+}
+
+pub(crate) fn bound_audit_evidence_detailed(
+    files: &[AuditFileEvidence],
+    cap: usize,
+) -> BoundedAuditEvidence {
+    use crate::token_count::estimate_content_tokens as tokens;
+    let mut reasons: Vec<String> = Vec::new();
+    for file in files {
+        if let Some(reason) = &file.truncation_reason {
+            if !reasons.contains(reason) {
+                reasons.push(reason.clone());
+            }
+        } else if file.truncated {
+            let generic = format!(
+                "{} evidence was truncated",
+                crate::safety::source_context::quote_untrusted_label(&file.path)
+            );
+            if !reasons.contains(&generic) {
+                reasons.push(generic);
+            }
+        }
+    }
+    if files.is_empty() {
+        return BoundedAuditEvidence {
+            text: String::new(),
+            truncated: false,
+            reasons,
+        };
+    }
+
+    let mut sections: Vec<RenderedAuditSection> = Vec::with_capacity(files.len());
+    let mut omitted_tail_files = 0usize;
+    let mut remaining = cap;
+
+    for (i, file) in files.iter().enumerate() {
+        let share = remaining / (files.len() - i);
+        let quoted_path = crate::safety::source_context::quote_untrusted_label(&file.path);
+        let header = format!("=== {} ({}) ===\n", quoted_path, file.label);
+        let mut sec = RenderedAuditSection {
+            header,
+            body_lines: Vec::new(),
+            dropped_lines_in_cut_unit: 0,
+            dropped_hunks: 0,
+            quoted_path: quoted_path.clone(),
+            was_cut: false,
+        };
+        let mut used = tokens(&sec.header);
+        let units = split_evidence_units(&file.body);
+        for (j, unit) in units.iter().enumerate() {
+            let t = tokens(unit);
+            if used + t <= share {
+                sec.body_lines
+                    .extend(unit.split_inclusive('\n').map(str::to_string));
+                used += t;
+                continue;
+            }
+            let rest = units.len() - j - 1;
+            let unit_line_count = unit.split_inclusive('\n').count();
+            let worst_footer = format!(
+                "[not shown: {unit_line_count} more line(s) here, over the {cap}-token evidence budget]\n{}",
+                if rest > 0 {
+                    format!("[not shown: {rest} more hunk(s) of {quoted_path}]\n")
+                } else {
+                    String::new()
+                }
+            );
+            let footer_reserve = tokens(&worst_footer).saturating_add(8);
+            let (kept, dropped) = take_lines_within(
+                unit,
+                share.saturating_sub(used.saturating_add(footer_reserve)),
+            );
+            sec.body_lines
+                .extend(kept.split_inclusive('\n').map(str::to_string));
+            sec.dropped_lines_in_cut_unit = dropped;
+            sec.dropped_hunks = rest;
+            sec.was_cut = dropped > 0 || rest > 0;
+            break;
+        }
+
+        // Enforce per-file share and remaining budget by shrinking ONLY body
+        // lines from the tail — never slicing off trailing `[not shown: ...]`
+        // footer markers.
+        let target = share.max(tokens(&sec.header));
+        while !sec.body_lines.is_empty() && tokens(&sec.render(cap)) > target.min(remaining) {
+            sec.body_lines.pop();
+            sec.dropped_lines_in_cut_unit += 1;
+            sec.was_cut = true;
+        }
+        while !sec.body_lines.is_empty() && tokens(&sec.render(cap)) > remaining {
+            sec.body_lines.pop();
+            sec.dropped_lines_in_cut_unit += 1;
+            sec.was_cut = true;
+        }
+
+        let rendered_tokens = tokens(&sec.render(cap));
+        if rendered_tokens > remaining {
+            omitted_tail_files = files.len() - i;
+            break;
+        }
+        remaining = remaining.saturating_sub(rendered_tokens);
+        sections.push(sec);
+    }
+
+    // Whole-output pass: BPE calibration across concatenated sections can
+    // exceed the sum of per-section estimates. Shrink body lines from the
+    // largest section (preserving small files and all `[not shown: ...]`
+    // footers); only collapse whole trailing file headers when zero body lines
+    // remain anywhere.
+    loop {
+        let out = render_all_audit_sections(&sections, omitted_tail_files, cap);
+        let measured = tokens(&out);
+        if measured <= cap {
+            break;
+        }
+        if let Some((idx, _)) = sections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.body_lines.is_empty())
+            .max_by_key(|(idx, s)| (s.body_lines.len(), *idx))
+        {
+            let len = sections[idx].body_lines.len();
+            let drop_n = if measured > cap.saturating_add(64) && len > 8 {
+                (len / 8).max(1)
+            } else {
+                1
+            };
+            let new_len = len.saturating_sub(drop_n);
+            sections[idx].body_lines.truncate(new_len);
+            sections[idx].dropped_lines_in_cut_unit += len - new_len;
+            sections[idx].was_cut = true;
+            continue;
+        }
+        if sections.pop().is_some() {
+            omitted_tail_files += 1;
+            continue;
+        }
+        break;
+    }
+
+    let any_section_cut = sections.iter().any(|s| s.was_cut);
+    if any_section_cut || omitted_tail_files > 0 {
+        let budget_reason = format!("changed-file evidence truncated to {cap}-token budget");
+        if !reasons.contains(&budget_reason) {
+            reasons.push(budget_reason);
+        }
+    }
+    let truncated = files.iter().any(|f| f.truncated) || any_section_cut || omitted_tail_files > 0;
+    let text = render_all_audit_sections(&sections, omitted_tail_files, cap);
+    BoundedAuditEvidence {
+        text,
+        truncated,
+        reasons,
+    }
+}
+
+/// Truncate `text` on UTF-8 character/line boundaries so that `text + marker`
+/// measures at most `token_budget` via `estimate_content_tokens`, always
+/// keeping `marker` intact at the end when truncated.
+fn truncate_text_within_tokens_with_marker(
+    text: &str,
+    token_budget: usize,
+    marker: &str,
+) -> (String, bool) {
+    use crate::token_count::estimate_content_tokens as tokens;
+    if tokens(text) <= token_budget {
+        return (text.to_string(), false);
+    }
+    let marker_tokens = tokens(marker);
+    if token_budget <= marker_tokens {
+        return (marker.trim_start_matches('\n').to_string(), true);
+    }
+    let body_budget = token_budget.saturating_sub(marker_tokens);
+    let char_indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if char_indices.is_empty() {
+        return (String::new(), false);
+    }
+    let mut lo = 0usize;
+    let mut hi = char_indices.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let byte_end = if mid >= char_indices.len() {
+            text.len()
+        } else {
+            char_indices[mid]
+        };
+        let candidate = format!("{}{marker}", &text[..byte_end]);
+        if tokens(&candidate) <= token_budget && tokens(&text[..byte_end]) <= body_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let byte_end = if lo >= char_indices.len() {
+        text.len()
+    } else {
+        char_indices[lo]
+    };
+    (format!("{}{marker}", &text[..byte_end]), true)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BuiltRequirementsAuditPrompt {
+    pub messages: Vec<Message>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub instruction_truncated: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub summary_truncated: bool,
+    #[allow(dead_code)]
+    pub census_truncated: bool,
+    #[allow(dead_code)]
+    pub evidence_truncated: bool,
+    pub reasons: Vec<String>,
+}
+
+const REQUIREMENTS_AUDIT_SYSTEM_PROMPT: &str =
+    "You are a hostile test designer reviewing an autonomous coding agent's work. \
+     You did NOT write this code and owe it nothing — a model asked to confirm its own \
+     checklist rationalizes; your job is to attack. Find the ways a hidden verifier \
+     would still fail this submission. Prioritize:\n\
+     - input census fields the deliverable (output files, code) needed but never consumed\n\
+     - leaks of input-side sensitive identifiers (private/secret/internal naming) into outputs\n\
+     - implicit conventions: exact filenames, rounding rules, units, sort orders, trailing details\n\
+     - edge cases the instruction implies that the code does not handle\n\
+     For each plausible failure, one line, tagged with its category, with the evidence \
+     that grounds it:\n\
+     - UNADDRESSED [DELIVERABLE]: <what fails in the code/output files> — <the evidence line you saw, naming the file>\n\
+     - UNADDRESSED [UNVERIFIED]: <a failure you suspect but the evidence does not show> — <what you would need to see>\n\
+     - UNADDRESSED [SUMMARY]: <a problem only in the WORDING of the agent's final summary \
+     (a file listed twice, the summary omits or misstates something the files get right)> — <evidence>\n\
+     Use [DELIVERABLE] only for what a hidden verifier could observe in the files or their \
+     behavior AND the evidence shows; everything about the summary text is [SUMMARY]. The \
+     evidence is the diff of the changed files (or their current contents): read it before \
+     judging behavior, and do not report what it shows is already correct. When the part \
+     you need is not in the evidence (marked not shown, or absent), tag the finding \
+     [UNVERIFIED] instead of guessing. Only [DELIVERABLE] findings block completion; \
+     [UNVERIFIED] and [SUMMARY] findings are reported and never block. End with a final \
+     verdict line exactly `AUDIT: ALL ADDRESSED` (nothing a hidden test would plausibly \
+     check is unhandled) or `AUDIT: UNADDRESSED <n>`.";
+
+/// Build the audit request without arbitrary fixed-char cuts; keeps full
+/// `instruction` and `summary` whenever they fit `prompt_token_budget`.
+#[cfg(test)]
 fn build_requirements_audit_prompt(
     instruction: &str,
     summary: &str,
@@ -5464,66 +5902,176 @@ fn build_requirements_audit_prompt(
     census: Option<&str>,
     evidence: Option<&str>,
 ) -> Vec<Message> {
-    let instruction = crate::agent::tool_dispatch::truncate_chars(instruction, 8_000);
-    let summary = crate::agent::tool_dispatch::truncate_chars(summary, 4_000);
+    build_requirements_audit_prompt_within(
+        instruction,
+        summary,
+        files_changed,
+        census,
+        evidence,
+        usize::MAX,
+    )
+    .messages
+}
+
+pub(crate) fn build_requirements_audit_prompt_within(
+    instruction: &str,
+    summary: &str,
+    files_changed: &[String],
+    census: Option<&str>,
+    evidence: Option<&str>,
+    prompt_token_budget: usize,
+) -> BuiltRequirementsAuditPrompt {
+    use crate::token_count::estimate_content_tokens as tokens;
+    const MESSAGE_FRAMING_RESERVE: usize = 32;
+
     let files = if files_changed.is_empty() {
         "(none)".to_string()
     } else {
         files_changed.join(", ")
     };
-    let census_block = census
-        .map(|c| {
-            format!(
-                "\n\nEnvironment input census (deterministic, extracted by the harness — grade \
-             against this, not the instruction alone):\n{c}\n\nThe census is the agent's \
-             working-notes inventory of the input, not a checklist for its summary: a census \
-             field is a finding only when the DELIVERABLE (the output files or code) fails to \
-             consume a field the task depends on. A field missing from the agent's summary \
-             text is never, by itself, a finding."
-            )
-        })
-        .unwrap_or_default();
-    let evidence_block = match evidence.map(str::trim).filter(|e| !e.is_empty()) {
-        Some(evidence) => format!(
+    let render_census = |c: &str| {
+        format!(
+            "\n\nEnvironment input census (deterministic, extracted by the harness — grade \
+         against this, not the instruction alone):\n{c}\n\nThe census is the agent's \
+         working-notes inventory of the input, not a checklist for its summary: a census \
+         field is a finding only when the DELIVERABLE (the output files or code) fails to \
+         consume a field the task depends on. A field missing from the agent's summary \
+         text is never, by itself, a finding."
+        )
+    };
+    let render_evidence = |ev: Option<&str>| match ev.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(ev) => format!(
             "Evidence — the changed files as they stand now: a diff against the task's start \
              where git has one, otherwise current contents. Bounded to \
              {REQUIREMENTS_AUDIT_EVIDENCE_MAX_TOKENS} tokens; parts cut for size are marked \
-             \"not shown\":\n{evidence}"
+             \"not shown\":\n{ev}"
         ),
         None => "Evidence: none — no file contents could be gathered, so any claim about \
                  file behavior is [UNVERIFIED]."
             .to_string(),
     };
-    vec![
-        Message::system(
-            "You are a hostile test designer reviewing an autonomous coding agent's work. \
-             You did NOT write this code and owe it nothing — a model asked to confirm its own \
-             checklist rationalizes; your job is to attack. Find the ways a hidden verifier \
-             would still fail this submission. Prioritize:\n\
-             - input census fields the deliverable (output files, code) needed but never consumed\n\
-             - leaks of input-side sensitive identifiers (private/secret/internal naming) into outputs\n\
-             - implicit conventions: exact filenames, rounding rules, units, sort orders, trailing details\n\
-             - edge cases the instruction implies that the code does not handle\n\
-             For each plausible failure, one line, tagged with its category, with the evidence \
-             that grounds it:\n\
-             - UNADDRESSED [DELIVERABLE]: <what fails in the code/output files> — <the evidence line you saw, naming the file>\n\
-             - UNADDRESSED [UNVERIFIED]: <a failure you suspect but the evidence does not show> — <what you would need to see>\n\
-             - UNADDRESSED [SUMMARY]: <a problem only in the WORDING of the agent's final summary \
-             (a file listed twice, the summary omits or misstates something the files get right)> — <evidence>\n\
-             Use [DELIVERABLE] only for what a hidden verifier could observe in the files or their \
-             behavior AND the evidence shows; everything about the summary text is [SUMMARY]. The \
-             evidence is the diff of the changed files (or their current contents): read it before \
-             judging behavior, and do not report what it shows is already correct. When the part \
-             you need is not in the evidence (marked not shown, or absent), tag the finding \
-             [UNVERIFIED] instead of guessing. Only [DELIVERABLE] findings block completion; \
-             [UNVERIFIED] and [SUMMARY] findings are reported and never block. End with a final \
-             verdict line exactly `AUDIT: ALL ADDRESSED` (nothing a hidden test would plausibly \
-             check is unhandled) or `AUDIT: UNADDRESSED <n>`.",
-        ),
-        Message::user(format!(
-            "Task instruction:\n{instruction}\n\nAgent's final summary:\n{summary}\n\nFiles changed: {files}{census_block}\n\n{evidence_block}"
-        )),
-    ]
+    let compose_user = |inst: &str, sum: &str, cen: Option<&str>, ev: Option<&str>| {
+        let census_block = cen.map(&render_census).unwrap_or_default();
+        let evidence_block = render_evidence(ev);
+        format!(
+            "Task instruction:\n{inst}\n\nAgent's final summary:\n{sum}\n\nFiles changed: {files}{census_block}\n\n{evidence_block}"
+        )
+    };
+    let system_tokens = tokens(REQUIREMENTS_AUDIT_SYSTEM_PROMPT);
+    let measure = |inst: &str, sum: &str, cen: Option<&str>, ev: Option<&str>| {
+        system_tokens
+            .saturating_add(tokens(&compose_user(inst, sum, cen, ev)))
+            .saturating_add(MESSAGE_FRAMING_RESERVE)
+    };
+
+    let mut inst = instruction.to_string();
+    let mut sum = summary.to_string();
+    let mut cen = census.map(str::to_string);
+    let mut ev = evidence.map(str::to_string);
+    let mut instruction_truncated = false;
+    let mut summary_truncated = false;
+    let mut census_truncated = false;
+    let mut evidence_truncated = false;
+    let mut reasons = Vec::new();
+
+    if measure(&inst, &sum, cen.as_deref(), ev.as_deref()) > prompt_token_budget {
+        // 1. Trim summary first so task specification and file diffs survive intact.
+        let without_sum = measure(&inst, "", cen.as_deref(), ev.as_deref());
+        let sum_budget = prompt_token_budget.saturating_sub(without_sum);
+        let (new_sum, cut) = truncate_text_within_tokens_with_marker(
+            &sum,
+            sum_budget,
+            "\n[not shown: agent summary truncated to fit audit context window]",
+        );
+        if cut {
+            sum = new_sum;
+            if measure(&inst, &sum, cen.as_deref(), ev.as_deref()) > prompt_token_budget
+                && sum_budget == 0
+            {
+                sum.clear();
+            }
+            summary_truncated = true;
+            reasons.push("agent summary truncated to fit audit context window".to_string());
+        }
+    }
+
+    if measure(&inst, &sum, cen.as_deref(), ev.as_deref()) > prompt_token_budget {
+        // 2. Trim evidence next while keeping explicit `[not shown: ...]` marker
+        // (counting the `Some(...)` evidence section header in `without_ev`).
+        if let Some(current_ev) = ev.take() {
+            let without_ev = measure(&inst, &sum, cen.as_deref(), Some(" "));
+            let ev_budget = prompt_token_budget.saturating_sub(without_ev);
+            let (new_ev, cut) = truncate_text_within_tokens_with_marker(
+                &current_ev,
+                ev_budget,
+                "\n[not shown: changed-file evidence truncated to fit audit context window]\n",
+            );
+            if measure(&inst, &sum, cen.as_deref(), Some(&new_ev)) <= prompt_token_budget {
+                ev = Some(new_ev);
+            } else {
+                // Even the section wrapper + marker exceeds budget; fall back to `None` note.
+                ev = None;
+            }
+            if cut || ev.is_none() {
+                evidence_truncated = true;
+                reasons.push(
+                    "changed-file evidence truncated to fit audit context window".to_string(),
+                );
+            }
+        }
+    }
+
+    if measure(&inst, &sum, cen.as_deref(), ev.as_deref()) > prompt_token_budget {
+        // 3. Trim census if still above budget (counting the `Some(...)` census header).
+        if let Some(current_cen) = cen.take() {
+            let without_cen = measure(&inst, &sum, Some(" "), ev.as_deref());
+            let cen_budget = prompt_token_budget.saturating_sub(without_cen);
+            let (new_cen, cut) = truncate_text_within_tokens_with_marker(
+                &current_cen,
+                cen_budget,
+                "\n[not shown: input census truncated to fit audit context window]",
+            );
+            if measure(&inst, &sum, Some(&new_cen), ev.as_deref()) <= prompt_token_budget {
+                cen = Some(new_cen);
+            } else {
+                cen = None;
+            }
+            if cut || cen.is_none() {
+                census_truncated = true;
+                reasons.push("input census truncated to fit audit context window".to_string());
+            }
+        }
+    }
+
+    if measure(&inst, &sum, cen.as_deref(), ev.as_deref()) > prompt_token_budget {
+        // 4. Trim task instruction last, only when the specification itself
+        // exceeds the remaining context window.
+        let without_inst = measure("", &sum, cen.as_deref(), ev.as_deref());
+        let inst_budget = prompt_token_budget.saturating_sub(without_inst);
+        let (new_inst, cut) = truncate_text_within_tokens_with_marker(
+            &inst,
+            inst_budget,
+            "\n[not shown: task instruction truncated to fit audit context window]",
+        );
+        if cut {
+            inst = new_inst;
+            instruction_truncated = true;
+            reasons.push("task instruction truncated to fit audit context window".to_string());
+        }
+    }
+
+    let user = compose_user(&inst, &sum, cen.as_deref(), ev.as_deref());
+    BuiltRequirementsAuditPrompt {
+        messages: vec![
+            Message::system(REQUIREMENTS_AUDIT_SYSTEM_PROMPT),
+            Message::user(user),
+        ],
+        instruction_truncated,
+        summary_truncated,
+        census_truncated,
+        evidence_truncated,
+        reasons,
+    }
 }
 
 /// Paths touched by commits in `<baseline>..HEAD` under `root`: the commits

@@ -563,6 +563,7 @@ async fn test_e2e_evolve_with_unreachable_endpoint() {
             model: "test-model".to_string(),
             api_key: None,
             max_tokens: 1024,
+            context_length: 32_768,
             temperature: 0.0,
         },
     };

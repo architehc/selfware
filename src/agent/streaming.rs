@@ -97,12 +97,22 @@ const SUPPRESSED_TAGS: &[(&str, &str)] = &[
     ("<|tool_calls_begin|>", "<|tool_calls_end|>"),
     ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
     ("<|tool_call_begin|>", "<|tool_call_end|>"),
+    // FunctionGemma / Gemma 3-4 function calls & reasoning blocks.
+    ("<start_function_call>", "<end_function_call>"),
+    ("<thought>", "</thought>"),
+    // Llama 3 python_tag tool calls & Mistral [TOOL_CALLS] sections.
+    ("<|python_tag|>", "<|eom_id|>"),
+    ("[TOOL_CALLS]", "[/TOOL_CALLS]"),
 ];
 
 /// Whether a [`SUPPRESSED_TAGS`] index is a reasoning region (its inner text
 /// is reasoning, not a tool call).
 fn is_think_tag(idx: usize) -> bool {
     matches!(idx, 2..=4)
+        || matches!(
+            SUPPRESSED_TAGS.get(idx),
+            Some(&(open, _)) if open == "<thought>"
+        )
 }
 
 /// Wrapper / closing tokens that carry nothing displayable on their own and
@@ -117,6 +127,7 @@ const STRAY_MARKUP: &[&str] = &[
     "</function>",
     "</think>",
     "</thinking>",
+    "</thought>",
     "<channel|>",
     "<|close|>tools",
     "<|close|>call",
@@ -131,6 +142,9 @@ const STRAY_MARKUP: &[&str] = &[
     "<|tool_calls_end|>",
     "<｜tool▁call▁end｜>",
     "<|tool_call_end|>",
+    "<end_function_call>",
+    "<|eom_id|>",
+    "[/TOOL_CALLS]",
 ];
 
 /// Find the earliest opening tag from `SUPPRESSED_TAGS` in `buf`.
@@ -288,6 +302,18 @@ fn extract_display_name(xml: &str) -> Option<String> {
             }
         }
     }
+    // FunctionGemma: <start_function_call>call:tool_name{...}<end_function_call>
+    if let Some(pos) = xml.find("call:") {
+        let after = &xml[pos + "call:".len()..];
+        let candidate = after
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+            .next()
+            .unwrap_or("");
+        if !candidate.is_empty() {
+            return Some(candidate.to_string());
+        }
+    }
     Agent::extract_tool_name(xml)
 }
 
@@ -407,6 +433,7 @@ impl StreamDisplayFilter {
         if self.inside.is_none() {
             Self::push_text(&mut out, &self.buf);
         }
+        self.inside = None;
         self.buf.clear();
         out
     }
@@ -508,7 +535,7 @@ impl TextProse {
 /// Print rendered prose lines to a (possibly raw-mode) terminal.
 fn print_prose(rendered: &str) {
     use std::io::Write;
-    if rendered.is_empty() {
+    if rendered.is_empty() || output::should_suppress_output() {
         return;
     }
     // Replace \n with \r\n so every newline resets to col 0
@@ -1633,6 +1660,24 @@ impl Agent {
         let provider_explained_itself = captured_finish_reason.is_some();
 
         if let Some(slot) = meta_out {
+            let ledger_floor_verified = self
+                .client
+                .usage_attempts()
+                .last()
+                .and_then(|a| a.prompt_floor_verified);
+            let prompt_floor_verified = ledger_floor_verified.or_else(|| {
+                let reported_p = captured_prompt_tokens.filter(|&p| p > 0)? as usize;
+                let floor = crate::api::types::expected_prompt_floor_for(prompt_tokens_estimate)?;
+                let ok = reported_p >= floor;
+                if !ok {
+                    warn!(
+                        reported_prompt_tokens = reported_p,
+                        expected_prompt_floor = floor,
+                        "Streaming response failed prompt-floor verification"
+                    );
+                }
+                Some(ok)
+            });
             *slot = crate::api::types::ChatMetadata {
                 request_body: request_meta.request_body,
                 elapsed_ms: whole_call_ms,
@@ -1644,6 +1689,10 @@ impl Agent {
                 cost: captured_cost,
                 accounted_usage: None,
                 logprobs: captured_logprobs,
+                requested_max_tokens: request_meta.requested_max_tokens,
+                effective_max_tokens: request_meta.effective_max_tokens,
+                max_tokens_clamped: request_meta.max_tokens_clamped,
+                prompt_floor_verified,
             };
         }
 

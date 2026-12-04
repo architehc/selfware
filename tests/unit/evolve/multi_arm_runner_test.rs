@@ -367,7 +367,7 @@ mod quarantined {
             "[package]\nname = \"cand\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
         )
         .unwrap();
-        std::fs::write(repo.join("src/lib.rs"), lib_rs(800, true)).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), lib_rs(850, true)).unwrap();
         std::fs::write(
             repo.join("examples/bench.rs"),
             "fn main() { cand::work(); }\n",
@@ -423,20 +423,24 @@ mod quarantined {
         };
         // Needs rustc's machine-applicable `&` to compile.
         let needs_repair =
-            lib_rs(200, true) + "pub fn uses_take() -> usize { let s = String::new(); take(s) }\n";
+            lib_rs(300, true) + "pub fn uses_take() -> usize { let s = String::new(); take(s) }\n";
         let arms = vec![
-            lib_arm("fast", lib_rs(20, true)),
+            lib_arm("fast", lib_rs(10, true)),
             lib_arm("repaired", needs_repair),
-            lib_arm("regresses", lib_rs(20, false)),
+            lib_arm("regresses", lib_rs(10, false)),
             lib_arm("syntax", "pub fn broken( {".into()),
         ];
         let config = MultiArmConfig {
             consensus_threshold: 2,
             replicates: 2,
             bench_command: Some(
-                ["cargo", "run", "--quiet", "--offline", "--example", "bench"]
-                    .map(String::from)
-                    .to_vec(),
+                [
+                    "sh",
+                    "-c",
+                    "if [ -x \"$CARGO_TARGET_DIR/debug/examples/bench\" ]; then exec \"$CARGO_TARGET_DIR/debug/examples/bench\"; else exec cargo run --quiet --offline --example bench; fi",
+                ]
+                .map(String::from)
+                .to_vec(),
             ),
             parallel: 2,
             step_timeout: Duration::from_secs(300),

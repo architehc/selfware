@@ -291,6 +291,14 @@ async fn apply_sed_substitution(file: &str, sub: &SedSubstitution) -> anyhow::Re
         "stderr": "",
         "stdout_pagination": {"offset":0,"limit":10000,"total_chars":0,"has_more":false},
         "stderr_pagination": {"offset":0,"limit":10000,"total_chars":0,"has_more":false},
+        "truncated": false,
+        "capture_truncated": false,
+        "stdout_capture_truncated": false,
+        "stderr_capture_truncated": false,
+        "stdout_total_bytes": 0_u64,
+        "stderr_total_bytes": 0_u64,
+        "stdout_omitted_bytes": 0_u64,
+        "stderr_omitted_bytes": 0_u64,
         "duration_ms": 0,
         "timed_out": false,
         "intercepted": true,
@@ -347,23 +355,42 @@ const MAX_CAPTURE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 
 /// Read a child pipe to EOF, keeping at most `MAX_CAPTURE_BYTES` in memory while
 /// still consuming the rest so the process isn't blocked on a full pipe.
-async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
+///
+/// Shares incremental progress via `partial` so even if an escaped descendant holds
+/// the pipe open past `DRAIN_AFTER_KILL` and the drain task is aborted, captured
+/// bytes and `total_bytes` survive intact.
+async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    partial: std::sync::Arc<std::sync::Mutex<crate::tools::process_guard::DrainStats>>,
+) -> crate::tools::process_guard::DrainStats {
     use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if buf.len() < MAX_CAPTURE_BYTES {
-                    let take = n.min(MAX_CAPTURE_BYTES - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
+                if let Ok(mut guard) = partial.lock() {
+                    guard.1 = guard.1.saturating_add(n as u64);
+                    if guard.0.len() < MAX_CAPTURE_BYTES {
+                        let take = n.min(MAX_CAPTURE_BYTES - guard.0.len());
+                        guard.0.extend_from_slice(&chunk[..take]);
+                    }
+                    guard.2 = guard.1 > MAX_CAPTURE_BYTES as u64;
                 }
                 // Beyond the cap: keep reading to drain the pipe, discard excess.
             }
         }
     }
-    buf
+    take_partial_drain(&partial)
+}
+
+fn take_partial_drain(
+    partial: &std::sync::Mutex<crate::tools::process_guard::DrainStats>,
+) -> crate::tools::process_guard::DrainStats {
+    match partial.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    }
 }
 
 /// Reject mount-spec delimiters (`:` outside a Windows drive prefix, `,`, `"`,
@@ -766,16 +793,20 @@ impl Tool for ShellExec {
         // deadlock on a full pipe or OOM the agent with unbounded output.
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
+        let stdout_partial = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0_u64, false)));
+        let stderr_partial = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0_u64, false)));
+        let stdout_partial_task = std::sync::Arc::clone(&stdout_partial);
+        let stderr_partial_task = std::sync::Arc::clone(&stderr_partial);
         let mut stdout_task = tokio::spawn(async move {
             match stdout_pipe {
-                Some(s) => drain_capped(s).await,
-                None => Vec::new(),
+                Some(s) => drain_capped(s, stdout_partial_task).await,
+                None => (Vec::new(), 0_u64, false),
             }
         });
         let mut stderr_task = tokio::spawn(async move {
             match stderr_pipe {
-                Some(s) => drain_capped(s).await,
-                None => Vec::new(),
+                Some(s) => drain_capped(s, stderr_partial_task).await,
+                None => (Vec::new(), 0_u64, false),
             }
         });
 
@@ -812,10 +843,13 @@ impl Tool for ShellExec {
         // Each drain has its own result slot (shared helper with
         // `run_command_bounded`): output a drain ALREADY captured survives a
         // timeout of the other one instead of being discarded with it.
-        let (stdout_bytes, stderr_bytes) = {
-            use crate::tools::process_guard::{collect_drains_until, DRAIN_AFTER_KILL};
-            let mut stdout_slot: Option<Vec<u8>> = None;
-            let mut stderr_slot: Option<Vec<u8>> = None;
+        let (
+            (stdout_bytes, stdout_total_bytes, stdout_capture_truncated),
+            (stderr_bytes, stderr_total_bytes, stderr_capture_truncated),
+        ) = {
+            use crate::tools::process_guard::{collect_drains_until, DrainStats, DRAIN_AFTER_KILL};
+            let mut stdout_slot: Option<DrainStats> = None;
+            let mut stderr_slot: Option<DrainStats> = None;
             collect_drains_until(
                 tokio::time::Instant::from_std(deadline),
                 (&mut stdout_task, &mut stdout_slot),
@@ -836,9 +870,13 @@ impl Tool for ShellExec {
                 .await;
                 if stdout_slot.is_none() {
                     stdout_task.abort();
+                    let (buf, total, cap_trunc) = take_partial_drain(&stdout_partial);
+                    stdout_slot = Some((buf, total, cap_trunc));
                 }
                 if stderr_slot.is_none() {
                     stderr_task.abort();
+                    let (buf, total, cap_trunc) = take_partial_drain(&stderr_partial);
+                    stderr_slot = Some((buf, total, cap_trunc));
                 }
             }
             (
@@ -846,6 +884,8 @@ impl Tool for ShellExec {
                 stderr_slot.unwrap_or_default(),
             )
         };
+        let stdout_omitted_bytes = stdout_total_bytes.saturating_sub(stdout_bytes.len() as u64);
+        let stderr_omitted_bytes = stderr_total_bytes.saturating_sub(stderr_bytes.len() as u64);
         let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
         let stderr = if timed_out {
             // Keep whatever stderr was captured before the kill, then the
@@ -879,10 +919,16 @@ impl Tool for ShellExec {
             status.code().unwrap_or(-1)
         };
 
-        let (stdout_page, stdout_pagination) =
+        let (stdout_page, mut stdout_pagination) =
             super::truncate_with_pagination(&stdout, args.output_offset, args.output_limit);
-        let (stderr_page, stderr_pagination) =
+        stdout_pagination.capture_truncated = stdout_capture_truncated;
+        let (stderr_page, mut stderr_pagination) =
             super::truncate_with_pagination(&stderr, args.output_offset, args.output_limit);
+        stderr_pagination.capture_truncated = stderr_capture_truncated;
+
+        let capture_truncated = stdout_capture_truncated || stderr_capture_truncated;
+        let truncated =
+            stdout_pagination.has_more || stderr_pagination.has_more || capture_truncated;
 
         pg_guard.disarm();
 
@@ -892,6 +938,14 @@ impl Tool for ShellExec {
             "stderr": stderr_page,
             "stdout_pagination": stdout_pagination,
             "stderr_pagination": stderr_pagination,
+            "truncated": truncated,
+            "capture_truncated": capture_truncated,
+            "stdout_capture_truncated": stdout_capture_truncated,
+            "stderr_capture_truncated": stderr_capture_truncated,
+            "stdout_total_bytes": stdout_total_bytes,
+            "stderr_total_bytes": stderr_total_bytes,
+            "stdout_omitted_bytes": stdout_omitted_bytes,
+            "stderr_omitted_bytes": stderr_omitted_bytes,
             "duration_ms": duration_ms,
             "timed_out": timed_out
         }))

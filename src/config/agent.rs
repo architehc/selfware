@@ -146,6 +146,11 @@ pub struct AgentConfig {
     /// retrying would burn another full cap window.
     #[serde(default)]
     pub max_call_secs: Option<u64>,
+
+    /// Maximum subagent recursion depth (`0` disables nested subagent spawning;
+    /// default `2` allows root -> subagent -> grandchild).
+    #[serde(default = "default_max_subagent_depth")]
+    pub max_subagent_depth: usize,
 }
 
 impl Default for AgentConfig {
@@ -176,6 +181,7 @@ impl Default for AgentConfig {
             max_wall_secs: None,
             max_cost_usd: None,
             max_call_secs: None,
+            max_subagent_depth: default_max_subagent_depth(),
         }
     }
 }
@@ -215,6 +221,9 @@ pub fn default_compression_detail() -> String {
 }
 pub fn default_prompt_profile() -> String {
     "default".to_string()
+}
+pub fn default_max_subagent_depth() -> usize {
+    2
 }
 
 #[cfg(test)]

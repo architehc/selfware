@@ -869,12 +869,22 @@ impl Agent {
         agent.loop_control = restored_loop;
         agent.current_checkpoint = Some(checkpoint.clone());
         agent.checkpoint_manager = Some(checkpoint_manager);
-        if agent.messages.len() > 80 {
-            let metrics = agent.compact_micro();
+        agent.sync_path_key_root();
+        agent.compressor.observe_work(&agent.messages);
+        if crate::token_count::estimate_messages_tokens(&agent.messages) > agent.max_context_tokens
+            || agent.compressor.over_message_cap(&agent.messages)
+        {
+            agent.trim_message_history();
+            if agent.compressor.over_message_cap(&agent.messages) {
+                agent.messages = agent
+                    .compressor
+                    .hard_compress_with_task(&agent.messages, agent.current_task_text());
+            }
             info!(
-                "Compacted large restored history on resume ({} msgs): {}",
+                "Trimmed oversized restored history on resume ({} msgs, ~{} tokens, budget {})",
                 agent.messages.len(),
-                metrics.summary()
+                agent.estimate_messages_tokens(),
+                agent.max_context_tokens
             );
         }
         // Restore the cumulative budget so the wall-clock / token caps continue
@@ -1945,6 +1955,17 @@ impl Agent {
         // Save in background
         tokio::spawn(async move {
             match store.store(&records).await {
+                Ok(result) if !result.errors.is_empty() => {
+                    tracing::warn!(
+                        error_count = result.errors.len(),
+                        stored = result.stored,
+                        errors = ?result.errors,
+                        "Memory consolidation completed with {} error(s) ({} of {} tool calls stored)",
+                        result.errors.len(),
+                        result.stored,
+                        item_count
+                    );
+                }
                 Ok(result) => {
                     tracing::info!(
                         "Consolidated {} tool calls into {} records",

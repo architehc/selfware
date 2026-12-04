@@ -207,3 +207,60 @@ fn selfware_design_and_local_bundled_cards_pass_validation() {
         262_144
     );
 }
+
+#[test]
+fn functiongemma_cards_enable_native_fc_and_low_temp_end_to_end() {
+    for card_name in ["local-bundled", "local-functiongemma-270m"] {
+        let card = find_card(card_name).expect(card_name);
+        assert!(
+            card.native_function_calling,
+            "{card_name} must enable native_function_calling"
+        );
+        assert!(
+            (card.temperature - 0.1).abs() < f32::EPSILON,
+            "{card_name} temperature must be 0.1, got {}",
+            card.temperature
+        );
+
+        let rendered = card.render_config(None, None).unwrap();
+        crate::config::Config::validate_generated_toml(&rendered).unwrap();
+        let cfg: crate::config::Config = toml::from_str(&rendered).unwrap();
+        assert!(cfg.agent.native_function_calling);
+        assert!((cfg.temperature - 0.1).abs() < f32::EPSILON);
+
+        let tools = Some(vec![crate::api::types::ToolDefinition {
+            def_type: "function".to_string(),
+            function: crate::api::types::FunctionDefinition {
+                name: "select_endpoint".to_string(),
+                description: "Select endpoint".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "candidate_index": { "type": "integer" } }
+                }),
+            },
+        }]);
+        let mut body = serde_json::json!({ "model": cfg.model });
+        crate::api::tool_calling::attach_tools(
+            &mut body,
+            &tools,
+            cfg.agent.native_function_calling,
+        );
+        let attached = body["tools"]
+            .as_array()
+            .expect("native FC must attach tools");
+        assert_eq!(attached.len(), 1);
+
+        let prompt = crate::engine::native_server::format_chat_prompt_for_arch(
+            "gemma3",
+            &[crate::engine::native_server::NativeChatMessage::new(
+                "user",
+                "Pick best endpoint",
+            )],
+            Some(&body["tools"]),
+        );
+        assert!(
+            prompt.contains("<start_function_declaration>"),
+            "gemma3 prompt must include FunctionGemma declarations when tools attached:\n{prompt}"
+        );
+    }
+}

@@ -427,7 +427,7 @@ pub async fn unpack_with_options(scan_only: bool) -> Result<Option<Config>> {
 /// defaults — decides "unconfigured": a user whose config legitimately
 /// matches the shipped defaults (e.g. the README OpenRouter block) must not
 /// have it hijacked back to localhost by a locally-detected backend.
-fn provenance_is_user_set(config: &Config, key: &str) -> bool {
+pub(crate) fn provenance_is_user_set(config: &Config, key: &str) -> bool {
     matches!(
         config.sources.get(key),
         Some(super::provenance::ConfigSource::ConfigFile(_))
@@ -499,7 +499,15 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
                 "  {} Starting bundled local inference engine (llama-server + local GGUF)...",
                 "⟳".cyan()
             );
-            match crate::boot::model::ensure_background_boot_server().await {
+            let user_explicit_ctx = provenance_is_user_set(config, "context_length");
+            let requested_ctx = user_explicit_ctx.then_some(config.context_length);
+            match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
+                None,
+                requested_ctx,
+                user_explicit_ctx,
+            )
+            .await
+            {
                 Ok(_)
                     if crate::boot::model::active_boot_server_kind()
                         != Some(crate::engine::EngineKind::StubHarness) =>
@@ -531,10 +539,18 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
         let cfg = AutoConfigurator::new(&best.endpoint, None);
         let detected = cfg.generate_config(&best.model).await?;
 
+        let user_set_context_length = provenance_is_user_set(config, "context_length");
+        let user_set_max_tokens = provenance_is_user_set(config, "max_tokens");
+        let user_set_token_budget = provenance_is_user_set(config, "agent.token_budget");
+
         config.endpoint = detected.endpoint;
         config.model = detected.model;
-        config.max_tokens = detected.max_tokens;
-        config.context_length = detected.context_length;
+        if !user_set_max_tokens {
+            config.max_tokens = detected.max_tokens;
+        }
+        if !user_set_context_length {
+            config.context_length = detected.context_length;
+        }
         config.temperature = detected.temperature;
 
         // Respect user-set concurrency provenance rather than wholesale overwrite
@@ -551,7 +567,9 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
 
         config.agent.native_function_calling = detected.agent.native_function_calling;
         config.agent.streaming = detected.agent.streaming;
-        config.agent.token_budget = detected.agent.token_budget;
+        if !user_set_token_budget {
+            config.agent.token_budget = detected.agent.token_budget;
+        }
         config.extra_body = detected.extra_body.clone();
 
         // Bug fix: record auto-config provenance so `selfware config show`
@@ -560,16 +578,30 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
         for key in [
             "endpoint",
             "model",
-            "max_tokens",
-            "context_length",
             "temperature",
             "agent.native_function_calling",
             "agent.streaming",
-            "agent.token_budget",
         ] {
             config
                 .sources
                 .set(key, super::provenance::ConfigSource::AutoConfig);
+        }
+        if !user_set_max_tokens {
+            config
+                .sources
+                .set("max_tokens", super::provenance::ConfigSource::AutoConfig);
+        }
+        if !user_set_context_length {
+            config.sources.set(
+                "context_length",
+                super::provenance::ConfigSource::AutoConfig,
+            );
+        }
+        if !user_set_token_budget {
+            config.sources.set(
+                "agent.token_budget",
+                super::provenance::ConfigSource::AutoConfig,
+            );
         }
         let any_concurrency_user_set = user_set_concurrency
             || provenance_is_user_set(config, "concurrency.max_streams")
@@ -708,11 +740,13 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
         config
             .sources
             .set("model", super::provenance::ConfigSource::AutoConfig);
-        config.context_length = top.model.context_length as usize;
-        config.sources.set(
-            "context_length",
-            super::provenance::ConfigSource::AutoConfig,
-        );
+        if !provenance_is_user_set(config, "context_length") {
+            config.context_length = top.model.context_length as usize;
+            config.sources.set(
+                "context_length",
+                super::provenance::ConfigSource::AutoConfig,
+            );
+        }
         let (clamped_max_tokens, fallback_budget) = clamp_hardware_fallback_budgets(
             config.context_length,
             config.max_tokens,

@@ -5,7 +5,7 @@ name: test_workflow
 
 agents:
   test_agent:
-    model: claude-sonnet-4
+    model: default
     role: tester
     instruction: Run tests
 

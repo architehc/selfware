@@ -22,19 +22,7 @@ use super::view::{agent_color, render_summary_table, AgentLine, MultiChatView};
 
 /// Parse a user-supplied role name into an [`AgentRole`].
 fn parse_agent_role(role_str: &str) -> Option<AgentRole> {
-    match role_str.trim().to_ascii_lowercase().as_str() {
-        "architect" => Some(AgentRole::Architect),
-        "coder" => Some(AgentRole::Coder),
-        "tester" => Some(AgentRole::Tester),
-        "reviewer" => Some(AgentRole::Reviewer),
-        "documenter" => Some(AgentRole::Documenter),
-        "devops" => Some(AgentRole::DevOps),
-        "security" => Some(AgentRole::Security),
-        "performance" => Some(AgentRole::Performance),
-        "visual_critic" | "visual-critic" | "visualcritic" => Some(AgentRole::VisualCritic),
-        "general" => Some(AgentRole::General),
-        _ => None,
-    }
+    AgentRole::from_str_name(role_str)
 }
 
 /// Classification of a `stdin().read_line` result for the interactive loops.
@@ -70,6 +58,172 @@ fn classify_stdin_read(result: &io::Result<usize>) -> StdinRead {
 fn is_exit_word(input: &str) -> bool {
     let lower = input.to_ascii_lowercase();
     crate::input::command_registry::is_exit_command(&lower) || lower == "q"
+}
+
+fn multiagent_slash_commands() -> Vec<String> {
+    [
+        "/help",
+        "/agents",
+        "/status",
+        "/orchestrate",
+        "/subagent",
+        "/subagent spawn",
+        "/subagent list",
+        "/subagent status",
+        "/subagent logs",
+        "/subagent pause",
+        "/subagent resume",
+        "/subagent steer",
+        "/subagent wait",
+        "/subagent abort",
+        "/subagent reap",
+        "/parallel",
+        "/add",
+        "/remove",
+        "/clear",
+        "/quit",
+        "/exit",
+        "/q",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+async fn run_multiagent_orchestrated_task(
+    api_config: &Config,
+    roles: &[AgentRole],
+    concurrency: usize,
+    supervisor: &std::sync::Arc<crate::supervision::RunSupervisor>,
+    task: &str,
+) {
+    let max_depth = api_config.agent.max_subagent_depth;
+    let mut cfg = api_config.clone();
+    if cfg.source_of("execution_mode") == crate::config::ConfigSource::Default {
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+    }
+    match crate::cli::orchestrate_cmd::build_orchestrator_agent(
+        cfg,
+        roles,
+        concurrency,
+        max_depth,
+        None,
+        std::sync::Arc::clone(supervisor),
+    )
+    .await
+    {
+        Ok(mut orch_agent) => {
+            let prompt =
+                crate::cli::orchestrate_cmd::wrap_orchestrator_task_prompt(task, roles, max_depth);
+            match orch_agent.run_task(&prompt).await {
+                Ok(()) => {
+                    let answer = orch_agent.last_assistant_response().trim();
+                    if !answer.is_empty() {
+                        println!("{answer}");
+                    }
+                }
+                Err(e) => eprintln!(
+                    "{} Orchestration failed: {}",
+                    "✗".bright_red(),
+                    crate::observability::telemetry::redact_secrets(&format!("{e:#}"))
+                ),
+            }
+        }
+        Err(e) => eprintln!(
+            "{} Failed to initialize orchestrator: {}",
+            "✗".bright_red(),
+            crate::observability::telemetry::redact_secrets(&format!("{e:#}"))
+        ),
+    }
+}
+
+/// Event yielded by [`MultiChatInputSource`] on each REPL turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MultiChatInputEvent {
+    Line(String),
+    Interrupt,
+    Eof,
+}
+
+/// Abstraction over terminal input so `MultiAgentChat::interactive*` uses
+/// `SelfwareEditor` (bracketed paste + `[Pasted text #k +N lines]` chips) in
+/// production and deterministic scripted inputs in unit tests.
+trait MultiChatInputSource {
+    fn next_input(&mut self) -> MultiChatInputEvent;
+}
+
+struct EditorOrStdinSource {
+    editor: Option<crate::input::SelfwareEditor>,
+    fallback_prompt: &'static str,
+}
+
+impl EditorOrStdinSource {
+    fn new(prompt_left: &'static str, fallback_prompt: &'static str) -> Self {
+        Self::new_with_tty(io::stdin().is_terminal(), prompt_left, fallback_prompt)
+    }
+
+    fn new_with_tty(
+        is_tty: bool,
+        prompt_left: &'static str,
+        fallback_prompt: &'static str,
+    ) -> Self {
+        let editor = if is_tty {
+            crate::input::SelfwareEditor::with_custom_prompt(
+                crate::input::InputConfig {
+                    history_path: None,
+                    syntax_highlight: true,
+                    show_hints: false,
+                    tool_names: Vec::new(),
+                    commands: multiagent_slash_commands(),
+                    ..Default::default()
+                },
+                prompt_left,
+                "❯ ",
+            )
+            .ok()
+        } else {
+            None
+        };
+        Self {
+            editor,
+            fallback_prompt,
+        }
+    }
+}
+
+impl MultiChatInputSource for EditorOrStdinSource {
+    fn next_input(&mut self) -> MultiChatInputEvent {
+        if let Some(ref mut ed) = self.editor {
+            loop {
+                match crate::maybe_block_in_place(|| ed.read_line()) {
+                    Ok(crate::input::ReadlineResult::Line(line)) => {
+                        return MultiChatInputEvent::Line(line);
+                    }
+                    Ok(crate::input::ReadlineResult::Interrupt) => {
+                        return MultiChatInputEvent::Interrupt;
+                    }
+                    Ok(crate::input::ReadlineResult::HostCommand(_)) => continue,
+                    Ok(crate::input::ReadlineResult::Eof) => return MultiChatInputEvent::Eof,
+                    Err(_) => {
+                        self.editor = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        print!("{} ", self.fallback_prompt.bright_green());
+        let _ = io::stdout().flush();
+        let mut input = String::new();
+        let read = crate::maybe_block_in_place(|| io::stdin().read_line(&mut input));
+        match classify_stdin_read(&read) {
+            StdinRead::Eof => MultiChatInputEvent::Eof,
+            StdinRead::Error => MultiChatInputEvent::Interrupt,
+            StdinRead::Line => {
+                MultiChatInputEvent::Line(crate::input::paste::normalize_paste_payload(&input))
+            }
+        }
+    }
 }
 
 /// Build a swarm with one agent per configured role, named like the chat
@@ -270,149 +424,203 @@ impl MultiAgentChat {
 
         self.initialize_agents().await?;
 
+        let mut source = EditorOrStdinSource::new("🤖 ", "🤖 ❯");
+        self.interactive_with_source(&mut source).await
+    }
+
+    async fn interactive_with_source(
+        &mut self,
+        source: &mut impl MultiChatInputSource,
+    ) -> Result<()> {
         loop {
-            print!("{} ", "🤖 ❯".bright_green());
-            io::stdout().flush()?;
+            let raw_input = match source.next_input() {
+                MultiChatInputEvent::Eof => break,
+                MultiChatInputEvent::Interrupt => continue,
+                MultiChatInputEvent::Line(line) => line,
+            };
 
-            let mut input = String::new();
-            let read = crate::maybe_block_in_place(|| io::stdin().read_line(&mut input));
-            match classify_stdin_read(&read) {
-                // EOF (Ctrl-D / closed pipe): exit cleanly instead of
-                // hot-looping on empty reads.
-                StdinRead::Eof => break,
-                StdinRead::Error => continue,
-                StdinRead::Line => {}
-            }
+            let input = raw_input.trim();
+            let is_single_line = !input.contains(['\n', '\r']);
 
-            let input = input.trim();
+            if is_single_line {
+                if is_exit_word(input) {
+                    break;
+                }
 
-            if is_exit_word(input) {
-                break;
-            }
-
-            if input == "/help" {
-                println!("Commands:");
-                println!("  /help        - Show this help");
-                println!("  /agents      - List active agents");
-                println!("  /status      - Show system status");
-                println!("  /parallel N  - Set max concurrency (1-16)");
-                println!("  /add <role>  - Add an agent (coder/tester/reviewer/etc)");
-                println!("  /remove N    - Remove agent by ID");
-                println!("  /clear       - Reset all agents");
-                println!("  exit         - Exit chat");
-                continue;
-            }
-
-            if input == "/agents" {
-                let agents = self.agents.read().await;
-                println!("Active agents:");
-                for agent in agents.iter() {
+                if input == "/help" {
+                    println!("Commands:");
+                    println!("  /help             - Show this help");
+                    println!("  /agents           - List active agents and subagents");
+                    println!("  /status           - Show system status");
                     println!(
-                        "  [{:2}] {} ({}) - {:?}",
-                        agent.id,
-                        agent.name,
-                        agent.role.name(),
-                        agent.status
+                        "  /orchestrate <t>  - Run orchestrated task with tool-bearing subagents"
                     );
-                }
-                continue;
-            }
-
-            if input == "/status" {
-                let agents = self.agents.read().await;
-                let results = self.results.lock().await;
-                println!("Status:");
-                println!("  Agents: {}", agents.len());
-                println!("  Max Concurrency: {}", self.config.max_concurrency);
-                println!("  Completed Tasks: {}", results.len());
-                continue;
-            }
-
-            if input == "/parallel" || input.starts_with("/parallel ") {
-                let value = input.strip_prefix("/parallel").unwrap_or("").trim();
-                match value.parse::<usize>() {
-                    Ok(n) => {
-                        let n = n.clamp(1, MAX_CONCURRENT_AGENTS);
-                        self.config.max_concurrency = n;
-                        self.semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(n));
-                        println!("Max concurrency set to {}", n);
-                    }
-                    Err(_) => println!("Usage: /parallel <1-{}>", MAX_CONCURRENT_AGENTS),
-                }
-                continue;
-            }
-
-            if input == "/add" || input.starts_with("/add ") {
-                let role_str = input.strip_prefix("/add").unwrap_or("").trim();
-                if role_str.is_empty() {
-                    println!("Usage: /add <role>");
+                    println!("  /subagent <cmd>   - Manage supervised subagents (spawn|list|status|logs|pause|resume|steer|wait|abort|reap)");
+                    println!("  /parallel N       - Set max concurrency (1-16)");
+                    println!("  /add <role>       - Add an agent (coder/tester/reviewer/etc)");
+                    println!("  /remove N         - Remove agent by ID");
+                    println!("  /clear            - Reset all agents");
+                    println!("  exit              - Exit chat");
                     continue;
                 }
-                if let Some(role) = parse_agent_role(role_str) {
-                    let mut agents = self.agents.write().await;
-                    if agents.len() >= MAX_TOTAL_AGENTS {
-                        println!("Maximum number of agents ({}) reached", MAX_TOTAL_AGENTS);
+
+                if input == "/subagent" || input.starts_with("/subagent ") {
+                    match crate::cli::subagent_cmd::parse_subagent_slash(input) {
+                        Ok(action) => {
+                            let out = crate::cli::subagent_cmd::execute_subagent_slash_command(
+                                action,
+                                &self.run_supervisor,
+                                &self.api_config,
+                            )
+                            .await;
+                            println!("{out}");
+                        }
+                        Err(e) => println!("{} {e}", "✗".bright_red()),
+                    }
+                    continue;
+                }
+
+                if input == "/orchestrate" {
+                    println!("Usage: /orchestrate <task>");
+                    continue;
+                }
+
+                if let Some(task) = input.strip_prefix("/orchestrate ").map(str::trim) {
+                    if task.is_empty() {
+                        println!("Usage: /orchestrate <task>");
+                    } else {
+                        run_multiagent_orchestrated_task(
+                            &self.api_config,
+                            &self.config.roles,
+                            self.config.max_concurrency,
+                            &self.run_supervisor,
+                            task,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+
+                if input == "/agents" {
+                    let agents = self.agents.read().await;
+                    println!("Active agents:");
+                    for agent in agents.iter() {
+                        println!(
+                            "  [{:2}] {} ({}) - {:?}",
+                            agent.id,
+                            agent.name,
+                            agent.role.name(),
+                            agent.status
+                        );
+                    }
+                    let snapshots = self.run_supervisor.list_detailed().await;
+                    if !snapshots.is_empty() {
+                        println!(
+                            "{}",
+                            crate::cli::subagent_cmd::format_subagent_list(&snapshots)
+                        );
+                    }
+                    continue;
+                }
+
+                if input == "/status" {
+                    let agents = self.agents.read().await;
+                    let results = self.results.lock().await;
+                    println!("Status:");
+                    println!("  Agents: {}", agents.len());
+                    println!("  Max Concurrency: {}", self.config.max_concurrency);
+                    println!("  Completed Tasks: {}", results.len());
+                    continue;
+                }
+
+                if input == "/parallel" || input.starts_with("/parallel ") {
+                    let value = input.strip_prefix("/parallel").unwrap_or("").trim();
+                    match value.parse::<usize>() {
+                        Ok(n) => {
+                            let n = n.clamp(1, MAX_CONCURRENT_AGENTS);
+                            self.config.max_concurrency = n;
+                            self.semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(n));
+                            println!("Max concurrency set to {}", n);
+                        }
+                        Err(_) => println!("Usage: /parallel <1-{}>", MAX_CONCURRENT_AGENTS),
+                    }
+                    continue;
+                }
+
+                if input == "/add" || input.starts_with("/add ") {
+                    let role_str = input.strip_prefix("/add").unwrap_or("").trim();
+                    if role_str.is_empty() {
+                        println!("Usage: /add <role>");
                         continue;
                     }
-                    let id = agents.len();
-                    agents.push(AgentInstance {
-                        id,
-                        role,
-                        name: format!("Agent-{}-{}", id, role.name()),
-                        messages: vec![crate::api::types::Message::system(role.system_prompt())],
-                        status: AgentStatus::Idle,
-                        last_heartbeat: Instant::now(),
-                    });
-                    self.config.roles.push(role);
-                    println!("Added Agent-{}-{}", id, role.name());
-                } else {
-                    println!("Unknown role. Available: architect, coder, tester, reviewer, documenter, devops, security, performance, visual_critic, general");
-                }
-                continue;
-            }
-
-            if input == "/remove" || input.starts_with("/remove ") {
-                let value = input.strip_prefix("/remove").unwrap_or("").trim();
-                match value.parse::<usize>() {
-                    Ok(id) => {
+                    if let Some(role) = parse_agent_role(role_str) {
                         let mut agents = self.agents.write().await;
-                        if id < agents.len() {
-                            let removed = agents.remove(id);
-                            if id < self.config.roles.len() {
-                                self.config.roles.remove(id);
-                            }
-                            // Re-index remaining agents
-                            for (i, agent) in agents.iter_mut().enumerate() {
-                                agent.id = i;
-                                agent.name = format!("Agent-{}-{}", i, agent.role.name());
-                            }
-                            println!("Removed {}", removed.name);
-                        } else {
-                            println!("Invalid agent ID");
+                        if agents.len() >= MAX_TOTAL_AGENTS {
+                            println!("Maximum number of agents ({}) reached", MAX_TOTAL_AGENTS);
+                            continue;
                         }
+                        let id = agents.len();
+                        agents.push(AgentInstance {
+                            id,
+                            role,
+                            name: format!("Agent-{}-{}", id, role.name()),
+                            messages: vec![crate::api::types::Message::system(
+                                role.system_prompt(),
+                            )],
+                            status: AgentStatus::Idle,
+                            last_heartbeat: Instant::now(),
+                        });
+                        self.config.roles.push(role);
+                        println!("Added Agent-{}-{}", id, role.name());
+                    } else {
+                        println!("Unknown role. Available: architect, coder, tester, reviewer, documenter, devops, security, performance, visual_critic, general");
                     }
-                    Err(_) => println!("Usage: /remove <id>"),
+                    continue;
                 }
-                continue;
-            }
 
-            if input == "/clear" {
-                self.initialize_agents().await?;
-                let mut results = self.results.lock().await;
-                results.clear();
-                println!("All agents reset");
-                continue;
+                if input == "/remove" || input.starts_with("/remove ") {
+                    let value = input.strip_prefix("/remove").unwrap_or("").trim();
+                    match value.parse::<usize>() {
+                        Ok(id) => {
+                            let mut agents = self.agents.write().await;
+                            if id < agents.len() {
+                                let removed = agents.remove(id);
+                                if id < self.config.roles.len() {
+                                    self.config.roles.remove(id);
+                                }
+                                // Re-index remaining agents
+                                for (i, agent) in agents.iter_mut().enumerate() {
+                                    agent.id = i;
+                                    agent.name = format!("Agent-{}-{}", i, agent.role.name());
+                                }
+                                println!("Removed {}", removed.name);
+                            } else {
+                                println!("Invalid agent ID");
+                            }
+                        }
+                        Err(_) => println!("Usage: /remove <id>"),
+                    }
+                    continue;
+                }
+
+                if input == "/clear" {
+                    self.initialize_agents().await?;
+                    let mut results = self.results.lock().await;
+                    results.clear();
+                    println!("All agents reset");
+                    continue;
+                }
+
+                // Reject unrecognized single-line slash commands instead of dispatching
+                // them to every agent as a paid task; multiline pastes or paths pass through.
+                if crate::agent::interactive::looks_like_slash_command(input) {
+                    println!("Unknown command: {}", input);
+                    println!("Type '/help' for available commands");
+                    continue;
+                }
             }
 
             if input.is_empty() {
-                continue;
-            }
-
-            // Reject unrecognized slash commands instead of dispatching
-            // them to every agent as a paid task.
-            if input.starts_with('/') {
-                println!("Unknown command: {}", input);
-                println!("Type '/help' for available commands");
                 continue;
             }
 
@@ -446,6 +654,8 @@ impl MultiAgentChat {
             );
         }
 
+        self.run_supervisor.abort_all().await;
+        self.run_supervisor.reap_terminal().await;
         Ok(())
     }
 
@@ -483,171 +693,228 @@ impl MultiAgentChat {
         // always corresponds to chat agent i. This makes the coordinator's
         // assignment authoritative: a full assignment is exactly the set of
         // agents `run_task` will execute.
-        let (mut swarm, mut swarm_agent_ids) = build_role_swarm(&self.config.roles);
+        let (swarm, swarm_agent_ids) = build_role_swarm(&self.config.roles);
 
         self.initialize_agents().await?;
 
+        let mut source = EditorOrStdinSource::new("🌐 ", "🌐 ❯");
+        self.interactive_swarm_with_source(swarm, swarm_agent_ids, &mut source)
+            .await
+    }
+
+    async fn interactive_swarm_with_source(
+        &mut self,
+        mut swarm: Swarm,
+        mut swarm_agent_ids: Vec<String>,
+        source: &mut impl MultiChatInputSource,
+    ) -> Result<()> {
         loop {
-            print!("{} ", "🌐 ❯".bright_green());
-            io::stdout().flush()?;
+            let raw_input = match source.next_input() {
+                MultiChatInputEvent::Eof => break,
+                MultiChatInputEvent::Interrupt => continue,
+                MultiChatInputEvent::Line(line) => line,
+            };
 
-            let mut input = String::new();
-            let read = crate::maybe_block_in_place(|| io::stdin().read_line(&mut input));
-            match classify_stdin_read(&read) {
-                // EOF (Ctrl-D / closed pipe): exit cleanly instead of
-                // hot-looping on empty reads.
-                StdinRead::Eof => break,
-                StdinRead::Error => continue,
-                StdinRead::Line => {}
-            }
+            let input = raw_input.trim();
+            let is_single_line = !input.contains(['\n', '\r']);
 
-            let input = input.trim();
+            if is_single_line {
+                if is_exit_word(input) {
+                    break;
+                }
 
-            if is_exit_word(input) {
-                break;
-            }
-
-            if input == "/help" {
-                println!("Commands:");
-                println!("  /help        - Show this help");
-                println!("  /agents      - List swarm agents");
-                println!("  /status      - Show swarm status");
-                println!("  /parallel N  - Set max concurrency (1-16)");
-                println!("  /add <role>  - Add an agent (coder/tester/reviewer/etc)");
-                println!("  /remove N    - Remove agent by ID");
-                println!("  /clear       - Reset swarm and agents");
-                println!("  exit         - Exit chat");
-                continue;
-            }
-
-            if input == "/agents" {
-                println!("Swarm agents:");
-                for agent in swarm.list_agents() {
+                if input == "/help" {
+                    println!("Commands:");
+                    println!("  /help             - Show this help");
+                    println!("  /agents           - List swarm agents and subagents");
+                    println!("  /status           - Show swarm status");
                     println!(
-                        "  {} ({}) - {:?} | trust: {:.2} | tasks: {} done / {} failed",
-                        agent.name,
-                        agent.role.name(),
-                        agent.status,
-                        agent.trust_score,
-                        agent.tasks_completed,
-                        agent.tasks_failed,
+                        "  /orchestrate <t>  - Run orchestrated task with tool-bearing subagents"
                     );
-                }
-                continue;
-            }
-
-            if input == "/status" {
-                let stats = swarm.stats();
-                println!("Swarm status:");
-                println!("  Total agents: {}", stats.total_agents);
-                println!("  Queued tasks: {}", stats.queued_tasks);
-                println!("  Pending decisions: {}", stats.pending_decisions);
-                println!("  Average trust: {:.2}", stats.average_trust);
-                continue;
-            }
-
-            if input == "/parallel" || input.starts_with("/parallel ") {
-                let value = input.strip_prefix("/parallel").unwrap_or("").trim();
-                match value.parse::<usize>() {
-                    Ok(n) => {
-                        let n = n.clamp(1, MAX_CONCURRENT_AGENTS);
-                        self.config.max_concurrency = n;
-                        self.semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(n));
-                        println!("Max concurrency set to {}", n);
-                    }
-                    Err(_) => println!("Usage: /parallel <1-{}>", MAX_CONCURRENT_AGENTS),
-                }
-                continue;
-            }
-
-            if input == "/add" || input.starts_with("/add ") {
-                let role_str = input.strip_prefix("/add").unwrap_or("").trim();
-                if role_str.is_empty() {
-                    println!("Usage: /add <role>");
+                    println!("  /subagent <cmd>   - Manage supervised subagents (spawn|list|status|logs|pause|resume|steer|wait|abort|reap)");
+                    println!("  /parallel N       - Set max concurrency (1-16)");
+                    println!("  /add <role>       - Add an agent (coder/tester/reviewer/etc)");
+                    println!("  /remove N         - Remove agent by ID");
+                    println!("  /clear            - Reset swarm and agents");
+                    println!("  exit              - Exit chat");
                     continue;
                 }
-                if let Some(role) = parse_agent_role(role_str) {
-                    let mut agents = self.agents.write().await;
-                    if agents.len() >= MAX_TOTAL_AGENTS {
-                        println!("Maximum number of agents ({}) reached", MAX_TOTAL_AGENTS);
+
+                if input == "/subagent" || input.starts_with("/subagent ") {
+                    match crate::cli::subagent_cmd::parse_subagent_slash(input) {
+                        Ok(action) => {
+                            let out = crate::cli::subagent_cmd::execute_subagent_slash_command(
+                                action,
+                                &self.run_supervisor,
+                                &self.api_config,
+                            )
+                            .await;
+                            println!("{out}");
+                        }
+                        Err(e) => println!("{} {e}", "✗".bright_red()),
+                    }
+                    continue;
+                }
+
+                if input == "/orchestrate" {
+                    println!("Usage: /orchestrate <task>");
+                    continue;
+                }
+
+                if let Some(task) = input.strip_prefix("/orchestrate ").map(str::trim) {
+                    if task.is_empty() {
+                        println!("Usage: /orchestrate <task>");
+                    } else {
+                        run_multiagent_orchestrated_task(
+                            &self.api_config,
+                            &self.config.roles,
+                            self.config.max_concurrency,
+                            &self.run_supervisor,
+                            task,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+
+                if input == "/agents" {
+                    println!("Swarm agents:");
+                    for agent in swarm.list_agents() {
+                        println!(
+                            "  {} ({}) - {:?} | trust: {:.2} | tasks: {} done / {} failed",
+                            agent.name,
+                            agent.role.name(),
+                            agent.status,
+                            agent.trust_score,
+                            agent.tasks_completed,
+                            agent.tasks_failed,
+                        );
+                    }
+                    let snapshots = self.run_supervisor.list_detailed().await;
+                    if !snapshots.is_empty() {
+                        println!(
+                            "{}",
+                            crate::cli::subagent_cmd::format_subagent_list(&snapshots)
+                        );
+                    }
+                    continue;
+                }
+
+                if input == "/status" {
+                    let stats = swarm.stats();
+                    println!("Swarm status:");
+                    println!("  Total agents: {}", stats.total_agents);
+                    println!("  Queued tasks: {}", stats.queued_tasks);
+                    println!("  Pending decisions: {}", stats.pending_decisions);
+                    println!("  Average trust: {:.2}", stats.average_trust);
+                    continue;
+                }
+
+                if input == "/parallel" || input.starts_with("/parallel ") {
+                    let value = input.strip_prefix("/parallel").unwrap_or("").trim();
+                    match value.parse::<usize>() {
+                        Ok(n) => {
+                            let n = n.clamp(1, MAX_CONCURRENT_AGENTS);
+                            self.config.max_concurrency = n;
+                            self.semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(n));
+                            println!("Max concurrency set to {}", n);
+                        }
+                        Err(_) => println!("Usage: /parallel <1-{}>", MAX_CONCURRENT_AGENTS),
+                    }
+                    continue;
+                }
+
+                if input == "/add" || input.starts_with("/add ") {
+                    let role_str = input.strip_prefix("/add").unwrap_or("").trim();
+                    if role_str.is_empty() {
+                        println!("Usage: /add <role>");
                         continue;
                     }
-                    let id = agents.len();
-                    let name = format!("Agent-{}-{}", id, role.name());
-                    agents.push(AgentInstance {
-                        id,
-                        role,
-                        name: name.clone(),
-                        messages: vec![crate::api::types::Message::system(role.system_prompt())],
-                        status: AgentStatus::Idle,
-                        last_heartbeat: Instant::now(),
-                    });
-                    self.config.roles.push(role);
-                    let swarm_id = swarm.add_agent(Agent::new(name.clone(), role));
-                    swarm_agent_ids.push(swarm_id);
-                    println!("Added {}", name);
-                } else {
-                    println!("Unknown role. Available: architect, coder, tester, reviewer, documenter, devops, security, performance, visual_critic, general");
-                }
-                continue;
-            }
-
-            if input == "/remove" || input.starts_with("/remove ") {
-                let value = input.strip_prefix("/remove").unwrap_or("").trim();
-                match value.parse::<usize>() {
-                    Ok(id) => {
+                    if let Some(role) = parse_agent_role(role_str) {
                         let mut agents = self.agents.write().await;
-                        if id < agents.len() {
-                            let removed = agents.remove(id);
-                            if id < self.config.roles.len() {
-                                self.config.roles.remove(id);
-                            }
-                            if id < swarm_agent_ids.len() {
-                                let swarm_id = swarm_agent_ids.remove(id);
-                                swarm.remove_agent(&swarm_id);
-                            }
-                            for (i, agent) in agents.iter_mut().enumerate() {
-                                agent.id = i;
-                                agent.name = format!("Agent-{}-{}", i, agent.role.name());
-                                if let Some(swarm_id) = swarm_agent_ids.get(i) {
-                                    if let Some(sa) = swarm.get_agent_mut(swarm_id) {
-                                        sa.name = agent.name.clone();
+                        if agents.len() >= MAX_TOTAL_AGENTS {
+                            println!("Maximum number of agents ({}) reached", MAX_TOTAL_AGENTS);
+                            continue;
+                        }
+                        let id = agents.len();
+                        let name = format!("Agent-{}-{}", id, role.name());
+                        agents.push(AgentInstance {
+                            id,
+                            role,
+                            name: name.clone(),
+                            messages: vec![crate::api::types::Message::system(
+                                role.system_prompt(),
+                            )],
+                            status: AgentStatus::Idle,
+                            last_heartbeat: Instant::now(),
+                        });
+                        self.config.roles.push(role);
+                        let swarm_id = swarm.add_agent(Agent::new(name.clone(), role));
+                        swarm_agent_ids.push(swarm_id);
+                        println!("Added {}", name);
+                    } else {
+                        println!("Unknown role. Available: architect, coder, tester, reviewer, documenter, devops, security, performance, visual_critic, general");
+                    }
+                    continue;
+                }
+
+                if input == "/remove" || input.starts_with("/remove ") {
+                    let value = input.strip_prefix("/remove").unwrap_or("").trim();
+                    match value.parse::<usize>() {
+                        Ok(id) => {
+                            let mut agents = self.agents.write().await;
+                            if id < agents.len() {
+                                let removed = agents.remove(id);
+                                if id < self.config.roles.len() {
+                                    self.config.roles.remove(id);
+                                }
+                                if id < swarm_agent_ids.len() {
+                                    let swarm_id = swarm_agent_ids.remove(id);
+                                    swarm.remove_agent(&swarm_id);
+                                }
+                                for (i, agent) in agents.iter_mut().enumerate() {
+                                    agent.id = i;
+                                    agent.name = format!("Agent-{}-{}", i, agent.role.name());
+                                    if let Some(swarm_id) = swarm_agent_ids.get(i) {
+                                        if let Some(sa) = swarm.get_agent_mut(swarm_id) {
+                                            sa.name = agent.name.clone();
+                                        }
                                     }
                                 }
+                                println!("Removed {}", removed.name);
+                            } else {
+                                println!("Invalid agent ID");
                             }
-                            println!("Removed {}", removed.name);
-                        } else {
-                            println!("Invalid agent ID");
                         }
+                        Err(_) => println!("Usage: /remove <id>"),
                     }
-                    Err(_) => println!("Usage: /remove <id>"),
+                    continue;
                 }
-                continue;
-            }
 
-            if input == "/clear" {
-                self.initialize_agents().await?;
-                {
-                    let mut results = self.results.lock().await;
-                    results.clear();
+                if input == "/clear" {
+                    self.initialize_agents().await?;
+                    {
+                        let mut results = self.results.lock().await;
+                        results.clear();
+                    }
+                    // Rebuild the swarm 1:1 with fresh agents
+                    let (fresh_swarm, fresh_ids) = build_role_swarm(&self.config.roles);
+                    swarm = fresh_swarm;
+                    swarm_agent_ids = fresh_ids;
+                    println!("Swarm and agents reset");
+                    continue;
                 }
-                // Rebuild the swarm 1:1 with fresh agents
-                let (fresh_swarm, fresh_ids) = build_role_swarm(&self.config.roles);
-                swarm = fresh_swarm;
-                swarm_agent_ids = fresh_ids;
-                println!("Swarm and agents reset");
-                continue;
+
+                // Reject unrecognized single-line slash commands instead of dispatching
+                // them to every agent as a paid task; multiline pastes or paths pass through.
+                if crate::agent::interactive::looks_like_slash_command(input) {
+                    println!("Unknown command: {}", input);
+                    println!("Type '/help' for available commands");
+                    continue;
+                }
             }
 
             if input.is_empty() {
-                continue;
-            }
-
-            // Reject unrecognized slash commands instead of dispatching
-            // them to every agent as a paid task.
-            if input.starts_with('/') {
-                println!("Unknown command: {}", input);
-                println!("Type '/help' for available commands");
                 continue;
             }
 
@@ -759,6 +1026,8 @@ impl MultiAgentChat {
             );
         }
 
+        self.run_supervisor.abort_all().await;
+        self.run_supervisor.reap_terminal().await;
         Ok(())
     }
 }

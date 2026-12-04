@@ -41,7 +41,10 @@ use serde::{Deserialize, Serialize};
 use super::compute_backend::{
     ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
 };
-use super::gguf_loader::{GgufArray, GgufModelFile, GgufTokenizer, GgufValue};
+use super::gguf_loader::{
+    sample_logits_with_scratch, GgufArray, GgufModelFile, GgufTokenizer, GgufValue,
+    IncrementalTokenState, RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
+};
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{
     kv_q4_rot_head_bytes, MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalWeightRegion,
@@ -49,8 +52,8 @@ use super::gpu_metal::{
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{dequantize_row, matvec_batch_q8_0, matvec_parallel, row_byte_size};
 use super::kv_cache::{
-    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
-    DEFAULT_KV_PAGE_TOKENS,
+    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
+    KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{NativeCausalModel, NativeStreamResult};
@@ -869,6 +872,8 @@ struct ScratchBuffers {
     ffn_gate: Vec<f32>,
     ffn_up: Vec<f32>,
     logits: Vec<f32>,
+    sampling: SamplingScratch,
+    new_cursors: Vec<(usize, u32)>,
 }
 
 impl ScratchBuffers {
@@ -906,6 +911,8 @@ impl ScratchBuffers {
             ffn_gate: vec![0.0f32; cfg.n_ff],
             ffn_up: vec![0.0f32; cfg.n_ff],
             logits: vec![0.0f32; cfg.vocab_size],
+            sampling: SamplingScratch::new(),
+            new_cursors: Vec::with_capacity(cfg.n_layers),
         }
     }
 }
@@ -1803,6 +1810,8 @@ struct PrefixCacheState {
     last_logits_valid: bool,
     /// Bounded at **1** prompt-end checkpoint (~151 MiB on 27B, freed on `reset_kv()`).
     checkpoint: Option<SavedPrefixCheckpoint>,
+    /// Verified special-token boundaries for incremental multi-turn tokenization.
+    token_cache: IncrementalTokenState,
 }
 
 impl PrefixCacheState {
@@ -1810,6 +1819,7 @@ impl PrefixCacheState {
         self.cached_tokens.clear();
         self.last_logits_valid = false;
         self.checkpoint = None;
+        self.token_cache.clear();
     }
 }
 
@@ -1849,6 +1859,7 @@ pub struct NativeBonsaiEngine {
     layers: Vec<BonsaiLayerWeights>,
     kv_cache: KvCache,
     inv_freq: Vec<f64>,
+    rope_cache: RopeTableCache,
     scratch: ScratchBuffers,
     prefix_cache: PrefixCacheState,
 }
@@ -1869,8 +1880,18 @@ impl NativeBonsaiEngine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
+        Self::load_with_kv_opts(path, max_context, kv_precision, false)
+    }
+
+    pub fn load_with_kv_opts(
+        path: &Path,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let gguf = GgufModelFile::open(path)?;
-        let mut engine = Self::from_gguf_with_kv(gguf, max_context, kv_precision)?;
+        let mut engine =
+            Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, context_explicit)?;
         if engine.model_id == "qwen35" {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if !stem.is_empty() {
@@ -1891,17 +1912,35 @@ impl NativeBonsaiEngine {
     /// with an explicit or hardware-adaptive (`None`) [`KvPrecision`].
     ///
     /// When `kv_precision` is `None`, queries [`probe_hardware`] and
-    /// [`resolve_auto_kv_plan`] to pick [`KvPrecision::Q8_0`] when host RAM
-    /// permits, step down to [`KvPrecision::RotatedQ4_0`] on tight low-end RAM,
-    /// and cap `max_context` rather than allowing an OOM.
+    /// [`resolve_auto_kv_plan_with_provenance`] to pick [`KvPrecision::Q8_0`]
+    /// when host RAM permits, step down to [`KvPrecision::RotatedQ4_0`] on
+    /// tight low-end RAM, and cap `max_context` rather than allowing an OOM
+    /// (unless `context_explicit` is `true`).
     pub fn from_gguf_with_kv(
         gguf: GgufModelFile,
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
-        Self::from_gguf_with_kv_and_device(gguf, max_context, kv_precision, None)
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, false)
     }
 
+    pub fn from_gguf_with_kv_opts(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_with_provenance(
+            gguf,
+            max_context,
+            kv_precision,
+            None,
+            bonsai_metal_single_cb_enabled(),
+            context_explicit,
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_gguf_with_kv_and_device(
         gguf: GgufModelFile,
         max_context: usize,
@@ -1917,6 +1956,7 @@ impl NativeBonsaiEngine {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_gguf_with_kv_and_device_inner(
         gguf: GgufModelFile,
         max_context: usize,
@@ -1924,7 +1964,39 @@ impl NativeBonsaiEngine {
         device_override: Option<ComputeDevicePreference>,
         enable_metal_single_cb: bool,
     ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_with_provenance(
+            gguf,
+            max_context,
+            kv_precision,
+            device_override,
+            enable_metal_single_cb,
+            false,
+        )
+    }
+
+    fn from_gguf_with_kv_and_device_with_provenance(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        device_override: Option<ComputeDevicePreference>,
+        enable_metal_single_cb: bool,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let mut config = BonsaiConfig::from_gguf(&gguf, max_context)?;
+        if max_context > config.context_length_train {
+            if context_explicit {
+                bail!(
+                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
+                    config.context_length_train,
+                    config.context_length_train,
+                );
+            }
+            tracing::warn!(
+                requested_context = max_context,
+                effective_context = config.context_length_train,
+                "Clamping unpinned context window to model GGUF training context"
+            );
+        }
         let prism = PrismHadamardRuntime::from_gguf(&gguf)?;
         let tokenizer = gguf.load_tokenizer()?;
         let cpu_isa = detect_cpu_isa();
@@ -2203,14 +2275,15 @@ impl NativeBonsaiEngine {
                     8192
                 };
                 let weight_bytes = gguf.file_len() as u64;
-                let auto = resolve_auto_kv_plan(
+                let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
                     gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
+                    context_explicit,
                 )?;
-                if auto.mmap_streaming_fallback {
+                if auto.mmap_streaming_fallback || auto.effective_context < config.max_context {
                     tracing::warn!("Bonsai native KV auto-sizing: {}", auto.reason);
                 }
                 (auto.precision, auto.effective_context)
@@ -2225,6 +2298,10 @@ impl NativeBonsaiEngine {
         let inv_freq: Vec<f64> = (0..half_rope)
             .map(|i| base.powf(-(2.0 * i as f64) / rope_dim_f))
             .collect();
+        let rope_cache = RopeTableCache::new(
+            half_rope,
+            config.max_context.min(DEFAULT_ROPE_CACHE_MAX_POS),
+        );
 
         let num_threads = resolve_bonsai_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len());
@@ -2300,6 +2377,7 @@ impl NativeBonsaiEngine {
             layers,
             kv_cache,
             inv_freq,
+            rope_cache,
             scratch,
             prefix_cache: PrefixCacheState::default(),
         })
@@ -3016,7 +3094,8 @@ impl NativeBonsaiEngine {
         }
 
         let pf = md.prefill.as_ref().expect("prefill scratch allocated");
-        let mut new_cursors: Vec<(usize, u32)> = Vec::with_capacity(self.layers.len());
+        let mut new_cursors = std::mem::take(&mut self.scratch.new_cursors);
+        new_cursors.clear();
 
         // 2. Encode ALL 64 layers for the entire B-token chunk in ONE Metal command buffer.
         let mut batch = metal.begin_concurrent_batch()?;
@@ -3539,11 +3618,12 @@ impl NativeBonsaiEngine {
         // 4. Commit and wait ONCE for the entire B-token chunk!
         batch.commit_and_wait()?;
 
-        for (l, cursor) in new_cursors {
+        for &(l, cursor) in &new_cursors {
             if let BonsaiMetalLayerState::GatedDeltaNet(gdn_gpu) = &mut md.layers[l] {
                 gdn_gpu.conv_cursor = cursor;
             }
         }
+        self.scratch.new_cursors = new_cursors;
         md.gpu_seq_len = md.gpu_seq_len.max(pos0 + batch_len);
 
         if compute_last_logits {
@@ -3587,14 +3667,22 @@ impl NativeBonsaiEngine {
             self.prism.inverse_embedding_inplace(&mut self.scratch.x)?;
         }
 
-        // Precompute partial IMROPE / NeoX RoPE cos/sin once per token.
-        fill_imrope_cos_sin(
-            pos,
-            &self.inv_freq,
-            self.config.rope_sections,
-            &mut self.scratch.rope_cos,
-            &mut self.scratch.rope_sin,
-        );
+        // Precompute/cache partial IMROPE / NeoX RoPE cos/sin once per position.
+        {
+            let inv_freq = &self.inv_freq;
+            let rope_sections = self.config.rope_sections;
+            if !self.rope_cache.ensure_pos_with(pos, |p, cos_out, sin_out| {
+                fill_imrope_cos_sin(p, inv_freq, rope_sections, cos_out, sin_out);
+            }) {
+                fill_imrope_cos_sin(
+                    pos,
+                    inv_freq,
+                    rope_sections,
+                    &mut self.scratch.rope_cos,
+                    &mut self.scratch.rope_sin,
+                );
+            }
+        }
 
         // 2. Transformer blocks 0..n_layers.
         for l in 0..self.config.n_layers {
@@ -3828,6 +3916,10 @@ impl NativeBonsaiEngine {
 
                     // 2b. Split interleaved `[Q_h, gate_h]` (stride `2 * head_dim_k`),
                     // apply per-head Q/K RMSNorm and partial IMROPE / NeoX RoPE.
+                    let (rope_cos, rope_sin) = self
+                        .rope_cache
+                        .get(pos)
+                        .unwrap_or((&self.scratch.rope_cos[..], &self.scratch.rope_sin[..]));
                     for h in 0..n_head {
                         let full_off = h * head_dim_k * 2;
                         let dst_off = h * head_dim_k;
@@ -3839,20 +3931,12 @@ impl NativeBonsaiEngine {
 
                         let qh = &mut self.scratch.q[dst_off..dst_off + head_dim_k];
                         rms_norm_inplace(qh, &layer.attn_q_norm, rms_eps);
-                        apply_rope_partial_neox_inplace(
-                            qh,
-                            &self.scratch.rope_cos,
-                            &self.scratch.rope_sin,
-                        );
+                        apply_rope_partial_neox_inplace(qh, rope_cos, rope_sin);
                     }
                     for kh in 0..n_head_kv {
                         let k_slice = &mut self.scratch.k[kh * head_dim_k..(kh + 1) * head_dim_k];
                         rms_norm_inplace(k_slice, &layer.attn_k_norm, rms_eps);
-                        apply_rope_partial_neox_inplace(
-                            k_slice,
-                            &self.scratch.rope_cos,
-                            &self.scratch.rope_sin,
-                        );
+                        apply_rope_partial_neox_inplace(k_slice, rope_cos, rope_sin);
                     }
 
                     // 2c. Append (K, V) into lazy paged quantized KV cache and run
@@ -4064,6 +4148,18 @@ impl NativeBonsaiEngine {
             dequantize_row(self.token_embd.qtype, emb_row, &mut x_batch[t])?;
             if self.prism.is_token_embd_inverse() {
                 self.prism.inverse_embedding_inplace(&mut x_batch[t])?;
+            }
+        }
+
+        // Precompute/cache IMROPE cos/sin once per batch position (hoisted out of layer loop).
+        if has_fa {
+            let inv_freq = &self.inv_freq;
+            let rope_sections = self.config.rope_sections;
+            for t in 0..batch_len {
+                self.rope_cache
+                    .ensure_pos_with(pos0 + t, |p, cos_out, sin_out| {
+                        fill_imrope_cos_sin(p, inv_freq, rope_sections, cos_out, sin_out);
+                    });
             }
         }
 
@@ -4371,13 +4467,18 @@ impl NativeBonsaiEngine {
                     // Per-token Q/K norm, partial RoPE, KV append, causal GQA, sigmoid gate, Hadamard.
                     for t in 0..batch_len {
                         let pos = pos0 + t;
-                        fill_imrope_cos_sin(
-                            pos,
-                            &self.inv_freq,
-                            self.config.rope_sections,
-                            &mut self.scratch.rope_cos,
-                            &mut self.scratch.rope_sin,
-                        );
+                        let (rope_cos, rope_sin) = if let Some(cached) = self.rope_cache.get(pos) {
+                            cached
+                        } else {
+                            fill_imrope_cos_sin(
+                                pos,
+                                &self.inv_freq,
+                                self.config.rope_sections,
+                                &mut self.scratch.rope_cos,
+                                &mut self.scratch.rope_sin,
+                            );
+                            (&self.scratch.rope_cos[..], &self.scratch.rope_sin[..])
+                        };
                         for h in 0..n_head {
                             let full_off = h * head_dim_k * 2;
                             let dst_off = h * head_dim_k;
@@ -4388,20 +4489,12 @@ impl NativeBonsaiEngine {
                             );
                             let qh = &mut self.scratch.q[dst_off..dst_off + head_dim_k];
                             rms_norm_inplace(qh, &layer.attn_q_norm, rms_eps);
-                            apply_rope_partial_neox_inplace(
-                                qh,
-                                &self.scratch.rope_cos,
-                                &self.scratch.rope_sin,
-                            );
+                            apply_rope_partial_neox_inplace(qh, rope_cos, rope_sin);
                         }
                         for kh in 0..n_head_kv {
                             let k_slice = &mut k_batch[t][kh * head_dim_k..(kh + 1) * head_dim_k];
                             rms_norm_inplace(k_slice, &layer.attn_k_norm, rms_eps);
-                            apply_rope_partial_neox_inplace(
-                                k_slice,
-                                &self.scratch.rope_cos,
-                                &self.scratch.rope_sin,
-                            );
+                            apply_rope_partial_neox_inplace(k_slice, rope_cos, rope_sin);
                         }
 
                         self.kv_cache.append_kv(l, pos, &k_batch[t], &v_batch[t])?;
@@ -4667,7 +4760,22 @@ impl NativeBonsaiEngine {
         on_token: &mut dyn FnMut(&str) -> bool,
         enable_prefix_reuse: bool,
     ) -> Result<(NativeStreamResult, bool, usize)> {
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let (prompt_ids, new_token_cache) = if enable_prefix_reuse {
+            let prev = if !self.prefix_cache.cached_tokens.is_empty()
+                && !self.prefix_cache.token_cache.prompt_text.is_empty()
+            {
+                Some((
+                    &self.prefix_cache.token_cache,
+                    self.prefix_cache.cached_tokens.as_slice(),
+                ))
+            } else {
+                None
+            };
+            let (ids, state, _) = self.tokenizer.encode_incremental(prompt, prev);
+            (ids, Some(state))
+        } else {
+            (self.tokenizer.encode(prompt), None)
+        };
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
             prompt_ids.len() <= self.config.max_context,
@@ -4731,6 +4839,9 @@ impl NativeBonsaiEngine {
                 self.prefix_cache.last_logits_valid = true;
             }
         }
+        if let Some(state) = new_token_cache {
+            self.prefix_cache.token_cache = state;
+        }
 
         if enable_prefix_reuse {
             // Capture at most 1 bounded prompt-end checkpoint (~151 MiB on 27B),
@@ -4784,7 +4895,14 @@ impl NativeBonsaiEngine {
             tok.is_eog(id) || extra.contains(&id)
         };
 
-        let mut next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
+        let mut next_tok = sample_logits_with_scratch(
+            &self.scratch.logits,
+            opts.temperature,
+            opts.top_k,
+            opts.top_p,
+            &mut rng,
+            &mut self.scratch.sampling,
+        );
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -4824,7 +4942,14 @@ impl NativeBonsaiEngine {
             }
             decode_steps += 1;
             pos += 1;
-            next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
+            next_tok = sample_logits_with_scratch(
+                &self.scratch.logits,
+                opts.temperature,
+                opts.top_k,
+                opts.top_p,
+                &mut rng,
+                &mut self.scratch.sampling,
+            );
         }
 
         if !callback_stopped && emitted_bytes < decoded_bytes.len() {
@@ -5931,119 +6056,17 @@ fn emit_utf8_chunks(
     true
 }
 
-/// Deterministic 64-bit SplitMix64 PRNG (zero external dependencies).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-        }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
-    }
-}
-
+#[cfg(test)]
 fn sample_logits(logits: &[f32], opts: &NativeGenOptions, rng: &mut SplitMix64) -> u32 {
-    if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
-        }
-        return best_id as u32;
-    }
-
-    let inv_temp = 1.0 / opts.temperature;
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            if v.is_finite() {
-                Some((i, v * inv_temp))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    let k = if opts.top_k > 0 && opts.top_k < candidates.len() {
-        opts.top_k
-    } else {
-        candidates.len()
-    };
-    if k < candidates.len() {
-        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        candidates.truncate(k);
-    }
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_l = candidates[0].1;
-    let mut prob_sum = 0.0f32;
-    for (_, score) in &mut candidates {
-        let p = (*score - max_l).exp();
-        *score = p;
-        prob_sum += p;
-    }
-    if prob_sum <= 0.0 || !prob_sum.is_finite() {
-        return candidates[0].0 as u32;
-    }
-
-    let inv_sum = 1.0 / prob_sum;
-    for (_, p) in &mut candidates {
-        *p *= inv_sum;
-    }
-
-    let top_p = opts.top_p.clamp(1e-6, 1.0);
-    if top_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = 1usize;
-        for (idx, &(_, p)) in candidates.iter().enumerate() {
-            cum += p;
-            keep = idx + 1;
-            if cum >= top_p {
-                break;
-            }
-        }
-        candidates.truncate(keep);
-        let renorm: f32 = candidates.iter().map(|&(_, p)| p).sum();
-        if renorm > 0.0 {
-            let inv_r = 1.0 / renorm;
-            for (_, p) in &mut candidates {
-                *p *= inv_r;
-            }
-        }
-    }
-
-    let r = rng.next_f32();
-    let mut acc = 0.0f32;
-    for &(id, p) in &candidates {
-        acc += p;
-        if r < acc {
-            return id as u32;
-        }
-    }
-    candidates.last().map_or(0, |&(id, _)| id as u32)
+    let mut scratch = SamplingScratch::new();
+    sample_logits_with_scratch(
+        logits,
+        opts.temperature,
+        opts.top_k,
+        opts.top_p,
+        rng,
+        &mut scratch,
+    )
 }
 
 // ============================================================================
@@ -7397,5 +7420,66 @@ mod tests {
             cached.kv_stats().allocated_bytes,
             cached.kv_stats().recurrent_state_bytes
         );
+    }
+
+    #[test]
+    fn bonsai_imrope_cache_bits_and_stochastic_sampling_parity() {
+        let mut warm = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+            build_micro_bonsai_gguf(),
+            64,
+            Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+        let mut cold = NativeBonsaiEngine::from_gguf_with_kv_and_device(
+            build_micro_bonsai_gguf(),
+            64,
+            Some(KvPrecision::F32),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+
+        let opts = NativeGenOptions {
+            max_tokens: 5,
+            temperature: 0.7,
+            top_k: 8,
+            top_p: 0.9,
+            seed: 55,
+            ..NativeGenOptions::default()
+        };
+        let p1 = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        let p2 = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nok";
+        let _ = warm
+            .generate_streaming_with_prefix_reuse(p1, 5, 0.7, 8, 0.9, 55, &mut |_| true)
+            .unwrap();
+        let cap = warm.scratch.sampling.candidates.capacity();
+        assert!(cap >= warm.config().vocab_size);
+        let (warm_r, reused) = warm
+            .generate_streaming_with_prefix_reuse(p2, 5, 0.7, 8, 0.9, 55, &mut |_| true)
+            .unwrap();
+        assert!(reused > 0);
+        assert_eq!(warm.scratch.sampling.candidates.capacity(), cap);
+        let cold_r = cold.generate_streaming(p2, &opts, |_| true).unwrap();
+        assert_eq!(warm_r.token_ids, cold_r.token_ids);
+
+        // Verify cached IMROPE cos/sin matches direct fill_imrope_cos_sin bit-for-bit.
+        let half = warm.config().rope_dim / 2;
+        let mut ref_cos = vec![0.0f32; half];
+        let mut ref_sin = vec![0.0f32; half];
+        for pos in 0..8usize {
+            if let Some((cos, sin)) = warm.rope_cache.get(pos) {
+                fill_imrope_cos_sin(
+                    pos,
+                    &warm.inv_freq,
+                    warm.config().rope_sections,
+                    &mut ref_cos,
+                    &mut ref_sin,
+                );
+                for i in 0..half {
+                    assert_eq!(cos[i].to_bits(), ref_cos[i].to_bits());
+                    assert_eq!(sin[i].to_bits(), ref_sin[i].to_bits());
+                }
+            }
+        }
     }
 }

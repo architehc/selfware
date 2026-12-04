@@ -80,7 +80,7 @@ pub struct EvolveServer {
     fit_budget: FitBudget,
     last_fit: Arc<RwLock<Option<FitOutcome>>>,
     envelope: Arc<RwLock<Option<ContextEnvelope>>>,
-    evidence_char_budget: usize,
+    evidence_token_budget: usize,
     session_token: Arc<String>,
     write_lock: Arc<AsyncMutex<()>>,
     analysis_lock: Arc<AsyncMutex<()>>,
@@ -139,11 +139,23 @@ impl EvolveServer {
                 config.context_fit_ratio
             );
         }
-        let fit_budget = FitBudget::new(
-            config.context_length,
-            config.max_tokens,
-            config.context_fit_ratio,
-        );
+        let review_overhead_tokens = compute_review_framing_overhead_tokens();
+        let fit_budget = if !config.sources.is_empty()
+            && !crate::config::unpack::provenance_is_user_set(config, "context_fit_ratio")
+        {
+            FitBudget::from_measured_overhead(
+                config.context_length,
+                config.max_tokens,
+                review_overhead_tokens,
+                None,
+            )
+        } else {
+            FitBudget::new(
+                config.context_length,
+                config.max_tokens,
+                config.context_fit_ratio,
+            )
+        };
         let mut composer = ContextComposer::with_root(graph.clone(), &project_root);
         let (initial_mode, initial_fit) = fit_mode(&requested, &graph, &project_root, &fit_budget);
         composer.set_mode(initial_mode);
@@ -151,13 +163,15 @@ impl EvolveServer {
             .ok()
             .and_then(|url| url.host_str().map(str::to_string))
             .unwrap_or_else(|| "configured endpoint".to_string());
-        let output_reserve = config.max_tokens.min(config.context_length / 4);
-        let evidence_char_budget = config
+        let review_max_tokens = config
+            .max_tokens
+            .max(super::assistant::REVIEW_MIN_COMPLETION_TOKENS)
+            .min(config.context_length / 2);
+        let evidence_token_budget = config
             .context_length
-            .saturating_sub(output_reserve)
-            .saturating_sub(16_384)
-            .saturating_mul(2)
-            .clamp(32_000, 2_000_000);
+            .saturating_sub(review_max_tokens)
+            .saturating_sub(review_overhead_tokens)
+            .max(256);
 
         let concept_index = super::ConceptIndex::build(project_root.join("src"))
             .unwrap_or_else(|_| super::ConceptIndex::empty());
@@ -185,7 +199,7 @@ impl EvolveServer {
             fit_budget,
             last_fit: Arc::new(RwLock::new(initial_fit)),
             envelope: Arc::new(RwLock::new(None)),
-            evidence_char_budget,
+            evidence_token_budget,
             session_token: Arc::new(uuid::Uuid::new_v4().to_string()),
             write_lock: Arc::new(AsyncMutex::new(())),
             analysis_lock: Arc::new(AsyncMutex::new(())),
@@ -2032,6 +2046,11 @@ async fn assistant_evidence_preview_handler(
         .iter()
         .map(|item| item.excerpt.len())
         .sum::<usize>();
+    let evidence_tokens = selection
+        .evidence
+        .iter()
+        .map(chunk_token_cost)
+        .sum::<usize>();
     let manifest = selection
         .evidence
         .iter()
@@ -2042,7 +2061,8 @@ async fn assistant_evidence_preview_handler(
                 "start_line": item.start_line,
                 "end_line": item.end_line,
                 "content_hash": item.content_hash,
-                "excerpt_chars": item.excerpt.len()
+                "excerpt_chars": item.excerpt.len(),
+                "excerpt_tokens": crate::token_count::estimate_content_tokens(&item.excerpt),
             })
         })
         .collect::<Vec<_>>();
@@ -2065,7 +2085,9 @@ async fn assistant_evidence_preview_handler(
         "evidence_files": selection.evidence_files,
         "evidence_chunks": selection.evidence.len(),
         "evidence_chars": evidence_chars,
-        "evidence_char_budget": server.evidence_char_budget,
+        "evidence_tokens": evidence_tokens,
+        "evidence_token_budget": server.evidence_token_budget,
+        "truncated": !selection.complete,
         "evidence_complete": selection.complete,
         "omitted_files": selection.omitted_files,
         "read_failures": selection.read_failures,
@@ -2239,7 +2261,8 @@ async fn run_review_job(
                 "partition_failures": selection.partition_failures,
                 "excluded_test_ranges": selection.excluded_test_ranges,
                 "excluded_test_lines": selection.excluded_test_lines,
-                "evidence_char_budget": server.evidence_char_budget,
+                "evidence_token_budget": server.evidence_token_budget,
+                "truncated": !selection.complete,
                 "evidence_complete": selection.complete
             }
         }),
@@ -2322,13 +2345,39 @@ async fn assistant_task_handler(
     let compact = body.compact;
     let orient = body.orient;
     let include_map = body.include_map;
+    let question_tokens = crate::token_count::estimate_content_tokens(&body.question);
+    let evidence_token_budget = server.evidence_token_budget;
 
-    let (selected, mut evidence, complete, orientation) =
+    let (selected, mut evidence, complete, orientation, effective_include_map) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             // Whole-tree navigation context (taxonomy + optional component map),
-            // built once and shared as non-citeable background for the review.
-            let orientation =
+            // bounded against the measured window so a ~28K map never starves
+            // or overflows a smaller model context window.
+            let mut used_include_map = include_map;
+            let mut orientation =
                 orient.then(|| super::workspace_orientation(&graph, &root, include_map));
+            if let Some(ref text) = orientation {
+                if crate::token_count::estimate_content_tokens(text) > evidence_token_budget / 2
+                    && include_map
+                {
+                    used_include_map = false;
+                    orientation = Some(super::workspace_orientation(&graph, &root, false));
+                }
+            }
+            if let Some(ref text) = orientation {
+                if crate::token_count::estimate_content_tokens(text) > evidence_token_budget / 2 {
+                    orientation = None;
+                }
+            }
+            let orient_tokens = orientation
+                .as_deref()
+                .map(crate::token_count::estimate_content_tokens)
+                .unwrap_or(0);
+            let remaining_budget = evidence_token_budget
+                .saturating_sub(orient_tokens)
+                .saturating_sub(question_tokens)
+                .max(128);
+
             let selection = super::select_context(kind, &target, &graph, &root)?;
             let mut files = selection.files;
             // Seeds first, then findings, then dependents/dependencies.
@@ -2341,6 +2390,7 @@ async fn assistant_task_handler(
             let mut evidence = Vec::new();
             let mut complete = files.len() <= max_files;
             let mut used = Vec::new();
+            let mut used_tokens = 0usize;
             for file in files.into_iter().take(max_files) {
                 let Ok(doc) = ide.read_document(&file.path) else {
                     // A selected file that can't be read means the evidence is
@@ -2357,10 +2407,36 @@ async fn assistant_task_handler(
                 };
                 let (ev, is_complete) = evidence_from_document(&doc.path, &content, &doc.hash, 120);
                 complete &= is_complete;
-                evidence.extend(ev);
-                used.push(file);
+                let mut file_included = false;
+                for chunk in ev {
+                    let cost = chunk_token_cost(&chunk);
+                    if used_tokens.saturating_add(cost) <= remaining_budget {
+                        used_tokens += cost;
+                        evidence.push(chunk);
+                        file_included = true;
+                    } else if evidence.is_empty() {
+                        if let Some(sliced) = slice_chunk_to_token_budget(
+                            chunk,
+                            remaining_budget.saturating_sub(used_tokens),
+                        ) {
+                            used_tokens += chunk_token_cost(&sliced);
+                            evidence.push(sliced);
+                            file_included = true;
+                        }
+                        complete = false;
+                        break;
+                    } else {
+                        complete = false;
+                        break;
+                    }
+                }
+                if file_included {
+                    used.push(file);
+                } else {
+                    complete = false;
+                }
             }
-            Ok((used, evidence, complete, orientation))
+            Ok((used, evidence, complete, orientation, used_include_map))
         })
         .await
         .map_err(internal_error)?
@@ -2372,6 +2448,7 @@ async fn assistant_task_handler(
         ));
     }
     renumber_evidence(&mut evidence);
+    let evidence_tokens: usize = evidence.iter().map(chunk_token_cost).sum();
     let orientation_tokens = orientation
         .as_deref()
         .map(crate::token_count::estimate_content_tokens)
@@ -2388,9 +2465,12 @@ async fn assistant_task_handler(
         "target": body.target,
         "content_hash": Value::Null,
         "selected_files": selected,
+        "evidence_tokens": evidence_tokens,
+        "evidence_token_budget": server.evidence_token_budget,
+        "truncated": !complete,
         "orientation": {
             "enabled": orientation.is_some(),
-            "included_map": orientation.is_some() && include_map,
+            "included_map": orientation.is_some() && effective_include_map,
             "tokens": orientation_tokens,
         },
         "review": review,
@@ -2632,13 +2712,25 @@ async fn evolve_pair_suggest_handler(
             .await
             .map_err(join_error)?
     };
-    let context = super::assistant::redact_secrets(&raw_context);
+    let full_context = super::assistant::redact_secrets(&raw_context);
+    let suggest_overhead = crate::token_count::estimate_content_tokens(super::SUGGEST_SYSTEM)
+        .saturating_add(crate::token_count::estimate_content_tokens(
+            &super::suggest_prompt(""),
+        ))
+        .saturating_add(128);
+    let pair_token_budget = server
+        .evidence_token_budget
+        .saturating_sub(suggest_overhead)
+        .max(128);
+    let (context, truncated) = slice_text_to_token_budget(&full_context, pair_token_budget);
     let context_tokens = crate::token_count::estimate_content_tokens(&context);
 
     if body.dry_run {
         return Ok(Json(json!({
             "pair": pair,
             "context_tokens": context_tokens,
+            "context_token_budget": pair_token_budget,
+            "truncated": truncated,
             "context": context,
             "dry_run": true,
         })));
@@ -2660,6 +2752,8 @@ async fn evolve_pair_suggest_handler(
         "model": model,
         "usage": usage,
         "context_tokens": context_tokens,
+        "context_token_budget": pair_token_budget,
+        "truncated": truncated,
         "suggestions": suggestions,
         "raw": text,
     })))
@@ -2740,6 +2834,62 @@ fn revalidate_document_hash(server: &EvolveServer, path: &str, expected: &str) -
     validate_expected_document_hash(expected, &current.hash)
 }
 
+fn compute_review_framing_overhead_tokens() -> usize {
+    const SYSTEM_SCHEMA_PROMPT: &str = "You are a code-review engine. Use only the supplied evidence for claims. A `Workspace orientation` section may precede the question: it is a non-citeable map of the codebase's architecture and public symbols, for navigation only — never cite it, and ground every claim in a supplied evidence ID. Return one JSON object and no markdown. Schema: {\"claims\":[{\"text\":string,\"evidence_ids\":[string]}],\"recommendations\":[{\"title\":string,\"rationale\":string,\"evidence_ids\":[string],\"hops\":[{\"order\":number,\"action\":string,\"target\":string,\"evidence_ids\":[string],\"verification\":string}]}]}. Every item and hop must cite at least one supplied evidence ID. Every recommendation must contain at least two valid action hops numbered contiguously from 1. If evidence is insufficient, omit the item.";
+    crate::token_count::estimate_content_tokens(SYSTEM_SCHEMA_PROMPT).saturating_add(512)
+}
+
+fn chunk_token_cost(chunk: &super::assistant::GroundingEvidence) -> usize {
+    crate::token_count::estimate_content_tokens(&chunk.excerpt)
+        .saturating_add(crate::token_count::estimate_content_tokens(&chunk.path))
+        .saturating_add(24)
+}
+
+fn slice_text_to_token_budget(text: &str, token_budget: usize) -> (String, bool) {
+    if crate::token_count::estimate_content_tokens(text) <= token_budget {
+        return (text.to_string(), false);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || token_budget == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    let mut lo = 0usize;
+    let mut hi = lines.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = lines[..mid].join("\n");
+        if crate::token_count::estimate_content_tokens(&candidate) <= token_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        (String::new(), true)
+    } else {
+        (lines[..lo].join("\n"), true)
+    }
+}
+
+fn slice_chunk_to_token_budget(
+    mut chunk: super::assistant::GroundingEvidence,
+    token_budget: usize,
+) -> Option<super::assistant::GroundingEvidence> {
+    let meta_cost = crate::token_count::estimate_content_tokens(&chunk.path).saturating_add(24);
+    if token_budget <= meta_cost {
+        return None;
+    }
+    let excerpt_budget = token_budget - meta_cost;
+    let (sliced, _) = slice_text_to_token_budget(&chunk.excerpt, excerpt_budget);
+    let kept_lines = sliced.lines().count();
+    if kept_lines == 0 {
+        return None;
+    }
+    chunk.end_line = chunk.start_line + kept_lines - 1;
+    chunk.excerpt = sliced;
+    Some(chunk)
+}
+
 fn select_review_evidence(
     server: &EvolveServer,
     context: &super::ContextSummary,
@@ -2774,7 +2924,7 @@ fn select_review_evidence(
                 Vec::new()
             };
         let excluded_test_ranges = excluded_ranges.len();
-        let (mut evidence, chunk_complete, excluded_test_lines) =
+        let (raw_chunks, chunk_complete, excluded_test_lines) =
             evidence_from_document_excluding_ranges(
                 &selected.path,
                 &selected.content,
@@ -2782,10 +2932,32 @@ fn select_review_evidence(
                 800,
                 &excluded_ranges,
             );
+        let mut evidence = Vec::new();
+        let mut used_tokens = 0usize;
+        let mut budget_complete = true;
+        for chunk in raw_chunks {
+            let cost = chunk_token_cost(&chunk);
+            if used_tokens.saturating_add(cost) <= server.evidence_token_budget {
+                used_tokens += cost;
+                evidence.push(chunk);
+            } else if evidence.is_empty() {
+                if let Some(sliced) = slice_chunk_to_token_budget(
+                    chunk,
+                    server.evidence_token_budget.saturating_sub(used_tokens),
+                ) {
+                    evidence.push(sliced);
+                }
+                budget_complete = false;
+                break;
+            } else {
+                budget_complete = false;
+                break;
+            }
+        }
         renumber_evidence(&mut evidence);
         return Ok(EvidenceSelection {
             evidence,
-            complete: complete && chunk_complete,
+            complete: complete && chunk_complete && budget_complete,
             candidate_files: 1,
             evidence_files: 1,
             omitted_files: Vec::new(),
@@ -2928,7 +3100,7 @@ fn select_review_evidence(
     let candidate_files = documents.len() + read_failures.len();
     let mut evidence = Vec::new();
     let mut evidence_files = 0usize;
-    let mut used_chars = 0usize;
+    let mut used_tokens = 0usize;
     let mut omitted_files = Vec::new();
     let mut complete = read_failures.is_empty();
     let mut partition_failures = Vec::new();
@@ -2962,20 +3134,32 @@ fn select_review_evidence(
         excluded_test_lines += document_excluded_lines;
         let chunk_count = chunks.len();
         let mut included_chunks = 0usize;
+        let mut sliced_partial = false;
         for chunk in chunks {
-            let chunk_chars = chunk.excerpt.len();
-            if used_chars.saturating_add(chunk_chars) > server.evidence_char_budget {
+            let chunk_tokens = chunk_token_cost(&chunk);
+            if used_tokens.saturating_add(chunk_tokens) > server.evidence_token_budget {
+                if evidence.is_empty() {
+                    if let Some(sliced) = slice_chunk_to_token_budget(
+                        chunk,
+                        server.evidence_token_budget.saturating_sub(used_tokens),
+                    ) {
+                        used_tokens += chunk_token_cost(&sliced);
+                        included_chunks += 1;
+                        sliced_partial = true;
+                        evidence.push(sliced);
+                    }
+                }
                 complete = false;
                 break;
             }
-            used_chars += chunk_chars;
+            used_tokens += chunk_tokens;
             included_chunks += 1;
             evidence.push(chunk);
         }
         if included_chunks > 0 {
             evidence_files += 1;
         }
-        if !document_complete || included_chunks < chunk_count {
+        if !document_complete || included_chunks < chunk_count || sliced_partial {
             complete = false;
             omitted_files.push(document.path);
         }

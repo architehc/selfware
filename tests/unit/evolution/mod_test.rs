@@ -359,6 +359,7 @@ fn test_llm_config_debug_redacts_endpoint_and_api_key() {
         model: "deepseek-v4.1-flash".into(),
         api_key: Some("sk-live-secret-token-value".into()),
         max_tokens: 16384,
+        context_length: 131072,
         temperature: 0.7,
     };
     let rendered = format!("{cfg:?}");

@@ -1363,27 +1363,25 @@ impl Tool for DirectoryTree {
         let max_depth = args.max_depth;
         let include_hidden = args.include_hidden;
 
-        let tree: TreeNode = crate::tools::workspace_root::spawn_blocking(move || {
-            // Use filter_entry (not filter_map) so hidden directories are not descended into.
-            // filter_map would skip the hidden entry from output but still walk its children.
-            /// Directories to never descend into — build artifacts, caches, VCS internals.
-            const SKIP_DIRS: &[&str] = &[
-                "target",
-                "node_modules",
-                "dist",
-                "build",
-                "__pycache__",
-                ".worktrees",
-                "vendor",
-                "pkg",
-                "out",
-                "cmake-build-debug",
-            ];
+        let (tree, omitted_subdirs, walk_errors): (TreeNode, usize, usize) =
+            crate::tools::workspace_root::spawn_blocking(move || {
+                // Use filter_entry (not filter_map) so hidden directories are not descended into.
+                // filter_map would skip the hidden entry from output but still walk its children.
+                /// Directories to never descend into — build artifacts, caches, VCS internals.
+                const SKIP_DIRS: &[&str] = &[
+                    "target",
+                    "node_modules",
+                    "dist",
+                    "build",
+                    "__pycache__",
+                    ".worktrees",
+                    "vendor",
+                    "pkg",
+                    "out",
+                    "cmake-build-debug",
+                ];
 
-            let walker = walkdir::WalkDir::new(&walk_path)
-                .max_depth(max_depth)
-                .into_iter()
-                .filter_entry(|e| {
+                let is_visible_entry = |e: &walkdir::DirEntry| -> bool {
                     if e.depth() == 0 {
                         return !crate::safety::source_context::discovery_root_is_private(e.path());
                     }
@@ -1399,66 +1397,109 @@ impl Tool for DirectoryTree {
                     let name = e.file_name().to_str().unwrap_or("");
                     // Skip hidden entries and known-large directories
                     !name.starts_with('.') && !SKIP_DIRS.contains(&name)
-                });
-
-            #[derive(Serialize)]
-            struct EntryInfo {
-                path: PathBuf,
-                type_: &'static str,
-                size: u64,
-            }
-
-            let mut entries: Vec<EntryInfo> = Vec::new();
-            for entry in walker.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                let metadata = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
                 };
 
-                entries.push(EntryInfo {
-                    path: path.to_path_buf(),
-                    type_: if metadata.is_dir() {
-                        "directory"
-                    } else {
-                        "file"
-                    },
-                    size: metadata.len(),
-                });
-            }
+                let walker = walkdir::WalkDir::new(&walk_path)
+                    .max_depth(max_depth)
+                    .into_iter()
+                    .filter_entry(is_visible_entry);
 
-            let root_name = Path::new(&walk_path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| walk_path.clone());
+                #[derive(Serialize)]
+                struct EntryInfo {
+                    path: PathBuf,
+                    type_: &'static str,
+                    size: u64,
+                }
 
-            let mut root = TreeNode {
-                name: root_name,
-                type_: "directory".to_string(),
-                size: None,
-                children: Vec::new(),
-            };
+                let mut entries: Vec<EntryInfo> = Vec::new();
+                let mut omitted_subdirs: usize = 0;
+                let mut walk_errors: usize = 0;
 
-            let walk_path_buf = PathBuf::from(&walk_path);
-            for entry in entries {
-                let relative = match entry.path.strip_prefix(&walk_path_buf) {
-                    Ok(r) if !r.as_os_str().is_empty() => r,
-                    _ => continue,
+                for entry_res in walker {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(_) => {
+                            walk_errors += 1;
+                            continue;
+                        }
+                    };
+                    let path = entry.path();
+                    let metadata = match entry.metadata() {
+                        Ok(m) => m,
+                        Err(_) => {
+                            walk_errors += 1;
+                            continue;
+                        }
+                    };
+
+                    if metadata.is_dir() && entry.depth() == max_depth {
+                        let mut has_visible_child = false;
+                        for child_res in walkdir::WalkDir::new(path).min_depth(1).max_depth(1) {
+                            match child_res {
+                                Ok(child) => {
+                                    if is_visible_entry(&child) {
+                                        has_visible_child = true;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    walk_errors += 1;
+                                }
+                            }
+                        }
+                        if has_visible_child {
+                            omitted_subdirs += 1;
+                        }
+                    }
+
+                    entries.push(EntryInfo {
+                        path: path.to_path_buf(),
+                        type_: if metadata.is_dir() {
+                            "directory"
+                        } else {
+                            "file"
+                        },
+                        size: metadata.len(),
+                    });
+                }
+
+                let root_name = Path::new(&walk_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| walk_path.clone());
+
+                let mut root = TreeNode {
+                    name: root_name,
+                    type_: "directory".to_string(),
+                    size: None,
+                    children: Vec::new(),
                 };
-                insert_tree_entry(&mut root, relative, entry.type_, entry.size);
-            }
 
-            sort_tree_node(&mut root);
-            root
-        })
-        .await?;
+                let walk_path_buf = PathBuf::from(&walk_path);
+                for entry in entries {
+                    let relative = match entry.path.strip_prefix(&walk_path_buf) {
+                        Ok(r) if !r.as_os_str().is_empty() => r,
+                        _ => continue,
+                    };
+                    insert_tree_entry(&mut root, relative, entry.type_, entry.size);
+                }
+
+                sort_tree_node(&mut root);
+                (root, omitted_subdirs, walk_errors)
+            })
+            .await?;
 
         let total = count_tree_nodes(&tree);
+        let truncated = omitted_subdirs > 0 || walk_errors > 0;
 
         Ok(serde_json::json!({
             "root": args.path,
             "tree": tree,
-            "total": total
+            "total": total,
+            "max_depth": max_depth,
+            "omitted_subdirs": omitted_subdirs,
+            "walk_errors": walk_errors,
+            "truncated": truncated
         }))
     }
 

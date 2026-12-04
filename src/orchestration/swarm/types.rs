@@ -49,6 +49,23 @@ impl AgentRole {
         }
     }
 
+    /// Parse a role name case-insensitively (supporting common aliases).
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "architect" | "arch" => Some(Self::Architect),
+            "coder" | "developer" | "dev" | "implementer" => Some(Self::Coder),
+            "tester" | "qa" | "test" => Some(Self::Tester),
+            "reviewer" | "review" => Some(Self::Reviewer),
+            "documenter" | "docs" | "doc" => Some(Self::Documenter),
+            "devops" | "ops" | "infra" => Some(Self::DevOps),
+            "security" | "sec" | "auditor" => Some(Self::Security),
+            "performance" | "perf" => Some(Self::Performance),
+            "visual_critic" | "visual" | "critic" | "ui" => Some(Self::VisualCritic),
+            "general" | "assistant" | "default" => Some(Self::General),
+            _ => None,
+        }
+    }
+
     /// Get system prompt for role
     pub fn system_prompt(&self) -> &'static str {
         match self {

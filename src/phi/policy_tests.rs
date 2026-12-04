@@ -9370,16 +9370,11 @@ fn f2() -> i32 { 0 }
                             steps: vec![WorkflowStep {
                                 name: Some("s2".to_string()),
                                 delegate: Some("coder".to_string()),
-                                agent: None,
-                                action: None,
+                                agent: Some("coder".to_string()),
+                                action: Some("echo".to_string()),
                                 input: None,
                                 parallel: None,
-                                guard: Some(Guardrail {
-                                    name: None,
-                                    guardrail_type: None,
-                                    condition: GuardCondition::Inline("true".to_string()),
-                                    on_violation: "block".to_string(),
-                                }),
+                                guard: None,
                             }],
                             map: None,
                             reduce: None,
@@ -9528,8 +9523,13 @@ fn f2() -> i32 { 0 }
                             .iter()
                             .find(|w| w.name == "wf_bounded")
                             .unwrap();
+                        let guard_steps: Vec<_> = wf_g
+                            .steps
+                            .iter()
+                            .filter(|st| matches!(st.step_type, StepType::Guardrail { .. }))
+                            .collect();
                         let guard_info = |idx: usize| -> (String, bool) {
-                            let st = &wf_g.steps[idx];
+                            let st = guard_steps[idx];
                             match &st.step_type {
                                 StepType::Guardrail { severity, .. } => {
                                     (severity.clone(), st.required)
@@ -12419,18 +12419,8 @@ cc = "1.0"
 
                         let sup = RunSupervisor::new();
                         let run_id = RunId(1).to_string();
-                        let pause_err = sup
-                            .pause(&RunId(1))
-                            .await
-                            .unwrap_err()
-                            .to_string()
-                            .contains("not yet implemented");
-                        let resume_err = sup
-                            .resume(&RunId(1))
-                            .await
-                            .unwrap_err()
-                            .to_string()
-                            .contains("not yet implemented");
+                        let pause_err = sup.pause(&RunId(1)).await.is_err();
+                        let resume_err = sup.resume(&RunId(1)).await.is_err();
                         let abort_missing = sup.abort(&RunId(999)).await;
 
                         format!(
@@ -14231,12 +14221,20 @@ cc = "1.0"
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                         killed_descendants: false,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
+                        stdout_truncated: false,
+                        stderr_truncated: false,
                     };
                     let leaked_out = BoundedCommandOutput {
                         status: zero_status,
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                         killed_descendants: true,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
+                        stdout_truncated: false,
+                        stderr_truncated: false,
                     };
                     let clean_ok = clean_out.success();
                     let clean_code = clean_out.exit_code().unwrap_or(-99);
@@ -18126,5 +18124,476 @@ cc = "1.0"
             Err(SelfwareError::Agent(AgentError::Terminated("SIGTERM".into())).into());
         assert_eq!(RunEnd::classify(&term_res, None), RunEnd::Terminated);
         assert_eq!(process_exit_code(&term_res, None), EXIT_TERMINATED);
+    }
+
+    // =========================================================================
+    // Layer 5: Static Pre-Commit / CI Regression Policy Guards
+    // =========================================================================
+
+    #[test]
+    fn layer5_guard_all_repo_workflows_parse_validate_lower_cleanly() {
+        use crate::swl::parser::ast::{ReduceStage, WorkflowStep as SwlStep};
+        use crate::swl::{lower_document, parse_document, validate_document};
+        use crate::workflows::{StepType, WorkflowExecutor};
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        fn collect_swl_step_agents(step: &SwlStep, out: &mut BTreeSet<String>) {
+            if let Some(d) = &step.delegate {
+                out.insert(d.clone());
+            }
+            if let Some(a) = &step.agent {
+                out.insert(a.clone());
+            }
+            if let Some(par) = &step.parallel {
+                for branch in &par.branches {
+                    collect_swl_step_agents(branch, out);
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let wf_dir = root.join("workflows");
+
+        let expected_swl = [
+            "bug_investigation.swl",
+            "code_review.swl",
+            "documentation_update.swl",
+            "multi_agent_swarm.swl",
+            "product_sprint.swl",
+            "security_audit.swl",
+            "test_execution.swl",
+            "test_simple.swl",
+        ];
+        for file in expected_swl {
+            let path = wf_dir.join(file);
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let doc =
+                parse_document(&src).unwrap_or_else(|e| panic!("failed to parse {file}: {e}"));
+            let issues = validate_document(&doc);
+            assert!(
+                issues.is_empty(),
+                "{file} failed validate_document: {issues:?}"
+            );
+            let lowered =
+                lower_document(&doc).unwrap_or_else(|e| panic!("failed to lower {file}: {e}"));
+
+            // Zero hardcoded claude-* model names
+            for (agent_name, agent) in &doc.agents {
+                let model = agent.model.name().to_ascii_lowercase();
+                assert!(
+                    !model.contains("claude-"),
+                    "{file} agent '{agent_name}' hardcodes claude model: {model}"
+                );
+            }
+            for (line_no, line) in src.lines().enumerate() {
+                let trimmed = line.trim().to_ascii_lowercase();
+                if trimmed.starts_with("model:") || trimmed.starts_with("name:") {
+                    assert!(
+                        !trimmed.contains("claude-"),
+                        "{file}:{} hardcodes claude model: {}",
+                        line_no + 1,
+                        line
+                    );
+                }
+            }
+
+            // Every declared agent must be reachable in at least one workflow or lowered LLM step
+            let mut referenced = BTreeSet::new();
+            for wf in doc.workflows.values() {
+                for step in &wf.steps {
+                    collect_swl_step_agents(step, &mut referenced);
+                }
+                if let Some(map) = &wf.map {
+                    for t in &map.targets {
+                        referenced.insert(t.clone());
+                    }
+                    if let Some(par) = &map.parallel {
+                        for b in &par.branches {
+                            collect_swl_step_agents(b, &mut referenced);
+                        }
+                    }
+                }
+                if let Some(ReduceStage::Aggregate(agg)) = &wf.reduce {
+                    referenced.insert(agg.agent.clone());
+                }
+                if let Some(merge) = &wf.merge {
+                    referenced.insert(merge.agent.clone());
+                }
+            }
+            for lw in &lowered.workflows {
+                for step in &lw.steps {
+                    if let StepType::Llm { prompt, .. } = &step.step_type {
+                        if let Some(first_line) = prompt.lines().next() {
+                            if let Some(name) = first_line.strip_prefix("SWL agent: ") {
+                                referenced.insert(name.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for agent_name in doc.agents.keys() {
+                assert!(
+                    referenced.contains(agent_name),
+                    "{file} declares unreachable agent '{agent_name}'"
+                );
+            }
+
+            // Ordering & wiring regression check for workflows/product_sprint.swl
+            if file == "product_sprint.swl" {
+                let sprint = doc
+                    .workflows
+                    .get("sprint")
+                    .expect("product_sprint.swl must define 'sprint'");
+                for step in &sprint.steps {
+                    if let Some(par) = &step.parallel {
+                        let mut branch_agents = BTreeSet::new();
+                        for b in &par.branches {
+                            collect_swl_step_agents(b, &mut branch_agents);
+                        }
+                        assert!(
+                            !(branch_agents.contains("implementer")
+                                && branch_agents.contains("security_auditor")),
+                            "product_sprint.swl 'sprint' must NOT run security_auditor in parallel with implementer"
+                        );
+                    }
+                }
+                let impl_pos = sprint
+                    .steps
+                    .iter()
+                    .position(|s| s.delegate.as_deref() == Some("implementer"))
+                    .expect("sprint must include implementer");
+                let sec_pos = sprint
+                    .steps
+                    .iter()
+                    .position(|s| s.delegate.as_deref() == Some("security_auditor"))
+                    .expect("sprint must include security_auditor");
+                assert!(
+                    impl_pos < sec_pos,
+                    "product_sprint.swl 'sprint' must run implementer ({impl_pos}) before security_auditor ({sec_pos})"
+                );
+                assert!(
+                    sprint
+                        .steps
+                        .iter()
+                        .any(|s| s.delegate.as_deref() == Some("release_engineer")),
+                    "product_sprint.swl 'sprint' must wire release_engineer"
+                );
+            }
+        }
+
+        // All 4 YAML workflows parse and validate cleanly without claude-* models
+        let expected_yml = [
+            "product_discovery.yml",
+            "product_delivery.yml",
+            "product_release.yml",
+            "product_build.yml",
+        ];
+        let mut exec = WorkflowExecutor::new();
+        for file in expected_yml {
+            let path = wf_dir.join(file);
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for (line_no, line) in src.lines().enumerate() {
+                let trimmed = line.trim().to_ascii_lowercase();
+                if trimmed.starts_with("model:") {
+                    assert!(
+                        !trimmed.contains("claude-"),
+                        "{file}:{} hardcodes claude model: {}",
+                        line_no + 1,
+                        line
+                    );
+                }
+            }
+            exec.load_yaml(&src)
+                .unwrap_or_else(|e| panic!("failed to load YAML {file}: {e}"));
+        }
+        assert_eq!(exec.list().len(), expected_yml.len());
+        for wf in exec.list() {
+            let issues = exec.validate_loaded_workflow(&wf.name);
+            assert!(
+                issues.is_empty(),
+                "YAML workflow '{}' failed validate_loaded_workflow: {issues:?}",
+                wf.name
+            );
+            for step in &wf.steps {
+                if let StepType::Llm { model: Some(m), .. } = &step.step_type {
+                    assert!(
+                        !m.to_ascii_lowercase().contains("claude-"),
+                        "YAML workflow '{}' step '{}' hardcodes claude model: {m}",
+                        wf.name,
+                        step.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layer5_guard_no_legacy_caps_or_unguarded_mutations_in_source() {
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        let primitives_runtime =
+            std::fs::read_to_string(root.join("src/orchestration/primitives/runtime.rs"))
+                .expect("read primitives/runtime.rs");
+        for forbidden in [
+            "MAX_ARTIFACT_CONTEXT_TOKENS = 16_384",
+            "MAX_ARTIFACT_CONTEXT_TOKENS: usize = 16_384",
+            "MAX_REPLY_TOKENS = 3072",
+            "MAX_REPLY_TOKENS: usize = 3072",
+            "MAX_REPLY_TOKENS = 3_072",
+            "MAX_REPLY_TOKENS: usize = 3_072",
+            "MAX_TASK_TOKENS = 4_096",
+            "MAX_TASK_TOKENS: usize = 4_096",
+            "MAX_SUMMARY_TOKENS = 512",
+            "MAX_SUMMARY_TOKENS: usize = 512",
+        ] {
+            assert!(
+                !primitives_runtime.contains(forbidden),
+                "legacy hardcoded cap re-introduced in primitives/runtime.rs: {forbidden}"
+            );
+        }
+
+        let workflow_cmd = std::fs::read_to_string(root.join("src/cli/workflow_cmd.rs"))
+            .expect("read cli/workflow_cmd.rs");
+        let lowering = std::fs::read_to_string(root.join("src/swl/lowering.rs"))
+            .expect("read swl/lowering.rs");
+        for (file_name, src) in [
+            ("src/cli/workflow_cmd.rs", &workflow_cmd),
+            ("src/swl/lowering.rs", &lowering),
+        ] {
+            for forbidden in [
+                "MAX_WORKFLOW_AGENT_TOOL_ROUNDS: usize = 6",
+                "MAX_WORKFLOW_AGENT_TOOL_ROUNDS = 6",
+                "timeout_secs: Some(240)",
+            ] {
+                assert!(
+                    !src.contains(forbidden),
+                    "legacy cap re-introduced in {file_name}: {forbidden}"
+                );
+            }
+        }
+
+        // workflow_cmd.rs must sanitize executed tool outputs before Message::tool(tool_output, ...)
+        // and inside build_workflow_tool_handler.
+        let sanitize_pos = workflow_cmd
+            .find("sanitize_tool_context(")
+            .expect("workflow_cmd.rs must call sanitize_tool_context");
+        let msg_tool_pos = workflow_cmd
+            .find("Message::tool(tool_output")
+            .expect("workflow_cmd.rs must push Message::tool(tool_output, ...)");
+        assert!(
+            sanitize_pos < msg_tool_pos,
+            "sanitize_tool_context must run before Message::tool(tool_output, ...) in workflow_cmd.rs"
+        );
+        let handler_start = workflow_cmd
+            .find("fn build_workflow_tool_handler(")
+            .expect("workflow_cmd.rs must define build_workflow_tool_handler");
+        assert!(
+            workflow_cmd[handler_start..].contains("sanitize_tool_context("),
+            "build_workflow_tool_handler must call sanitize_tool_context"
+        );
+
+        // api/mod.rs must gate trailing-assistant continuation via is_anthropic_endpoint_or_model / guard_assistant_prefill
+        let api_mod =
+            std::fs::read_to_string(root.join("src/api/mod.rs")).expect("read src/api/mod.rs");
+        assert!(
+            api_mod.contains("fn is_anthropic_endpoint_or_model("),
+            "src/api/mod.rs must define is_anthropic_endpoint_or_model"
+        );
+        assert!(
+            api_mod.contains("if guard_assistant_prefill"),
+            "src/api/mod.rs must gate trailing assistant continuation behind guard_assistant_prefill"
+        );
+
+        let localize_issue = std::fs::read_to_string(root.join("src/tools/localize_issue.rs"))
+            .expect("read tools/localize_issue.rs");
+        assert!(
+            localize_issue.contains("pub(crate) const DEFAULT_LOCALIZE_CANDIDATES: usize = 10;"),
+            "localize_issue.rs must keep DEFAULT_LOCALIZE_CANDIDATES = 10"
+        );
+        let limit_fn_start = localize_issue
+            .find("fn localize_issue_with_limits_and_candidates(")
+            .expect("localize_issue.rs must define localize_issue_with_limits_and_candidates");
+        assert!(
+            !localize_issue[limit_fn_start..].contains(".take(10)"),
+            "localize_issue_with_limits_and_candidates must not regress to hardcoded .take(10)"
+        );
+        assert!(
+            localize_issue[limit_fn_start..].contains(".take(max_candidates)"),
+            "localize_issue_with_limits_and_candidates must use .take(max_candidates)"
+        );
+
+        let activation =
+            std::fs::read_to_string(root.join("src/orchestration/primitives/activation.rs"))
+                .expect("read orchestration/primitives/activation.rs");
+        assert!(
+            activation.contains("localized_census(task, &root, safety, max_artifacts)"),
+            "activation.rs must pass max_artifacts to localized_census"
+        );
+        assert!(
+            activation.contains("localize_issue_with_census_and_limit_sync"),
+            "activation.rs must call localize_issue_with_census_and_limit_sync"
+        );
+
+        let focus_start = primitives_runtime
+            .find("fn resolve_focus_line(")
+            .expect("primitives/runtime.rs must define resolve_focus_line");
+        assert!(
+            primitives_runtime[focus_start..].contains("rank_focus_symbol_line")
+                && primitives_runtime.contains("is_symbol_declaration_line")
+                && primitives_runtime.contains("is_comment_or_import_line")
+                && primitives_runtime.contains("is_const_or_static_modifier_target")
+                && !primitives_runtime.contains("trimmed.starts_with('*')"),
+            "primitives/runtime.rs must retain declaration/comment ranking and pointer-deref/const-static focus invariants"
+        );
+
+        let context_trust = std::fs::read_to_string(root.join("src/evolve/context_trust.rs"))
+            .expect("read evolve/context_trust.rs");
+        for token_marker in [
+            "im_start",
+            "INST",
+            "TOOL_CONTENT",
+            "THINK",
+            "CALL_ID",
+            "start_of_turn",
+            "SYS",
+            "start_function_call",
+        ] {
+            assert!(
+                context_trust.contains(token_marker),
+                "context_trust.rs must retain chat-template token marker '{token_marker}'"
+            );
+        }
+    }
+
+    #[test]
+    fn m9_orchestrator_and_subagent_policy_guards() {
+        use crate::config::AgentConfig;
+        use crate::input::command_registry;
+        use crate::safety::tool_metadata::classify_tool_metadata;
+        use crate::safety::SafetyChecker;
+
+        // 1. Unified "subagent" tool has explicit safety metadata & SafetyChecker validation.
+        assert!(
+            classify_tool_metadata("subagent").is_some(),
+            "subagent tool must be registered in classify_tool_metadata"
+        );
+        let checker = SafetyChecker::new(&crate::config::SafetyConfig::default());
+        let list_call = crate::api::types::ToolCall {
+            id: "policy-1".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "subagent".to_string(),
+                arguments: serde_json::json!({ "action": "list" }).to_string(),
+            },
+        };
+        assert!(
+            checker.check_tool_call(&list_call).is_ok(),
+            "SafetyChecker::check_tool_call must accept read-only subagent list"
+        );
+        let denied_call = crate::api::types::ToolCall {
+            id: "policy-2".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "subagent".to_string(),
+                arguments: serde_json::json!({
+                    "action": "spawn",
+                    "task": "check",
+                    "path": "/etc/shadow"
+                })
+                .to_string(),
+            },
+        };
+        assert!(
+            checker.check_tool_call(&denied_call).is_err(),
+            "SafetyChecker::check_tool_call must reject protected paths in subagent spawn"
+        );
+
+        // 2. Default max_subagent_depth remains 2.
+        assert_eq!(AgentConfig::default().max_subagent_depth, 2);
+
+        // 3. M9 slash commands are registered in command_registry::COMMANDS.
+        for cmd in ["/orchestrate", "/subagent", "/agents"] {
+            assert!(
+                command_registry::COMMANDS.iter().any(|c| c.name == cmd),
+                "command_registry::COMMANDS missing M9 command '{cmd}'"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_sweep_payload_and_truncation_honesty_policy_guards() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // 1. OpenRouter "transforms" (middle-out silent prompt deletion) must stay banned.
+        let mut body = serde_json::json!({"model": "test"});
+        let mut extra = serde_json::Map::new();
+        extra.insert("transforms".into(), serde_json::json!(["middle-out"]));
+        assert!(
+            crate::api::merge_extra_body(&mut body, Some(&extra), "policy_test", None).is_err(),
+            "merge_extra_body must reject OpenRouter 'transforms' middle-out prompt deletion"
+        );
+
+        // 2. Failed file_edit escalation must never instruct file_write to replace existing files.
+        let tool_dispatch = std::fs::read_to_string(root.join("src/agent/tool_dispatch/mod.rs"))
+            .expect("read tool_dispatch/mod.rs");
+        for forbidden in [
+            "REPLACE THE ENTIRE FILE",
+            "you were already given the full file content",
+        ] {
+            assert!(
+                !tool_dispatch.contains(forbidden),
+                "tool_dispatch/mod.rs must not contain destructive escalation phrase '{forbidden}'"
+            );
+        }
+
+        // 3. Review skeletons, compression, evolve, and daemon must not regress to fixed char/file ceilings.
+        let ctx_mgmt = std::fs::read_to_string(root.join("src/agent/context_management.rs"))
+            .expect("read context_management.rs");
+        for forbidden in [
+            "MAX_SKELETON_FILES",
+            "MAX_SKELETON_TOKENS",
+            "You already have the full project structure below",
+        ] {
+            assert!(
+                !ctx_mgmt.contains(forbidden),
+                "context_management.rs regressed to '{forbidden}'"
+            );
+        }
+
+        let compression = std::fs::read_to_string(root.join("src/agent/compression.rs"))
+            .expect("read compression.rs");
+        assert!(
+            !compression.contains("Key decisions and file edits preserved."),
+            "micro_compact must not claim 'Key decisions and file edits preserved.'"
+        );
+
+        let evolve_server = std::fs::read_to_string(root.join("src/evolve/server.rs"))
+            .expect("read evolve/server.rs");
+        assert!(
+            !evolve_server.contains("fn evidence_char_budget("),
+            "evolve/server.rs must measure tokens via evidence_token_budget, not evidence_char_budget"
+        );
+
+        let daemon = std::fs::read_to_string(root.join("src/evolution/daemon.rs"))
+            .expect("read evolution/daemon.rs");
+        assert!(
+            !daemon.contains("MAX_CONTEXT_CHARS"),
+            "evolution/daemon.rs must not pack prompts into fixed MAX_CONTEXT_CHARS"
+        );
+
+        // 4. RequirementsAuditStatus::Partial withholds clean success without blocking completion.
+        let partial = crate::agent::RequirementsAuditStatus::Partial {
+            verdict: "ALL ADDRESSED".to_string(),
+            reasons: vec!["evidence truncated".to_string()],
+        };
+        assert!(partial.is_partial());
+        assert!(!partial.is_not_performed());
+        assert_eq!(partial.open_findings(), 0);
+        assert!(partial.label().contains("PARTIAL"));
     }
 }

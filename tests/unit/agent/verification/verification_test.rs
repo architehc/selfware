@@ -4838,6 +4838,8 @@ mod audit_evidence_tests {
             path: path.to_string(),
             label: "diff against HEAD".to_string(),
             body: body.to_string(),
+            truncated: false,
+            truncation_reason: None,
         }
     }
 
@@ -4897,6 +4899,8 @@ mod audit_evidence_tests {
                 path: "gen/big.txt".to_string(),
                 label: "current contents: no git base to diff against".to_string(),
                 body: big,
+                truncated: false,
+                truncation_reason: None,
             },
             diff_evidence("src/format.ts", TURN9_DIFF),
         ];
@@ -5141,7 +5145,187 @@ mod audit_evidence_tests {
                 .contains("UNADDRESSED(0) + 1 unverified by auditor (non-blocking)"),
             "{status:?}"
         );
+        assert!(status.is_partial(), "{status:?}");
         server.stop().await;
+    }
+
+    #[test]
+    fn bound_audit_evidence_never_slices_off_not_shown_footer_markers() {
+        // Regression guard for Grok Slice 3: tight token caps and multi-file
+        // BPE cross-section boost must shrink body lines, NEVER trailing
+        // `[not shown: ...]` footers.
+        let files: Vec<AuditFileEvidence> = (0..8)
+            .map(|i| {
+                let mut body = format!(
+                    "diff --git a/src/mod_{i}.rs b/src/mod_{i}.rs\n--- a/src/mod_{i}.rs\n+++ b/src/mod_{i}.rs\n"
+                );
+                for hunk in 0..10 {
+                    body.push_str(&format!("@@ -{0},4 +{0},6 @@ pub fn run_{i}_{hunk}() {{\n", hunk * 20 + 1));
+                    for line in 0..8 {
+                        body.push_str(&format!(
+                            "+    let acc_{i}_{hunk}_{line} = compute_step({i}, {hunk}, {line});\n"
+                        ));
+                    }
+                }
+                diff_evidence(&format!("src/mod_{i}.rs"), &body)
+            })
+            .collect();
+
+        for cap in [80, 180, 400, 1_200] {
+            let detailed = bound_audit_evidence_detailed(&files, cap);
+            let measured = crate::token_count::estimate_content_tokens(&detailed.text);
+            assert!(
+                measured <= cap,
+                "cap={cap}: measured {measured} tokens > {cap}\n{}",
+                detailed.text
+            );
+            assert!(detailed.truncated, "cap={cap} must mark truncated");
+            assert!(
+                detailed.text.contains("[not shown:"),
+                "cap={cap} lost all `[not shown: ...]` markers:\n{}",
+                detailed.text
+            );
+            let last_nonempty = detailed
+                .text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            assert!(
+                last_nonempty.starts_with("[not shown:"),
+                "cap={cap} sliced off trailing footer marker; last line was: {last_nonempty:?}\n{}",
+                detailed.text
+            );
+        }
+    }
+
+    #[test]
+    fn build_requirements_audit_prompt_scales_with_measured_tokens_instead_of_fixed_char_cuts() {
+        let long_inst = format!(
+            "Implement the full telemetry specification:\n{}\nFINAL_REQUIREMENT_TAIL_MARKER: emit exit code 42 on schema mismatch.",
+            "Requirement detail line covering edge cases and invariants.\n".repeat(220)
+        );
+        let long_sum = format!(
+            "Completed implementation details:\n{}\nFINAL_SUMMARY_TAIL_MARKER: verified exit code 42.",
+            "Updated module handler and added unit coverage.\n".repeat(120)
+        );
+        assert!(long_inst.chars().count() > 10_000);
+        assert!(long_sum.chars().count() > 5_000);
+
+        // Generous context window: instruction and summary stay 100% untruncated.
+        let fit = build_requirements_audit_prompt_within(
+            &long_inst,
+            &long_sum,
+            &["src/main.rs".to_string()],
+            None,
+            Some("=== \"src/main.rs\" (diff against HEAD) ===\n+exit(42);\n"),
+            64_000,
+        );
+        assert!(!fit.instruction_truncated);
+        assert!(!fit.summary_truncated);
+        assert!(fit.reasons.is_empty());
+        let user_text = fit.messages[1].content.text();
+        assert!(user_text.contains("FINAL_REQUIREMENT_TAIL_MARKER"));
+        assert!(user_text.contains("FINAL_SUMMARY_TAIL_MARKER"));
+
+        // Tight context window: summary trims before instruction, recording typed reasons.
+        let tight = build_requirements_audit_prompt_within(
+            &long_inst,
+            &long_sum,
+            &["src/main.rs".to_string()],
+            None,
+            Some("=== \"src/main.rs\" (diff against HEAD) ===\n+exit(42);\n"),
+            900,
+        );
+        assert!(tight.summary_truncated || tight.instruction_truncated);
+        assert!(!tight.reasons.is_empty());
+        assert!(tight.messages[1].content.text().contains("[not shown:"));
+    }
+
+    #[tokio::test]
+    async fn audit_over_truncated_evidence_records_partial_and_merges_shell_written_files() {
+        let ws = turn9_workspace();
+        let root = ws.path().canonicalize().unwrap();
+        // Write an oversized untracked deliverable simulating a shell-generated output (> 64 KiB).
+        let big_shell_out = "x".repeat(REQUIREMENTS_AUDIT_EVIDENCE_MAX_READ_BYTES + 4_096);
+        std::fs::write(root.join("src/shell_generated.txt"), &big_shell_out).unwrap();
+
+        let server = MockLlmServer::builder()
+            .with_response("AUDIT: ALL ADDRESSED")
+            .build()
+            .await;
+        let mut config = crate::config::Config {
+            endpoint: format!("{}/v1", server.url()),
+            ..Default::default()
+        };
+        config.agent.min_completion_steps = 0;
+        config.safety.allowed_paths = vec![format!("{}/**", root.display())];
+        let mut agent = Agent::new(config).await.expect("agent should build");
+        agent.tools.workspace_root().enter(&root).unwrap();
+        let mut checkpoint = TaskCheckpoint::new("shell_audit".to_string(), TASK.to_string());
+        checkpoint.log_tool_call(ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "shell_exec".to_string(),
+            arguments: json!({"command": "python3 gen.py > src/shell_generated.txt"}).to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(10),
+        });
+        agent.current_checkpoint = Some(checkpoint);
+        agent.current_task_context = TASK.to_string();
+        agent.has_written_any_file = true;
+
+        assert!(
+            agent.maybe_requirements_audit(false).await.is_none(),
+            "partial audit remains advisory/non-blocking"
+        );
+        let bodies = server.captured_request_bodies().await;
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("shell_generated.txt"),
+            "shell-written deliverable must be merged from git diff/untracked: {}",
+            bodies[0]
+        );
+        let status = agent.requirements_audit_status().expect("recorded");
+        assert!(
+            status.is_partial(),
+            "ALL ADDRESSED over truncated evidence must be Partial, got: {status:?}"
+        );
+        assert!(!status.partial_reasons().is_empty());
+        assert!(status.label().contains("ALL ADDRESSED (PARTIAL —"));
+        server.stop().await;
+    }
+
+    #[test]
+    fn final_requirements_audit_status_keeps_partial_when_findings_are_closed() {
+        let recorded = Some(crate::agent::RequirementsAuditStatus::Partial {
+            verdict: "UNADDRESSED(1)".to_string(),
+            reasons: vec!["changed-file evidence truncated to 4096-token budget".to_string()],
+        });
+        let open_findings = vec![AuditFinding {
+            id: "F1".to_string(),
+            text: "missing edge case".to_string(),
+            status: FindingStatus::Open,
+            created_call_count: 1,
+        }];
+        let while_open = final_requirements_audit_status(recorded.clone(), &open_findings).unwrap();
+        assert_eq!(while_open.open_findings(), 1);
+        assert!(while_open.label().contains("PARTIAL"));
+
+        let closed_findings = vec![AuditFinding {
+            id: "F1".to_string(),
+            text: "missing edge case".to_string(),
+            status: FindingStatus::Resolved,
+            created_call_count: 1,
+        }];
+        let after_close = final_requirements_audit_status(recorded, &closed_findings).unwrap();
+        assert!(
+            after_close.is_partial(),
+            "closing visible findings must not erase partial-input caveat: {after_close:?}"
+        );
+        assert_eq!(after_close.open_findings(), 0);
+        assert!(after_close.label().contains("all 1 finding(s) closed"));
+        assert!(after_close.label().contains("PARTIAL"));
     }
 }
 

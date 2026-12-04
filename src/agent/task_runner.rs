@@ -462,10 +462,17 @@ pub(super) fn is_context_overflow_text(error: &str) -> bool {
 /// and in the run summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequirementsAuditStatus {
-    /// The auditor answered; the verdict label (`ALL ADDRESSED`, …).
+    /// The auditor answered over complete inputs; the verdict label (`ALL ADDRESSED`, …).
     Performed(String),
     /// The audit applied but produced no verdict; the reason.
     NotPerformed(String),
+    /// The auditor answered, but inputs (`instruction`, `summary`, or `evidence`)
+    /// were truncated or findings were marked `[UNVERIFIED]`: advisory completion
+    /// is allowed, while clean `✅` is withheld (`AGENTS.md` Rule 3).
+    Partial {
+        verdict: String,
+        reasons: Vec<String>,
+    },
     /// The auditor answered with blocking findings that went into the audit
     /// ledger. `verdict` is the auditor's INITIAL label; the counts are the
     /// ledger's FINAL state, so the run summary never shows a stale
@@ -485,6 +492,13 @@ impl RequirementsAuditStatus {
             RequirementsAuditStatus::Performed(verdict) => verdict.clone(),
             RequirementsAuditStatus::NotPerformed(reason) => {
                 format!("NOT PERFORMED — {reason}")
+            }
+            RequirementsAuditStatus::Partial { verdict, reasons } => {
+                if reasons.is_empty() {
+                    format!("{verdict} (PARTIAL)")
+                } else {
+                    format!("{verdict} (PARTIAL — {})", reasons.join("; "))
+                }
             }
             RequirementsAuditStatus::FindingsLedger {
                 verdict,
@@ -517,6 +531,17 @@ impl RequirementsAuditStatus {
 
     pub fn is_not_performed(&self) -> bool {
         matches!(self, RequirementsAuditStatus::NotPerformed(_))
+    }
+
+    pub fn is_partial(&self) -> bool {
+        matches!(self, RequirementsAuditStatus::Partial { .. })
+    }
+
+    pub fn partial_reasons(&self) -> &[String] {
+        match self {
+            RequirementsAuditStatus::Partial { reasons, .. } => reasons.as_slice(),
+            _ => &[],
+        }
     }
 }
 
@@ -4053,7 +4078,7 @@ impl Agent {
     pub(crate) fn outcome_banner(&self, mode: &FailureMode) -> Option<String> {
         let noise = mode.is_plain_no_change()
             && !self.current_task_requires_mutation()
-            && self.mutating_tool_call_count() == 0;
+            && self.total_mutating_tool_calls() == 0;
         (!noise).then(|| mode.cli_banner())
     }
 

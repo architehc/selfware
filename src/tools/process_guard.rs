@@ -169,17 +169,22 @@ impl GroupedOutputExt for tokio::process::Command {
 
 /// Read an async reader (stdout/stderr pipe) up to `max_bytes`, continuing to consume
 /// and discard remaining bytes until EOF so the child process never deadlocks on a full pipe.
-pub async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(
+///
+/// Returns `(kept_bytes, total_bytes_drained, truncated)` where `truncated` is `true` iff
+/// `total_bytes_drained > max_bytes as u64`.
+pub async fn drain_capped_with_stats<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
-) -> Vec<u8> {
+) -> (Vec<u8>, u64, bool) {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
+    let mut total_bytes: u64 = 0;
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
                 if buf.len() < max_bytes {
                     let take = n.min(max_bytes - buf.len());
                     buf.extend_from_slice(&chunk[..take]);
@@ -188,7 +193,14 @@ pub async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(
             }
         }
     }
-    buf
+    let truncated = total_bytes > max_bytes as u64;
+    (buf, total_bytes, truncated)
+}
+
+/// Read an async reader (stdout/stderr pipe) up to `max_bytes`, continuing to consume
+/// and discard remaining bytes until EOF so the child process never deadlocks on a full pipe.
+pub async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(reader: R, max_bytes: usize) -> Vec<u8> {
+    drain_capped_with_stats(reader, max_bytes).await.0
 }
 
 /// Output captured from a bounded command run.
@@ -199,6 +211,14 @@ pub struct BoundedCommandOutput {
     pub status: std::process::ExitStatus,
     /// Whether lingering descendant processes had to be killed after the parent process exited.
     pub killed_descendants: bool,
+    /// Total bytes drained from stdout pipe before EOF (including bytes discarded above `max_output_bytes`).
+    pub stdout_total_bytes: u64,
+    /// Total bytes drained from stderr pipe before EOF (including bytes discarded above `max_output_bytes`).
+    pub stderr_total_bytes: u64,
+    /// True iff `stdout_total_bytes > max_output_bytes as u64`.
+    pub stdout_truncated: bool,
+    /// True iff `stderr_total_bytes > max_output_bytes as u64`.
+    pub stderr_truncated: bool,
 }
 
 impl BoundedCommandOutput {
@@ -214,6 +234,23 @@ impl BoundedCommandOutput {
         } else {
             self.status.code()
         }
+    }
+
+    /// Return true if either stdout or stderr exceeded `max_output_bytes` during capture.
+    pub fn any_stream_truncated(&self) -> bool {
+        self.stdout_truncated || self.stderr_truncated
+    }
+
+    /// Bytes discarded from stdout during bounded capture.
+    pub fn stdout_omitted_bytes(&self) -> u64 {
+        self.stdout_total_bytes
+            .saturating_sub(self.stdout.len() as u64)
+    }
+
+    /// Bytes discarded from stderr during bounded capture.
+    pub fn stderr_omitted_bytes(&self) -> u64 {
+        self.stderr_total_bytes
+            .saturating_sub(self.stderr.len() as u64)
     }
 }
 
@@ -232,21 +269,21 @@ pub const DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// Final wait for the output drains after the process group was killed.
 pub const DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
 
-pub(crate) type DrainSlot<'a> = (
-    &'a mut tokio::task::JoinHandle<Vec<u8>>,
-    &'a mut Option<Vec<u8>>,
-);
+pub(crate) type DrainStats = (Vec<u8>, u64, bool);
+
+pub(crate) type DrainSlot<'a, T = Vec<u8>> =
+    (&'a mut tokio::task::JoinHandle<T>, &'a mut Option<T>);
 
 /// Poll both drain tasks concurrently until `deadline`, storing each finished
 /// task's output in its slot. A handle whose slot is already filled is never
 /// polled again; a handle that is still pending at the deadline is left
 /// unpolled-to-completion and is safe to poll again later.
-pub(crate) async fn collect_drains_until(
+pub(crate) async fn collect_drains_until<T: Default>(
     deadline: tokio::time::Instant,
-    stdout: DrainSlot<'_>,
-    stderr: DrainSlot<'_>,
+    stdout: DrainSlot<'_, T>,
+    stderr: DrainSlot<'_, T>,
 ) {
-    async fn one(deadline: tokio::time::Instant, (task, slot): DrainSlot<'_>) {
+    async fn one<T: Default>(deadline: tokio::time::Instant, (task, slot): DrainSlot<'_, T>) {
         if slot.is_some() {
             return;
         }
@@ -421,14 +458,14 @@ pub async fn run_command_bounded(
 
     let mut stdout_task = tokio::spawn(async move {
         match stdout_pipe {
-            Some(s) => drain_capped(s, max_output_bytes).await,
-            None => Vec::new(),
+            Some(s) => drain_capped_with_stats(s, max_output_bytes).await,
+            None => (Vec::new(), 0, false),
         }
     });
     let mut stderr_task = tokio::spawn(async move {
         match stderr_pipe {
-            Some(s) => drain_capped(s, max_output_bytes).await,
-            None => Vec::new(),
+            Some(s) => drain_capped_with_stats(s, max_output_bytes).await,
+            None => (Vec::new(), 0, false),
         }
     });
 
@@ -460,8 +497,8 @@ pub async fn run_command_bounded(
     // its slot is empty: a JoinHandle that completed during the grace period
     // must never be polled again (Tokio panics "JoinHandle polled after
     // completion"), and its output must survive into the result.
-    let mut stdout_slot: Option<Vec<u8>> = None;
-    let mut stderr_slot: Option<Vec<u8>> = None;
+    let mut stdout_slot: Option<DrainStats> = None;
+    let mut stderr_slot: Option<DrainStats> = None;
     collect_drains_until(
         tokio::time::Instant::now() + DRAIN_GRACE,
         (&mut stdout_task, &mut stdout_slot),
@@ -490,8 +527,9 @@ pub async fn run_command_bounded(
             stderr_task.abort();
         }
     }
-    let stdout_bytes = stdout_slot.unwrap_or_default();
-    let mut stderr_bytes = stderr_slot.unwrap_or_default();
+    let (stdout_bytes, stdout_total_bytes, stdout_truncated) = stdout_slot.unwrap_or_default();
+    let (mut stderr_bytes, mut stderr_total_bytes, stderr_truncated) =
+        stderr_slot.unwrap_or_default();
 
     // On Unix the leader stayed unreaped until every possible `killpg` above
     // was complete, so its process-group identity could not be recycled. Other
@@ -504,6 +542,7 @@ pub async fn run_command_bounded(
     pg_guard.disarm();
 
     if killed_descendants {
+        let prev_len = stderr_bytes.len();
         if !stderr_bytes.is_empty() && !stderr_bytes.ends_with(b"\n") {
             stderr_bytes.push(b'\n');
         }
@@ -514,6 +553,8 @@ pub async fn run_command_bounded(
             )
             .as_bytes(),
         );
+        let added = stderr_bytes.len().saturating_sub(prev_len) as u64;
+        stderr_total_bytes = stderr_total_bytes.saturating_add(added);
     }
 
     Ok(BoundedCommandOutput {
@@ -521,12 +562,33 @@ pub async fn run_command_bounded(
         stderr: stderr_bytes,
         status,
         killed_descendants,
+        stdout_total_bytes,
+        stderr_total_bytes,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_drain_capped_with_stats_exact_boundary_not_truncated() {
+        let exact = vec![b'x'; 128];
+        let (kept, total, truncated) =
+            drain_capped_with_stats(std::io::Cursor::new(exact), 128).await;
+        assert_eq!(kept.len(), 128);
+        assert_eq!(total, 128);
+        assert!(!truncated, "exact max_bytes must not report truncated");
+
+        let over = vec![b'x'; 129];
+        let (kept_over, total_over, truncated_over) =
+            drain_capped_with_stats(std::io::Cursor::new(over), 128).await;
+        assert_eq!(kept_over.len(), 128);
+        assert_eq!(total_over, 129);
+        assert!(truncated_over, "max_bytes + 1 must report truncated");
+    }
 
     #[tokio::test]
     async fn test_run_command_bounded_success() {

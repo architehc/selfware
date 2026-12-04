@@ -322,6 +322,23 @@ name = "vlm_benchmark"
 harness = false
 required-features = ["vlm-bench"]
 
+[[bench]]
+name = "subagent_harness"
+harness = false
+
+[[bench]]
+name = "paste_input"
+harness = false
+required-features = ["tui"]
+
+[[bench]]
+name = "orchestrator_lifecycle"
+harness = false
+
+[[bench]]
+name = "native_engine"
+harness = false
+
 [[test]]
 name = "visual_e2e"
 path = "tests/visual_e2e.rs"

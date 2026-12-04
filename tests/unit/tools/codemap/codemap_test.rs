@@ -449,6 +449,7 @@ async fn test_code_map_focus_obeys_workspace_path_policy() {
 async fn test_code_map_reports_truncated_when_depth_cuts_subdirectories() {
     let temp = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(temp.path().join("src/a/b/c")).expect("mkdir");
+    std::fs::create_dir_all(temp.path().join("src/empty_leaf")).expect("mkdir empty");
     std::fs::write(temp.path().join("src/top.rs"), "pub fn top() {}\n").expect("write");
     std::fs::write(temp.path().join("src/a/b/c/deep.rs"), "pub fn deep() {}\n").expect("write");
 
@@ -466,6 +467,14 @@ async fn test_code_map_reports_truncated_when_depth_cuts_subdirectories() {
         .as_object()
         .unwrap()
         .contains_key("src/a/b/c/deep.rs"));
+
+    let shallow_summary = crate::tools::workspace_root::scope(
+        root.clone(),
+        tool.execute(serde_json::json!({"depth": 1, "format": "summary"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shallow_summary["truncated"], true, "{shallow_summary}");
 
     let deep = crate::tools::workspace_root::scope(
         root,

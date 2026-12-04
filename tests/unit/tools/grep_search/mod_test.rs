@@ -357,3 +357,47 @@ async fn test_grep_search_option_shaped_pattern_is_searched_literally() {
         .unwrap()
         .contains("use --count here"));
 }
+
+#[tokio::test]
+async fn test_grep_search_exact_boundary_not_truncated_and_oversized_file_marks_truncated() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::write(temp_dir.path().join("two.txt"), "hit one\nhit two\n").unwrap();
+
+    let tool = GrepSearch::with_safety_config(permissive_safety_config());
+    let exact = tool
+        .execute(serde_json::json!({
+            "pattern": "hit",
+            "path": temp_dir.path().to_str().unwrap(),
+            "max_matches": 2
+        }))
+        .await
+        .unwrap();
+    assert_eq!(exact["count"], 2);
+    assert_eq!(exact["total_matches"], 2);
+    assert_eq!(
+        exact["truncated"], false,
+        "exact max_matches boundary with 0 remaining must not report truncated"
+    );
+    assert_eq!(exact["pagination"]["has_more"], false);
+    assert_eq!(exact["incomplete_corpus"], false);
+
+    // Add a > 10 MiB file (`MAX_SOURCE_READ_SIZE + 1`): both ripgrep and builtin
+    // must report `skipped_large_files == 1`, `incomplete_corpus == true`, `truncated == true`.
+    fs::File::create(temp_dir.path().join("oversized.txt"))
+        .unwrap()
+        .set_len(MAX_SOURCE_READ_SIZE + 1)
+        .unwrap();
+
+    let with_large = tool
+        .execute(serde_json::json!({
+            "pattern": "hit",
+            "path": temp_dir.path().to_str().unwrap(),
+            "max_matches": 10
+        }))
+        .await
+        .unwrap();
+    assert_eq!(with_large["count"], 2);
+    assert_eq!(with_large["skipped_large_files"], 1);
+    assert_eq!(with_large["incomplete_corpus"], true);
+    assert_eq!(with_large["truncated"], true);
+}

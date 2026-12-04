@@ -1,6 +1,6 @@
 use super::ast::{
-    GuardCondition, Guardrail, ReduceStage, SwlDocument, WorkflowDefinition, WorkflowStep,
-    WorkflowType,
+    CodeLanguage, GuardCondition, Guardrail, ReduceStage, SwlDocument, WorkflowDefinition,
+    WorkflowStep, WorkflowType,
 };
 use crate::swl::guardrails::{GuardrailType, ViolationAction};
 
@@ -197,10 +197,15 @@ fn validate_workflow(
     if let Some(reduce) = &workflow.reduce {
         match reduce {
             ReduceStage::Code(block) => {
-                if block.code.trim().is_empty() {
+                if block.language == CodeLanguage::Python {
                     issues.push(ValidationIssue::new(
-                        format!("{path}.reduce.code"),
-                        "reduce code must not be empty",
+                        format!("{path}.reduce.language"),
+                        "Python reduce blocks are not supported by the SWL runtime; use an aggregate reduce agent instead",
+                    ));
+                } else {
+                    issues.push(ValidationIssue::new(
+                        format!("{path}.reduce"),
+                        "inline code reduce stages are not supported by the SWL runtime; use an aggregate reduce agent instead",
                     ));
                 }
             }
@@ -231,12 +236,11 @@ fn validate_step(
     path: &str,
     issues: &mut Vec<ValidationIssue>,
 ) {
-    let kinds = usize::from(step.delegate.is_some())
+    let primary_kinds = usize::from(step.delegate.is_some())
         + usize::from(step.agent.is_some())
-        + usize::from(step.parallel.is_some())
-        + usize::from(step.guard.is_some());
+        + usize::from(step.parallel.is_some());
 
-    if kinds == 0 {
+    if primary_kinds == 0 && step.guard.is_none() {
         issues.push(ValidationIssue::new(
             path,
             "step must define one of delegate, agent, parallel, or guard",
@@ -244,10 +248,10 @@ fn validate_step(
         return;
     }
 
-    if kinds > 1 {
+    if primary_kinds > 1 {
         issues.push(ValidationIssue::new(
             path,
-            "step must not combine delegate, agent, parallel, and guard definitions",
+            "step must not combine delegate, agent, and parallel definitions",
         ));
     }
 
@@ -331,6 +335,12 @@ fn validate_guardrail(guardrail: &Guardrail, path: &str, issues: &mut Vec<Valida
             }
         }
         GuardCondition::Code(block) => {
+            if block.language == CodeLanguage::Python {
+                issues.push(ValidationIssue::new(
+                    format!("{path}.condition.language"),
+                    "Python execution is not supported in SWL guardrails; use rust, json, or regex",
+                ));
+            }
             if block.code.trim().is_empty() {
                 issues.push(ValidationIssue::new(
                     format!("{path}.condition.code"),

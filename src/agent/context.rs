@@ -65,6 +65,109 @@ pub(crate) fn summarizer_tool_call_suffix(m: &Message) -> String {
         .collect()
 }
 
+/// Shrink `text` to fit within `token_budget` (measured via
+/// `crate::token_count::estimate_content_tokens`) using UTF-8 char-boundary
+/// safe 60% head / 40% tail preservation.
+pub(crate) fn shrink_text_head_tail_to_tokens(text: &str, token_budget: usize) -> String {
+    if crate::token_count::estimate_content_tokens(text) <= token_budget {
+        return text.to_string();
+    }
+    let total_chars = text.chars().count();
+    if token_budget == 0 || total_chars == 0 {
+        return String::new();
+    }
+    let build_candidate = |keep_chars: usize| -> String {
+        let head_chars = (keep_chars * 3) / 5;
+        let tail_chars = keep_chars.saturating_sub(head_chars);
+        let head_end = text
+            .char_indices()
+            .nth(head_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(text.len());
+        let tail_start = if tail_chars == 0 {
+            text.len()
+        } else {
+            text.char_indices()
+                .nth(total_chars.saturating_sub(tail_chars))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        };
+        if head_end >= tail_start {
+            return text.to_string();
+        }
+        let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+        format!(
+            "{}\n...[{} chars truncated]...\n{}",
+            &text[..head_end],
+            omitted,
+            &text[tail_start..]
+        )
+    };
+
+    let mut lo = 0usize;
+    let mut hi = total_chars;
+    let mut best = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = build_candidate(mid);
+        if crate::token_count::estimate_content_tokens(&cand) <= token_budget {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best.is_empty() {
+        format!("...[{} chars truncated]...", total_chars)
+    } else {
+        best
+    }
+}
+
+/// Render `to_summarize` messages for the Stage-2 / auto-compact summarizer
+/// within `summarizer_input_budget` tokens (measured via Rule-4
+/// `estimate_content_tokens`). Messages are passed untruncated whenever they
+/// fit; otherwise per-message budgets are allocated proportionally with
+/// head+tail preservation.
+pub(crate) fn format_messages_for_summarizer(
+    to_summarize: &[Message],
+    summarizer_input_budget: usize,
+) -> String {
+    let msg_tokens: Vec<usize> = to_summarize
+        .iter()
+        .map(|m| crate::token_count::estimate_content_tokens(m.content.text()))
+        .collect();
+    let total_tokens: usize = msg_tokens.iter().sum();
+
+    let min_per_msg = (summarizer_input_budget / to_summarize.len().max(1)).clamp(32, 128);
+
+    to_summarize
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let raw = m.content.text();
+            let content = if total_tokens <= summarizer_input_budget {
+                raw.to_string()
+            } else {
+                let proportional = ((msg_tokens[i] as u128 * summarizer_input_budget as u128)
+                    / total_tokens.max(1) as u128) as usize;
+                let msg_budget = proportional.max(min_per_msg);
+                shrink_text_head_tail_to_tokens(raw, msg_budget)
+            };
+            format!(
+                "[{}] {}: {}{}",
+                i,
+                m.role,
+                content,
+                summarizer_tool_call_suffix(m)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Hard upper limit on message count. If the message list exceeds this,
 /// `should_compress` returns true regardless of token estimate, so the
 /// conversation is always bounded.
@@ -100,6 +203,7 @@ pub struct SummarySplit {
 }
 
 pub struct ContextCompressor {
+    token_budget: usize,
     compression_threshold: usize,
     min_messages_to_keep: usize,
     /// Summarizable size at the last summary that was rejected for leaving
@@ -140,6 +244,7 @@ impl ContextCompressor {
     /// Create with a custom content ratio (fraction of budget that triggers compression).
     pub fn with_content_ratio(token_budget: usize, content_ratio: f32) -> Self {
         Self {
+            token_budget,
             compression_threshold: (token_budget as f32 * content_ratio) as usize,
             min_messages_to_keep: 6,
             summary_backoff: None,
@@ -163,7 +268,13 @@ impl ContextCompressor {
     /// Update the compression threshold when the session's context budget or
     /// content ratio changes (e.g. after endpoint fallback or model switch).
     pub fn set_token_budget(&mut self, token_budget: usize, content_ratio: f32) {
+        self.token_budget = token_budget;
         self.compression_threshold = (token_budget as f32 * content_ratio) as usize;
+    }
+
+    /// The hard conversation token budget this compressor was configured against.
+    pub fn token_budget(&self) -> usize {
+        self.token_budget
     }
 
     fn with_ledger<R>(&self, f: impl FnOnce(&mut WorkLedger) -> R) -> R {
@@ -510,18 +621,19 @@ impl ContextCompressor {
             return Ok((messages.to_vec(), zero_usage()));
         }
 
+        let max_ctx = client.config().context_length;
+        let reserve = super::compression::COMPACT_SUMMARY_MAX_TOKENS.min(max_ctx / 2) + 512;
+        let summarizer_input_budget = self
+            .compression_threshold
+            .min(max_ctx.saturating_sub(reserve))
+            .max(2_048);
+        let formatted_messages =
+            format_messages_for_summarizer(to_summarize, summarizer_input_budget);
+
         let summary_content = format!(
             "Summarize these previous interactions concisely. Preserve key facts, decisions, and file paths. Omit routine tool outputs unless they indicate errors.\n{}\n\n{}",
             PER_FILE_FINDINGS_INSTRUCTION,
-            to_summarize.iter().enumerate().map(|(i, m)| {
-                // Use char-based truncation to avoid UTF-8 boundary issues
-                let content = if m.content.chars().count() > 500 {
-                    format!("{}...[truncated]", m.content.chars().take(500).collect::<String>())
-                } else {
-                    m.content.text().to_string()
-                };
-                format!("[{}] {}: {}{}", i, m.role, content, summarizer_tool_call_suffix(m))
-            }).collect::<Vec<_>>().join("\n\n")
+            formatted_messages
         );
 
         let summary_request = vec![
@@ -1011,9 +1123,10 @@ const LEDGER_SEEN_CAP: usize = 4096;
 pub(crate) const UNCHANGED_REREAD_NOTE_KEY: &str = "unchanged_since_turn";
 
 /// Token cap for the rendered ledger at a given context budget: 1/16 of the
-/// window, between 150 and 2,000 tokens (24k window -> 1,500).
+/// window, with a 150-token floor so small windows retain file progress and
+/// large windows scale proportionally (24k -> 1,500; 128k -> 8,000).
 pub(crate) fn work_ledger_token_cap(max_context_tokens: usize) -> usize {
-    (max_context_tokens / 16).clamp(150, 2_000)
+    (max_context_tokens / 16).max(150)
 }
 
 /// Where a per-file note came from — rendered, so the model knows whether it

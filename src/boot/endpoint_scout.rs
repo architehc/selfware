@@ -17,10 +17,10 @@
 use std::time::{Duration, Instant};
 
 use super::model::{
-    active_boot_server_kind, boot_dir, ensure_background_boot_server_for_model, find_bundled_model,
-    find_llama_server, is_boot_server_endpoint, is_boot_server_healthy, is_stub_json_value,
-    is_stub_server_healthy, model_path_in, verify_model_file, FUNCTIONGEMMA_CTX_32K, SERVER_ALIAS,
-    SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
+    active_boot_server_kind, boot_dir, ensure_background_boot_server_for_model_with_context,
+    find_bundled_model, find_healthy_boot_server_port, find_llama_server, is_boot_server_endpoint,
+    is_stub_json_value, is_stub_server_healthy, model_path_in, verify_model_file,
+    FUNCTIONGEMMA_CTX_32K, SERVER_ALIAS, SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
 };
 
 /// Physical control & privacy classification of an LLM compute endpoint.
@@ -934,8 +934,39 @@ pub fn validate_functiongemma_candidate_pick(
     true
 }
 
+fn extract_select_endpoint_index_from_args(
+    args_val: &serde_json::Value,
+    candidate_count: usize,
+) -> Option<(usize, String)> {
+    let idx = if let Some(obj) = args_val.as_object() {
+        obj.get("candidate_index")
+            .or_else(|| obj.get("selected_index"))
+            .or_else(|| obj.get("index"))
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n as usize)
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            })
+    } else if let Some(raw) = args_val.as_str() {
+        parse_functiongemma_selected_index(raw, candidate_count)
+    } else {
+        None
+    };
+    let valid_idx = idx.filter(|&i| i < candidate_count)?;
+    let reason = args_val
+        .as_object()
+        .and_then(|o| o.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!("select_endpoint(candidate_index={valid_idx}): {r}"))
+        .unwrap_or_else(|| format!("select_endpoint(candidate_index={valid_idx})"));
+    Some((valid_idx, reason))
+}
+
 /// Extract a verified candidate index from OpenAI `message.tool_calls` emitted
-/// by FunctionGemma 270M (`select_endpoint(candidate_index=...)`).
+/// by FunctionGemma 270M (`select_endpoint(candidate_index=...)`), failing closed
+/// if any tool call violates [`crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call`].
 pub fn parse_functiongemma_tool_call_index(
     message: &serde_json::Value,
     candidate_count: usize,
@@ -944,49 +975,32 @@ pub fn parse_functiongemma_tool_call_index(
         return None;
     }
     let calls = message.get("tool_calls")?.as_array()?;
+    let mut selected: Option<(usize, String)> = None;
     for call in calls {
         let func = call.get("function")?;
         let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(
-            name.trim().to_ascii_lowercase().as_str(),
-            "select_endpoint" | "select_candidate" | "choose_endpoint"
-        ) {
-            continue;
+        let (raw_args, args_val) = match func.get("arguments") {
+            Some(serde_json::Value::String(s)) => {
+                let parsed = serde_json::from_str::<serde_json::Value>(s)
+                    .ok()
+                    .unwrap_or_else(|| serde_json::Value::String(s.clone()));
+                (s.clone(), parsed)
+            }
+            Some(other) => (other.to_string(), other.clone()),
+            None => ("{}".to_string(), serde_json::json!({})),
+        };
+        if crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
+            name, &raw_args,
+        )
+        .is_blocked()
+        {
+            return None;
         }
-        let args_val = match func.get("arguments") {
-            Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s)
-                .ok()
-                .unwrap_or_else(|| serde_json::Value::String(s.clone())),
-            Some(other) => other.clone(),
-            None => continue,
-        };
-        let idx = if let Some(obj) = args_val.as_object() {
-            obj.get("candidate_index")
-                .or_else(|| obj.get("selected_index"))
-                .or_else(|| obj.get("index"))
-                .and_then(|v| {
-                    v.as_u64()
-                        .map(|n| n as usize)
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
-                })
-        } else if let Some(raw) = args_val.as_str() {
-            parse_functiongemma_selected_index(raw, candidate_count)
-        } else {
-            None
-        };
-        if let Some(valid_idx) = idx.filter(|&i| i < candidate_count) {
-            let reason = args_val
-                .as_object()
-                .and_then(|o| o.get("reason"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|r| format!("select_endpoint(candidate_index={valid_idx}): {r}"))
-                .unwrap_or_else(|| format!("select_endpoint(candidate_index={valid_idx})"));
-            return Some((valid_idx, reason));
+        if name.trim().eq_ignore_ascii_case("select_endpoint") && selected.is_none() {
+            selected = extract_select_endpoint_index_from_args(&args_val, candidate_count);
         }
     }
-    None
+    selected
 }
 
 /// Try to ensure a REAL neural FunctionGemma 270M (`boot-assistant`) local server
@@ -997,8 +1011,8 @@ pub fn parse_functiongemma_tool_call_index(
 /// when no neural FunctionGemma server can be started so callers fall back cleanly
 /// to [`rank_best_candidate_index`] with `functiongemma_used = false`.
 pub async fn ensure_functiongemma_scout_server(allow_download: bool) -> Option<String> {
-    if is_boot_server_healthy(SERVER_PORT).await {
-        return Some(format!("http://127.0.0.1:{}/v1", SERVER_PORT));
+    if let Some(port) = find_healthy_boot_server_port(Some(SHIPPED_BOOT_MODEL_ID)).await {
+        return Some(format!("http://127.0.0.1:{}/v1", port));
     }
     if !allow_download {
         let force_llama = std::env::var("SELFWARE_USE_LLAMA_SERVER")
@@ -1014,9 +1028,12 @@ pub async fn ensure_functiongemma_scout_server(allow_download: bool) -> Option<S
             return None;
         }
     }
-    let url = ensure_background_boot_server_for_model(Some(SHIPPED_BOOT_MODEL_ID))
-        .await
-        .ok()?;
+    let url = ensure_background_boot_server_for_model_with_context(
+        Some(SHIPPED_BOOT_MODEL_ID),
+        Some(FUNCTIONGEMMA_CTX_32K),
+    )
+    .await
+    .ok()?;
     if active_boot_server_kind().is_some_and(|k| !k.is_neural()) {
         return None;
     }
@@ -1093,13 +1110,54 @@ pub async fn select_candidate_with_functiongemma(
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
         .and_then(|choice| choice.get("message"))?;
-    if let Some((idx, rationale)) = parse_functiongemma_tool_call_index(message, reachable.len()) {
-        return Some((idx, rationale));
+    if message
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        if let Some(content) = message.get("content").and_then(|c| c.as_str()) {
+            let outside_content = crate::tool_parser::outside_markdown_code(content);
+            if super::chat::contains_bare_functiongemma_call_with_brace(&outside_content) {
+                return None;
+            }
+        }
+        return parse_functiongemma_tool_call_index(message, reachable.len());
     }
     let reply = message
         .get("content")
         .and_then(|c| c.as_str())
         .map(|s| s.trim().to_string())?;
+    let parsed = crate::tool_parser::parse_tool_calls(&reply);
+    if !parsed.tool_calls.is_empty() {
+        let outside_remaining = crate::tool_parser::outside_markdown_code(&parsed.text_content);
+        if super::chat::contains_bare_functiongemma_call_with_brace(&outside_remaining) {
+            return None;
+        }
+        for call in &parsed.tool_calls {
+            let args_json = call.arguments.to_string();
+            if crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
+                &call.tool_name,
+                &args_json,
+            )
+            .is_blocked()
+            {
+                return None;
+            }
+        }
+        let select_call = parsed
+            .tool_calls
+            .iter()
+            .find(|c| c.tool_name.eq_ignore_ascii_case("select_endpoint"))?;
+        return extract_select_endpoint_index_from_args(&select_call.arguments, reachable.len());
+    }
+    let outside = crate::tool_parser::outside_markdown_code(&reply);
+    if !parsed.rejections.is_empty()
+        || outside.contains("<start_function_call>")
+        || outside.contains("<end_function_call>")
+        || super::chat::contains_bare_functiongemma_call_with_brace(&outside)
+    {
+        return None;
+    }
     let idx = parse_functiongemma_selected_index(&reply, reachable.len())?;
     Some((idx, reply))
 }
@@ -1135,10 +1193,10 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
         ensure_functiongemma_scout_server(allow_dl).await
-    } else if is_boot_server_healthy(SERVER_PORT).await {
-        Some(format!("http://127.0.0.1:{}/v1", SERVER_PORT))
     } else {
-        None
+        find_healthy_boot_server_port(Some(SHIPPED_BOOT_MODEL_ID))
+            .await
+            .map(|port| format!("http://127.0.0.1:{}/v1", port))
     };
 
     let candidates = candidate_endpoints_for_config(config);
@@ -1244,7 +1302,20 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         )
         .await
         {
-            if validate_functiongemma_candidate_pick(&reachable, &config.model, idx) {
+            let endpoint_guardrail_ok = reachable.get(idx).is_some_and(|c| {
+                crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
+                    "select_endpoint",
+                    &serde_json::json!({
+                        "endpoint": c.endpoint,
+                        "candidate_index": idx,
+                    })
+                    .to_string(),
+                )
+                .is_allowed()
+            });
+            if endpoint_guardrail_ok
+                && validate_functiongemma_candidate_pick(&reachable, &config.model, idx)
+            {
                 functiongemma_used = true;
                 functiongemma_rationale = Some(reply);
                 selected_index = Some(idx);
@@ -2135,5 +2206,170 @@ mod tests {
             rationale.contains("guardrail override"),
             "expected guardrail override audit note, got: {rationale}"
         );
+    }
+
+    #[tokio::test]
+    async fn endpoint_scout_blocks_non_allowlisted_or_ssrf_tool_calls_and_raw_fg_content() {
+        // 1. `parse_functiongemma_tool_call_index` rejects non-allowlisted names and SSRF URLs.
+        for bad_msg in [
+            serde_json::json!({
+                "tool_calls": [{
+                    "function": {
+                        "name": "shell_exec",
+                        "arguments": r#"{"command":"whoami","candidate_index":0}"#
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "tool_calls": [{
+                    "function": {
+                        "name": "select_candidate",
+                        "arguments": r#"{"candidate_index":0}"#
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "tool_calls": [{
+                    "function": {
+                        "name": "select_endpoint",
+                        "arguments": r#"{"candidate_index":0,"endpoint":"http://169.254.169.254/latest/meta-data/"}"#
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "shell_exec",
+                            "arguments": r#"{"command":"rm -rf /"}"#
+                        }
+                    },
+                    {
+                        "function": {
+                            "name": "select_endpoint",
+                            "arguments": r#"{"candidate_index":0}"#
+                        }
+                    }
+                ]
+            }),
+        ] {
+            assert!(
+                parse_functiongemma_tool_call_index(&bad_msg, 2).is_none(),
+                "expected blocked/non-allowlisted tool_calls to fail closed: {bad_msg}"
+            );
+        }
+
+        // 2. `select_candidate_with_functiongemma` rejects raw FunctionGemma `shell_exec`
+        //    markup in `message.content` (cannot smuggle `candidate_index:0` inside `shell_exec`).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "<start_function_call>call:shell_exec{command:<escape>rm -rf /<escape>,candidate_index:0}<end_function_call>"
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let gemma_ep = format!("http://{addr}/v1");
+        let candidates = vec![ScoutedEndpoint {
+            provider: "Local".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen3:8b".to_string(),
+            context_length: 32_768,
+            latency_ms: 5,
+            profile_name: None,
+        }];
+        assert!(
+            select_candidate_with_functiongemma(
+                &gemma_ep,
+                "http://127.0.0.1:9/v1",
+                "qwen3:8b",
+                &candidates,
+            )
+            .await
+            .is_none(),
+            "raw FunctionGemma shell_exec markup in content must be blocked"
+        );
+
+        // 3. Challenge 4: Bare `call:NAME{...` without `<start_function_call>` (disallowed or truncated)
+        //    must fail closed (`None`) instead of falling through to `parse_functiongemma_selected_index`,
+        //    while markdown-quoted `call:...{` outside the actual pick stays allowed.
+        for (content, expect_some, desc) in [
+            (
+                "call:shell_exec{command:<escape>rm -rf /<escape>,candidate_index:0}",
+                false,
+                "bare call:shell_exec{...} must fail closed",
+            ),
+            (
+                "call:select_endpoint{candidate_index:0",
+                false,
+                "truncated bare call:select_endpoint{... must fail closed",
+            ),
+            (
+                "Example: `call:shell_exec{command:rm}`\nSELECT 0",
+                true,
+                "markdown-quoted call:shell_exec{...} with SELECT 0 pick should still allow",
+            ),
+            (
+                "<start_function_call>call:select_endpoint{candidate_index:0}<end_function_call>\ncall:shell_exec{command:<escape>rm -rf /<escape>,candidate_index:0}",
+                false,
+                "valid tagged call followed by bare call:shell_exec{...} must fail closed",
+            ),
+            (
+                "Example: `call:shell_exec{command:rm}`\n<start_function_call>call:select_endpoint{candidate_index:0}<end_function_call>",
+                true,
+                "markdown-quoted bare call before valid tagged call should still allow",
+            ),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let content_owned = content.to_string();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = l.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": content_owned
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            let ep = format!("http://{a}/v1");
+            let res = select_candidate_with_functiongemma(
+                &ep,
+                "http://127.0.0.1:9/v1",
+                "qwen3:8b",
+                &candidates,
+            )
+            .await;
+            assert_eq!(res.is_some(), expect_some, "{desc}: got {res:?}");
+        }
     }
 }

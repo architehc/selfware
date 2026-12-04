@@ -269,6 +269,8 @@ pub struct RetrievedContext {
     pub query: String,
     /// Retrieval time in milliseconds
     pub retrieval_time_ms: u64,
+    /// Number of candidate chunks omitted to fit the token budget
+    pub omitted_chunks: usize,
 }
 
 /// A source used in context
@@ -672,8 +674,21 @@ impl RagEngine {
         self.store.index_file(&self.collection_name, path).await
     }
 
-    /// Retrieve relevant context for a query
+    /// Retrieve relevant context for a query using the engine's configured
+    /// `max_context_tokens` ceiling.
     pub async fn retrieve(&self, query: &str) -> Result<RetrievedContext> {
+        self.retrieve_within(query, self.config.max_context_tokens)
+            .await
+    }
+
+    /// Retrieve relevant context for `query`, assembling whole chunks measured
+    /// via `crate::token_count::estimate_content_tokens` up to `max_tokens` and
+    /// recording how many candidate chunks were omitted for budget.
+    pub async fn retrieve_within(
+        &self,
+        query: &str,
+        max_tokens: usize,
+    ) -> Result<RetrievedContext> {
         let start = Instant::now();
 
         // Search for relevant chunks
@@ -692,8 +707,9 @@ impl RagEngine {
         // Deduplicate similar results
         let deduped = self.deduplicate_results(&results);
 
-        // Assemble context
-        let (context, sources, token_count) = self.assemble_context(&deduped);
+        // Assemble whole chunks up to `max_tokens`
+        let (context, sources, token_count, omitted_chunks) =
+            self.assemble_context_within(&deduped, max_tokens);
 
         Ok(RetrievedContext {
             context,
@@ -701,6 +717,7 @@ impl RagEngine {
             token_count,
             query: query.to_string(),
             retrieval_time_ms: start.elapsed().as_millis() as u64,
+            omitted_chunks,
         })
     }
 
@@ -798,17 +815,25 @@ impl RagEngine {
         }
     }
 
-    /// Assemble context from results
-    fn assemble_context(&self, results: &[&SearchResult]) -> (String, Vec<ContextSource>, usize) {
+    /// Assemble whole chunks from `results` up to `max_tokens` (measured via
+    /// `estimate_content_tokens`), returning `(context, sources, token_count, omitted_chunks)`.
+    fn assemble_context_within(
+        &self,
+        results: &[&SearchResult],
+        max_tokens: usize,
+    ) -> (String, Vec<ContextSource>, usize, usize) {
+        if max_tokens == 0 || results.is_empty() {
+            return (String::new(), Vec::new(), 0, results.len());
+        }
+
+        let sep = "\n---\n\n";
+        let sep_tokens = estimate_content_tokens(sep);
         let mut context_parts: Vec<String> = Vec::new();
         let mut sources: Vec<ContextSource> = Vec::new();
-        let mut total_tokens = 0;
+        let mut running_tokens = 0usize;
+        let mut omitted_chunks = 0usize;
 
         for result in results {
-            if total_tokens >= self.config.max_context_tokens {
-                break;
-            }
-
             let chunk = &result.chunk;
             let meta = &chunk.metadata;
 
@@ -840,12 +865,18 @@ impl RagEngine {
             }
 
             let chunk_tokens = estimate_content_tokens(&formatted);
-            if total_tokens + chunk_tokens > self.config.max_context_tokens {
-                break;
+            let needed = if context_parts.is_empty() {
+                chunk_tokens
+            } else {
+                sep_tokens.saturating_add(chunk_tokens)
+            };
+            if running_tokens.saturating_add(needed) > max_tokens {
+                omitted_chunks += 1;
+                continue;
             }
 
             context_parts.push(formatted);
-            total_tokens += chunk_tokens;
+            running_tokens += needed;
 
             sources.push(ContextSource {
                 file: meta.file_path.to_path_buf(),
@@ -857,7 +888,18 @@ impl RagEngine {
             });
         }
 
-        (context_parts.join("\n---\n\n"), sources, total_tokens)
+        while !context_parts.is_empty() {
+            let joined = context_parts.join(sep);
+            let measured = estimate_content_tokens(&joined);
+            if measured <= max_tokens {
+                return (joined, sources, measured, omitted_chunks);
+            }
+            context_parts.pop();
+            sources.pop();
+            omitted_chunks += 1;
+        }
+
+        (String::new(), Vec::new(), 0, omitted_chunks)
     }
 
     /// Get statistics
@@ -999,7 +1041,8 @@ impl RagEngine {
         all_results.truncate(self.config.top_k);
 
         let refs: Vec<&SearchResult> = all_results.iter().collect();
-        let (context, sources, token_count) = self.assemble_context(&refs);
+        let (context, sources, token_count, omitted_chunks) =
+            self.assemble_context_within(&refs, self.config.max_context_tokens);
 
         Ok(RetrievedContext {
             context,
@@ -1007,6 +1050,7 @@ impl RagEngine {
             token_count,
             query: query.to_string(),
             retrieval_time_ms: start.elapsed().as_millis() as u64,
+            omitted_chunks,
         })
     }
 }

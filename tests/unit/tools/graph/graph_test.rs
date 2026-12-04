@@ -159,9 +159,12 @@ async fn hotspots_ranks_filters_and_validates_args() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], "crate::beta");
     assert_eq!(rows[1]["id"], "crate::gamma");
-    // Self-bounding: measured cost is reported as its own budget.
+    // Self-bounding: measured cost is reported as its own budget, while k-capping
+    // (2 of 4 code-layer nodes returned) is reported via truncated + dropped.hotspots.
     assert_eq!(out["measured_tokens"], out["budget_tokens"]);
-    assert_eq!(out["truncated"], false);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["dropped"]["hotspots"], 2);
+    assert_eq!(out["payload"]["total_matching"], 4);
 
     let out = tool
         .execute(json!({"layer": "test"}))
@@ -171,6 +174,8 @@ async fn hotspots_ranks_filters_and_validates_args() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], "tests::alpha_test");
     assert_eq!(rows[1]["id"], "tests::beta_test");
+    assert_eq!(out["truncated"], false);
+    assert_eq!(out["dropped"], json!({}));
 
     let err = tool
         .execute(json!({"metric": "vibes"}))
@@ -888,7 +893,58 @@ async fn cycles_reports_dependency_cycles_with_tokens() {
     let tool = CyclesTool::new(temp.path().to_path_buf());
     let out = tool.execute(json!({})).await.expect("cycles on acyclic");
     assert_eq!(out["payload"]["count"], 0);
+    assert_eq!(out["payload"]["total_cycles"], 0);
+    assert_eq!(out["truncated"], false);
     assert!(out["payload"]["rows"].as_array().unwrap().is_empty());
+
+    // Two disjoint cycles capped at k=1 must report truncated + dropped.cycles.
+    let temp2 = tempfile::tempdir().expect("tempdir");
+    let root2 = temp2.path();
+    std::fs::create_dir_all(root2.join("src")).unwrap();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::write(root2.join(format!("src/{name}.rs")), "pub fn f() {}\n").unwrap();
+    }
+    let graph2 = Graph {
+        nodes: vec![
+            code_node("crate::a", "src/a.rs", 10, 1, None),
+            code_node("crate::b", "src/b.rs", 10, 1, None),
+            code_node("crate::c", "src/c.rs", 10, 1, None),
+            code_node("crate::d", "src/d.rs", 10, 1, None),
+        ],
+        edges: vec![
+            Edge {
+                from: "crate::a".into(),
+                to: "crate::b".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+            Edge {
+                from: "crate::b".into(),
+                to: "crate::a".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+            Edge {
+                from: "crate::c".into(),
+                to: "crate::d".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+            Edge {
+                from: "crate::d".into(),
+                to: "crate::c".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+        ],
+    };
+    OntologyStore::new(root2.join(".selfware/evolve-graph.yaml"))
+        .save(&graph2)
+        .unwrap();
+    let capped = CyclesTool::new(root2.to_path_buf())
+        .execute(json!({"k": 1}))
+        .await
+        .expect("cycles k=1");
+    assert_eq!(capped["payload"]["count"], 1);
+    assert_eq!(capped["payload"]["total_cycles"], 2);
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(capped["dropped"]["cycles"], 1);
 }
 
 #[tokio::test]

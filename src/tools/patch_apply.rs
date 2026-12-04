@@ -379,6 +379,13 @@ async fn git_patch_paths(patch_file: &str) -> Result<Vec<String>> {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
+        if out.stdout_truncated {
+            anyhow::bail!(
+                "git apply --numstat output exceeded {} bytes ({} total bytes); split the patch into smaller diffs so every target path can be safety-validated",
+                MAX_PATCH_APPLY_OUTPUT_BYTES,
+                out.stdout_total_bytes
+            );
+        }
         let stdout = std::str::from_utf8(&out.stdout)
             .map_err(|_| anyhow!("git apply --numstat reported a non-UTF-8 path"))?;
         for record in stdout.split('\0').filter(|r| !r.is_empty()) {

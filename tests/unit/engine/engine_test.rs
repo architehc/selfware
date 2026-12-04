@@ -2796,7 +2796,7 @@ fn cli_engine_run_parses_without_colliding_with_global_model_arg() {
             assert_eq!(prompt, "Hello world");
             assert_eq!(max_tokens, 32);
             assert!((temperature - 0.2).abs() < 1e-6);
-            assert_eq!(ctx_size, 2048);
+            assert_eq!(ctx_size, Some(2048));
             assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
             assert!(json);
@@ -2865,7 +2865,7 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(model, Path::new("model.gguf"));
             assert_eq!(host, "127.0.0.1");
             assert_eq!(port, 18787);
-            assert_eq!(ctx_size, 4096);
+            assert_eq!(ctx_size, None);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Q4Rot);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
             assert!(!prefix_cache);
@@ -2894,7 +2894,7 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(model, Path::new("/tmp/gemma3.gguf"));
             assert_eq!(host, "127.0.0.1");
             assert_eq!(port, 8787);
-            assert_eq!(ctx_size, 4096);
+            assert_eq!(ctx_size, None);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
             assert!(!prefix_cache);
@@ -2902,6 +2902,57 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
         }
         other => panic!("unexpected default serve command: {other:?}"),
     }
+
+    // Verify resolution precedence: explicit --ctx-size > explicit selfware.toml context_length > GGUF native context > fallback.
+    let mut explicit_cfg = crate::config::Config {
+        context_length: 131_072,
+        ..Default::default()
+    };
+    explicit_cfg.sources.set(
+        "context_length",
+        crate::config::ConfigSource::ConfigFile(std::path::PathBuf::from("selfware.toml")),
+    );
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            Some(8_192),
+            Some(&explicit_cfg),
+            Path::new("model.gguf"),
+            Some(65_536),
+            4_096,
+        ),
+        (8_192, true)
+    );
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            None,
+            Some(&explicit_cfg),
+            Path::new("model.gguf"),
+            Some(65_536),
+            4_096,
+        ),
+        (131_072, true)
+    );
+    let default_cfg = crate::config::Config::default();
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            None,
+            Some(&default_cfg),
+            Path::new("model.gguf"),
+            Some(65_536),
+            4_096,
+        ),
+        (65_536, false)
+    );
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            None,
+            Some(&default_cfg),
+            Path::new("model.gguf"),
+            Some(0),
+            4_096,
+        ),
+        (4_096, false)
+    );
 
     let parsed_prefix = crate::cli::args::Cli::try_parse_from([
         "selfware",
@@ -3610,4 +3661,29 @@ fn cuda_driver_version_routing_and_multi_gpu_execution_plans() {
         merged_win,
         format!("{};{}", win_v128_bin.display(), win_v124_bin.display())
     );
+}
+
+#[test]
+fn resolve_auto_kv_plan_with_provenance_rejects_shrink_when_context_explicit() {
+    use crate::engine::kv_cache::{resolve_auto_kv_plan_with_provenance, KvLayerSpec};
+
+    let specs: Vec<KvLayerSpec> = (0..24)
+        .map(|l| KvLayerSpec::full_attention(l, 8, 128))
+        .collect();
+    let weight_bytes = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+    // Unpinned (`context_explicit = false`) auto-caps cleanly on a 3 GiB host.
+    let unpinned =
+        resolve_auto_kv_plan_with_provenance(3_072, weight_bytes, true, &specs, 262_144, false)
+            .expect("unpinned context should auto-cap safely");
+    assert!(unpinned.effective_context < 262_144);
+
+    // Explicit (`context_explicit = true`) refuses silent shrink and names max fitting context + options.
+    let err =
+        resolve_auto_kv_plan_with_provenance(3_072, weight_bytes, true, &specs, 262_144, true)
+            .expect_err("explicit context_length must error instead of silently shrinking");
+    let msg = err.to_string();
+    assert!(msg.contains("262144"), "{msg}");
+    assert!(msg.contains("--ctx-size"), "{msg}");
+    assert!(msg.contains("RotatedQ4_0"), "{msg}");
 }

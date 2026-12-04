@@ -223,6 +223,11 @@ impl TaskControl {
         }
     }
 
+    /// The shared cancellation token latched by [`Self::request_cancel`].
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_token)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -326,10 +331,8 @@ impl TaskControl {
         let mut inner = self.lock();
         inner.pause = false;
         inner.resume = false;
-        if inner.cancel {
-            inner.cancel = false;
-            self.cancel_token.store(false, Ordering::Relaxed);
-        }
+        inner.cancel = false;
+        self.cancel_token.store(false, Ordering::Relaxed);
         inner.edit = None;
         inner.clarification_gen = inner.clarification_gen.wrapping_add(1);
         inner.pending_clarification = None;

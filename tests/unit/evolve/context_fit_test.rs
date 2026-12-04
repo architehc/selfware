@@ -331,3 +331,31 @@ fn tier_measurer_surfaces_used_fallback_when_node_source_is_unreadable() {
     );
     assert_eq!(fb_outcome.exact_measured_tokens(), None);
 }
+
+#[test]
+fn fit_budget_from_measured_overhead_honors_unpinned_vs_explicit_ratio() {
+    // Unpinned: context_length - min(max_tokens, context_length / 2) - overhead_tokens
+    let measured = FitBudget::from_measured_overhead(100_000, 40_000, 1_500, None);
+    assert_eq!(measured.usable(), 58_500);
+
+    // Pinned ratio delegates directly to FitBudget::new
+    let pinned = FitBudget::from_measured_overhead(100_000, 65_536, 1_500, Some(0.70));
+    assert_eq!(pinned, FitBudget::new(100_000, 65_536, 0.70));
+    assert_eq!(pinned.usable(), 52_500);
+
+    // EvolveServer::with_config with non-empty ConfigSources and Default context_fit_ratio
+    // activates FitBudget::from_measured_overhead rather than 0.70 heuristic.
+    let (dir, graph) = fixture();
+    let mut loaded_cfg = selfware::config::Config {
+        context_length: 100_000,
+        max_tokens: 10_000,
+        context_mode: "auto".to_string(),
+        ..Default::default()
+    };
+    loaded_cfg
+        .sources
+        .set("context_fit_ratio", selfware::config::ConfigSource::Default);
+    let server = selfware::evolve::EvolveServer::with_config(graph, dir.path(), &loaded_cfg)
+        .expect("server with Default provenance");
+    assert!(!server.session_token().is_empty());
+}

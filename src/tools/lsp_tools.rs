@@ -4,7 +4,7 @@
 //! `LspDocumentSymbolsTool`, and `LspHoverTool`, each backed by a shared
 //! [`LspClient`] that lazily starts language servers.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -248,15 +248,15 @@ impl Tool for LspGotoDefinitionTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
-        // Ensure the file is open in the server.
         let content = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
+
+        // Ensure the file is open in the server.
         client.did_open(&file, &content).await?;
 
         let outcome = client
@@ -304,14 +304,14 @@ impl Tool for LspFindReferencesTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
         let content = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
+
         client.did_open(&file, &content).await?;
 
         let outcome = client
@@ -353,14 +353,14 @@ impl Tool for LspDocumentSymbolsTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
         let content = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
+
         client.did_open(&file, &content).await?;
 
         let outcome = client.document_symbols(&file).await?;
@@ -402,14 +402,14 @@ impl Tool for LspHoverTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
         let content = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
+
         client.did_open(&file, &content).await?;
 
         let outcome = client.hover(&file, args.line, args.column).await?;
@@ -474,6 +474,12 @@ impl Tool for LspDiagnosticsTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
+        let content = crate::tools::file::read_to_string_capped_async(
+            std::path::Path::new(&file),
+            crate::tools::file::MAX_SOURCE_READ_SIZE,
+        )
+        .await
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
         let client = self.handle.get().await?;
 
         // Diagnostics are push-based: the server only sends them as
@@ -481,12 +487,6 @@ impl Tool for LspDiagnosticsTool {
         // Previously this read the (usually empty) passive store without
         // opening the file, so it reported `status: ok, 0 errors` for files
         // the server had never analyzed — a false "clean" signal.
-        let content = crate::tools::file::read_to_string_capped_async(
-            std::path::Path::new(&file),
-            crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .await
-        .unwrap_or_default();
         client.did_open(&file, &content).await?;
 
         // Wait for the server to publish, polling the store. A background

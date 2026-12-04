@@ -110,6 +110,13 @@ pub struct UsageAttempt {
     /// Chronological list of exact raw usage snapshots received from the provider for this attempt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_snapshots: Vec<Usage>,
+    /// Expected minimum prompt token floor for this attempt, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_prompt_floor: Option<usize>,
+    /// Result of `Usage::verifies_prompt_floor` against `expected_prompt_floor`
+    /// when non-zero provider prompt usage was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_floor_verified: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -171,6 +178,8 @@ impl UsageLedger {
             estimated_usage: None,
             raw_usage: None,
             raw_snapshots: Vec::new(),
+            expected_prompt_floor: None,
+            prompt_floor_verified: None,
         });
         AttemptGuard {
             ledger: self.clone(),
@@ -441,6 +450,18 @@ impl AttemptGuard {
         }
     }
 
+    /// Attach an expected minimum prompt token floor to verify against provider
+    /// `prompt_tokens` reports on this attempt.
+    pub fn set_expected_prompt_floor(&self, floor: Option<usize>) {
+        let mut state = self.ledger.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != self.generation {
+            return;
+        }
+        if let Some(attempt) = state.attempts.get_mut(self.index) {
+            attempt.expected_prompt_floor = floor;
+        }
+    }
+
     /// Record raw provider usage for this attempt, assuming full coverage.
     #[cfg(test)]
     pub fn record(&self, usage: &Usage) {
@@ -481,6 +502,22 @@ impl AttemptGuard {
             *last = usage.clone();
         }
         attempt.raw_usage = Some(usage.clone());
+        if coverage.prompt && usage.effective_prompt_tokens_for_floor() > 0 {
+            if let Some(floor) = attempt.expected_prompt_floor {
+                let ok = usage.verifies_prompt_floor(floor);
+                attempt.prompt_floor_verified =
+                    Some(attempt.prompt_floor_verified.unwrap_or(true) && ok);
+                if !ok {
+                    tracing::warn!(
+                        model = %attempt.model,
+                        reported_prompt_tokens = usage.prompt_tokens,
+                        effective_prompt_tokens = usage.effective_prompt_tokens_for_floor(),
+                        expected_prompt_floor = floor,
+                        "Provider reported prompt_tokens below expected prompt floor on attempt"
+                    );
+                }
+            }
+        }
 
         let prior = attempt.usage.clone().unwrap_or_default();
         // SSE usage is cumulative for this request; repeated snapshots must

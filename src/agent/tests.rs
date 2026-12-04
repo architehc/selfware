@@ -3162,3 +3162,47 @@ async fn insert_missing_latest_assistant_tool_results_precedes_trailing_user_not
     assert_eq!(tail[3].role, "user");
     assert!(tail[3].content.text().contains("Stale citation notice"));
 }
+
+#[tokio::test]
+async fn subagent_agent_wiring_enforces_allowlist_and_non_git_delegated_mutation_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let mut config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
+    config.agent.native_function_calling = true;
+    config.agent.max_subagent_depth = 2;
+
+    let mut allowed = HashSet::new();
+    allowed.insert("file_read".to_string());
+    allowed.insert("subagent".to_string());
+
+    let mut agent = Agent::new(config)
+        .await
+        .expect("agent builds")
+        .with_allowed_tools(Some(allowed))
+        .with_role_system_prompt("Focus strictly on verification.");
+
+    assert!(agent.messages[0]
+        .content
+        .text()
+        .contains("Focus strictly on verification."));
+    let tools = agent.api_tools().expect("native FC returns tools");
+    let names: HashSet<String> = tools.into_iter().map(|t| t.function.name).collect();
+    assert!(names.contains("file_read"));
+    assert!(names.contains("subagent"));
+    assert!(!names.contains("file_write"));
+
+    // Policy violation blocks disallowed tools even if called directly.
+    assert!(agent
+        .current_task_tool_policy_violation("file_write")
+        .is_some());
+    assert!(agent
+        .current_task_tool_policy_violation("file_read")
+        .is_none());
+
+    // Non-git workspace mutation gate accepts delegated_mutating_calls > 0.
+    agent.current_task_context = "Implement feature x in src/lib.rs".to_string();
+    assert!(agent.mutation_completion_gate().await.is_some());
+    agent.record_delegated_mutating_calls(2);
+    assert_eq!(agent.total_mutating_tool_calls(), 2);
+    assert!(agent.mutation_completion_gate().await.is_none());
+}

@@ -226,6 +226,10 @@ pub(crate) const CITATIONS_NOT_CHECKED_INFO: &str = "answer not checked against 
 /// Source label for citations taken from the final answer text.
 pub(crate) const ANSWER_SOURCE: &str = "final answer";
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Aggregate of every checked citation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CitationReport {
@@ -244,7 +248,18 @@ pub struct CitationReport {
     pub out_of_range: Vec<CheckedCitation>,
     /// Could not be located: ambiguous, unreadable or outside-policy path.
     pub unverifiable: usize,
+    /// Distinct citations past `MAX_CITATIONS_PER_SOURCE` that were omitted
+    /// and never checked (`AGENTS.md` Rule 3).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub truncated_citations: usize,
+    /// Written deliverables whose citations could not be checked (`> 8 MiB`,
+    /// I/O error, or confinement refusal).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_deliverables: Vec<String>,
 }
+
+/// Alias used by grounding consumers/tests.
+pub type GroundingReport = CitationReport;
 
 impl CitationReport {
     fn push(&mut self, checked: CheckedCitation) {
@@ -271,6 +286,12 @@ impl CitationReport {
         self.shard_verified += other.shard_verified;
         self.location_verified += other.location_verified;
         self.unverifiable += other.unverifiable;
+        self.truncated_citations += other.truncated_citations;
+        for path in other.unreadable_deliverables {
+            if !self.unreadable_deliverables.contains(&path) {
+                self.unreadable_deliverables.push(path);
+            }
+        }
         self.wrong_line.extend(other.wrong_line);
         self.symbol_not_found.extend(other.symbol_not_found);
         self.missing_file.extend(other.missing_file);
@@ -346,6 +367,14 @@ pub struct GroundingStatus {
     /// [`super::deadline`]). Serialized only when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_corrected: Option<String>,
+    /// Distinct citations past `MAX_CITATIONS_PER_SOURCE` that were omitted
+    /// and never checked (`AGENTS.md` Rule 3).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub truncated_citations: usize,
+    /// Written deliverables whose citations could not be checked (`> 8 MiB`,
+    /// I/O error, or confinement refusal).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_deliverables: Vec<String>,
 }
 
 impl GroundingStatus {
@@ -374,6 +403,8 @@ impl GroundingStatus {
             code_report: false,
             citations_requested: false,
             not_corrected: None,
+            truncated_citations: report.truncated_citations,
+            unreadable_deliverables: report.unreadable_deliverables.clone(),
         }
     }
 
@@ -446,7 +477,10 @@ impl GroundingStatus {
     /// workspace's code ("hi" printed "0 checked: 0 verified, …"). The
     /// status itself is still recorded and the progress event still sent.
     pub fn marker_is_informative(&self) -> bool {
-        self.total > 0 || self.code_report
+        self.total > 0
+            || self.code_report
+            || self.truncated_citations > 0
+            || !self.unreadable_deliverables.is_empty()
     }
 
     pub fn none_checkable(&self) -> bool {
@@ -484,14 +518,34 @@ impl GroundingStatus {
         format!("{CITATIONS_NONE_CHECKABLE}: {why}")
     }
 
+    fn incomplete_grounding_clause(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.truncated_citations > 0 {
+            parts.push(format!(
+                "{} citation(s) over the {MAX_CITATIONS_PER_SOURCE}-per-source cap omitted",
+                self.truncated_citations
+            ));
+        }
+        if !self.unreadable_deliverables.is_empty() {
+            parts.push(format!(
+                "{} written deliverable(s) unreadable ({})",
+                self.unreadable_deliverables.len(),
+                self.unreadable_deliverables.join(", ")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
     /// The warning note the banner, run summary, JSON `grounding.note` and
     /// failure-mode evidence carry, or `None` for a grounded answer: wrong
     /// citations first ([`Self::unverified_note`]), else "none checkable"
     /// for a review/report answer ([`Self::none_checkable_note`]), else the
     /// unverified note when most citations could not even be located
-    /// ([`Self::mostly_uncheckable`]).
+    /// ([`Self::mostly_uncheckable`]), plus any omitted citations or
+    /// unreadable deliverables so partial grounding never earns a clean ✅.
     pub fn warning_note(&self) -> Option<String> {
-        if self.problem_count() > 0 {
+        let incomplete = self.incomplete_grounding_clause();
+        let base = if self.problem_count() > 0 {
             let mut note = self.unverified_note();
             if let Some(word) = &self.not_corrected {
                 note.push_str("; citations not corrected: ");
@@ -504,6 +558,18 @@ impl GroundingStatus {
             Some(self.unverified_note())
         } else {
             None
+        };
+        match (base, incomplete) {
+            (Some(mut note), Some(extra)) => {
+                note.push_str("; ");
+                note.push_str(&extra);
+                Some(note)
+            }
+            (Some(note), None) => Some(note),
+            (None, Some(extra)) => Some(format!(
+                "citations: {extra} — some citations could not be verified"
+            )),
+            (None, None) => None,
         }
     }
 
@@ -546,6 +612,15 @@ impl GroundingStatus {
         if self.unverifiable > 0 {
             line.push_str(&format!(", {} not checkable", self.unverifiable));
         }
+        if self.truncated_citations > 0 {
+            line.push_str(&format!(", {} omitted over cap", self.truncated_citations));
+        }
+        if !self.unreadable_deliverables.is_empty() {
+            line.push_str(&format!(
+                ", {} deliverable(s) unreadable",
+                self.unreadable_deliverables.len()
+            ));
+        }
         line
     }
 
@@ -586,9 +661,18 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Parse every citation in `text`, in order, de-duplicated.
+/// Parse every citation in `text`, in order, de-duplicated (up to
+/// `MAX_CITATIONS_PER_SOURCE`).
 pub fn parse_citations(text: &str) -> Vec<Citation> {
+    parse_citations_with_overflow(text).0
+}
+
+/// Parse citations in `text` up to `MAX_CITATIONS_PER_SOURCE` and return
+/// `(kept, truncated_count)` where `truncated_count` is the number of distinct
+/// citations omitted past the per-source cap.
+pub fn parse_citations_with_overflow(text: &str) -> (Vec<Citation>, usize) {
     let mut out: Vec<Citation> = Vec::new();
+    let mut overflow = 0usize;
     let mut seen = BTreeSet::new();
     for caps in citation_regex().captures_iter(text) {
         let m = caps.name("path").expect("path group");
@@ -651,21 +735,19 @@ pub fn parse_citations(text: &str) -> Vec<Citation> {
         if !seen.insert(key) {
             continue;
         }
-        out.push(Citation {
-            path,
-            start,
-            end,
-            symbol,
-            quote,
-        });
-        if out.len() >= MAX_CITATIONS_PER_SOURCE {
-            break;
+        if out.len() < MAX_CITATIONS_PER_SOURCE {
+            out.push(Citation {
+                path,
+                start,
+                end,
+                symbol,
+                quote,
+            });
+        } else {
+            overflow += 1;
         }
     }
     for c in prose_citations(text) {
-        if out.len() >= MAX_CITATIONS_PER_SOURCE {
-            break;
-        }
         let key = (
             c.path.clone(),
             c.start,
@@ -674,10 +756,14 @@ pub fn parse_citations(text: &str) -> Vec<Citation> {
             c.quote.clone(),
         );
         if seen.insert(key) {
-            out.push(c);
+            if out.len() < MAX_CITATIONS_PER_SOURCE {
+                out.push(c);
+            } else {
+                overflow += 1;
+            }
         }
     }
-    out
+    (out, overflow)
 }
 
 /// Byte ranges of the `path:line` / `path:a-b` / `path#Lnn` citations in
@@ -1733,15 +1819,24 @@ impl CitationResolver {
     }
 
     /// Read a file named by model output (a written deliverable) under the
-    /// same confinement as citations. `None` when it fails confinement or
-    /// policy, is missing, or cannot be read — callers skip it silently.
+    /// same confinement as citations.
+    #[allow(dead_code)]
     pub(crate) fn read_confined(&mut self, cited: &str) -> Option<String> {
-        let Confined::Existing(path) = self.confine(cited) else {
-            return None;
+        match self.read_deliverable(cited) {
+            DeliverableRead::Content(text) => Some(text),
+            DeliverableRead::Absent | DeliverableRead::Unreadable => None,
+        }
+    }
+
+    pub(crate) fn read_deliverable(&mut self, cited: &str) -> DeliverableRead {
+        let path = match self.confine(cited) {
+            Confined::Existing(path) => path,
+            Confined::Absent => return DeliverableRead::Absent,
+            Confined::Refused => return DeliverableRead::Unreadable,
         };
         match self.lines(&path) {
-            Loaded::Lines(lines) => Some(lines.join("\n")),
-            Loaded::Refused | Loaded::Unreadable => None,
+            Loaded::Lines(lines) => DeliverableRead::Content(lines.join("\n")),
+            Loaded::Refused | Loaded::Unreadable => DeliverableRead::Unreadable,
         }
     }
 
@@ -1841,8 +1936,12 @@ impl CitationResolver {
     /// Verify every citation in `text`, attributing them to `source`.
     pub fn verify_text(&mut self, text: &str, source: &str) -> CitationReport {
         self.mentioned = mentioned_paths(text);
-        let mut report = CitationReport::default();
-        for citation in parse_citations(text) {
+        let (citations, truncated_citations) = parse_citations_with_overflow(text);
+        let mut report = CitationReport {
+            truncated_citations,
+            ..CitationReport::default()
+        };
+        for citation in citations {
             let verdict = self.check(&citation);
             report.push(CheckedCitation {
                 citation,
@@ -1852,6 +1951,13 @@ impl CitationResolver {
         }
         report
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeliverableRead {
+    Content(String),
+    Absent,
+    Unreadable,
 }
 
 /// A finding the review shard reader verified by its evidence quote
@@ -2296,11 +2402,15 @@ impl super::Agent {
         // citations of the same lines (never without that evidence).
         let mut resolver = CitationResolver::with_policy(&root, &self.config.safety)
             .with_shard_evidence(self.review_shard_evidence());
-        let deliverables: Vec<(String, String)> = self
-            .written_deliverables()
-            .into_iter()
-            .filter_map(|p| resolver.read_confined(&p).map(|text| (p, text)))
-            .collect();
+        let mut deliverables: Vec<(String, String)> = Vec::new();
+        let mut unreadable_deliverables: Vec<String> = Vec::new();
+        for p in self.written_deliverables() {
+            match resolver.read_deliverable(&p) {
+                DeliverableRead::Content(text) => deliverables.push((p, text)),
+                DeliverableRead::Absent => {}
+                DeliverableRead::Unreadable => unreadable_deliverables.push(p),
+            }
+        }
 
         let step = self.loop_control.current_step();
         let key = {
@@ -2308,6 +2418,7 @@ impl super::Agent {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             answer.hash(&mut h);
             deliverables.hash(&mut h);
+            unreadable_deliverables.hash(&mut h);
             (step, h.finish())
         };
         let mut state = self.citation_gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -2318,10 +2429,11 @@ impl super::Agent {
         }
 
         let mut report = resolver.verify_text(&answer, ANSWER_SOURCE);
+        report.unreadable_deliverables = unreadable_deliverables;
         let mut checked_files = Vec::new();
         for (path, text) in &deliverables {
             let file_report = resolver.verify_text(text, path);
-            if file_report.total > 0 {
+            if file_report.total > 0 || file_report.truncated_citations > 0 {
                 checked_files.push(path.clone());
             }
             report.merge(file_report);
@@ -2347,7 +2459,12 @@ impl super::Agent {
         let ungrounded_deliverable =
             report.total == 0 && !deliverables.is_empty() && (citations_requested || code_report);
 
-        if report.total == 0 && !is_read_only && !ungrounded_deliverable {
+        if report.total == 0
+            && report.truncated_citations == 0
+            && report.unreadable_deliverables.is_empty()
+            && !is_read_only
+            && !ungrounded_deliverable
+        {
             // Nothing cited and not a review/report task: nothing to say.
             // This answer supersedes any draft rejected earlier.
             state.rejected_draft = None;

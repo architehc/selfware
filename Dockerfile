@@ -35,19 +35,25 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 
 # Create dummy source files and directories to build dependencies
-RUN mkdir -p src/bin && \
+RUN mkdir -p src/bin system_tests experiments/context_select experiments/tool_verify benches tests/unit tests/integration && \
     echo "fn main() {}" > src/main.rs && \
     echo "// dummy lib" > src/lib.rs && \
     echo "fn main() {}" > src/bin/vlm_gen_fixtures.rs && \
     echo "fn main() {}" > src/bin/vlm_bench_run.rs && \
-    mkdir -p benches && \
-    echo "fn main() {}" > benches/token_processing.rs && \
+    echo "fn main() {}" > system_tests/computer_control_test.rs && \
+    echo "fn main() {}" > experiments/context_select/main.rs && \
+    echo "fn main() {}" > experiments/tool_verify/main.rs && \
     echo "fn main() {}" > benches/vlm_benchmark.rs && \
-    mkdir -p tests/unit && echo "" > tests/unit/mod.rs && \
-    mkdir -p tests/integration && echo "" > tests/integration/mod.rs
+    echo "fn main() {}" > benches/subagent_harness.rs && \
+    echo "fn main() {}" > benches/paste_input.rs && \
+    echo "fn main() {}" > benches/orchestrator_lifecycle.rs && \
+    echo "fn main() {}" > benches/native_engine.rs && \
+    echo "fn main() {}" > tests/visual_e2e.rs && \
+    echo "" > tests/unit/mod.rs && \
+    echo "" > tests/integration/mod.rs
 
 # Build dependencies only (this layer will be cached)
-RUN cargo build --release 2>/dev/null || true && rm -rf src benches tests
+RUN cargo build --release && rm -rf src benches tests system_tests experiments
 
 # Copy the actual source code
 COPY src ./src
@@ -58,6 +64,8 @@ COPY scripts ./scripts
 COPY tests ./tests
 COPY benches ./benches
 COPY examples ./examples
+COPY workflows ./workflows
+COPY selfware.example.toml ./
 COPY templates ./templates
 COPY formal ./formal
 COPY selfware-qa-schema.yaml ./selfware-qa-schema.yaml

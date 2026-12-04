@@ -237,8 +237,12 @@ impl AgentMemory {
             .iter()
             .rev()
             .map(|e| {
-                let preview: String = e.content.chars().take(50).collect();
-                format!("[{}] {}: {}...", e.timestamp, e.role, preview)
+                if e.content.chars().count() > 50 {
+                    let preview: String = e.content.chars().take(50).collect();
+                    format!("[{}] {}: {}...", e.timestamp, e.role, preview)
+                } else {
+                    format!("[{}] {}: {}", e.timestamp, e.role, e.content)
+                }
             })
             .collect::<Vec<_>>()
             .join("\n")

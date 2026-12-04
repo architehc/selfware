@@ -216,6 +216,45 @@ impl<W: std::io::Write> Drop for RedactingWriter<W> {
     }
 }
 
+/// Stderr writer factory that suppresses raw terminal writes while the Ratatui
+/// alternate screen owns the terminal (`crate::output::is_tui_active()`), while
+/// leaving the daily rolling file log and OTLP layers completely active.
+struct TuiSafeStderr;
+
+struct TuiSafeStderrWriter {
+    suppress: bool,
+    stderr: std::io::Stderr,
+}
+
+impl std::io::Write for TuiSafeStderrWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.suppress {
+            Ok(buf.len())
+        } else {
+            self.stderr.write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.suppress {
+            Ok(())
+        } else {
+            self.stderr.flush()
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TuiSafeStderr {
+    type Writer = TuiSafeStderrWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TuiSafeStderrWriter {
+            suppress: crate::output::is_tui_active(),
+            stderr: std::io::stderr(),
+        }
+    }
+}
+
 /// Initialize global tracing subscriber with configurable output
 /// By default, only enables tracing if RUST_LOG is explicitly set
 pub fn init_tracing() {
@@ -249,7 +288,7 @@ pub fn init_tracing_with_filter(filter: &str) {
             .with_line_number(false)
             .with_level(true)
             .compact()
-            .with_writer(RedactingMakeWriter::new(std::io::stderr)); // Write to stderr, not stdout
+            .with_writer(RedactingMakeWriter::new(TuiSafeStderr)); // Write to stderr only outside TUI
 
         // Implement Log Rotation with daily rolling
         let log_dir = dirs::data_local_dir()

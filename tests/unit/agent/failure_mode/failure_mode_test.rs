@@ -1196,3 +1196,51 @@ fn audit_open_findings_withholds_clean_success_banner_without_changing_kind() {
     let clean = with_audit_status(base_edit, Some(&closed_ledger));
     assert!(clean.is_clean_success(), "{}", clean.cli_banner());
 }
+
+#[test]
+fn audit_partial_status_withholds_clean_success_banner_without_changing_kind() {
+    use crate::agent::failure_mode::AUDIT_PARTIAL_NOTE;
+
+    let base_edit = FailureMode {
+        restored_files: Vec::new(),
+        kind: FailureKind::Success,
+        evidence:
+            "3 mutating tool calls, 6 total tool calls, 0 progress guards, completed naturally"
+                .to_string(),
+        advice: "-".to_string(),
+    };
+    let partial = crate::agent::RequirementsAuditStatus::Partial {
+        verdict: "ALL ADDRESSED".to_string(),
+        reasons: vec![
+            "changed-file evidence truncated to 4096-token budget".to_string(),
+            "1 finding(s) unverified by auditor".to_string(),
+        ],
+    };
+    assert!(partial.is_partial());
+    assert!(!partial.is_not_performed());
+    assert_eq!(partial.open_findings(), 0);
+
+    let mode = with_audit_status(base_edit.clone(), Some(&partial));
+    assert_eq!(mode.kind, FailureKind::Success);
+    assert!(
+        mode.evidence.contains(AUDIT_PARTIAL_NOTE),
+        "{}",
+        mode.evidence
+    );
+    assert!(!mode.is_clean_success(), "{}", mode.cli_banner());
+    let banner = mode.cli_banner();
+    assert!(!banner.contains('✅'), "{banner}");
+    assert!(banner.contains("⚠️"), "{banner}");
+    assert!(banner.contains("requirements audit PARTIAL"), "{banner}");
+    assert!(banner.contains("4096-token budget"), "{banner}");
+    assert!(mode.clean_success_caveat().is_some());
+
+    let no_change = FailureMode {
+        kind: FailureKind::NoChange,
+        ..base_edit
+    };
+    let ro_mode = with_audit_status(no_change, Some(&partial));
+    assert_eq!(ro_mode.kind, FailureKind::NoChange);
+    assert!(!ro_mode.is_clean_success());
+    assert!(!ro_mode.is_plain_no_change());
+}

@@ -281,7 +281,12 @@ impl PlaywrightBridge {
     /// credentials (see `safety::process_env`). No package install here is
     /// credential-mediated, so nothing is preserved.
     fn bridge_installer_command(program: &str, dir: &std::path::Path) -> std::process::Command {
-        let mut cmd = std::process::Command::new(program);
+        let bin = if cfg!(windows) && matches!(program, "npm" | "npx" | "yarn") {
+            format!("{program}.cmd")
+        } else {
+            program.to_string()
+        };
+        let mut cmd = std::process::Command::new(bin);
         crate::safety::process_env::sanitize_std_command_env_preserve(&mut cmd, &[]);
         cmd.current_dir(dir);
         cmd

@@ -483,14 +483,34 @@ impl ContainerRun {
             String::new()
         };
 
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            16_384,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
+
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "image": image,
             "container_id": if container_id.is_empty() { None } else if container_id.len() >= 12 { Some(&container_id[..12]) } else { Some(container_id.as_str()) },
             "detached": detach,
-            "stdout": truncate_output(&stdout, 2000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -563,13 +583,26 @@ impl Tool for ContainerStop {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            8_192,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "container": container,
             "stdout": stdout.trim(),
-            "stderr": truncate_output(&stderr, 500),
+            "stderr": stderr_meta.text,
+            "truncated": output.stdout_truncated || stderr_meta.truncated,
+            "stdout_truncated": output.stdout_truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": output.stdout_total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": output.stdout_omitted_bytes(),
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -693,13 +726,27 @@ impl Tool for ContainerList {
             })
             .collect();
 
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            8_192,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
+
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "containers": containers,
             "count": containers.len(),
             "show_all": all,
-            "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+            "truncated": output.stdout_truncated || stderr_meta.truncated,
+            "stdout_truncated": output.stdout_truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": output.stdout_total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": output.stdout_omitted_bytes(),
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+            "stderr": if stderr.is_empty() && !stderr_meta.truncated { None } else { Some(stderr_meta.text) }
         }))
     }
 }
@@ -800,16 +847,32 @@ impl Tool for ContainerLogs {
         // Container logs often go to stderr
         let logs = if stdout.is_empty() && !stderr.is_empty() {
             stderr.clone()
+        } else if stderr.is_empty() {
+            stdout.clone()
         } else {
             format!("{}\n{}", stdout, stderr)
         };
+        let total_stream_bytes = output
+            .stdout_total_bytes
+            .saturating_add(output.stderr_total_bytes);
+        let logs_meta = crate::tools::truncate_output_meta(
+            &logs,
+            32_768,
+            total_stream_bytes,
+            output.any_stream_truncated(),
+        );
 
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "container": container,
-            "logs": truncate_output(&logs, 5000),
+            "logs": logs_meta.text,
             "lines": logs.lines().count(),
+            "truncated": logs_meta.truncated,
+            "stdout_truncated": output.stdout_truncated,
+            "stderr_truncated": output.stderr_truncated,
+            "total_bytes": logs_meta.total_bytes,
+            "omitted_bytes": logs_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -954,14 +1017,33 @@ impl Tool for ContainerExec {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            32_768,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "container": container,
             "command": command.join(" "),
-            "stdout": truncate_output(&stdout, 3000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -1106,14 +1188,33 @@ impl Tool for ContainerBuild {
 
         // Parse build output for image ID
         let image_id = parse_build_output(&stdout, &stderr);
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            32_768,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "tag": tag,
             "image_id": image_id,
-            "stdout": truncate_output(&stdout, 3000),
-            "stderr": truncate_output(&stderr, 2000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -1224,12 +1325,26 @@ impl Tool for ContainerImages {
             })
             .collect();
 
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            8_192,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
+
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "images": images,
             "count": images.len(),
-            "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+            "truncated": output.stdout_truncated || stderr_meta.truncated,
+            "stdout_truncated": output.stdout_truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": output.stdout_total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": output.stdout_omitted_bytes(),
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+            "stderr": if stderr.is_empty() && !stderr_meta.truncated { None } else { Some(stderr_meta.text) }
         }))
     }
 }
@@ -1298,13 +1413,32 @@ impl Tool for ContainerPull {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            16_384,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "image": image,
-            "stdout": truncate_output(&stdout, 2000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -1392,6 +1526,12 @@ impl Tool for ContainerRemove {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            8_192,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.status.success(),
@@ -1399,7 +1539,14 @@ impl Tool for ContainerRemove {
             "container": container,
             "removed": output.status.success(),
             "stdout": stdout.trim(),
-            "stderr": truncate_output(&stderr, 500),
+            "stderr": stderr_meta.text,
+            "truncated": output.stdout_truncated || stderr_meta.truncated,
+            "stdout_truncated": output.stdout_truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": output.stdout_total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": output.stdout_omitted_bytes(),
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -1628,13 +1775,32 @@ impl ComposeUp {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            16_384,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "path": path,
-            "stdout": truncate_output(&stdout, 2000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -1755,13 +1921,32 @@ impl Tool for ComposeDown {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            16_384,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.status.success(),
             "runtime": format!("{:?}", runtime),
             "path": path,
-            "stdout": truncate_output(&stdout, 2000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.status.code()
         }))
     }
@@ -1771,7 +1956,8 @@ impl Tool for ComposeDown {
 // Helper Functions
 // ============================================================================
 
-/// Truncate output to max length
+/// Truncate output to max length (kept for unit tests).
+#[cfg(test)]
 fn truncate_output(output: &str, max_len: usize) -> String {
     crate::tools::truncate_output(output, max_len)
 }

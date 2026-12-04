@@ -415,6 +415,7 @@ pub(crate) fn push_timeout_result(
             check.detail
         ),
     };
+    let total_bytes = message.len() as u64;
     serde_json::json!({
         "success": check.state == PushRemoteState::Pushed,
         "timed_out": true,
@@ -426,6 +427,9 @@ pub(crate) fn push_timeout_result(
         "branch": branch,
         "force": false,
         "output": message,
+        "truncated": false,
+        "total_bytes": total_bytes,
+        "omitted_bytes": 0_u64,
     })
 }
 
@@ -865,13 +869,15 @@ impl Tool for GitDiff {
             let stderr = String::from_utf8_lossy(&output.stderr);
             anyhow::bail!("git diff failed: {}", stderr.trim());
         }
-        let truncated = output.stdout.len() >= MAX_DIFF_OUTPUT_BYTES;
+        let truncated = output.stdout_truncated;
         let diff = String::from_utf8_lossy(&output.stdout);
 
         Ok(serde_json::json!({
             "diff": diff.to_string(),
             "has_changes": !diff.is_empty(),
-            "truncated": truncated
+            "truncated": truncated,
+            "total_bytes": output.stdout_total_bytes,
+            "omitted_bytes": output.stdout_omitted_bytes()
         }))
     }
 
@@ -1006,15 +1012,32 @@ impl Tool for GitCommit {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // On failure git explains itself on stderr (hooks, identity, empty
         // staging area) — surface it instead of reporting a bare failure.
-        let combined = if success {
-            stdout.to_string()
+        let (combined, truncated, total_bytes, omitted_bytes) = if success {
+            (
+                stdout.to_string(),
+                output.stdout_truncated,
+                output.stdout_total_bytes,
+                output.stdout_omitted_bytes(),
+            )
         } else {
-            format!("{}{}", stdout, stderr)
+            (
+                format!("{}{}", stdout, stderr),
+                output.any_stream_truncated(),
+                output
+                    .stdout_total_bytes
+                    .saturating_add(output.stderr_total_bytes),
+                output
+                    .stdout_omitted_bytes()
+                    .saturating_add(output.stderr_omitted_bytes()),
+            )
         };
 
         Ok(serde_json::json!({
             "success": success,
             "output": combined,
+            "truncated": truncated,
+            "total_bytes": total_bytes,
+            "omitted_bytes": omitted_bytes,
             "repository_hooks": repository_hooks_note(&git_config_dir(repo_path)),
         }))
     }
@@ -1186,13 +1209,24 @@ impl Tool for GitPush {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
+        let truncated = output.any_stream_truncated();
+        let total_bytes = output
+            .stdout_total_bytes
+            .saturating_add(output.stderr_total_bytes);
+        let omitted_bytes = output
+            .stdout_omitted_bytes()
+            .saturating_add(output.stderr_omitted_bytes());
+
         Ok(serde_json::json!({
             "success": success,
             "remote": remote,
             "branch": branch,
             "force": force,
             "lingering_helpers_killed": output.killed_descendants,
-            "output": format!("{}{}", stdout, stderr)
+            "output": format!("{}{}", stdout, stderr),
+            "truncated": truncated,
+            "total_bytes": total_bytes,
+            "omitted_bytes": omitted_bytes
         }))
     }
 

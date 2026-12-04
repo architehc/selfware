@@ -926,6 +926,7 @@ struct TrieNode {
 struct SpecialTokenTrie {
     nodes: Vec<TrieNode>,
     start_byte: [bool; 256],
+    max_special_bytes: usize,
 }
 
 impl SpecialTokenTrie {
@@ -933,6 +934,7 @@ impl SpecialTokenTrie {
         Self {
             nodes: vec![TrieNode::default()],
             start_byte: [false; 256],
+            max_special_bytes: 0,
         }
     }
 
@@ -942,6 +944,7 @@ impl SpecialTokenTrie {
             return;
         }
         self.start_byte[bytes[0] as usize] = true;
+        self.max_special_bytes = self.max_special_bytes.max(bytes.len());
         let mut cur = 0usize;
         for &b in bytes {
             let next = match self.nodes[cur]
@@ -1262,6 +1265,56 @@ pub struct GgufTokenizer {
     all_eog_ids: Vec<u32>,
 }
 
+/// Recorded verified `Segment::Special` split boundary produced while tokenizing
+/// a prompt, enabling exact incremental prefix reuse across multi-turn prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TokenBoundary {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub token_len: usize,
+    pub is_first_text_after: bool,
+    pub token_id: u32,
+}
+
+/// Cached prompt string and verified special-token boundaries for incremental
+/// multi-turn tokenization in native inference engines.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IncrementalTokenState {
+    pub prompt_text: String,
+    pub boundaries: Vec<TokenBoundary>,
+}
+
+impl IncrementalTokenState {
+    pub(crate) fn clear(&mut self) {
+        self.prompt_text.clear();
+        self.boundaries.clear();
+    }
+}
+
+#[inline]
+fn longest_common_utf8_prefix_len(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_len = ab.len().min(bb.len());
+    let mut common = 0usize;
+    // Fast 8-byte chunk comparison before byte-level tail scan.
+    while common + 8 <= min_len {
+        let ca = &ab[common..common + 8];
+        let cb = &bb[common..common + 8];
+        if ca != cb {
+            break;
+        }
+        common += 8;
+    }
+    while common < min_len && ab[common] == bb[common] {
+        common += 1;
+    }
+    while common > 0 && (!a.is_char_boundary(common) || !b.is_char_boundary(common)) {
+        common -= 1;
+    }
+    common
+}
+
 impl GgufTokenizer {
     /// Load tokenizer tables from a parsed [`GgufModelFile`].
     pub fn from_gguf(gguf: &GgufModelFile) -> Result<Self> {
@@ -1570,12 +1623,135 @@ impl GgufTokenizer {
 
     /// Encode `text` with explicit control over BOS insertion and special-token splitting.
     pub fn encode_with_options(&self, text: &str, add_bos: bool, parse_special: bool) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 4);
+        self.encode_with_options_into(text, add_bos, parse_special, true, 0, &mut out, None);
+        out
+    }
+
+    /// Encode `text` (using `self.add_bos` and `parse_special = true`) and record
+    /// every verified `Segment::Special` boundary for future incremental reuse.
+    pub(crate) fn encode_with_boundaries(&self, text: &str) -> (Vec<u32>, Vec<TokenBoundary>) {
+        let mut out = Vec::with_capacity(text.len() / 3 + 4);
+        let mut boundaries = Vec::new();
+        self.encode_with_options_into(
+            text,
+            self.add_bos,
+            true,
+            true,
+            0,
+            &mut out,
+            Some(&mut boundaries),
+        );
+        (out, boundaries)
+    }
+
+    /// Incrementally encode `prompt` by reusing cached token IDs up to the deepest
+    /// verified `Segment::Special` boundary within the common UTF-8 prefix of
+    /// `prev`, falling back to full `encode_with_boundaries` whenever no boundary
+    /// can be proven 100% equivalent to `self.encode(prompt)`.
+    pub(crate) fn encode_incremental(
+        &self,
+        prompt: &str,
+        prev: Option<(&IncrementalTokenState, &[u32])>,
+    ) -> (Vec<u32>, IncrementalTokenState, bool) {
+        if let Some((prev_state, prev_tokens)) = prev {
+            if !prev_state.boundaries.is_empty() && !prev_tokens.is_empty() {
+                let common_bytes = longest_common_utf8_prefix_len(&prev_state.prompt_text, prompt);
+                let prompt_bytes = prompt.as_bytes();
+                let max_special = self.special_trie.max_special_bytes;
+
+                for (idx, b) in prev_state.boundaries.iter().enumerate().rev() {
+                    if b.byte_end > common_bytes || b.token_len > prev_tokens.len() {
+                        continue;
+                    }
+                    // Verify the special token at `b.byte_start` still matches the exact
+                    // same span `[b.byte_start..b.byte_end]` in the new prompt (e.g. not
+                    // extended into a longer special token like `<end_of_turn>_v2`).
+                    let expected_len = b.byte_end - b.byte_start;
+                    let exact_special_match = self
+                        .special_trie
+                        .longest_match(&prompt_bytes[b.byte_start..], true)
+                        .is_some_and(|(mlen, tid)| mlen == expected_len && tid == b.token_id);
+                    if !exact_special_match {
+                        continue;
+                    }
+
+                    // Verify no special token starting strictly before `b.byte_start`
+                    // could extend past `b.byte_end` in the new prompt.
+                    let check_start = b.byte_end.saturating_sub(max_special.saturating_sub(1));
+                    let mut crossed = false;
+                    for j in check_start..b.byte_start {
+                        if !prompt.is_char_boundary(j) {
+                            continue;
+                        }
+                        if let Some((mlen, _)) =
+                            self.special_trie.longest_match(&prompt_bytes[j..], true)
+                        {
+                            if j + mlen > b.byte_end {
+                                crossed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if crossed {
+                        continue;
+                    }
+
+                    let mut out = Vec::with_capacity(
+                        b.token_len + (prompt.len().saturating_sub(b.byte_end)) / 3 + 4,
+                    );
+                    out.extend_from_slice(&prev_tokens[..b.token_len]);
+                    let mut boundaries = Vec::with_capacity(idx + 5);
+                    boundaries.extend_from_slice(&prev_state.boundaries[..=idx]);
+                    self.encode_with_options_into(
+                        &prompt[b.byte_end..],
+                        false,
+                        true,
+                        b.is_first_text_after,
+                        b.byte_end,
+                        &mut out,
+                        Some(&mut boundaries),
+                    );
+                    return (
+                        out,
+                        IncrementalTokenState {
+                            prompt_text: prompt.to_string(),
+                            boundaries,
+                        },
+                        true,
+                    );
+                }
+            }
+        }
+
+        let (out, boundaries) = self.encode_with_boundaries(prompt);
+        (
+            out,
+            IncrementalTokenState {
+                prompt_text: prompt.to_string(),
+                boundaries,
+            },
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_with_options_into(
+        &self,
+        text: &str,
+        add_bos: bool,
+        parse_special: bool,
+        initial_is_first_text: bool,
+        base_byte_offset: usize,
+        out: &mut Vec<u32>,
+        mut boundaries: Option<&mut Vec<TokenBoundary>>,
+    ) {
         enum Segment<'a> {
             Special(u32),
             Text(&'a str),
         }
 
-        let mut segments: Vec<Segment<'_>> = Vec::new();
+        let mut segments: Vec<(Segment<'_>, usize, usize)> = Vec::new();
         let bytes = text.as_bytes();
         let mut i = 0usize;
         let mut seg_start = 0usize;
@@ -1585,9 +1761,9 @@ impl GgufTokenizer {
                 self.special_trie.longest_match(&bytes[i..], parse_special)
             {
                 if seg_start < i {
-                    segments.push(Segment::Text(&text[seg_start..i]));
+                    segments.push((Segment::Text(&text[seg_start..i]), seg_start, i));
                 }
-                segments.push(Segment::Special(tok_id));
+                segments.push((Segment::Special(tok_id), i, i + match_len));
                 i += match_len;
                 seg_start = i;
                 continue;
@@ -1597,14 +1773,13 @@ impl GgufTokenizer {
             i += ch_len;
         }
         if seg_start < bytes.len() {
-            segments.push(Segment::Text(&text[seg_start..]));
+            segments.push((Segment::Text(&text[seg_start..]), seg_start, bytes.len()));
         }
 
-        let mut out = Vec::with_capacity(text.len() / 3 + 4);
         if add_bos {
             let already_has_bos = matches!(
                 segments.first(),
-                Some(Segment::Special(id)) if *id == self.bos_id
+                Some((Segment::Special(id), _, _)) if *id == self.bos_id
             );
             if !already_has_bos {
                 out.push(self.bos_id);
@@ -1612,26 +1787,34 @@ impl GgufTokenizer {
         }
 
         let is_gpt2 = self.is_gpt2();
-        let mut is_first_text = true;
-        for seg in segments {
+        let mut is_first_text = initial_is_first_text;
+        for (seg, start, end) in segments {
             match seg {
                 Segment::Special(id) => {
                     out.push(id);
                     if id != self.bos_id {
                         is_first_text = false;
                     }
+                    if let Some(ref mut bvec) = boundaries {
+                        bvec.push(TokenBoundary {
+                            byte_start: base_byte_offset + start,
+                            byte_end: base_byte_offset + end,
+                            token_len: out.len(),
+                            is_first_text_after: is_first_text,
+                            token_id: id,
+                        });
+                    }
                 }
                 Segment::Text(fragment) => {
                     if is_gpt2 {
-                        self.encode_gpt2_text(fragment, &mut out);
+                        self.encode_gpt2_text(fragment, out);
                     } else {
-                        self.encode_spm_text(fragment, is_first_text, &mut out);
+                        self.encode_spm_text(fragment, is_first_text, out);
                     }
                     is_first_text = false;
                 }
             }
         }
-        out
     }
 
     fn encode_gpt2_text(&self, fragment: &str, out: &mut Vec<u32>) {
@@ -1996,6 +2179,241 @@ impl GgufTokenizer {
             self.decode_token_bytes(id, include_special, &mut bytes);
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Deterministic 64-bit SplitMix64 PRNG (zero external dependencies, bit-identical
+/// across platforms).
+#[derive(Debug, Clone)]
+pub(crate) struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform float in `[0.0, 1.0)`.
+    #[inline]
+    pub(crate) fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
+    }
+}
+
+/// Reusable scratch buffer for allocation-free logit sampling (`top_k` / `top_p` / softmax).
+///
+/// Uses `u32` token indices (`8` bytes per entry) to halve the one-time footprint
+/// (~2.0 MiB for a 262k vocab) and reserves lazily on the first non-greedy call so
+/// `temperature <= 0.0` incurs zero heap allocation.
+#[derive(Debug, Default)]
+pub(crate) struct SamplingScratch {
+    pub(crate) candidates: Vec<(u32, f32)>,
+}
+
+impl SamplingScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            candidates: Vec::new(),
+        }
+    }
+}
+
+/// Sample a token ID from `logits` using `scratch` without per-token heap allocations,
+/// preserving exact parity with `select_nth_unstable_by` + `sort_unstable_by` + softmax
+/// + nucleus `top_p` + [`SplitMix64::next_f32`].
+pub(crate) fn sample_logits_with_scratch(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut SplitMix64,
+    scratch: &mut SamplingScratch,
+) -> u32 {
+    if temperature <= 0.0 || !temperature.is_finite() {
+        let mut best_id = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &val) in logits.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_id = idx;
+            }
+        }
+        return best_id as u32;
+    }
+
+    debug_assert!(logits.len() <= u32::MAX as usize);
+    let inv_temp = 1.0 / temperature;
+    let candidates = &mut scratch.candidates;
+    candidates.clear();
+    if candidates.capacity() < logits.len() {
+        candidates.reserve_exact(logits.len() - candidates.capacity());
+    }
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() {
+            candidates.push((i as u32, v * inv_temp));
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let k = if top_k > 0 && top_k < candidates.len() {
+        top_k
+    } else {
+        candidates.len()
+    };
+    if k < candidates.len() {
+        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        candidates.truncate(k);
+    }
+    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+    let max_l = candidates[0].1;
+    let mut prob_sum = 0.0f32;
+    for (_, score) in candidates.iter_mut() {
+        let p = (*score - max_l).exp();
+        *score = p;
+        prob_sum += p;
+    }
+    if prob_sum <= 0.0 || !prob_sum.is_finite() {
+        return candidates[0].0;
+    }
+
+    let inv_sum = 1.0 / prob_sum;
+    for (_, p) in candidates.iter_mut() {
+        *p *= inv_sum;
+    }
+
+    let clamped_p = top_p.clamp(1e-6, 1.0);
+    if clamped_p < 1.0 {
+        let mut cum = 0.0f32;
+        let mut keep = 1usize;
+        for (idx, &(_, p)) in candidates.iter().enumerate() {
+            cum += p;
+            keep = idx + 1;
+            if cum >= clamped_p {
+                break;
+            }
+        }
+        candidates.truncate(keep);
+        let renorm: f32 = candidates.iter().map(|&(_, p)| p).sum();
+        if renorm > 0.0 {
+            let inv_r = 1.0 / renorm;
+            for (_, p) in candidates.iter_mut() {
+                *p *= inv_r;
+            }
+        }
+    }
+
+    let u = rng.next_f32();
+    let mut cdf = 0.0f32;
+    for &(id, p) in candidates.iter() {
+        cdf += p;
+        if u < cdf {
+            return id;
+        }
+    }
+    candidates.last().map_or(0, |&(id, _)| id)
+}
+
+/// Default maximum sequence position cached in [`RopeTableCache`] (~65K positions).
+pub(crate) const DEFAULT_ROPE_CACHE_MAX_POS: usize = 65_536;
+
+/// Lazy, bounded CPU RoPE `(cos, sin)` lookup cache avoiding redundant per-token
+/// and per-layer `f64::sin_cos()` calls while falling back cleanly for `pos >= cap`.
+#[derive(Debug, Clone)]
+pub(crate) struct RopeTableCache {
+    half_rope: usize,
+    max_cached_positions: usize,
+    slot_count: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    populated: Vec<u64>,
+}
+
+impl RopeTableCache {
+    pub(crate) fn new(half_rope: usize, max_cached_positions: usize) -> Self {
+        Self {
+            half_rope,
+            max_cached_positions,
+            slot_count: 0,
+            cos: Vec::new(),
+            sin: Vec::new(),
+            populated: Vec::new(),
+        }
+    }
+
+    /// Ensure `pos` is cached using custom `(pos, cos_out, sin_out)` filler, returning
+    /// `false` if `pos >= max_cached_positions` or `half_rope == 0` (caller falls back).
+    #[inline]
+    pub(crate) fn ensure_pos_with<F>(&mut self, pos: usize, mut fill: F) -> bool
+    where
+        F: FnMut(usize, &mut [f32], &mut [f32]),
+    {
+        if self.half_rope == 0 || pos >= self.max_cached_positions {
+            return false;
+        }
+        if pos >= self.slot_count {
+            let new_slots = (pos + 1).next_power_of_two().min(self.max_cached_positions);
+            self.cos.resize(new_slots * self.half_rope, 0.0);
+            self.sin.resize(new_slots * self.half_rope, 0.0);
+            self.populated.resize(new_slots.div_ceil(64), 0);
+            self.slot_count = new_slots;
+        }
+        let word = pos >> 6;
+        let bit = 1u64 << (pos & 63);
+        if (self.populated[word] & bit) == 0 {
+            let off = pos * self.half_rope;
+            fill(
+                pos,
+                &mut self.cos[off..off + self.half_rope],
+                &mut self.sin[off..off + self.half_rope],
+            );
+            self.populated[word] |= bit;
+        }
+        true
+    }
+
+    /// Ensure `pos` is cached using standard `((pos as f64) * inv_freq[i]).sin_cos()`.
+    #[inline]
+    pub(crate) fn ensure_pos_standard(&mut self, pos: usize, inv_freq: &[f64]) -> bool {
+        debug_assert_eq!(inv_freq.len(), self.half_rope);
+        self.ensure_pos_with(pos, |p, cos_out, sin_out| {
+            let pos_f = p as f64;
+            for (i, &inv_f) in inv_freq.iter().enumerate() {
+                let (s, c) = (pos_f * inv_f).sin_cos();
+                cos_out[i] = c as f32;
+                sin_out[i] = s as f32;
+            }
+        })
+    }
+
+    /// Fetch cached `(cos, sin)` slices for `pos` if already populated.
+    #[inline]
+    pub(crate) fn get(&self, pos: usize) -> Option<(&[f32], &[f32])> {
+        if self.half_rope == 0 || pos >= self.slot_count {
+            return None;
+        }
+        if (self.populated[pos >> 6] & (1u64 << (pos & 63))) == 0 {
+            return None;
+        }
+        let off = pos * self.half_rope;
+        Some((
+            &self.cos[off..off + self.half_rope],
+            &self.sin[off..off + self.half_rope],
+        ))
     }
 }
 
@@ -2365,5 +2783,348 @@ mod tests {
         bad_kv.extend_from_slice(&0u64.to_le_bytes());
         bad_kv.extend_from_slice(&u64::MAX.to_le_bytes());
         assert!(GgufModelFile::from_bytes(bad_kv).is_err());
+    }
+
+    fn reference_sample_logits(
+        logits: &[f32],
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        rng: &mut SplitMix64,
+    ) -> u32 {
+        if temperature <= 0.0 || !temperature.is_finite() {
+            let mut best_id = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (idx, &val) in logits.iter().enumerate() {
+                if val > best_val {
+                    best_val = val;
+                    best_id = idx;
+                }
+            }
+            return best_id as u32;
+        }
+        let inv_temp = 1.0 / temperature;
+        let mut candidates: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                if v.is_finite() {
+                    Some((i, v * inv_temp))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        let k = if top_k > 0 && top_k < candidates.len() {
+            top_k
+        } else {
+            candidates.len()
+        };
+        if k < candidates.len() {
+            candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+            candidates.truncate(k);
+        }
+        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let max_l = candidates[0].1;
+        let mut prob_sum = 0.0f32;
+        for (_, score) in &mut candidates {
+            let p = (*score - max_l).exp();
+            *score = p;
+            prob_sum += p;
+        }
+        if prob_sum <= 0.0 || !prob_sum.is_finite() {
+            return candidates[0].0 as u32;
+        }
+        let inv_sum = 1.0 / prob_sum;
+        for (_, p) in &mut candidates {
+            *p *= inv_sum;
+        }
+        let clamped_p = top_p.clamp(1e-6, 1.0);
+        if clamped_p < 1.0 {
+            let mut cum = 0.0f32;
+            let mut keep = 1usize;
+            for (idx, &(_, p)) in candidates.iter().enumerate() {
+                cum += p;
+                keep = idx + 1;
+                if cum >= clamped_p {
+                    break;
+                }
+            }
+            candidates.truncate(keep);
+            let renorm: f32 = candidates.iter().map(|&(_, p)| p).sum();
+            if renorm > 0.0 {
+                let inv_r = 1.0 / renorm;
+                for (_, p) in &mut candidates {
+                    *p *= inv_r;
+                }
+            }
+        }
+        let u = rng.next_f32();
+        let mut cdf = 0.0f32;
+        for &(id, p) in &candidates {
+            cdf += p;
+            if u < cdf {
+                return id as u32;
+            }
+        }
+        candidates[candidates.len() - 1].0 as u32
+    }
+
+    #[test]
+    fn sample_logits_with_scratch_matches_reference_and_never_reallocates() {
+        // Test tied logits at top_k boundary, NaN/Inf entries, and multiple seeds/params.
+        let mut logits = vec![-1.5f32; 512];
+        logits[10] = 2.0;
+        logits[20] = 2.0;
+        logits[30] = 2.0;
+        logits[40] = 2.0;
+        logits[50] = 2.0;
+        logits[60] = f32::NAN;
+        logits[70] = f32::INFINITY;
+        logits[80] = f32::NEG_INFINITY;
+        logits[100] = 3.25;
+        logits[250] = 1.75;
+
+        let mut scratch = SamplingScratch::new();
+        for &(temp, top_k, top_p) in &[
+            (0.0, 40, 0.95),
+            (0.7, 3, 0.95),
+            (0.7, 40, 0.5),
+            (1.3, 0, 1.0),
+            (0.1, 1, 0.9),
+        ] {
+            for seed in [0u64, 1, 42, 1337, 999_999] {
+                let mut r_ref = SplitMix64::new(seed);
+                let mut r_scr = SplitMix64::new(seed);
+                for _ in 0..20 {
+                    let expected = reference_sample_logits(&logits, temp, top_k, top_p, &mut r_ref);
+                    let actual = sample_logits_with_scratch(
+                        &logits,
+                        temp,
+                        top_k,
+                        top_p,
+                        &mut r_scr,
+                        &mut scratch,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "seed={seed} temp={temp} top_k={top_k} top_p={top_p}"
+                    );
+                }
+            }
+        }
+
+        // Greedy-only scratch stays at capacity 0 (index 70 holds +INFINITY > 3.25).
+        let mut greedy_scratch = SamplingScratch::new();
+        let mut g_rng = SplitMix64::new(42);
+        let g_tok =
+            sample_logits_with_scratch(&logits, 0.0, 40, 0.95, &mut g_rng, &mut greedy_scratch);
+        assert_eq!(g_tok, 70);
+        assert_eq!(greedy_scratch.candidates.capacity(), 0);
+
+        // Non-greedy scratch allocates once and retains exact pointer/capacity across 100 steps.
+        let mut reuse_scratch = SamplingScratch::new();
+        let mut rng = SplitMix64::new(42);
+        let _ = sample_logits_with_scratch(&logits, 0.7, 40, 0.95, &mut rng, &mut reuse_scratch);
+        let cap_after_first = reuse_scratch.candidates.capacity();
+        let ptr_after_first = reuse_scratch.candidates.as_ptr();
+        assert!(cap_after_first >= logits.len());
+        for _ in 0..100 {
+            let _ =
+                sample_logits_with_scratch(&logits, 0.7, 40, 0.95, &mut rng, &mut reuse_scratch);
+            assert_eq!(reuse_scratch.candidates.capacity(), cap_after_first);
+            assert_eq!(reuse_scratch.candidates.as_ptr(), ptr_after_first);
+        }
+    }
+
+    fn build_synthetic_spm_tokenizer(add_bos: bool, add_space_prefix: bool) -> GgufTokenizer {
+        let mut tokens = vec![
+            "<unk>".to_string(),
+            "<bos>".to_string(),
+            "<eos>".to_string(),
+            "<start_of_turn>".to_string(),
+            "<end_of_turn>".to_string(),
+            "<end_of_turn>_v2".to_string(),
+            "<|foo|>".to_string(),
+            "<|foo|>bar".to_string(),
+            "▁hello".to_string(),
+            "▁world".to_string(),
+            "▁".to_string(),
+            "h".to_string(),
+            "e".to_string(),
+            "l".to_string(),
+            "o".to_string(),
+            "w".to_string(),
+            "r".to_string(),
+            "d".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "\n".to_string(),
+        ];
+        let mut token_types = vec![TOKEN_TYPE_NORMAL; tokens.len()];
+        token_types[1] = TOKEN_TYPE_CONTROL; // <bos>
+        token_types[2] = TOKEN_TYPE_CONTROL; // <eos>
+        token_types[3] = TOKEN_TYPE_CONTROL; // <start_of_turn>
+        token_types[4] = TOKEN_TYPE_CONTROL; // <end_of_turn>
+        token_types[5] = TOKEN_TYPE_CONTROL; // <end_of_turn>_v2
+        token_types[6] = TOKEN_TYPE_CONTROL; // <|foo|>
+        token_types[7] = TOKEN_TYPE_CONTROL; // <|foo|>bar
+
+        for byte in 0u8..=255 {
+            tokens.push(format!("<0x{byte:02X}>"));
+            token_types.push(TOKEN_TYPE_BYTE);
+        }
+        let scores = vec![-1.0f32; tokens.len()];
+        let mut scores = scores;
+        scores[8] = 10.0; // ▁hello
+        scores[9] = 10.0; // ▁world
+
+        let token_to_id: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+        let mut special_trie = SpecialTokenTrie::new();
+        for (i, (piece, &ttype)) in tokens.iter().zip(token_types.iter()).enumerate() {
+            if ttype == TOKEN_TYPE_CONTROL || ttype == TOKEN_TYPE_USER_DEFINED {
+                special_trie.insert(piece, i as u32, ttype == TOKEN_TYPE_CONTROL);
+            }
+        }
+        let mut byte_tokens = [None; 256];
+        for (i, piece) in tokens.iter().enumerate() {
+            if let Some(b) = parse_byte_token(piece) {
+                byte_tokens[b as usize] = Some(i as u32);
+            }
+        }
+        GgufTokenizer {
+            model_kind: "llama".to_string(),
+            pre_tokenizer: String::new(),
+            tokens,
+            scores,
+            token_types,
+            token_to_id,
+            bpe_merges: HashMap::new(),
+            gpt2_byte_tokens: [None; 256],
+            special_trie,
+            byte_tokens,
+            bos_id: 1,
+            eos_id: 2,
+            eot_id: Some(4),
+            all_eog_ids: vec![2, 4],
+            unk_id: 0,
+            add_bos,
+            add_space_prefix,
+        }
+    }
+
+    #[test]
+    fn encode_incremental_matches_full_encode_on_adversarial_spm_and_gpt2_traps() {
+        // SentencePiece traps: add_bos & add_space_prefix combinations, overlapping special tokens,
+        // trailing space/newline, straddling special token suffixes, shrinking prompts.
+        for (add_bos, add_space_prefix) in [(true, true), (true, false), (false, true)] {
+            let spm = build_synthetic_spm_tokenizer(add_bos, add_space_prefix);
+            let pairs = [
+                (
+                    "<bos><start_of_turn>hello world<end_of_turn>\n",
+                    "<bos><start_of_turn>hello world<end_of_turn>\n<start_of_turn>world",
+                ),
+                (
+                    "<bos><start_of_turn>hello <end_of_turn>",
+                    "<bos><start_of_turn>hello <end_of_turn>_v2 world",
+                ),
+                ("<bos>hello<|foo|>ab", "<bos>hello<|foo|>bar world"),
+                ("hello<end_of_turn> ", "hello<end_of_turn> world"),
+                ("<bos>hello<end_of_turn>\n", "<bos>hello"),
+                ("<bos>hello", "<bos>hello world"),
+                ("plain no specials", "plain no specials extended"),
+                (
+                    "<bos><start_of_turn>hello🚀<end_of_turn>\n",
+                    "<bos><start_of_turn>hello🚀<end_of_turn>\nworld🚀",
+                ),
+            ];
+            for (p1, p2) in pairs {
+                let (t1, b1) = spm.encode_with_boundaries(p1);
+                assert_eq!(
+                    t1,
+                    spm.encode(p1),
+                    "cold boundary encode mismatch on {p1:?}"
+                );
+                let st1 = IncrementalTokenState {
+                    prompt_text: p1.to_string(),
+                    boundaries: b1,
+                };
+                let (t2_inc, st2, _reused) = spm.encode_incremental(p2, Some((&st1, &t1)));
+                assert_eq!(
+                    t2_inc,
+                    spm.encode(p2),
+                    "SPM incremental mismatch (bos={add_bos}, sp={add_space_prefix}) p1={p1:?} p2={p2:?}"
+                );
+                let p3 = format!("{p2}<end_of_turn>\nhello");
+                let (t3_inc, _, _) = spm.encode_incremental(&p3, Some((&st2, &t2_inc)));
+                assert_eq!(t3_inc, spm.encode(&p3));
+            }
+        }
+
+        // GPT-2 BPE traps: digit runs, contractions, trailing spaces, straddling <|im_end|>
+        for pre in ["lfm2", "qwen35", "inkling2"] {
+            let gpt2 = build_synthetic_gpt2_tokenizer(pre);
+            let pairs = [
+                (
+                    "<|im_start|>user\nWhat is 123<|im_end|>\n<|im_start|>assistant\n",
+                    "<|im_start|>user\nWhat is 123<|im_end|>\n<|im_start|>assistant\nWhat is 456?",
+                ),
+                (
+                    "<|im_start|>user\nDon't 123<|im_end|>\n",
+                    "<|im_start|>user\nDon't 123<|im_end|>\n<|im_start|>assistant\nDon't 456",
+                ),
+                ("<|im_start|>user\nWhat ", "<|im_start|>user\nWhat is world"),
+                ("<|im_start|>user\n123", "<|im_start|>user\n123456"),
+                (
+                    "<|im_start|>user\nWhat<|im_end|>\n",
+                    "<|im_start|>user\nWhat",
+                ),
+            ];
+            for (p1, p2) in pairs {
+                let (t1, b1) = gpt2.encode_with_boundaries(p1);
+                assert_eq!(t1, gpt2.encode(p1));
+                let st1 = IncrementalTokenState {
+                    prompt_text: p1.to_string(),
+                    boundaries: b1,
+                };
+                let (t2_inc, _, _) = gpt2.encode_incremental(p2, Some((&st1, &t1)));
+                assert_eq!(
+                    t2_inc,
+                    gpt2.encode(p2),
+                    "GPT-2 incremental mismatch (pre={pre}) p1={p1:?} p2={p2:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rope_table_cache_matches_inline_sin_cos_bits_including_uncached_fallback() {
+        let inv_freq: Vec<f64> = (0..16)
+            .map(|i| 1_000_000.0f64.powf(-(2.0 * i as f64) / 32.0))
+            .collect();
+        let mut cache = RopeTableCache::new(inv_freq.len(), 64);
+
+        for pos in [0usize, 1, 7, 31, 32, 63, 64, 128] {
+            let cached = cache.ensure_pos_standard(pos, &inv_freq);
+            if pos < 64 {
+                assert!(cached, "pos {pos} should cache within cap 64");
+                let (cos, sin) = cache.get(pos).expect("cached slice present");
+                for (i, &inv_f) in inv_freq.iter().enumerate() {
+                    let (s, c) = ((pos as f64) * inv_f).sin_cos();
+                    assert_eq!(cos[i].to_bits(), (c as f32).to_bits());
+                    assert_eq!(sin[i].to_bits(), (s as f32).to_bits());
+                }
+            } else {
+                assert!(!cached, "pos {pos} >= cap 64 must fall back");
+                assert!(cache.get(pos).is_none());
+            }
+        }
     }
 }

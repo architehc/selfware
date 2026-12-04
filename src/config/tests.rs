@@ -4551,5 +4551,6 @@ fn test_selfware_example_toml_loads_when_copied_to_untrusted_selfware_toml() {
     assert_eq!(config.model, "boot-assistant");
     assert_eq!(config.context_length, 32768);
     assert_eq!(config.max_tokens, 4096);
+    assert!(config.agent.native_function_calling);
     assert!(config.validate().is_ok());
 }

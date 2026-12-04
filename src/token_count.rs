@@ -382,6 +382,56 @@ pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefiniti
     total
 }
 
+/// Estimate uncalibrated raw BPE tokens for a string without the `1.10x`
+/// code-calibration safety multiplier (used before `ContextOverflow` checks).
+#[inline]
+pub fn estimate_raw_content_tokens(content: &str) -> usize {
+    TOKENIZER.count(content)
+}
+
+/// Estimate uncalibrated raw BPE tokens for a single message.
+pub fn estimate_raw_message_tokens(msg: &crate::api::types::Message) -> usize {
+    let mut total = estimate_raw_content_tokens(&msg.content.text_all())
+        + 4
+        + msg.content.image_count() * DEFAULT_IMAGE_TOKEN_ESTIMATE;
+    if let Some(ref reasoning) = msg.reasoning_content {
+        total += estimate_raw_content_tokens(reasoning);
+    }
+    if let Some(ref name) = msg.name {
+        total += estimate_raw_content_tokens(name);
+    }
+    if let Some(ref tool_call_id) = msg.tool_call_id {
+        total += estimate_raw_content_tokens(tool_call_id);
+    }
+    if let Some(ref tool_calls) = msg.tool_calls {
+        for call in tool_calls {
+            total += 10;
+            total += estimate_raw_content_tokens(&call.id);
+            total += estimate_raw_content_tokens(&call.function.name);
+            total += estimate_raw_content_tokens(&call.function.arguments);
+        }
+    }
+    total
+}
+
+/// Estimate uncalibrated raw BPE tokens across a message slice.
+pub fn estimate_raw_messages_tokens(messages: &[crate::api::types::Message]) -> usize {
+    messages.iter().map(estimate_raw_message_tokens).sum()
+}
+
+/// Estimate uncalibrated raw BPE tokens across tool definitions.
+pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
+    let mut total = 0;
+    for tool in tools {
+        total += 10;
+        total += estimate_raw_content_tokens(&tool.function.name).max(1);
+        total += estimate_raw_content_tokens(&tool.function.description).max(1);
+        let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
+        total += estimate_raw_content_tokens(&schema_str).max(1);
+    }
+    total
+}
+
 /// Estimate tokens for raw content.
 ///
 /// Results are cached by content hash and byte length to avoid redundant tokenization.

@@ -335,6 +335,7 @@ impl Tool for SymbolSearch {
 
             let mut symbols = Vec::new();
             let mut total_matches = 0usize;
+            let mut skipped_large_files = 0usize;
             let mut unreadable_files = 0usize;
             let mut walk_errors = 0usize;
             let mut first_walk_error: Option<String> = None;
@@ -383,21 +384,31 @@ impl Tool for SymbolSearch {
                 // bytes are consumed. Re-opening the pathname after the
                 // walker check would let a concurrent hard-link swap bypass
                 // the repository-discovery policy.
-                let content =
-                    match crate::safety::source_context::open_broad_discovery_regular(path)
-                        .and_then(|file| {
-                            crate::tools::file::read_handle_to_string_capped(
-                                file,
-                                MAX_SOURCE_READ_SIZE,
-                            )
-                            .map_err(std::io::Error::other)
-                        }) {
-                        Ok(content) => content,
-                        Err(_) => {
-                            unreadable_files += 1;
-                            continue;
+                let file = match crate::safety::source_context::open_broad_discovery_regular(path) {
+                    Ok(file) => file,
+                    Err(_) => {
+                        unreadable_files += 1;
+                        continue;
+                    }
+                };
+                let content = match crate::tools::file::read_handle_to_string_capped(
+                    file,
+                    MAX_SOURCE_READ_SIZE,
+                ) {
+                    Ok(content) => content,
+                    Err(err) => {
+                        if err
+                            .downcast_ref::<crate::errors::ToolError>()
+                            .is_some_and(|te| {
+                                matches!(te, crate::errors::ToolError::FileTooLarge { .. })
+                            })
+                        {
+                            skipped_large_files += 1;
                         }
-                    };
+                        unreadable_files += 1;
+                        continue;
+                    }
+                };
 
                 // Mask comments and string/char literals while preserving
                 // exact 1:1 line numbering so `// fn foo` and `"fn foo"`
@@ -443,13 +454,17 @@ impl Tool for SymbolSearch {
                 }
             }
 
-            let truncated = total_matches > symbols.len() || walk_errors > 0;
+            let incomplete_corpus =
+                skipped_large_files > 0 || unreadable_files > 0 || walk_errors > 0;
+            let truncated = total_matches > symbols.len() || incomplete_corpus;
 
             let mut response = serde_json::json!({
                 "symbols": symbols,
                 "count": symbols.len(),
                 "total_matches": total_matches,
                 "truncated": truncated,
+                "incomplete_corpus": incomplete_corpus,
+                "skipped_large_files": skipped_large_files,
                 "unreadable_files": unreadable_files,
                 "walk_errors": walk_errors,
             });

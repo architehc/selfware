@@ -801,3 +801,80 @@ fn test_localize_issue_accepts_case_variant_repo_path() {
     assert!(census.eligible_relative_paths.contains("src/lib.rs"));
     assert_eq!(census.candidates.len(), 1);
 }
+
+#[test]
+fn test_localize_issue_with_census_and_limit_returns_more_than_ten_candidates() {
+    let temp_dir = TempDir::new().unwrap();
+    let repo = temp_dir.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for idx in 0..15 {
+        fs::write(
+            repo.join(format!("src/module_{idx:02}.rs")),
+            format!("pub fn shared_audit_symbol() -> usize {{ {idx} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let legacy = localize_issue_sync("shared_audit_symbol", repo.to_str().unwrap(), None).unwrap();
+    assert_eq!(
+        legacy.len(),
+        DEFAULT_LOCALIZE_CANDIDATES,
+        "legacy localize_issue_sync must preserve default 10-candidate cap"
+    );
+
+    let expanded = localize_issue_with_census_and_limit_sync(
+        "shared_audit_symbol",
+        repo.to_str().unwrap(),
+        None,
+        256,
+    )
+    .unwrap();
+    assert_eq!(expanded.candidates.len(), 15);
+    assert!(expanded.census_complete());
+}
+
+#[tokio::test]
+async fn test_localize_issue_tool_exposes_max_candidates_and_truncation_census() {
+    let temp_dir = TempDir::new().unwrap();
+    let repo = temp_dir.path();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for idx in 0..15 {
+        fs::write(
+            repo.join(format!("src/mod_{idx:02}.rs")),
+            format!("pub fn target_census_symbol() -> usize {{ {idx} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let tool = LocalizeIssue::with_safety_config(permissive_safety_config());
+    let default_res = tool
+        .execute(serde_json::json!({
+            "issue": "target_census_symbol",
+            "repo_path": repo.to_str().unwrap()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(default_res["count"], 10);
+    assert_eq!(default_res["total_candidates"], 15);
+    assert_eq!(default_res["candidates_truncated"], true);
+    assert_eq!(default_res["ranking_truncated"], false);
+    assert_eq!(default_res["corpus_truncated"], false);
+    assert_eq!(default_res["truncated"], true);
+    assert_eq!(default_res["walk_errors"], 0);
+    assert_eq!(default_res["read_errors"], 0);
+
+    let full_res = tool
+        .execute(serde_json::json!({
+            "issue": "target_census_symbol",
+            "repo_path": repo.to_str().unwrap(),
+            "max_candidates": 25
+        }))
+        .await
+        .unwrap();
+    assert_eq!(full_res["count"], 15);
+    assert_eq!(full_res["total_candidates"], 15);
+    assert_eq!(full_res["candidates_truncated"], false);
+    assert_eq!(full_res["ranking_truncated"], false);
+    assert_eq!(full_res["truncated"], false);
+    assert_eq!(full_res["census_complete"], true);
+}

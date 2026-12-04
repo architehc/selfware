@@ -268,14 +268,18 @@ workflows:
           branches:
             - delegate: api_documenter
               input:
+                changelog: "{{changelog}}"
                 update_openapi: true
             - delegate: technical_writer
               input:
+                changelog: "{{changelog}}"
                 focus: "reference"
       
       # Phase 3: Update guides
       - delegate: guide_writer
         input:
+          changelog: "{{changelog}}"
+          api_documentation: "{{api_documentation}}"
           new_features: "{{changelog_curator.output.new_features}}"
           output_dir: "docs/guides"
       
@@ -283,6 +287,10 @@ workflows:
       - delegate: doc_reviewer
         input:
           scope: "full"
+          changelog: "{{changelog}}"
+          api_documentation: "{{api_documentation}}"
+          documentation_content: "{{documentation_content}}"
+          guides: "{{guides}}"
           output_file: "DOC_REVIEW.md"
 
   # Release documentation - focused on release notes

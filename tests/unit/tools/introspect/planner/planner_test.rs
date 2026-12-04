@@ -445,6 +445,11 @@ fn test_evolution_plan_serialization() {
         iteration_budget: 20,
         risk: RiskLevel::Low,
         success_criteria: vec!["Code compiles".to_string()],
+        truncated: false,
+        incomplete_corpus: false,
+        dirs_not_walked: 0,
+        files_unreadable: 0,
+        gitignore_error: None,
     };
     let json = serde_json::to_string(&plan).unwrap();
     assert!(json.contains("Test goal"));
@@ -479,6 +484,11 @@ fn test_impact_analysis_serialization() {
         suggested_order: vec!["Update callers".to_string()],
         match_precision: HEURISTIC_MATCH_PRECISION.to_string(),
         note: HEURISTIC_IMPACT_NOTE.to_string(),
+        truncated: false,
+        incomplete_corpus: false,
+        dirs_not_walked: 0,
+        files_unreadable: 0,
+        gitignore_error: None,
     };
     let json = serde_json::to_string(&analysis).unwrap();
     assert!(json.contains("src/lib.rs"));

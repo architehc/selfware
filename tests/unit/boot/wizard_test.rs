@@ -344,3 +344,37 @@ fn emit_config_refuses_symlink_destination() {
     assert!(err.to_string().contains("symlink"), "unexpected: {err}");
     assert_eq!(std::fs::read_to_string(&real).unwrap(), "original");
 }
+
+#[tokio::test]
+async fn onboarding_advisory_decouples_slow_prepare_from_bounded_boot_timeout() {
+    use std::time::Duration;
+
+    // 1. Slow prepare (120ms > 50ms boot_timeout) + fast boot (5ms) succeeds!
+    let ok_res = super::run_bounded_onboarding_advisory_with(
+        Duration::from_millis(50),
+        false,
+        || async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(())
+        },
+        || async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok("http://127.0.0.1:8787/v1".to_string())
+        },
+    )
+    .await;
+    assert_eq!(ok_res.unwrap(), "http://127.0.0.1:8787/v1");
+
+    // 2. Fast prepare + stalled boot (120ms > 50ms boot_timeout) fails with "timeout" cleanly.
+    let timeout_res = super::run_bounded_onboarding_advisory_with(
+        Duration::from_millis(50),
+        false,
+        || async { Ok(()) },
+        || async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok("http://127.0.0.1:8787/v1".to_string())
+        },
+    )
+    .await;
+    assert!(matches!(timeout_res, Err(("timeout", _))));
+}

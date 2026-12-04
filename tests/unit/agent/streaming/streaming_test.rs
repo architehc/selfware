@@ -899,3 +899,26 @@ fn llm_cache_key_distinguishes_multimodal_content_hidden_by_display() {
     assert_ne!(first, second);
     assert!(first.contains("include the background"));
 }
+
+#[test]
+fn display_filter_suppresses_functiongemma_thought_python_tag_and_mistral_tool_calls() {
+    // 1. FunctionGemma <start_function_call>..<end_function_call>
+    let fg = "Checking.\n<start_function_call>call:file_read{path:<escape>src/lib.rs<escape>}<end_function_call>\nDone.";
+    assert_shown_for_every_chunking(fg, "Checking.\n\nDone.");
+    let (_, pieces) = run_filter(&[fg]);
+    assert!(pieces.contains(&DisplayPiece::ToolCall(Some("file_read".into()))));
+
+    // 2. Gemma <thought>..</thought> routes to DisplayPiece::Think
+    let (shown, think_pieces) = run_filter(&["<thought>\ninspect layout\n</thought>Ready."]);
+    assert_eq!(shown, "Ready.");
+    assert_eq!(
+        think_pieces[0],
+        DisplayPiece::Think("inspect layout".into())
+    );
+
+    // 3. Llama <|python_tag|>..<|eom_id|> and Mistral [TOOL_CALLS]..[/TOOL_CALLS]
+    let py = "Run:<|python_tag|>{\"name\":\"shell_exec\",\"parameters\":{\"command\":\"ls\"}}<|eom_id|>ok";
+    assert_shown_for_every_chunking(py, "Run:ok");
+    let mistral = "Now:[TOOL_CALLS][{\"name\":\"git_status\",\"arguments\":{}}][/TOOL_CALLS]done";
+    assert_shown_for_every_chunking(mistral, "Now:done");
+}

@@ -648,13 +648,23 @@ async fn doctor_for_path(path: &Path) -> Result<DoctorOutcome> {
     let mut config = crate::config::Config::load(Some(path.to_string_lossy().as_ref()))
         .context("loading the config boot just wrote")?;
     if crate::boot::model::is_boot_server_endpoint(&config.endpoint) {
-        match crate::boot::model::ensure_background_boot_server_for_model_with_context(
+        let context_explicit =
+            crate::config::unpack::provenance_is_user_set(&config, "context_length");
+        match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
             Some(&config.model),
             Some(config.context_length),
+            context_explicit,
         )
         .await
         {
             Ok(base_url) => {
+                if !context_explicit {
+                    if let Some(actual_ctx) =
+                        crate::boot::model::active_native_boot_server_context()
+                    {
+                        config.context_length = actual_ctx;
+                    }
+                }
                 if crate::boot::model::active_boot_server_kind()
                     == Some(crate::engine::EngineKind::StubHarness)
                 {
@@ -704,6 +714,36 @@ async fn doctor_for_path(path: &Path) -> Result<DoctorOutcome> {
     }
 }
 
+pub(crate) async fn run_bounded_onboarding_advisory_with<Prep, PrepFut, Boot, BootFut>(
+    boot_timeout: std::time::Duration,
+    already_healthy: bool,
+    prepare: Prep,
+    boot: Boot,
+) -> std::result::Result<String, (&'static str, String)>
+where
+    Prep: FnOnce() -> PrepFut,
+    PrepFut: std::future::Future<Output = Result<()>>,
+    Boot: FnOnce() -> BootFut,
+    BootFut: std::future::Future<Output = Result<String>>,
+{
+    if !already_healthy {
+        if let Err(err) = prepare().await {
+            return Err(("prepare", format!("{err:#}")));
+        }
+    }
+    match tokio::time::timeout(boot_timeout, boot()).await {
+        Ok(Ok(base_url)) => Ok(base_url),
+        Ok(Err(err)) => Err(("boot", format!("{err:#}"))),
+        Err(_) => Err((
+            "timeout",
+            format!(
+                "local FunctionGemma 270M server did not become healthy within {}s",
+                boot_timeout.as_secs()
+            ),
+        )),
+    }
+}
+
 /// `selfware boot --auto`: probe host PC capabilities, consult local
 /// FunctionGemma 270M in-process (when available, falling back cleanly to the
 /// deterministic hardware profiler), pick the best verified recipe card that
@@ -735,9 +775,10 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
     let fg_path = crate::boot::model::model_path_in(&boot_dir);
     let fg_spec = crate::boot::model::shipped_boot_model_spec();
     let fg_cached = !env.hw.simulated
-        && std::fs::symlink_metadata(&fg_path)
-            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == fg_spec.size_bytes)
-            .unwrap_or(false);
+        && (crate::boot::model::verify_model_file_spec(&fg_path, fg_spec).unwrap_or(false)
+            || crate::boot::model::find_bundled_model().is_some_and(|p| {
+                crate::boot::model::verify_model_file_spec(&p, fg_spec).unwrap_or(false)
+            }));
     let fg_can_boot = !env.hw.simulated
         && (fg_cached
             || env.hw.can_fit_cohort_model(
@@ -751,20 +792,35 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
             "  Consulting local FunctionGemma 270M in-process (pure-Rust backend: {})...",
             env.capabilities.selected_compute_backend.as_str()
         );
-        match tokio::time::timeout(
+        let already_healthy = crate::boot::model::find_healthy_boot_server_port(Some(
+            crate::boot::model::SHIPPED_BOOT_MODEL_ID,
+        ))
+        .await
+        .is_some();
+        let boot_dir_prep = boot_dir.clone();
+        match run_bounded_onboarding_advisory_with(
             std::time::Duration::from_secs(20),
-            crate::boot::model::ensure_background_boot_server_for_model_with_context(
-                Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
-                Some(ONBOARDING_ADVISORY_CTX),
-            ),
+            already_healthy,
+            move || async move {
+                crate::boot::model::ensure_model_spec(&boot_dir_prep, fg_spec)
+                    .await
+                    .map(|_| ())
+            },
+            || async move {
+                crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                    Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
+                    Some(ONBOARDING_ADVISORY_CTX),
+                )
+                .await
+            },
         )
         .await
         {
-            Ok(Ok(base_url))
+            Ok(base_url)
                 if crate::boot::model::active_boot_server_kind()
                     != Some(crate::engine::EngineKind::StubHarness) =>
             {
-                started_fg_server = true;
+                started_fg_server = !already_healthy;
                 if let Some(advisory) =
                     crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url)
                         .await
@@ -780,9 +836,19 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                     );
                 }
             }
-            _ => {
+            Ok(_) => {
                 println!(
-                    "  FunctionGemma 270M unavailable offline; proceeding with deterministic hardware profile."
+                    "  FunctionGemma 270M server resolved to non-neural StubHarness; proceeding with deterministic hardware profile."
+                );
+            }
+            Err(("prepare", err)) => {
+                println!(
+                    "  FunctionGemma 270M model preparation failed ({err}); proceeding with deterministic hardware profile."
+                );
+            }
+            Err((_, err)) => {
+                println!(
+                    "  FunctionGemma 270M unavailable ({err}); proceeding with deterministic hardware profile."
                 );
             }
         }
@@ -858,20 +924,20 @@ async fn maybe_print_cached_functiongemma_advisory() {
     }
     let fg_path = crate::boot::model::model_path_in(&boot_dir);
     let fg_spec = crate::boot::model::shipped_boot_model_spec();
-    let fg_cached = std::fs::symlink_metadata(&fg_path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == fg_spec.size_bytes)
-        .unwrap_or(false);
-    let already_healthy =
-        crate::boot::model::is_boot_server_healthy(crate::boot::model::SERVER_PORT).await;
-    if !fg_cached && !already_healthy {
+    let fg_cached = crate::boot::model::verify_model_file_spec(&fg_path, fg_spec).unwrap_or(false)
+        || crate::boot::model::find_bundled_model().is_some_and(|p| {
+            crate::boot::model::verify_model_file_spec(&p, fg_spec).unwrap_or(false)
+        });
+    let healthy_port = crate::boot::model::find_healthy_boot_server_port(Some(
+        crate::boot::model::SHIPPED_BOOT_MODEL_ID,
+    ))
+    .await;
+    if !fg_cached && healthy_port.is_none() {
         return;
     }
 
-    let base_url = if already_healthy {
-        Some(format!(
-            "http://127.0.0.1:{}/v1",
-            crate::boot::model::SERVER_PORT
-        ))
+    let base_url = if let Some(port) = healthy_port {
+        Some(format!("http://127.0.0.1:{}/v1", port))
     } else {
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -887,20 +953,19 @@ async fn maybe_print_cached_functiongemma_advisory() {
     let Some(base_url) = base_url else {
         return;
     };
-    if crate::boot::model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness)
+    if crate::boot::model::active_boot_server_kind() != Some(crate::engine::EngineKind::StubHarness)
     {
-        return;
-    }
-    if let Some(advisory) =
-        crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url).await
-    {
-        println!("FunctionGemma 270M PC Advisory:");
-        for line in advisory.lines() {
-            println!("  {line}");
+        if let Some(advisory) =
+            crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url).await
+        {
+            println!("FunctionGemma 270M PC Advisory:");
+            for line in advisory.lines() {
+                println!("  {line}");
+            }
+            println!();
         }
-        println!();
     }
-    if !already_healthy {
+    if healthy_port.is_none() {
         crate::boot::model::shutdown_native_boot_server_async().await;
         crate::boot::model::shutdown_background_boot_server();
     }

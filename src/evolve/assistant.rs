@@ -346,7 +346,13 @@ pub struct GroundedReview {
     pub trust_state: String,
     /// Evidence trust-gate summary (what was scanned before the send).
     pub trust_gate: TrustGateSummary,
+    #[serde(default = "default_prompt_floor_verified")]
+    pub prompt_floor_verified: bool,
     pub usage: ReviewUsage,
+}
+
+fn default_prompt_floor_verified() -> bool {
+    true
 }
 
 #[derive(Clone)]
@@ -549,12 +555,31 @@ impl GroundedAssistant {
             total_tokens: 0,
             cost: None,
         };
+        let mut prompt_floor_verified = true;
         let (payload, response) = loop {
+            let sent_prompt_tokens =
+                crate::api::estimate_request_message_tokens(&messages, ThinkingMode::Disabled);
             let response = self
                 .client
                 .chat(messages.clone(), None, ThinkingMode::Disabled)
                 .await
                 .context("grounded model review failed")?;
+            if response.usage.effective_prompt_tokens_for_floor() > 0 {
+                if let Some(floor) =
+                    crate::api::types::expected_prompt_floor_for(sent_prompt_tokens)
+                {
+                    if !response.usage.verifies_prompt_floor(floor) {
+                        prompt_floor_verified = false;
+                        tracing::warn!(
+                            model = %response.model,
+                            reported_prompt_tokens = response.usage.prompt_tokens,
+                            effective_prompt_tokens = response.usage.effective_prompt_tokens_for_floor(),
+                            expected_prompt_floor = floor,
+                            "Grounded review response failed prompt-floor verification"
+                        );
+                    }
+                }
+            }
             {
                 let usage: ReviewUsage = response.usage.clone().into();
                 total_usage.prompt_tokens += usage.prompt_tokens;
@@ -637,9 +662,14 @@ impl GroundedAssistant {
             semantic_validation: semantic_validation.to_string(),
             hallucination_free_guarantee: false,
             rejected_items,
-            trust_state: trust_state(citation_valid, evidence_complete, semantic_validation)
-                .to_string(),
+            trust_state: trust_state(
+                citation_valid,
+                evidence_complete && prompt_floor_verified,
+                semantic_validation,
+            )
+            .to_string(),
             trust_gate,
+            prompt_floor_verified,
             usage: total_usage,
         })
     }

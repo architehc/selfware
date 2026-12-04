@@ -380,7 +380,7 @@ pub(super) fn build_image_result_summary(result: &str) -> String {
 
 impl Agent {
     fn note_mutation_no_tool_stall(&mut self, context: &str) -> Result<()> {
-        if !(self.current_task_requires_mutation() && self.mutating_tool_call_count() == 0) {
+        if !(self.current_task_requires_mutation() && self.total_mutating_tool_calls() == 0) {
             return Ok(());
         }
 
@@ -409,7 +409,7 @@ impl Agent {
     /// real mutating call (`note_mutating_tool_call`) — and aborts ~10× cheaper
     /// than letting the loop burn all iterations.
     fn note_mutation_zero_edit_stall(&mut self, diagnosis: &str) -> Result<()> {
-        if !(self.current_task_requires_mutation() && self.mutating_tool_call_count() == 0) {
+        if !(self.current_task_requires_mutation() && self.total_mutating_tool_calls() == 0) {
             return Ok(());
         }
         const MAX_MUTATION_ZERO_EDIT_STALLS: usize = 4;
@@ -1502,7 +1502,8 @@ impl Agent {
                 // If the only fallback is directory_tree (nothing new to load),
                 // the model is stuck and should just answer with what it has.
                 if tool_name == super::FALLBACK_TOOL_NAME {
-                    if self.current_task_requires_mutation() && self.mutating_tool_call_count() == 0
+                    if self.current_task_requires_mutation()
+                        && self.total_mutating_tool_calls() == 0
                     {
                         bail!(
                             "NONTERM_PROSE_NO_TOOL: mutation-required task produced repeated prose-only turns with 0 mutating tools"

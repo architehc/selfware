@@ -1763,3 +1763,47 @@ fn xml_envelope_round_trip_is_byte_faithful() {
         assert_eq!(close_envelope(&env, &env.payload, true), wrapped);
     }
 }
+
+#[test]
+fn compact_reference_overviews_evicts_both_honest_and_legacy_headers() {
+    let mut messages = vec![
+        Message::user(format!(
+            "{REFERENCE_OVERVIEW_MARKER}\n\n\
+             ## Codebase Overview (12 Rust files, function/struct signatures)\n\
+             Loaded signatures for 12 of 20 Rust files (4 non-Rust files in workspace; 8 Rust files omitted for budget — use directory_tree / symbol_search / file_read for the rest).\n\n\
+             // src/lib.rs\n\
+             L1: pub fn entry_one(x: usize) -> usize\n\
+             L9: pub struct ConfigState\n\n\
+             Actual user follow-up instruction stays intact."
+        )),
+        Message::user(format!(
+            "{REFERENCE_OVERVIEW_MARKER}\n\n\
+             ## Codebase Overview (2 Rust files, function/struct signatures)\n\
+             You already have the full project structure below. Use `file_read` only for files you need to see in full detail.\n\n\
+             // src/old.rs\n\
+             L1: pub fn legacy_fn() -> bool\n\n\
+             Legacy user tail stays intact."
+        )),
+    ];
+
+    let removed = compact_reference_overviews(&mut messages);
+    assert_eq!(removed, 2);
+    assert!(messages[0]
+        .content
+        .text()
+        .contains(REFERENCE_OVERVIEW_REMOVED_NOTE));
+    assert!(!messages[0].content.text().contains("entry_one"));
+    assert!(messages[0]
+        .content
+        .text()
+        .contains("Actual user follow-up instruction stays intact."));
+    assert!(messages[1]
+        .content
+        .text()
+        .contains(REFERENCE_OVERVIEW_REMOVED_NOTE));
+    assert!(!messages[1].content.text().contains("legacy_fn"));
+    assert!(messages[1]
+        .content
+        .text()
+        .contains("Legacy user tail stays intact."));
+}

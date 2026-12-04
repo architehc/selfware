@@ -8,8 +8,30 @@ use crate::workflows::{LlmCallOutput, LlmTokenUsage, VarValue, WorkflowExecutor}
 
 use super::args::WorkflowCommands;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DEFAULT_WORKFLOW_NAME: &str = "default";
-const MAX_WORKFLOW_AGENT_TOOL_ROUNDS: usize = 6;
+const MIN_WORKFLOW_AGENT_TOOL_ROUNDS: usize = 24;
+
+pub(crate) fn resolve_workflow_tool_rounds(agent: &crate::config::AgentConfig) -> usize {
+    agent.max_iterations.max(MIN_WORKFLOW_AGENT_TOOL_ROUNDS)
+}
+
+fn json_value_to_var_value(value: serde_json::Value) -> VarValue {
+    match value {
+        serde_json::Value::Null => VarValue::Null,
+        serde_json::Value::Bool(b) => VarValue::Boolean(b),
+        serde_json::Value::Number(n) => VarValue::Number(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => VarValue::String(s),
+        serde_json::Value::Array(arr) => {
+            VarValue::List(arr.into_iter().map(json_value_to_var_value).collect())
+        }
+        serde_json::Value::Object(map) => VarValue::Map(
+            map.into_iter()
+                .map(|(k, v)| (k, json_value_to_var_value(v)))
+                .collect(),
+        ),
+    }
+}
 
 /// Workflow file kind for determining how to handle workflow files
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,14 +49,19 @@ pub(crate) fn workflow_file_kind(path: &std::path::Path) -> Option<WorkflowFileK
     }
 }
 
-/// Parse workflow input variables in KEY=VALUE format
+/// Parse workflow input variables in KEY=VALUE format, preserving typed JSON
+/// booleans, numbers, arrays, objects, and null when valid JSON.
 pub(crate) fn parse_workflow_inputs(
     values: &[String],
 ) -> Result<std::collections::HashMap<String, VarValue>> {
     let mut inputs = std::collections::HashMap::new();
     for kv in values {
         if let Some((k, v)) = kv.split_once('=') {
-            inputs.insert(k.to_string(), VarValue::String(v.to_string()));
+            let parsed = match serde_json::from_str::<serde_json::Value>(v) {
+                Ok(json_val) => json_value_to_var_value(json_val),
+                Err(_) => VarValue::String(v.to_string()),
+            };
+            inputs.insert(k.to_string(), parsed);
         } else {
             anyhow::bail!("Invalid input format '{}', expected KEY=VALUE", kv);
         }
@@ -176,21 +203,170 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
     model_label: String,
     safety_config: &SafetyConfig,
 ) -> crate::workflows::LlmHandler {
+    build_workflow_llm_handler_with_guardrails(
+        client,
+        model_label,
+        safety_config,
+        Vec::new(),
+        std::collections::HashMap::new(),
+    )
+}
+
+fn var_value_to_guard_json(value: &VarValue) -> serde_json::Value {
+    match value {
+        VarValue::String(s) => serde_json::Value::String(s.clone()),
+        VarValue::Number(n) => {
+            serde_json::Value::Number(serde_json::Number::from_f64(*n).unwrap_or_else(|| 0.into()))
+        }
+        VarValue::Boolean(b) => serde_json::Value::Bool(*b),
+        VarValue::List(items) => {
+            serde_json::Value::Array(items.iter().map(var_value_to_guard_json).collect())
+        }
+        VarValue::Map(m) => serde_json::Value::Object(
+            m.iter()
+                .map(|(k, v)| (k.clone(), var_value_to_guard_json(v)))
+                .collect(),
+        ),
+        VarValue::Null => serde_json::Value::Null,
+    }
+}
+
+fn compile_step_tool_guards(
+    enforcer: &crate::swl::guardrails::GuardrailEnforcer,
+    step_guards: std::collections::HashMap<String, Vec<crate::swl::parser::ast::Guardrail>>,
+) -> std::collections::HashMap<String, Vec<crate::swl::guardrails::GuardrailDef>> {
+    use crate::swl::guardrails::{Condition, GuardrailDef, GuardrailType, ViolationAction};
+
+    step_guards
+        .into_iter()
+        .map(|(step_id, guards)| {
+            let defs = guards
+                .into_iter()
+                .map(|g| {
+                    let fallback = g
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "step_tool_guard".to_string());
+                    enforcer
+                        .build_step_guardrail_def(&g, GuardrailType::PreTool, &fallback)
+                        .unwrap_or_else(|_| GuardrailDef {
+                            name: fallback,
+                            guardrail_type: GuardrailType::PreTool,
+                            condition: Condition::Inline("false".to_string()),
+                            on_violation: ViolationAction::Block,
+                            description: Some("Invalid step tool guardrail (fail closed)".into()),
+                            severity: None,
+                            tags: Vec::new(),
+                        })
+                })
+                .collect();
+            (step_id, defs)
+        })
+        .collect()
+}
+
+fn build_tool_guardrail_context(
+    runtime_ctx: Option<&crate::orchestration::workflows::WorkflowStepRuntimeContext>,
+    agent_label: &str,
+    tool_name: &str,
+    tool_input: &str,
+) -> crate::swl::guardrails::GuardrailContext {
+    let mut ctx = crate::swl::guardrails::GuardrailContext::new()
+        .with_current_agent(agent_label)
+        .with_current_tool(tool_name)
+        .with_tool_input(tool_input);
+
+    if let Some(rt) = runtime_ctx {
+        if let Some(wf_name) = &rt.workflow_name {
+            ctx.state
+                .insert("workflow_name".to_string(), serde_json::json!(wf_name));
+        }
+        for (key, value) in &rt.variables {
+            let json_val = var_value_to_guard_json(value);
+            if let Some(s) = value.as_string() {
+                ctx.agent_outputs.insert(key.clone(), s);
+            }
+            ctx.state.insert(key.clone(), json_val.clone());
+            ctx.workflow_inputs.insert(key.clone(), json_val);
+        }
+    }
+
+    ctx
+}
+
+fn format_guardrail_block_reason(summary: &crate::swl::guardrails::GuardrailSummary) -> String {
+    let details: Vec<String> = summary
+        .outcomes
+        .iter()
+        .filter_map(|o| match &o.result {
+            crate::swl::guardrails::EvaluationResult::Fail { reason } => {
+                Some(format!("{}: {}", o.guardrail_name, reason))
+            }
+            crate::swl::guardrails::EvaluationResult::Error { message } => {
+                Some(format!("{}: {}", o.guardrail_name, message))
+            }
+            crate::swl::guardrails::EvaluationResult::Pass => None,
+        })
+        .collect();
+    if details.is_empty() {
+        format!("{} violation(s)", summary.failed + summary.errors)
+    } else {
+        details.join("; ")
+    }
+}
+
+pub(crate) fn build_workflow_llm_handler_with_guardrails(
+    client: std::sync::Arc<crate::api::ApiClient>,
+    model_label: String,
+    safety_config: &SafetyConfig,
+    tool_guardrails: Vec<crate::swl::parser::ast::Guardrail>,
+    step_tool_guardrails: std::collections::HashMap<
+        String,
+        Vec<crate::swl::parser::ast::Guardrail>,
+    >,
+) -> crate::workflows::LlmHandler {
     use crate::api::types::{FunctionDefinition, Message, ToolCall, ToolDefinition, ToolFunction};
     use crate::safety::checker::SafetyChecker;
+    use crate::swl::guardrails::{GuardrailEnforcer, GuardrailType, ViolationAction};
     use crate::tools::ToolRegistry;
     use std::sync::Arc;
 
-    let registry = Arc::new(ToolRegistry::with_safety_config(Some(safety_config)));
+    let registry = Arc::new(ToolRegistry::with_configs(
+        Some(safety_config),
+        Some(&client.config().computer),
+    ));
     let checker = Arc::new(SafetyChecker::new(safety_config));
+    let mut enforcer = GuardrailEnforcer::new();
+    if !tool_guardrails.is_empty() {
+        enforcer.register_guardrails(&tool_guardrails);
+    }
+    let compiled_step_guards = Arc::new(compile_step_tool_guards(&enforcer, step_tool_guardrails));
+    let enforcer = Arc::new(enforcer);
 
     Box::new(move |prompt, ctx| {
         let client = Arc::clone(&client);
         let registry = Arc::clone(&registry);
         let checker = Arc::clone(&checker);
+        let enforcer = Arc::clone(&enforcer);
+        let compiled_step_guards = Arc::clone(&compiled_step_guards);
         let model_label = model_label.clone();
         let agent_label = workflow_agent_label(prompt);
-        let requested_tools = workflow_requested_tools(prompt);
+        let runtime_ctx = crate::orchestration::workflows::CURRENT_WORKFLOW_STEP
+            .try_with(|c| c.clone())
+            .ok();
+        let mut requested_tools = workflow_requested_tools(prompt);
+        if let Some(rt) = &runtime_ctx {
+            for tool in &rt.tools {
+                if !requested_tools.iter().any(|existing| existing == tool) {
+                    requested_tools.push(tool.clone());
+                }
+            }
+        }
+        let step_guards: Vec<crate::swl::guardrails::GuardrailDef> = runtime_ctx
+            .as_ref()
+            .and_then(|rt| compiled_step_guards.get(&rt.step_id))
+            .cloned()
+            .unwrap_or_default();
         let request = if ctx.is_empty() {
             prompt.to_string()
         } else {
@@ -200,44 +376,85 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
         // Native async — no block_in_place/block_on bridge, so the workflow
         // step's select! timeout can preempt (and drop) the in-flight request.
         Box::pin(async move {
+            let step_client = match runtime_ctx.as_ref() {
+                Some(rt) => crate::swl::runtime::resolve_step_client(
+                    &client,
+                    rt.model.as_deref(),
+                    rt.max_tokens,
+                    rt.temperature,
+                ),
+                None => Arc::clone(&client),
+            };
+            let effective_model_label = if step_client.config().model != client.config().model {
+                step_client.config().model.clone()
+            } else {
+                model_label
+            };
+
             let tool_defs: Vec<ToolDefinition> = requested_tools
                 .iter()
-                .filter_map(|name| {
-                    registry.get(name).map(|tool| ToolDefinition {
+                .filter_map(|name| match registry.get(name) {
+                    Some(tool) => Some(ToolDefinition {
                         def_type: "function".to_string(),
                         function: FunctionDefinition {
                             name: tool.name().to_string(),
                             description: tool.description().to_string(),
                             parameters: tool.schema(),
                         },
-                    })
+                    }),
+                    None => {
+                        tracing::warn!(
+                            agent = %agent_label,
+                            tool = %name,
+                            "Workflow step requested unknown tool not found in ToolRegistry; skipping"
+                        );
+                        None
+                    }
                 })
                 .collect();
 
-            let mut messages = vec![Message::user(request)];
+            let mut messages = Vec::new();
+            if let Some(sys_prompt) = runtime_ctx
+                .as_ref()
+                .and_then(|rt| rt.system_prompt.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                messages.push(Message::system(sys_prompt));
+            }
+            messages.push(Message::user(request));
+
             let mut total_usage = LlmTokenUsage::default();
             let mut total_cost: Option<f64> = None;
+            let mut executed_tool_calls: usize = 0;
             let max_rounds = if tool_defs.is_empty() {
                 1
             } else {
-                MAX_WORKFLOW_AGENT_TOOL_ROUNDS
+                resolve_workflow_tool_rounds(&step_client.config().agent)
             };
 
             for round in 0..max_rounds {
                 crate::observability::telemetry::increment_api_requests();
 
-                let send_tools = if !tool_defs.is_empty() && round + 1 < max_rounds {
+                let is_final_tool_round = !tool_defs.is_empty() && round + 1 >= max_rounds;
+                if is_final_tool_round {
+                    messages.push(Message::user(
+                        "Final round: tools are now disabled. Do not output tool calls; synthesize your final response strictly from the tool results already gathered.",
+                    ));
+                }
+
+                let send_tools = if !tool_defs.is_empty() && !is_final_tool_round {
                     Some(tool_defs.clone())
                 } else {
                     None
                 };
 
                 let started = std::time::Instant::now();
-                let response = client
+                let response = step_client
                     .chat(
                         messages.clone(),
                         send_tools,
-                        crate::api::ThinkingMode::Disabled,
+                        crate::api::ThinkingMode::Enabled,
                     )
                     .await;
                 let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -261,7 +478,7 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
                         }
 
                         tracing::info!(
-                            model = %model_label,
+                            model = %effective_model_label,
                             agent = %agent_label,
                             round,
                             latency_ms,
@@ -276,7 +493,7 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
                     Err(err) => {
                         crate::observability::telemetry::increment_api_errors();
                         tracing::warn!(
-                            model = %model_label,
+                            model = %effective_model_label,
                             agent = %agent_label,
                             round,
                             latency_ms,
@@ -287,43 +504,77 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
                     }
                 };
 
-                // Extract tool calls if tools are enabled for this agent and we have rounds left
-                let extracted_calls: Vec<ToolCall> =
-                    if !tool_defs.is_empty() && round + 1 < max_rounds {
-                        if let Some(choice) = response.choices.first() {
-                            if let Some(native_calls) =
-                                choice.message.tool_calls.as_ref().filter(|c| !c.is_empty())
-                            {
-                                native_calls.clone()
-                            } else {
-                                let text = choice.message.content.text_all();
-                                let parsed = crate::tool_parser::parse_tool_calls(&text);
-                                parsed
-                                    .tool_calls
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(idx, tc)| ToolCall {
-                                        id: format!("swl-call-{round}-{idx}"),
-                                        call_type: "function".to_string(),
-                                        function: ToolFunction {
-                                            name: tc.tool_name,
-                                            arguments: tc.arguments.to_string(),
-                                        },
-                                    })
-                                    .collect()
-                            }
+                // Extract tool calls on every round (including the final round)
+                // so unconsumed final-round native or XML tool calls fail cleanly
+                // instead of leaking raw `<tool>` XML as assistant output.
+                let extracted_calls: Vec<ToolCall> = if !tool_defs.is_empty() {
+                    if let Some(choice) = response.choices.first() {
+                        if let Some(native_calls) =
+                            choice.message.tool_calls.as_ref().filter(|c| !c.is_empty())
+                        {
+                            native_calls.clone()
                         } else {
-                            Vec::new()
+                            let text = choice.message.content.text_all();
+                            let parse_source = if !text.trim().is_empty() {
+                                text.as_str()
+                            } else {
+                                choice
+                                    .reasoning_content
+                                    .as_deref()
+                                    .or(choice.message.reasoning_content.as_deref())
+                                    .unwrap_or("")
+                            };
+                            let parsed = crate::tool_parser::parse_tool_calls(parse_source);
+                            parsed
+                                .tool_calls
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, tc)| ToolCall {
+                                    id: format!("swl-call-{round}-{idx}"),
+                                    call_type: "function".to_string(),
+                                    function: ToolFunction {
+                                        name: tc.tool_name,
+                                        arguments: tc.arguments.to_string(),
+                                    },
+                                })
+                                .collect()
                         }
                     } else {
                         Vec::new()
-                    };
+                    }
+                } else {
+                    Vec::new()
+                };
 
                 if extracted_calls.is_empty() {
+                    if executed_tool_calls == 0 {
+                        for def in &step_guards {
+                            if matches!(
+                                def.guardrail_type,
+                                GuardrailType::PreTool | GuardrailType::PostTool
+                            ) && matches!(def.on_violation, ViolationAction::Block)
+                            {
+                                anyhow::bail!(
+                                    "SWL agent '{}' blocked: step {} guardrail '{}' never evaluated because zero tool calls ran",
+                                    agent_label,
+                                    def.guardrail_type,
+                                    def.name
+                                );
+                            }
+                        }
+                    }
                     let mut out = workflow_llm_output_from_response(response)?;
                     out.usage = Some(total_usage);
                     out.cost_usd = total_cost;
                     return Ok(out);
+                }
+
+                if round + 1 >= max_rounds {
+                    anyhow::bail!(
+                        "SWL agent '{}' exceeded max tool rounds ({})",
+                        agent_label,
+                        max_rounds
+                    );
                 }
 
                 // Append assistant message with tool_calls
@@ -336,7 +587,8 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
                 assistant_msg.tool_calls = Some(extracted_calls.clone());
                 messages.push(assistant_msg);
 
-                // Execute each requested tool call against the allowlist and safety checker
+                // Execute each requested tool call against the allowlist, safety checker,
+                // and SWL PreTool/PostTool guardrails.
                 for mut call in extracted_calls {
                     let tool_name = call.function.name.clone();
                     let tool_output = if !requested_tools.iter().any(|t| t == &tool_name) {
@@ -362,6 +614,28 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
                             }
                             Ok(args) => {
                                 call.function.arguments = args.to_string();
+                                if let Some(tool) = registry.get(&tool_name) {
+                                    if let Err(schema_err) =
+                                        crate::tools::validate_tool_arguments_schema(
+                                            &tool_name,
+                                            &tool.schema(),
+                                            &args,
+                                        )
+                                    {
+                                        tracing::warn!(
+                                            agent = %agent_label,
+                                            tool = %tool_name,
+                                            error = %schema_err,
+                                            "Workflow agent tool call failed schema validation"
+                                        );
+                                        messages.push(Message::tool(
+                                            serde_json::json!({ "error": schema_err.to_string() })
+                                                .to_string(),
+                                            call.id,
+                                        ));
+                                        continue;
+                                    }
+                                }
                                 if let Err(e) = checker.check_tool_call(&call) {
                                     tracing::warn!(
                                         agent = %agent_label,
@@ -374,12 +648,159 @@ pub(crate) fn build_workflow_llm_handler_with_safety(
                                     })
                                     .to_string()
                                 } else {
-                                    match registry.execute_any(&tool_name, args).await {
+                                    let pre_ctx = build_tool_guardrail_context(
+                                        runtime_ctx.as_ref(),
+                                        &agent_label,
+                                        &tool_name,
+                                        &call.function.arguments,
+                                    );
+
+                                    let pre_summary = enforcer
+                                        .check(GuardrailType::PreTool, &pre_ctx)
+                                        .await
+                                        .map_err(|e| {
+                                            anyhow::anyhow!(
+                                                "PreTool guardrail evaluation error on tool '{}': {}",
+                                                tool_name,
+                                                e
+                                            )
+                                        })?;
+                                    if pre_summary.should_block() {
+                                        anyhow::bail!(
+                                            "Tool '{}' blocked by pre_tool guardrail: {}",
+                                            tool_name,
+                                            format_guardrail_block_reason(&pre_summary)
+                                        );
+                                    }
+                                    if pre_summary.failed > 0 || pre_summary.errors > 0 {
+                                        tracing::warn!(
+                                            agent = %agent_label,
+                                            tool = %tool_name,
+                                            reason = %format_guardrail_block_reason(&pre_summary),
+                                            "PreTool guardrail warning"
+                                        );
+                                    }
+
+                                    for def in step_guards.iter().filter(|d| {
+                                        matches!(d.guardrail_type, GuardrailType::PreTool)
+                                    }) {
+                                        let step_summary =
+                                            enforcer.check_single(def, &pre_ctx).await;
+                                        if step_summary.should_block() {
+                                            anyhow::bail!(
+                                                "Tool '{}' blocked by step pre_tool guardrail '{}': {}",
+                                                tool_name,
+                                                def.name,
+                                                format_guardrail_block_reason(&step_summary)
+                                            );
+                                        }
+                                        if step_summary.failed > 0 || step_summary.errors > 0 {
+                                            tracing::warn!(
+                                                agent = %agent_label,
+                                                tool = %tool_name,
+                                                guard = %def.name,
+                                                reason = %format_guardrail_block_reason(&step_summary),
+                                                "Step PreTool guardrail warning"
+                                            );
+                                        }
+                                    }
+
+                                    executed_tool_calls += 1;
+                                    let result_str = match registry.execute_any(&tool_name, args).await
+                                    {
                                         Ok(val) => val.to_string(),
                                         Err(err) => serde_json::json!({
                                             "error": format!("Tool '{}' execution failed: {}", tool_name, err)
                                         })
                                         .to_string(),
+                                    };
+
+                                    let post_ctx = pre_ctx.with_tool_output(&result_str);
+                                    let post_summary = enforcer
+                                        .check(GuardrailType::PostTool, &post_ctx)
+                                        .await
+                                        .map_err(|e| {
+                                            anyhow::anyhow!(
+                                                "PostTool guardrail evaluation error on tool '{}': {}",
+                                                tool_name,
+                                                e
+                                            )
+                                        })?;
+                                    if post_summary.should_block() {
+                                        anyhow::bail!(
+                                            "Tool '{}' output blocked by post_tool guardrail: {}",
+                                            tool_name,
+                                            format_guardrail_block_reason(&post_summary)
+                                        );
+                                    }
+                                    if post_summary.failed > 0 || post_summary.errors > 0 {
+                                        tracing::warn!(
+                                            agent = %agent_label,
+                                            tool = %tool_name,
+                                            reason = %format_guardrail_block_reason(&post_summary),
+                                            "PostTool guardrail warning"
+                                        );
+                                    }
+
+                                    for def in step_guards.iter().filter(|d| {
+                                        matches!(d.guardrail_type, GuardrailType::PostTool)
+                                    }) {
+                                        let step_summary =
+                                            enforcer.check_single(def, &post_ctx).await;
+                                        if step_summary.should_block() {
+                                            anyhow::bail!(
+                                                "Tool '{}' output blocked by step post_tool guardrail '{}': {}",
+                                                tool_name,
+                                                def.name,
+                                                format_guardrail_block_reason(&step_summary)
+                                            );
+                                        }
+                                        if step_summary.failed > 0 || step_summary.errors > 0 {
+                                            tracing::warn!(
+                                                agent = %agent_label,
+                                                tool = %tool_name,
+                                                guard = %def.name,
+                                                reason = %format_guardrail_block_reason(&step_summary),
+                                                "Step PostTool guardrail warning"
+                                            );
+                                        }
+                                    }
+
+                                    let sanitized =
+                                        crate::safety::source_context::sanitize_tool_context(
+                                            &tool_name,
+                                            &call.function.arguments,
+                                            &result_str,
+                                            true,
+                                        )
+                                        .content;
+
+                                    let max_tool_tokens =
+                                        crate::agent::tool_dispatch::max_tool_result_tokens(
+                                            step_client.config().context_length,
+                                        );
+                                    if tool_name == "file_read"
+                                        && crate::agent::tool_dispatch::is_tool_results_spill_path(
+                                            &call.function.arguments,
+                                        )
+                                    {
+                                        crate::agent::tool_dispatch::format_spill_read_for_context(
+                                            &call.function.arguments,
+                                            &sanitized,
+                                            max_tool_tokens,
+                                        )
+                                        .unwrap_or(sanitized)
+                                    } else {
+                                        let est =
+                                            crate::token_count::estimate_content_tokens(&sanitized);
+                                        if est > max_tool_tokens {
+                                            crate::agent::tool_dispatch::summarize_and_spill(
+                                                &tool_name, &call.id, &sanitized, est,
+                                            )
+                                            .await
+                                        } else {
+                                            sanitized
+                                        }
                                     }
                                 }
                             }
@@ -446,15 +867,26 @@ pub(crate) fn parse_workflow_tool_arguments(
 /// `execute_any` is used (instead of `execute`) so that deferred tools — which
 /// are common in workflow scripts (e.g. `git_status`, `cargo_test`) — are also
 /// reachable without requiring an explicit activation step.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_workflow_tool_handler(
     safety_config: &crate::config::SafetyConfig,
+) -> crate::workflows::ToolHandler {
+    build_workflow_tool_handler_with_computer(safety_config, None)
+}
+
+pub(crate) fn build_workflow_tool_handler_with_computer(
+    safety_config: &crate::config::SafetyConfig,
+    computer_config: Option<&crate::config::ComputerConfig>,
 ) -> crate::workflows::ToolHandler {
     use crate::tools::ToolRegistry;
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    // Build the registry with the same safety config used elsewhere in the CLI.
-    let registry = Arc::new(ToolRegistry::with_safety_config(Some(safety_config)));
+    // Build the registry with the same safety + computer config used elsewhere in the CLI.
+    let registry = Arc::new(ToolRegistry::with_configs(
+        Some(safety_config),
+        computer_config,
+    ));
     // The registry's execute_any is raw dispatch; the POLICY decision belongs
     // here at the front door. Build the same central checker the main agent
     // uses so a call rejected in chat is rejected in a workflow (review
@@ -478,6 +910,10 @@ pub(crate) fn build_workflow_tool_handler(
                 json_map.insert(k.clone(), parsed);
             }
             let input = serde_json::Value::Object(json_map);
+
+            if let Some(tool) = registry.get(&tool_name) {
+                crate::tools::validate_tool_arguments_schema(&tool_name, &tool.schema(), &input)?;
+            }
 
             // Central safety gate — identical to the main agent's check.
             let call = crate::api::types::ToolCall {
@@ -526,7 +962,15 @@ pub(crate) fn build_workflow_tool_handler(
                             .unwrap_or("unknown error");
                         return Err(anyhow::anyhow!("tool '{tool_name}' failed: {err}"));
                     }
-                    Ok(value.to_string())
+                    let raw_str = value.to_string();
+                    let sanitized = crate::safety::source_context::sanitize_tool_context(
+                        &tool_name,
+                        &call.function.arguments,
+                        &raw_str,
+                        true,
+                    )
+                    .content;
+                    Ok(sanitized)
                 }
                 Err(err) => {
                     tracing::warn!(tool = %tool_name, error = %err, "workflow tool execution failed");
@@ -537,6 +981,7 @@ pub(crate) fn build_workflow_tool_handler(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn default_workflow_name(path: &std::path::Path) -> String {
     match path.file_stem().and_then(|s| s.to_str()) {
         Some(name) => name.to_string(),
@@ -565,6 +1010,10 @@ pub(crate) fn load_related_yaml_workflows(
     executor: &mut WorkflowExecutor,
     path: &std::path::Path,
 ) -> Result<()> {
+    // Always load the target workflow strictly so invalid target YAML fails clearly.
+    executor.load_file(path)?;
+    let target_canon = std::fs::canonicalize(path).ok();
+
     for entry in walkdir::WalkDir::new(related_workflow_dir(path)).max_depth(1) {
         let entry = entry?;
         if !entry.file_type().is_file() {
@@ -572,8 +1021,22 @@ pub(crate) fn load_related_yaml_workflows(
         }
 
         let workflow_path = entry.path();
+        if let Some(ref target) = target_canon {
+            if std::fs::canonicalize(workflow_path).ok().as_ref() == Some(target) {
+                continue;
+            }
+        } else if workflow_path == path {
+            continue;
+        }
+
         if workflow_file_kind(workflow_path) == Some(WorkflowFileKind::Yaml) {
-            executor.load_file(workflow_path)?;
+            if let Err(err) = executor.load_file(workflow_path) {
+                tracing::debug!(
+                    path = %workflow_path.display(),
+                    error = %err,
+                    "Skipping non-workflow or unrelated YAML file in workflow directory"
+                );
+            }
         }
     }
 
@@ -586,7 +1049,7 @@ pub(crate) async fn handle_workflow_command(
     ctx: &WorkshopContext,
     quiet: bool,
 ) -> Result<()> {
-    use crate::swl::{parse_document, validate_document};
+    use crate::swl::{check_codegen_compatibility, lower_document, parse_document};
 
     if !quiet {
         println!("{}", render_header(ctx));
@@ -626,8 +1089,9 @@ pub(crate) async fn handle_workflow_command(
                         }
                     };
 
-                    let issues = validate_document(&doc);
-                    if issues.is_empty() {
+                    let lowered = lower_document(&doc)?;
+                    let type_issues = check_codegen_compatibility(&doc);
+                    if type_issues.is_empty() {
                         println!("\n   {} SWL file is valid!", Glyphs::bloom());
                         println!("   Name: {}", doc.name.emphasis());
                         println!("   Version: {}", doc.version);
@@ -639,10 +1103,19 @@ pub(crate) async fn handle_workflow_command(
                             "   Workflows: {}",
                             doc.workflows.len().to_string().garden_healthy()
                         );
+                        if !lowered.warnings.is_empty() {
+                            println!("   {} Lowering warnings:", Glyphs::fallen_leaf());
+                            for warning in &lowered.warnings {
+                                println!("      - {}", warning);
+                            }
+                        }
                         println!();
                     } else {
-                        println!("\n   {} Validation issues found:\n", Glyphs::frost());
-                        for issue in &issues {
+                        println!(
+                            "\n   {} Codegen compatibility issues found:\n",
+                            Glyphs::frost()
+                        );
+                        for issue in &type_issues {
                             println!(
                                 "   - {}: {}",
                                 issue.path.clone().path_local(),
@@ -650,7 +1123,10 @@ pub(crate) async fn handle_workflow_command(
                             );
                         }
                         println!();
-                        anyhow::bail!("SWL validation failed with {} issues", issues.len());
+                        anyhow::bail!(
+                            "SWL validation failed with {} codegen compatibility issues",
+                            type_issues.len()
+                        );
                     }
                 }
                 Some(WorkflowFileKind::Yaml) => {
@@ -674,7 +1150,19 @@ pub(crate) async fn handle_workflow_command(
                         .map_err(|e| anyhow::anyhow!("Failed to parse workflow YAML: {}", e))?;
 
                     let mut executor = WorkflowExecutor::new_with_config(&config.safety);
-                    executor.load_file(path)?;
+                    load_related_yaml_workflows(&mut executor, path)?;
+                    let issues = executor.validate_loaded_workflow(&workflow.name);
+                    if !issues.is_empty() {
+                        println!("\n   {} Validation issues found:\n", Glyphs::frost());
+                        for issue in &issues {
+                            println!("   - {}", issue);
+                        }
+                        println!();
+                        anyhow::bail!(
+                            "YAML workflow validation failed with {} issue(s)",
+                            issues.len()
+                        );
+                    }
 
                     println!("\n   {} YAML workflow is valid!", Glyphs::bloom());
                     println!("   Name: {}", workflow.name.emphasis());
@@ -700,6 +1188,12 @@ pub(crate) async fn handle_workflow_command(
             if !file.exists() {
                 anyhow::bail!("Workflow file not found: {}", file.display());
             }
+            if workflow_file_kind(&file) != Some(WorkflowFileKind::Swl) {
+                anyhow::bail!(
+                    "Codegen only supports .swl files (got '{}')",
+                    file.display()
+                );
+            }
 
             let source = super::subcommands::read_bounded_cli_file(
                 &file,
@@ -712,6 +1206,15 @@ pub(crate) async fn handle_workflow_command(
                     anyhow::bail!("Failed to parse SWL file {}: {}", file.display(), e);
                 }
             };
+            let type_issues = check_codegen_compatibility(&doc);
+            if !type_issues.is_empty() {
+                let details = type_issues
+                    .iter()
+                    .map(|issue| format!("- {}: {}", issue.path, issue.message))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                anyhow::bail!("SWL codegen compatibility check failed:\n{}", details);
+            }
 
             print!("{}", crate::swl::codegen::generate_rust_stub(&doc));
         }
@@ -757,6 +1260,7 @@ pub(crate) async fn handle_workflow_command(
                     };
 
                     let lowered = lower_document(&doc)?;
+                    let declared_order = crate::swl::extract_workflow_order(&source);
                     let workflow_name = workflow
                         .clone()
                         .or_else(|| {
@@ -765,9 +1269,23 @@ pub(crate) async fn handle_workflow_command(
                                 .and_then(|run| run.resumed_workflow_name())
                                 .map(str::to_string)
                         })
+                        .or_else(|| {
+                            declared_order
+                                .into_iter()
+                                .find(|name| doc.workflows.contains_key(name))
+                        })
                         .or_else(|| lowered.workflows.first().map(|w| w.name.clone()))
                         .or_else(|| doc.workflows.keys().next().cloned())
                         .unwrap_or_else(|| "main".to_string());
+
+                    if !doc.workflows.contains_key(&workflow_name) {
+                        anyhow::bail!(
+                            "Workflow '{}' not found in '{}' (available: {})",
+                            workflow_name,
+                            file,
+                            doc.workflows.keys().cloned().collect::<Vec<_>>().join(", ")
+                        );
+                    }
 
                     if dry_run {
                         println!(
@@ -792,7 +1310,8 @@ pub(crate) async fn handle_workflow_command(
                         println!();
 
                         let mut executor =
-                            WorkflowExecutor::new_dry_run_with_config(&config.safety);
+                            WorkflowExecutor::new_dry_run_with_config(&config.safety)
+                                .with_step_timeout_secs(config.agent.step_timeout_secs);
                         lowered.register_into(&mut executor);
 
                         let working_dir = std::env::current_dir()?;
@@ -856,19 +1375,27 @@ pub(crate) async fn handle_workflow_command(
                         }
                         println!();
 
-                        let mut executor = WorkflowExecutor::new_with_config(&config.safety);
+                        let tool_guardrails = lowered.tool_guardrails.clone();
+                        let step_tool_guardrails = lowered.step_tool_guardrails.clone();
+                        let mut executor = WorkflowExecutor::new_with_config(&config.safety)
+                            .with_step_timeout_secs(config.agent.step_timeout_secs);
                         lowered.register_into(&mut executor);
 
                         let client = std::sync::Arc::new(crate::api::ApiClient::new(config)?);
                         executor = executor.with_async_llm_handler(
-                            build_workflow_llm_handler_with_safety(
+                            build_workflow_llm_handler_with_guardrails(
                                 client,
                                 config.model.clone(),
                                 &config.safety,
+                                tool_guardrails,
+                                step_tool_guardrails,
                             ),
                         );
                         executor =
-                            executor.with_tool_handler(build_workflow_tool_handler(&config.safety));
+                            executor.with_tool_handler(build_workflow_tool_handler_with_computer(
+                                &config.safety,
+                                Some(&config.computer),
+                            ));
 
                         println!(
                             "   {} Executing workflow: {}\n",
@@ -958,9 +1485,21 @@ pub(crate) async fn handle_workflow_command(
                         4 * 1024 * 1024,
                         "YAML workflow file",
                     )?;
-                    let workflow_name = serde_yaml::from_str::<crate::workflows::Workflow>(&source)
-                        .map(|workflow| workflow.name)
-                        .unwrap_or_else(|_| default_workflow_name(path));
+                    let parsed_workflow: crate::workflows::Workflow = serde_yaml::from_str(&source)
+                        .map_err(|e| {
+                            anyhow::anyhow!("Failed to parse workflow YAML '{}': {}", file, e)
+                        })?;
+                    if let Some(requested) = workflow.as_deref() {
+                        if requested != parsed_workflow.name {
+                            anyhow::bail!(
+                                "Requested workflow '{}' does not match workflow '{}' in '{}'",
+                                requested,
+                                parsed_workflow.name,
+                                file
+                            );
+                        }
+                    }
+                    let workflow_name = parsed_workflow.name;
 
                     let mut executor = if dry_run {
                         println!(
@@ -969,6 +1508,7 @@ pub(crate) async fn handle_workflow_command(
                             "YAML Workflow".workshop_title()
                         );
                         WorkflowExecutor::new_dry_run_with_config(&config.safety)
+                            .with_step_timeout_secs(config.agent.step_timeout_secs)
                     } else {
                         println!(
                             "\n{} {}\n",
@@ -976,6 +1516,7 @@ pub(crate) async fn handle_workflow_command(
                             "YAML Workflow".workshop_title()
                         );
                         WorkflowExecutor::new_with_config(&config.safety)
+                            .with_step_timeout_secs(config.agent.step_timeout_secs)
                     };
 
                     load_related_yaml_workflows(&mut executor, path)?;
@@ -990,7 +1531,10 @@ pub(crate) async fn handle_workflow_command(
                             ),
                         );
                         executor =
-                            executor.with_tool_handler(build_workflow_tool_handler(&config.safety));
+                            executor.with_tool_handler(build_workflow_tool_handler_with_computer(
+                                &config.safety,
+                                Some(&config.computer),
+                            ));
                     }
 
                     println!(
@@ -1120,13 +1664,15 @@ pub(crate) async fn handle_workflow_command(
                         if ext == "swl" {
                             swl_files.push(path.to_path_buf());
                         } else if all && (ext == "yaml" || ext == "yml") {
-                            // Try to parse as workflow file
+                            // Try to parse strictly as a Selfware YAML workflow file
                             if let Ok(content) = super::subcommands::read_bounded_cli_file(
                                 path,
                                 4 * 1024 * 1024,
                                 "YAML workflow file",
                             ) {
-                                if content.contains("workflows:") || content.contains("steps:") {
+                                if serde_yaml::from_str::<crate::workflows::Workflow>(&content)
+                                    .is_ok()
+                                {
                                     yaml_files.push(path.to_path_buf());
                                 }
                             }

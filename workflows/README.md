@@ -23,7 +23,7 @@ name: hello_world
 
 agents:
   greeter:
-    model: claude-sonnet-4
+    model: default
     role: A friendly greeting agent
     instruction: Generate a warm welcome message
 
@@ -80,7 +80,7 @@ state:
 ```yaml
 agents:
   my_agent:
-    model: claude-sonnet-4
+    model: default
     role: Brief role description
     instruction: What the agent should do
 ```
@@ -124,7 +124,7 @@ agents:
 
 **Simple format:**
 ```yaml
-model: claude-sonnet-4
+model: default
 ```
 
 **Detailed format:**
@@ -467,7 +467,7 @@ name: test_workflow
 
 agents:
   test_agent:
-    model: claude-sonnet-4
+    model: default
     role: tester
     instruction: Run tests
 

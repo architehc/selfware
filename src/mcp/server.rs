@@ -155,19 +155,23 @@ impl Default for McpServer {
     }
 }
 
-/// Load the safety config for the MCP server. Falls back to defaults (which
-/// are already conservative -- allowed_paths=["./**"], the standard
-/// denied_paths/require_confirmation lists) if no config file is found or it
-/// fails to parse, rather than refusing to start the server entirely.
-fn load_mcp_safety_config(config_path: Option<&str>) -> crate::config::SafetyConfig {
+/// Load the safety and computer configs for the MCP server. Falls back to defaults
+/// if no config file is found or it fails to parse, rather than refusing to start
+/// the server entirely.
+fn load_mcp_configs(
+    config_path: Option<&str>,
+) -> (crate::config::SafetyConfig, crate::config::ComputerConfig) {
     match crate::config::Config::load(config_path) {
-        Ok(config) => config.safety,
+        Ok(config) => (config.safety, config.computer),
         Err(e) => {
             tracing::warn!(
                 "MCP server: failed to load selfware config ({}), using default safety settings",
                 e
             );
-            crate::config::SafetyConfig::default()
+            (
+                crate::config::SafetyConfig::default(),
+                crate::config::ComputerConfig::default(),
+            )
         }
     }
 }
@@ -331,11 +335,12 @@ impl McpServer {
     /// Create a new MCP server with a custom project root.
     pub fn with_project_root(project_root: PathBuf) -> Self {
         let project_root_env = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let safety_config = load_mcp_safety_config(None);
+        let (safety_config, computer_config) = load_mcp_configs(None);
         Self {
-            registry: Arc::new(RwLock::new(ToolRegistry::with_safety_config(Some(
-                &safety_config,
-            )))),
+            registry: Arc::new(RwLock::new(ToolRegistry::with_configs(
+                Some(&safety_config),
+                Some(&computer_config),
+            ))),
             project_root: project_root.clone(),
             initialized: Arc::new(AtomicBool::new(false)),
             safety: SafetyChecker::with_working_dir(&safety_config, project_root),
@@ -351,11 +356,12 @@ impl McpServer {
     /// of the application.
     pub fn with_config(config_path: Option<String>) -> Self {
         let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let safety_config = load_mcp_safety_config(config_path.as_deref());
+        let (safety_config, computer_config) = load_mcp_configs(config_path.as_deref());
         Self {
-            registry: Arc::new(RwLock::new(ToolRegistry::with_safety_config(Some(
-                &safety_config,
-            )))),
+            registry: Arc::new(RwLock::new(ToolRegistry::with_configs(
+                Some(&safety_config),
+                Some(&computer_config),
+            ))),
             project_root: project_root.clone(),
             initialized: Arc::new(AtomicBool::new(false)),
             safety: SafetyChecker::with_working_dir(&safety_config, project_root),

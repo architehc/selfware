@@ -147,6 +147,7 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "process_restart",
         "computer_keyboard",
         "page_control",
+        "subagent",
     ];
 
     let registry = crate::tools::ToolRegistry::new();

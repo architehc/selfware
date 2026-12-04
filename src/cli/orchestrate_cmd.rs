@@ -1,0 +1,791 @@
+//! CLI `selfware orchestrate` one-shot runner and interactive Orchestrator REPL.
+//!
+//! Connects a session-shared `Arc<RunSupervisor>` to an orchestrator [`Agent`]
+//! with the unified `subagent` tool activated and session-authorized (while
+//! preserving parent `SafetyChecker` and `ComputerConfig`), plus full M8
+//! `SelfwareEditor` / `PasteStore` UX in TTY mode and clean `normalize_paste_payload`
+//! line-reading in non-TTY piped mode.
+
+use std::collections::VecDeque;
+use std::io::{self, IsTerminal, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use colored::Colorize;
+
+use crate::agent::interactive::{looks_like_slash_command, reject_unknown_slash_command};
+use crate::agent::Agent;
+use crate::cli::args::HeadlessOutputFormat;
+use crate::cli::headless;
+use crate::cli::subagent_cmd::{
+    agents_and_subagents_status_text, format_elapsed, format_subagent_list, parse_subagent_slash,
+    VALID_ROLE_NAMES,
+};
+use crate::config::{Config, ExecutionMode};
+use crate::input::command_registry;
+use crate::input::{InputConfig, ReadlineResult, SelfwareEditor};
+use crate::output;
+use crate::supervision::{RunSupervisor, SubagentSnapshot};
+use crate::swarm::AgentRole;
+use crate::ui::components::{render_header, render_task_complete, WorkshopContext};
+use crate::ui::style::{Glyphs, SelfwareStyle};
+
+/// Options configuring `selfware orchestrate` / `orch` / `swarm`.
+#[derive(Debug, Clone)]
+pub struct OrchestrateOptions {
+    pub roles: Vec<String>,
+    pub concurrency: usize,
+    pub max_depth: usize,
+    pub timeout_secs: Option<u64>,
+}
+
+impl Default for OrchestrateOptions {
+    fn default() -> Self {
+        Self {
+            roles: Vec::new(),
+            concurrency: crate::cli::args::DEFAULT_MULTI_CHAT_CONCURRENCY,
+            max_depth: 2,
+            timeout_secs: None,
+        }
+    }
+}
+
+/// Default role fleet used when `--roles` is omitted.
+pub fn default_orchestrate_roles() -> Vec<AgentRole> {
+    vec![
+        AgentRole::Architect,
+        AgentRole::Coder,
+        AgentRole::Tester,
+        AgentRole::Reviewer,
+    ]
+}
+
+/// Validate and parse `--roles` entries via [`AgentRole::from_str_name`].
+pub fn parse_orchestrate_roles(raw_roles: &[String]) -> Result<Vec<AgentRole>> {
+    if raw_roles.is_empty() {
+        return Ok(default_orchestrate_roles());
+    }
+    let mut parsed = Vec::with_capacity(raw_roles.len());
+    for raw in raw_roles {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let role = AgentRole::from_str_name(trimmed).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unknown orchestrator role '{trimmed}'. Valid roles: {VALID_ROLE_NAMES}"
+            )
+        })?;
+        parsed.push(role);
+    }
+    if parsed.is_empty() {
+        return Ok(default_orchestrate_roles());
+    }
+    Ok(parsed)
+}
+
+/// Build the orchestrator system instructions describing available roles,
+/// concurrency, depth bounds, timeout, and the `subagent` tool.
+pub fn build_orchestrator_system_prompt(
+    roles: &[AgentRole],
+    concurrency: usize,
+    max_depth: usize,
+    timeout_secs: Option<u64>,
+) -> String {
+    let effective_roles = if roles.is_empty() {
+        default_orchestrate_roles()
+    } else {
+        roles.to_vec()
+    };
+    let role_list = effective_roles
+        .iter()
+        .map(|r| format!("{} ({})", r.name(), r.system_prompt()))
+        .collect::<Vec<_>>()
+        .join("\n- ");
+    let timeout_note = timeout_secs
+        .map(|s| format!("{s}s"))
+        .unwrap_or_else(|| "default".to_string());
+
+    format!(
+        "You are the Selfware Multi-Agent Orchestrator.\n\
+         You coordinate supervised, tool-bearing subagents using the `subagent` tool.\n\
+         Configuration:\n\
+         - Max concurrency: {concurrency}\n\
+         - Max subagent depth: {max_depth}\n\
+         - Timeout budget: {timeout_note}\n\
+         Available specialist roles:\n\
+         - {role_list}\n\n\
+         Lifecycle workflow:\n\
+         1. Spawn focused subagents in parallel with `subagent` (`action=\"spawn\"`, `role`, `task`, optional `tools`/`read_only`/`timeout_secs`).\n\
+         2. Inspect progress with `action=\"list\"`, `action=\"status\"`, or `action=\"logs\"`; pause/resume/steer/abort as needed.\n\
+         3. Wait for completion with `action=\"wait\"` (`id=\"all\"` or specific run ID) and synthesize the final verified response."
+    )
+}
+
+/// Wrap an interactive `/orchestrate <task>` prompt with explicit guidance to
+/// delegate via `subagent` while preserving the original task verbatim.
+pub fn wrap_orchestrator_task_prompt(task: &str, roles: &[AgentRole], max_depth: usize) -> String {
+    let role_names: Vec<&str> = if roles.is_empty() {
+        vec!["Architect", "Coder", "Tester", "Reviewer"]
+    } else {
+        roles.iter().map(|r| r.name()).collect()
+    };
+    format!(
+        "Orchestrate the following task using the `subagent` tool (available roles: {}; max_depth: {}). \
+         Spawn parallel tool-bearing subagents as needed, wait for their results, and synthesize the final answer.\n\n\
+         Task:\n{}",
+        role_names.join(", "),
+        max_depth,
+        task.trim()
+    )
+}
+
+/// Construct an orchestrator [`Agent`] wired to a session [`RunSupervisor`],
+/// preserving parent `SafetyChecker` and `ComputerConfig`.
+pub async fn build_orchestrator_agent(
+    mut config: Config,
+    roles: &[AgentRole],
+    concurrency: usize,
+    max_depth: usize,
+    timeout_secs: Option<u64>,
+    supervisor: Arc<RunSupervisor>,
+) -> Result<Agent> {
+    config.agent.max_subagent_depth = max_depth;
+    if let Some(secs) = timeout_secs {
+        let clamped = secs.max(1);
+        config.agent.max_wall_secs = Some(clamped);
+    }
+
+    let mut agent = Agent::new(config).await?;
+    agent.set_run_supervisor(supervisor);
+    agent.set_subagent_depth(0, max_depth);
+    agent.activate_tool("subagent");
+    agent.authorize_tool_session("subagent");
+    agent.set_role_system_prompt(build_orchestrator_system_prompt(
+        roles,
+        concurrency,
+        max_depth,
+        timeout_secs,
+    ));
+    Ok(agent)
+}
+
+fn snapshot_summary_json(s: &SubagentSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "id": s.id.to_string(),
+        "run_id": s.id.0,
+        "role": s.role,
+        "task": s.task,
+        "status": format!("{:?}", s.status),
+        "depth": s.depth,
+        "parent_id": s.parent_id.map(|p| p.to_string()),
+        "elapsed_ms": s.elapsed.as_millis() as u64,
+        "tool_calls": s.tool_calls,
+        "prompt_tokens": s.prompt_tokens,
+        "completion_tokens": s.completion_tokens,
+        "total_tokens": s.total_tokens,
+        "mutating_tool_calls": s.mutating_tool_calls,
+        "final_output": s.final_output,
+        "error": s.error,
+    })
+}
+
+/// Execute `selfware orchestrate <TASK>` headlessly.
+pub(crate) async fn run_orchestrate_one_shot(
+    config: Config,
+    ctx: &WorkshopContext,
+    task: &str,
+    opts: OrchestrateOptions,
+    output_format: HeadlessOutputFormat,
+    quiet: bool,
+) -> Result<()> {
+    let roles = parse_orchestrate_roles(&opts.roles)?;
+    let concurrency = opts.concurrency.clamp(1, 16);
+
+    let is_json = output_format == HeadlessOutputFormat::Json;
+    let is_stream_json = output_format == HeadlessOutputFormat::StreamJson;
+    let is_structured = is_json || is_stream_json;
+
+    if is_structured {
+        output::set_json_mode(true);
+    }
+
+    if !quiet && !is_structured {
+        println!("{}", render_header(ctx));
+        println!(
+            "\n{} {} (roles: {} · max concurrency: {} · max depth: {})\n",
+            Glyphs::gear(),
+            "Multi-Agent Orchestrator".workshop_title(),
+            roles
+                .iter()
+                .map(|r| r.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+                .emphasis(),
+            concurrency.to_string().emphasis(),
+            opts.max_depth
+        );
+    }
+
+    crate::cli::preflight_llm_endpoint(&config).await?;
+
+    let supervisor = Arc::new(RunSupervisor::with_max_concurrent(concurrency));
+    let mut agent = build_orchestrator_agent(
+        config,
+        &roles,
+        concurrency,
+        opts.max_depth,
+        opts.timeout_secs,
+        Arc::clone(&supervisor),
+    )
+    .await?
+    .with_confirmation_timeout(crate::cli::ONE_SHOT_CONFIRM_TIMEOUT);
+
+    let mut emitters: Vec<Arc<dyn crate::agent::progress::ProgressEmitter>> = Vec::new();
+    let jsonl = is_stream_json.then(|| Arc::new(headless::JsonlProgressEmitter::new()));
+    if let Some(jsonl) = &jsonl {
+        emitters.push(jsonl.clone());
+    } else if !quiet && !is_structured && output::is_verbose() {
+        emitters.push(Arc::new(
+            crate::agent::progress::StderrProgressEmitter::new(),
+        ));
+    }
+    if !emitters.is_empty() {
+        agent = agent.with_progress_emitter(Arc::new(
+            crate::agent::progress::MultiProgressEmitter::new(emitters),
+        ));
+    }
+
+    let answer_capture = headless::AnswerCapture::new();
+    agent = agent.with_event_emitter(crate::cli::answer_event_emitter(
+        &answer_capture,
+        jsonl.as_deref(),
+    ));
+    let baseline = crate::cli::patch_baseline_for(output_format);
+    let start = Instant::now();
+
+    let run_result = if let Some(timeout_secs) = opts.timeout_secs {
+        let limit = Duration::from_secs(timeout_secs.max(1));
+        match tokio::time::timeout(limit, agent.run_task(task)).await {
+            Ok(res) => res,
+            Err(_) => {
+                supervisor.abort_all().await;
+                Err(anyhow::anyhow!(
+                    "orchestrate run timed out after {}s",
+                    limit.as_secs()
+                ))
+            }
+        }
+    } else {
+        agent.run_task(task).await
+    };
+
+    let duration_ms = start.elapsed().as_millis() as u64;
+    if let Some(jsonl) = &jsonl {
+        jsonl.flush_text();
+    }
+
+    // Abort any still-running background subagents cooperatively after the orchestrator finishes
+    // so nothing leaks beyond the CLI run, while preserving settled outcomes for the summary.
+    let pre_cleanup = supervisor.list_detailed().await;
+    if pre_cleanup.iter().any(|s| !s.status.is_terminal()) {
+        supervisor.abort_all().await;
+    }
+    let subagents = supervisor.list_detailed().await;
+
+    let captured_answer = answer_capture.take().or_else(|| {
+        let trimmed = agent.last_assistant_response().trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+
+    if is_structured {
+        let session_result = crate::cli::build_session_result(
+            &agent,
+            &run_result,
+            duration_ms,
+            captured_answer.clone(),
+            &baseline,
+        );
+        let mut json_val = serde_json::to_value(&session_result)?;
+        if let Some(obj) = json_val.as_object_mut() {
+            obj.insert(
+                "roles".into(),
+                serde_json::json!(roles.iter().map(|r| r.name()).collect::<Vec<_>>()),
+            );
+            obj.insert("concurrency".into(), serde_json::json!(concurrency));
+            obj.insert("max_depth".into(), serde_json::json!(opts.max_depth));
+            obj.insert(
+                "subagents".into(),
+                serde_json::Value::Array(subagents.iter().map(snapshot_summary_json).collect()),
+            );
+        }
+        let serialized = if is_stream_json {
+            serde_json::to_string(&json_val)?
+        } else {
+            serde_json::to_string_pretty(&json_val)?
+        };
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        let _ = writeln!(lock, "{serialized}");
+    } else if !quiet {
+        if let Some(ref ans) = captured_answer {
+            if !ans.trim().is_empty() && !output::is_streaming_mode() {
+                println!("{ans}");
+            }
+        }
+        if !subagents.is_empty() {
+            println!("\n{}", format_subagent_list(&subagents));
+        }
+        println!(
+            "{}",
+            crate::output::hyperlink::linkify_for_terminal(&crate::cli::render_text_run_summary(
+                &agent.run_summary(),
+                &run_result
+            ))
+        );
+        if run_result.is_ok() {
+            println!("{}", render_task_complete(start.elapsed()));
+        } else if let Err(ref e) = run_result {
+            crate::cli::report_text_run_error(&agent, e);
+        }
+    }
+
+    supervisor.reap_terminal().await;
+    agent.teardown_session_resources().await;
+
+    run_result
+}
+
+/// Input event produced by [`OrchestrateInputSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrchestrateInputEvent {
+    Line(String),
+    Interrupt,
+    Eof,
+}
+
+/// Abstraction over interactive orchestrator REPL input so TTY sessions use
+/// M8 `SelfwareEditor` + `PasteStore`, non-TTY piped sessions normalize lines
+/// cleanly via `normalize_paste_payload`, and tests can inject scripted turns.
+pub trait OrchestrateInputSource {
+    fn next_input(&mut self) -> OrchestrateInputEvent;
+}
+
+/// Default production input source (`SelfwareEditor` on TTY, buffered
+/// `read_line` + `normalize_paste_payload` on non-TTY).
+pub struct EditorOrStdinOrchestrateSource {
+    editor: Option<SelfwareEditor>,
+    fallback_prompt: &'static str,
+    is_tty: bool,
+}
+
+impl EditorOrStdinOrchestrateSource {
+    pub fn new(tool_names: Vec<String>) -> Self {
+        Self::new_with_tty(io::stdin().is_terminal(), tool_names)
+    }
+
+    pub fn new_with_tty(is_tty: bool, tool_names: Vec<String>) -> Self {
+        let editor = if is_tty {
+            SelfwareEditor::with_custom_prompt(
+                InputConfig {
+                    history_path: None,
+                    syntax_highlight: true,
+                    show_hints: true,
+                    tool_names,
+                    commands: command_registry::command_names(),
+                    ..Default::default()
+                },
+                "🎛️ ",
+                "❯ ",
+            )
+            .ok()
+        } else {
+            None
+        };
+        Self {
+            editor,
+            fallback_prompt: "🎛️ ❯",
+            is_tty,
+        }
+    }
+}
+
+impl OrchestrateInputSource for EditorOrStdinOrchestrateSource {
+    fn next_input(&mut self) -> OrchestrateInputEvent {
+        if let Some(ref mut ed) = self.editor {
+            loop {
+                let res = {
+                    let _wait_guard = crate::ReplInputWaitGuard::enter();
+                    crate::maybe_block_in_place(|| ed.read_line())
+                };
+                match res {
+                    Ok(ReadlineResult::Line(line)) => return OrchestrateInputEvent::Line(line),
+                    Ok(ReadlineResult::Interrupt) => return OrchestrateInputEvent::Interrupt,
+                    Ok(ReadlineResult::HostCommand(_)) => continue,
+                    Ok(ReadlineResult::Eof) => return OrchestrateInputEvent::Eof,
+                    Err(_) => {
+                        self.editor = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.is_tty {
+            print!("{} ", self.fallback_prompt.bright_cyan());
+            let _ = io::stdout().flush();
+        }
+        let mut input = String::new();
+        let read = {
+            let _wait_guard = crate::ReplInputWaitGuard::enter();
+            crate::maybe_block_in_place(|| io::stdin().read_line(&mut input))
+        };
+        match read {
+            Ok(0) => OrchestrateInputEvent::Eof,
+            Ok(_) => {
+                OrchestrateInputEvent::Line(crate::input::paste::normalize_paste_payload(&input))
+            }
+            Err(_) => OrchestrateInputEvent::Interrupt,
+        }
+    }
+}
+
+/// Scripted input source for deterministic unit and integration tests.
+pub struct ScriptedOrchestrateSource {
+    inputs: VecDeque<OrchestrateInputEvent>,
+}
+
+impl ScriptedOrchestrateSource {
+    pub fn from_lines<I, S>(lines: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            inputs: lines
+                .into_iter()
+                .map(|s| OrchestrateInputEvent::Line(s.into()))
+                .collect(),
+        }
+    }
+}
+
+impl OrchestrateInputSource for ScriptedOrchestrateSource {
+    fn next_input(&mut self) -> OrchestrateInputEvent {
+        self.inputs
+            .pop_front()
+            .unwrap_or(OrchestrateInputEvent::Eof)
+    }
+}
+
+fn orchestrator_repl_help(roles: &[AgentRole], concurrency: usize, max_depth: usize) -> String {
+    let role_names: Vec<&str> = roles.iter().map(|r| r.name()).collect();
+    [
+        format!(
+            "Orchestrator REPL Commands (roles: {}; concurrency: {concurrency}; max_depth: {max_depth}):",
+            role_names.join(", ")
+        ),
+        "  /help                       — show this help".to_string(),
+        "  /orchestrate <task>         — run a multi-agent orchestrated task (alias: /swarm)"
+            .to_string(),
+        "  /subagent <cmd>             — manage subagents (spawn|list|status|logs|pause|resume|steer|wait|abort|reap)".to_string(),
+        "  /agents                     — list active/recent subagents and configured swarm roster"
+            .to_string(),
+        "  /roles                      — show configured orchestrator roles & all supported roles"
+            .to_string(),
+        "  /status                     — show orchestrator session & subagent summary".to_string(),
+        "  /mode [mode]                — cycle or set execution mode".to_string(),
+        "  /yolo [on|off]              — toggle YOLO mode".to_string(),
+        "  /clear                      — clear conversation history".to_string(),
+        "  !<cmd>                      — run a shell command".to_string(),
+        "  @path                       — attach a file to your prompt".to_string(),
+        "  /quit, /exit, /q, exit      — abort lingering subagents and exit".to_string(),
+    ]
+    .join("\n")
+}
+
+/// Launch the interactive Orchestrator REPL (`selfware orchestrate`).
+pub async fn run_orchestrate_repl(
+    mut config: Config,
+    ctx: &WorkshopContext,
+    opts: OrchestrateOptions,
+    quiet: bool,
+) -> Result<()> {
+    let roles = parse_orchestrate_roles(&opts.roles)?;
+    let concurrency = opts.concurrency.clamp(1, 16);
+    crate::cli::apply_interactive_default_yolo(&mut config);
+
+    let supervisor = Arc::new(RunSupervisor::with_max_concurrent(concurrency));
+    let mut agent = build_orchestrator_agent(
+        config,
+        &roles,
+        concurrency,
+        opts.max_depth,
+        opts.timeout_secs,
+        Arc::clone(&supervisor),
+    )
+    .await?;
+
+    if !quiet {
+        println!("{}", render_header(ctx));
+        println!(
+            "{} {} (roles: {} · concurrency: {} · max_depth: {})",
+            "🎛️".bright_cyan(),
+            "Selfware Orchestrator REPL".bright_cyan().bold(),
+            roles
+                .iter()
+                .map(|r| r.name())
+                .collect::<Vec<_>>()
+                .join(", "),
+            concurrency,
+            opts.max_depth
+        );
+        println!("Type /help for commands, /subagent for lifecycle controls, /quit to exit\n");
+    }
+
+    let tool_names = agent.registered_tool_names();
+    let mut source = EditorOrStdinOrchestrateSource::new(tool_names);
+    run_orchestrate_repl_with_source(&mut agent, &supervisor, &roles, &opts, &mut source).await
+}
+
+/// Run the interactive Orchestrator REPL loop against any [`OrchestrateInputSource`].
+pub async fn run_orchestrate_repl_with_source(
+    agent: &mut Agent,
+    supervisor: &Arc<RunSupervisor>,
+    roles: &[AgentRole],
+    opts: &OrchestrateOptions,
+    source: &mut impl OrchestrateInputSource,
+) -> Result<()> {
+    let concurrency = opts.concurrency.clamp(1, 16);
+    let max_depth = opts.max_depth;
+
+    loop {
+        if crate::is_shutdown_requested() {
+            println!("\nShutdown requested, exiting orchestrator...");
+            break;
+        }
+
+        let raw_line = match source.next_input() {
+            OrchestrateInputEvent::Eof => break,
+            OrchestrateInputEvent::Interrupt => {
+                agent.reset_cancellation();
+                continue;
+            }
+            OrchestrateInputEvent::Line(line) => line,
+        };
+
+        let normalized = crate::input::paste::normalize_paste_payload(&raw_line);
+        let input = normalized.trim();
+        if input.is_empty() {
+            continue;
+        }
+
+        let is_single_line = !input.contains(['\n', '\r']);
+        let mut maybe_orchestrated_task: Option<String> = None;
+
+        if is_single_line {
+            if command_registry::is_exit_command(input) {
+                break;
+            }
+
+            if input == "/help" {
+                println!("{}", orchestrator_repl_help(roles, concurrency, max_depth));
+                continue;
+            }
+
+            if input == "/roles" {
+                let active: Vec<&str> = roles.iter().map(|r| r.name()).collect();
+                println!("Configured orchestrator roles: {}", active.join(", "));
+                println!("All supported roles: {VALID_ROLE_NAMES}");
+                continue;
+            }
+
+            if input == "/agents" {
+                println!("{}", agents_and_subagents_status_text(supervisor).await);
+                continue;
+            }
+
+            if input == "/status" {
+                let snapshots = supervisor.list_detailed().await;
+                let active = snapshots.iter().filter(|s| !s.status.is_terminal()).count();
+                println!(
+                    "Orchestrator: model={} · mode={:?} · roles={} · concurrency={} · max_depth={} · subagents={} ({} active)",
+                    agent.model(),
+                    agent.execution_mode(),
+                    roles.iter().map(|r| r.name()).collect::<Vec<_>>().join(","),
+                    concurrency,
+                    max_depth,
+                    snapshots.len(),
+                    active
+                );
+                continue;
+            }
+
+            if input == "/clear" {
+                agent.clear_conversation();
+                println!("Conversation cleared.");
+                continue;
+            }
+
+            if input == "/yolo" || input.starts_with("/yolo ") {
+                let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
+                let next_mode = match arg.to_ascii_lowercase().as_str() {
+                    "" | "toggle" => match agent.execution_mode() {
+                        ExecutionMode::Yolo => Some(ExecutionMode::Normal),
+                        _ => Some(ExecutionMode::Yolo),
+                    },
+                    "on" | "true" | "1" | "enable" => Some(ExecutionMode::Yolo),
+                    "off" | "false" | "0" | "disable" | "normal" => Some(ExecutionMode::Normal),
+                    _ => None,
+                };
+                match next_mode {
+                    Some(mode) => {
+                        agent.set_execution_mode(mode);
+                        println!("Mode: {}", mode.description());
+                    }
+                    None => println!("Usage: /yolo [on|off]"),
+                }
+                continue;
+            }
+
+            if input == "/mode" || input.starts_with("/mode ") {
+                let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
+                let next_mode = if arg.is_empty() {
+                    Some(agent.cycle_execution_mode())
+                } else {
+                    ExecutionMode::parse_user_arg(arg).inspect(|&m| {
+                        agent.set_execution_mode(m);
+                    })
+                };
+                match next_mode {
+                    Some(mode) => println!("Mode: {}", mode.description()),
+                    None => {
+                        println!("Unknown mode '{arg}' (valid: normal, auto-edit, yolo, daemon)")
+                    }
+                }
+                continue;
+            }
+
+            if input == "/subagent" || input.starts_with("/subagent ") {
+                match parse_subagent_slash(input) {
+                    Ok(action) => {
+                        let out = crate::cli::subagent_cmd::execute_subagent_slash_command(
+                            action,
+                            supervisor,
+                            agent.config(),
+                        )
+                        .await;
+                        println!("{out}");
+                    }
+                    Err(e) => println!("{} {e}", "✗".bright_red()),
+                }
+                continue;
+            }
+
+            if input == "/orchestrate" || input == "/swarm" {
+                println!("Usage: /orchestrate <task> (or /swarm <task>)");
+                continue;
+            }
+
+            maybe_orchestrated_task = if let Some(rest) = input.strip_prefix("/orchestrate ") {
+                let trimmed = rest.trim();
+                if trimmed.is_empty() {
+                    println!("Usage: /orchestrate <task>");
+                    continue;
+                }
+                Some(wrap_orchestrator_task_prompt(trimmed, roles, max_depth))
+            } else if let Some(rest) = input.strip_prefix("/swarm ") {
+                let trimmed = rest.trim();
+                if trimmed.is_empty() {
+                    println!("Usage: /swarm <task>");
+                    continue;
+                }
+                Some(wrap_orchestrator_task_prompt(trimmed, roles, max_depth))
+            } else {
+                None
+            };
+
+            if maybe_orchestrated_task.is_none() {
+                if let Some(cmd) = input.strip_prefix('!').map(str::trim) {
+                    if cmd.is_empty() {
+                        println!("Usage: !<command>");
+                    } else {
+                        let rendered = agent.shell_passthrough(cmd).await;
+                        println!("{rendered}");
+                    }
+                    continue;
+                }
+
+                if looks_like_slash_command(input) {
+                    reject_unknown_slash_command(input);
+                    continue;
+                }
+            }
+        }
+
+        let base_prompt = maybe_orchestrated_task.unwrap_or_else(|| input.to_string());
+        let attachments = crate::cli::expand_attachments_for_agent(agent, &base_prompt);
+        let final_prompt = if attachments.is_empty() {
+            base_prompt
+        } else {
+            println!(
+                "attached {} file(s): {}",
+                attachments.len(),
+                attachments
+                    .iter()
+                    .map(|a| a.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            format!(
+                "{}{}",
+                base_prompt,
+                crate::cli::render_attachments(&attachments)
+            )
+        };
+
+        agent.reset_cancellation();
+        agent.activate_tool("subagent");
+        agent.authorize_tool_session("subagent");
+
+        let started = Instant::now();
+        let run_result = if let Some(timeout_secs) = opts.timeout_secs {
+            let limit = Duration::from_secs(timeout_secs.max(1));
+            match tokio::time::timeout(limit, agent.run_task(&final_prompt)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    supervisor.abort_all().await;
+                    Err(anyhow::anyhow!(
+                        "orchestration task timed out after {}s",
+                        limit.as_secs()
+                    ))
+                }
+            }
+        } else {
+            agent.run_task(&final_prompt).await
+        };
+
+        match run_result {
+            Ok(()) => {
+                let response = agent.last_assistant_response().trim();
+                if !response.is_empty() && !output::is_streaming_mode() {
+                    println!("{response}");
+                }
+                println!("✓ Completed in {}", format_elapsed(started.elapsed()));
+            }
+            Err(e) => {
+                println!(
+                    "{} Orchestration failed: {}",
+                    "✗".bright_red(),
+                    crate::observability::telemetry::redact_secrets(&format!("{e:#}"))
+                );
+            }
+        }
+    }
+
+    supervisor.abort_all().await;
+    supervisor.reap_terminal().await;
+    agent.teardown_session_resources().await;
+    Ok(())
+}

@@ -469,6 +469,38 @@ pub(crate) enum Commands {
         concurrency: usize,
     },
 
+    /// Multi-agent orchestrator with full supervised subagent lifecycle.
+    ///
+    /// Without a TASK, starts the interactive orchestrator REPL with M8 paste UX
+    /// and `/subagent` lifecycle commands. With a TASK, runs a headless
+    /// orchestration pass with tool-bearing subagents and exits.
+    #[command(alias = "orch", visible_alias = "swarm", display_order = 16)]
+    Orchestrate {
+        /// Task to orchestrate headlessly (omit to start the interactive orchestrator REPL)
+        task: Option<String>,
+        /// Comma-separated or repeated agent roles (e.g. architect,coder,tester,reviewer)
+        #[arg(long, value_delimiter = ',')]
+        roles: Vec<String>,
+        /// Maximum concurrent subagents (1-16)
+        #[arg(
+            short = 'n',
+            long,
+            default_value_t = DEFAULT_MULTI_CHAT_CONCURRENCY,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=16)
+        )]
+        concurrency: usize,
+        /// Maximum subagent recursion depth (0-8)
+        #[arg(
+            long,
+            default_value_t = 2,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=8)
+        )]
+        max_depth: usize,
+        /// Timeout in seconds for orchestration/subagent runs
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+
     /// Run bounded, read-only artifact workers over a repository task
     #[command(display_order = 17)]
     ArtifactHarness {
@@ -479,19 +511,20 @@ pub(crate) enum Commands {
         #[arg(long, default_value = ".")]
         path: String,
 
-        /// Maximum analysis and typed message-reactivation rounds (1-3)
+        /// Maximum analysis and typed message-reactivation rounds (1-16)
         #[arg(
             long,
             default_value_t = 1,
-            value_parser = clap::value_parser!(u8).range(1..=3)
+            value_parser = clap::value_parser!(u8).range(1..=i64::from(crate::orchestration::primitives::MAX_ROUNDS))
         )]
         rounds: u8,
 
-        /// Maximum artifacts to activate per run (1-8)
+        /// Maximum artifacts to activate per run (1-256)
         #[arg(
             long,
             default_value_t = 4,
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=8)
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+                .range(1..=(crate::orchestration::primitives::MAX_ARTIFACTS as u64))
         )]
         max_artifacts: usize,
 
@@ -931,9 +964,9 @@ pub(crate) enum EngineCommands {
     Preflight {
         /// Path to the GGUF model file
         path: std::path::PathBuf,
-        /// Context window length to budget (default: 32768)
-        #[arg(long, default_value_t = 32_768)]
-        ctx: usize,
+        /// Optional context window length override (resolves: --ctx -> explicit selfware.toml context_length -> GGUF native context -> 32768)
+        #[arg(long)]
+        ctx: Option<usize>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -972,9 +1005,9 @@ pub(crate) enum EngineCommands {
         /// Sampling temperature (`0.0` = deterministic greedy decoding)
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
-        /// Maximum KV-cache context window in tokens (default: 4096)
-        #[arg(long, default_value_t = 4096)]
-        ctx_size: usize,
+        /// Optional KV-cache context window override (resolves: --ctx-size -> explicit selfware.toml context_length -> model/GGUF native context -> 4096)
+        #[arg(long)]
+        ctx_size: Option<usize>,
         /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
         #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
         kv: EngineKvMode,
@@ -996,9 +1029,9 @@ pub(crate) enum EngineCommands {
         /// TCP port to listen on (default: 8787)
         #[arg(long, default_value_t = 8787)]
         port: u16,
-        /// Maximum KV-cache context window in tokens (default: 4096)
-        #[arg(long, default_value_t = 4096)]
-        ctx_size: usize,
+        /// Optional KV-cache context window override (resolves: --ctx-size -> explicit selfware.toml context_length -> model/GGUF native context -> 4096)
+        #[arg(long)]
+        ctx_size: Option<usize>,
         /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
         #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
         kv: EngineKvMode,
@@ -1314,15 +1347,15 @@ pub(crate) enum McpCommands {
 
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum WorkflowCommands {
-    /// Validate an SWL file
+    /// Validate an SWL or YAML workflow file
     Validate {
-        /// Path to the SWL file
+        /// Path to the workflow file (.swl, .yaml, or .yml)
         file: String,
     },
 
-    /// Run an SWL workflow
+    /// Run an SWL or YAML workflow
     Run {
-        /// Path to the SWL file
+        /// Path to the workflow file (.swl, .yaml, or .yml)
         file: String,
 
         /// Workflow name to run (defaults to first workflow in file)

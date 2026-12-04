@@ -583,16 +583,19 @@ impl Agent {
                             // drop pass below removes it instead.
                         }
                         ToolResultShrink::NotToolResult => {
+                            const MARK: &str = "\n...[truncated to fit context budget]";
                             let current_text = messages[idx].content.text().to_string();
                             let current_chars: Vec<char> = current_text.chars().collect();
-                            let target_chars = (current_chars.len() as f64
-                                * (max_message_tokens as f64 / msg_tokens as f64))
-                                as usize;
-                            let truncated = current_chars
-                                .into_iter()
-                                .take(target_chars)
-                                .collect::<String>()
-                                + "\n...[truncated to fit context budget]";
+                            let keep = Self::largest_fitting_prefix_chars(
+                                &current_chars,
+                                MARK,
+                                max_message_tokens,
+                            );
+                            let truncated = if keep == 0 {
+                                MARK.trim_start_matches('\n').to_string()
+                            } else {
+                                current_chars[..keep].iter().collect::<String>() + MARK
+                            };
                             messages[idx].content =
                                 crate::api::types::MessageContent::Text(truncated);
                             remaining = estimate_messages_tokens(messages);
@@ -1036,16 +1039,13 @@ impl Agent {
                         continue;
                     }
                     ToolResultShrink::NotToolResult => {
+                        const MARK: &str = "\n...[truncated to fit context budget]";
                         let current_text = messages[idx].content.text().to_string();
                         let current_chars: Vec<char> = current_text.chars().collect();
-                        let mut target_chars = ((current_chars.len() as f64
-                            * (target_tokens as f64 / current_tokens as f64))
-                            as usize)
-                            .min(current_chars.len());
+                        let mut target_chars =
+                            Self::largest_fitting_prefix_chars(&current_chars, MARK, target_tokens);
                         if Some(idx) == protected {
-                            // The char→token ratio is not uniform: grow the kept prefix
-                            // until it measures at least the floor, so the anchor is
-                            // never cut below it.
+                            // Never cut the protected task anchor below `anchor_floor`.
                             while target_chars < current_chars.len()
                                 && estimate_content_tokens(
                                     &current_chars[..target_chars].iter().collect::<String>(),
@@ -1059,11 +1059,11 @@ impl Agent {
                             break;
                         }
 
-                        current_chars
-                            .into_iter()
-                            .take(target_chars)
-                            .collect::<String>()
-                            + "\n...[truncated to fit context budget]"
+                        if target_chars == 0 {
+                            MARK.trim_start_matches('\n').to_string()
+                        } else {
+                            current_chars[..target_chars].iter().collect::<String>() + MARK
+                        }
                     }
                 };
             messages[idx].content = crate::api::types::MessageContent::Text(truncated);
@@ -1183,13 +1183,12 @@ impl Agent {
 
     /// [`Self::finish_request_with_tail`] with the ledger rendered by
     /// `ledger_for(history, max_tokens)` against the history ACTUALLY sent:
-    /// it is rendered once to size the tail reservation, then again for the
-    /// fitted history, so its "content in context / NOT in context" tags
-    /// describe the request the model sees (fitting may have compacted or
-    /// dropped reads). When the tail does not fit, it is rebuilt within the
-    /// room left (hints truncated first, then a smaller ledger) before it
-    /// is ever dropped — at 65,536 the whole tail, ledger included, was
-    /// dropped next to one huge read and the model restarted the review.
+    /// `request_messages` is fitted first, actual free `room` is measured, and
+    /// `ledger` + `sections` (`turn_hints`) are rendered directly into `room`
+    /// without pre-clamping at `window / 3` or `2,000` when larger `room` is
+    /// free. When the attached request exceeds `max_context_tokens`, `sections`
+    /// are binary-searched down first and `ledger` is shrunk only if `ledger`
+    /// + wrapper alone exceeds `room`.
     pub(super) fn finish_request_with_tail_and_ledger(
         request_messages: Vec<Message>,
         sections: Vec<String>,
@@ -1199,12 +1198,10 @@ impl Agent {
         path_keys: &super::context::PathKeys,
     ) -> Result<Vec<Message>, crate::errors::ApiError> {
         use crate::token_count::{estimate_content_tokens, estimate_messages_tokens};
+        const TAIL_MESSAGE_OVERHEAD: usize = 8;
 
         let request_messages = Self::demote_mid_conversation_system_messages(request_messages);
-        let tail_cap = Self::request_tail_token_cap(max_context_tokens);
-        let ledger_cap = super::context::work_ledger_token_cap(max_context_tokens);
-        let provisional = ledger_for(&request_messages, ledger_cap);
-        let tail = Self::build_request_tail(sections.clone(), provisional.clone(), tail_cap);
+        let ledger_floor_cap = super::context::work_ledger_token_cap(max_context_tokens);
         // Only subtract a ledger reservation from `history_budget` when the
         // message history itself exceeds `max_context_tokens` (or is at/above
         // the 64k soft-compaction threshold). When `request_messages` already
@@ -1212,15 +1209,14 @@ impl Agent {
         // (`turn_hints`) would force `fit_request_to_context_budget` to
         // compact Turn 1's `tool_result` at 9k–16k tokens or shrink
         // `history_budget` below `<｜System｜>`, invalidating the KV prefix
-        // cache; the retry block below shrinks `sections` and `ledger` to fit
-        // the remaining room instead.
+        // cache; the room measurement below sizes `sections` and `ledger` to
+        // actual remaining room instead.
         let history_tokens = estimate_messages_tokens(&request_messages);
         let reserve = if history_tokens > max_context_tokens
             || history_tokens >= super::result_compaction::MIN_SOFT_RESULT_COMPACTION_TOKENS
         {
-            provisional
-                .as_ref()
-                .and_then(|l| Self::build_request_tail(Vec::new(), Some(l.clone()), tail_cap))
+            ledger_for(&request_messages, ledger_floor_cap)
+                .and_then(|l| Self::build_request_tail(Vec::new(), Some(l), max_context_tokens))
                 .map(|t| super::context::estimate_message_tokens(&Message::user(t)) + 8)
                 .unwrap_or(0)
         } else {
@@ -1247,56 +1243,143 @@ impl Agent {
         // and the request is measured again below with its tail).
         super::result_compaction::repoint_orphaned_unchanged_notes(&mut fitted, path_keys);
 
-        // Re-render against the fitted history (what the model will see).
-        let ledger = ledger_for(&fitted, ledger_cap);
-        let tail = if ledger == provisional {
-            tail
-        } else {
-            Self::build_request_tail(sections.clone(), ledger, tail_cap)
-        };
+        let without_tail = fitted.clone();
+        let fitted_tokens = estimate_messages_tokens(&without_tail);
+        let room = max_context_tokens
+            .saturating_sub(fitted_tokens)
+            .saturating_sub(TAIL_MESSAGE_OVERHEAD);
 
-        if let Some(tail) = tail {
-            let without_tail = fitted.clone();
-            Self::attach_request_tail(&mut fitted, &tail);
-            let measured = estimate_messages_tokens(&fitted);
-            if measured > max_context_tokens {
-                // Rebuild within the measured room: hints are truncated
-                // first (build_request_tail), then the ledger is rendered
-                // smaller (it states what it omits).
-                let room = max_context_tokens
-                    .saturating_sub(estimate_messages_tokens(&without_tail))
-                    .saturating_sub(16);
-                let smaller_ledger = ledger_for(&without_tail, ledger_cap.min(room / 2).max(1));
-                let retry = Self::build_request_tail(sections, smaller_ledger, room);
-                let mut retried = without_tail.clone();
-                let fits = retry.as_ref().is_some_and(|t| {
-                    Self::attach_request_tail(&mut retried, t);
-                    estimate_messages_tokens(&retried) <= max_context_tokens
+        // Render against the fitted history into the full measured `room`
+        // without pre-clamping at `window / 3` or `2,000`.
+        let ledger = if room > 0 {
+            ledger_for(&without_tail, room)
+        } else {
+            None
+        };
+        let has_any_tail_input = sections.iter().any(|s| !s.trim().is_empty()) || ledger.is_some();
+        if !has_any_tail_input {
+            return Ok(fitted);
+        }
+
+        if let Some(tail) = Self::build_request_tail(sections.clone(), ledger.clone(), room) {
+            let mut candidate = without_tail.clone();
+            Self::attach_request_tail(&mut candidate, &tail);
+            let measured = estimate_messages_tokens(&candidate);
+            if measured <= max_context_tokens {
+                return Ok(candidate);
+            }
+
+            // Over budget: first check whether `ledger` + wrapper alone fits `room`.
+            let ledger_only_request = Self::build_request_tail(Vec::new(), ledger.clone(), room)
+                .and_then(|t| {
+                    let mut m = without_tail.clone();
+                    Self::attach_request_tail(&mut m, &t);
+                    (estimate_messages_tokens(&m) <= max_context_tokens).then_some(m)
                 });
-                if fits {
-                    fitted = retried;
-                } else {
-                    tracing::warn!(
-                        "request tail ({} tokens) pushed the request to {} tokens, over the \
-                         {}-token budget, and no smaller tail fits the {} tokens left; sending \
-                         without it",
-                        estimate_content_tokens(&tail),
-                        measured,
-                        max_context_tokens,
-                        room
-                    );
-                    fitted = without_tail;
+
+            if ledger.is_none() || ledger_only_request.is_some() {
+                // Keep `ledger` whole and binary-search `cap` on `sections` (`turn_hints`).
+                let mut lo = 1usize;
+                let mut hi = room;
+                let mut best: Option<Vec<Message>> = ledger_only_request;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let fits_mid = Self::build_request_tail(sections.clone(), ledger.clone(), mid)
+                        .and_then(|t| {
+                            let mut m = without_tail.clone();
+                            Self::attach_request_tail(&mut m, &t);
+                            (estimate_messages_tokens(&m) <= max_context_tokens).then_some(m)
+                        });
+                    if let Some(valid) = fits_mid {
+                        best = Some(valid);
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if let Some(valid) = best {
+                    return Ok(valid);
+                }
+            } else {
+                // `ledger` + wrapper alone exceeded `room`: drop hints and binary-search
+                // the largest fitting ledger budget.
+                let mut lo = 1usize;
+                let mut hi = room;
+                let mut best: Option<Vec<Message>> = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let fits_mid = ledger_for(&without_tail, mid)
+                        .and_then(|l| Self::build_request_tail(Vec::new(), Some(l), mid))
+                        .and_then(|t| {
+                            let mut m = without_tail.clone();
+                            Self::attach_request_tail(&mut m, &t);
+                            (estimate_messages_tokens(&m) <= max_context_tokens).then_some(m)
+                        });
+                    if let Some(valid) = fits_mid {
+                        best = Some(valid);
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if let Some(valid) = best {
+                    return Ok(valid);
                 }
             }
+
+            tracing::warn!(
+                "request tail ({} tokens) pushed the request to {} tokens, over the \
+                 {}-token budget, and no smaller tail fits the {} tokens left; sending \
+                 without it",
+                estimate_content_tokens(&tail),
+                measured,
+                max_context_tokens,
+                room
+            );
+        } else if room == 0 {
+            tracing::warn!(
+                "request history ({} tokens) left 0 tokens of room in the {}-token budget; \
+                 sending without request tail",
+                fitted_tokens,
+                max_context_tokens
+            );
         }
+        fitted = without_tail;
         Ok(fitted)
     }
 
-    /// The most the per-turn request tail (hints + work ledger) may take:
-    /// a third of the context budget. The history is fitted into what is
-    /// left, so a history within `max_context_tokens - this` is sent whole.
-    pub(super) fn request_tail_token_cap(max_context_tokens: usize) -> usize {
-        max_context_tokens / 3
+    /// Binary-search the largest prefix of `chars` whose `prefix + suffix`
+    /// measures at most `token_budget` tokens via `estimate_content_tokens`.
+    pub(super) fn largest_fitting_prefix_chars(
+        chars: &[char],
+        suffix: &str,
+        token_budget: usize,
+    ) -> usize {
+        use crate::token_count::estimate_content_tokens;
+        if token_budget == 0 || chars.is_empty() {
+            return 0;
+        }
+        if suffix.is_empty() {
+            let full: String = chars.iter().collect();
+            if estimate_content_tokens(&full) <= token_budget {
+                return chars.len();
+            }
+        }
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate.push_str(suffix);
+            if estimate_content_tokens(&candidate) <= token_budget {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best
     }
 
     /// Turn every system message AFTER the leading system prompt into a
@@ -1391,20 +1474,13 @@ impl Agent {
         if hint_tokens > hint_budget {
             const MARK: &str = "\n...[turn context truncated to fit budget]";
             let chars: Vec<char> = hints.chars().collect();
-            let mut keep =
-                (chars.len() as f64 * hint_budget as f64 / hint_tokens.max(1) as f64) as usize;
-            loop {
-                let candidate: String = chars[..keep.min(chars.len())].iter().collect();
-                if keep == 0 || estimate_content_tokens(&candidate) + 12 <= hint_budget {
-                    hints = if keep == 0 {
-                        String::new()
-                    } else {
-                        format!("{candidate}{MARK}")
-                    };
-                    break;
-                }
-                keep = keep.saturating_sub(keep / 8 + 1);
-            }
+            let keep = Self::largest_fitting_prefix_chars(&chars, MARK, hint_budget);
+            hints = if keep == 0 {
+                String::new()
+            } else {
+                let candidate: String = chars[..keep].iter().collect();
+                format!("{candidate}{MARK}")
+            };
         }
         let mut body = hints;
         if let Some(ledger) = ledger {
@@ -1708,87 +1784,129 @@ impl Agent {
         gate.content
     }
 
-    /// For Review modality: auto-load L2 skeletons for all source files
-    /// so the model can see the codebase structure without reading every file.
+    /// For Review modality: auto-load L2 skeletons for source files within the
+    /// measured context-map budget, sorted deterministically (`src/` first,
+    /// then lexical), and report exact honest coverage counts.
     pub(super) async fn auto_load_skeletons_for_review(&mut self) {
         use super::context_map::extract_rust_skeleton;
         use crate::evolve::ContextMode;
 
+        let skeleton_sort_key = |p: &std::path::Path| -> (u8, String) {
+            let is_src = p.starts_with("src");
+            (if is_src { 0 } else { 1 }, p.to_string_lossy().into_owned())
+        };
+
         let root = super::current_project_root();
-        let files_at_tree: Vec<std::path::PathBuf> = self
+        let mut safe_all_files: Vec<std::path::PathBuf> = Vec::new();
+        for level in [ContextMode::Map, ContextMode::Lite, ContextMode::Full] {
+            for p in self.context_map.files_at_level(level) {
+                if self.validate_context_path(p).is_ok() {
+                    safe_all_files.push(p.to_path_buf());
+                }
+            }
+        }
+        let total_tree_files = safe_all_files.len();
+        let total_rs_files = safe_all_files
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+            .count();
+        let non_rs_files = total_tree_files.saturating_sub(total_rs_files);
+
+        let mut files_at_tree: Vec<std::path::PathBuf> = self
             .context_map
             .files_at_level(ContextMode::Map)
-            .iter()
-            .filter(|p| p.to_string_lossy().ends_with(".rs"))
+            .into_iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+            .filter(|p| self.validate_context_path(p).is_ok())
             .map(|p| p.to_path_buf())
             .collect();
+        files_at_tree.sort_by_key(|a| skeleton_sort_key(a));
 
-        let mut loaded = 0usize;
-        // Cap skeleton loading to avoid bloating the system prompt.
-        // 30 files gives a good overview without overwhelming the context.
-        const MAX_SKELETON_FILES: usize = 30;
-        // Also cap total skeleton tokens to ~15K (reasonable for any context size).
-        const MAX_SKELETON_TOKENS: usize = 15_000;
-        let mut total_skeleton_tokens = 0usize;
-        for path in files_at_tree {
-            if loaded >= MAX_SKELETON_FILES || total_skeleton_tokens >= MAX_SKELETON_TOKENS {
+        let skeleton_token_budget = (self.context_map.budget() / 2).max(1);
+        let mut total_skeleton_tokens: usize = self
+            .context_map
+            .files_at_level(ContextMode::Lite)
+            .into_iter()
+            .filter(|p| self.validate_context_path(p).is_ok())
+            .filter_map(|p| self.context_map.skeleton(p))
+            .map(|s| s.token_count)
+            .sum();
+        let mut omitted_rs_files = 0usize;
+
+        for (idx, path) in files_at_tree.iter().enumerate() {
+            if self.context_map.remaining() < 20
+                || skeleton_token_budget.saturating_sub(total_skeleton_tokens) < 20
+            {
+                omitted_rs_files += files_at_tree.len() - idx;
                 tracing::info!(
-                    "Skeleton cap reached: {} files, {} tokens",
-                    loaded,
-                    total_skeleton_tokens
+                    "Skeleton budget exhausted after {} tokens ({} Rust files omitted)",
+                    total_skeleton_tokens,
+                    omitted_rs_files
                 );
                 break;
             }
 
-            if self.validate_context_path(&path).is_err() {
+            // Check measured budget before loading (`AGENTS.md` Rule 4).
+            let estimate = self.context_map.can_load(path, ContextMode::Lite).await;
+            if !estimate.fits
+                || total_skeleton_tokens.saturating_add(estimate.estimated_tokens)
+                    > skeleton_token_budget
+            {
+                omitted_rs_files += 1;
                 continue;
             }
-            // Check budget before loading.
-            let estimate = self.context_map.can_load(&path, ContextMode::Lite).await;
-            if !estimate.fits {
-                tracing::info!(
-                    "Skeleton budget exhausted after {} files ({:.0}% used)",
-                    loaded,
-                    estimate.usage_pct * 100.0
-                );
-                break;
-            }
 
-            let full_path = root.join(&path);
+            let full_path = root.join(path);
             let content = match read_discovered_context_file(&full_path).await {
                 Some(content) => content,
                 None => continue,
             };
 
-            let content = self.sanitize_context_data(&path, &content);
-            let skeleton = extract_rust_skeleton(&path, &content);
+            let content = self.sanitize_context_data(path, &content);
+            let skeleton = extract_rust_skeleton(path, &content);
             if skeleton.items.is_empty() {
                 continue;
             }
+            if total_skeleton_tokens.saturating_add(skeleton.token_count) > skeleton_token_budget {
+                omitted_rs_files += 1;
+                continue;
+            }
             total_skeleton_tokens += skeleton.token_count;
-            self.context_map.load_skeleton(&path, skeleton);
-            loaded += 1;
+            self.context_map.load_skeleton(path, skeleton);
         }
+
+        let mut skeleton_paths: Vec<std::path::PathBuf> = self
+            .context_map
+            .files_at_level(ContextMode::Lite)
+            .into_iter()
+            .filter(|p| self.validate_context_path(p).is_ok())
+            .map(|p| p.to_path_buf())
+            .collect();
+        skeleton_paths.sort_by_key(|a| skeleton_sort_key(a));
+        let loaded = skeleton_paths.len();
 
         // Repository content retains data provenance; it must never become a
         // system instruction merely because a helper loaded it automatically.
         if loaded > 0 {
+            let coverage_line =
+                if loaded == total_rs_files && non_rs_files == 0 && omitted_rs_files == 0 {
+                    format!(
+                        "Loaded signatures for all {loaded} Rust files in workspace: \
+                         use `file_read` for implementation bodies you need in full detail."
+                    )
+                } else {
+                    format!(
+                        "Loaded signatures for {loaded} of {total_rs_files} Rust files \
+                         ({non_rs_files} non-Rust files in workspace; {omitted_rs_files} Rust \
+                         files omitted for budget — use directory_tree / symbol_search / \
+                         file_read for the rest)."
+                    )
+                };
             let mut skeleton_text = format!(
-                "\n\n## Codebase Overview ({} Rust files, function/struct signatures)\n\
-                 You already have the full project structure below. \
-                 Use `file_read` only for files you need to see in full detail.\n\n",
-                loaded
+                "\n\n## Codebase Overview ({loaded} Rust files, function/struct signatures)\n\
+                 {coverage_line}\n\n"
             );
-            let skeleton_paths: Vec<std::path::PathBuf> = self
-                .context_map
-                .files_at_level(ContextMode::Lite)
-                .iter()
-                .map(|p| p.to_path_buf())
-                .collect();
             for path in &skeleton_paths {
-                if self.validate_context_path(path).is_err() {
-                    continue;
-                }
                 if let Some(skel) = self.context_map.skeleton(path) {
                     skeleton_text.push_str(&self.sanitize_context_data(path, &skel.render()));
                     skeleton_text.push('\n');
@@ -1802,8 +1920,11 @@ impl Agent {
 
         let stats = self.context_map.stats();
         tracing::info!(
-            "Review mode: loaded {} skeletons ({} tokens, {:.0}% of budget)",
-            stats.l2_count,
+            "Review mode: loaded {} of {} Rust skeletons ({} omitted for budget, {} non-Rust; {} tokens, {:.0}% of budget)",
+            loaded,
+            total_rs_files,
+            omitted_rs_files,
+            non_rs_files,
             stats.l2_tokens,
             self.context_map.usage_fraction() * 100.0
         );

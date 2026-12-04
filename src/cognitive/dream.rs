@@ -708,11 +708,11 @@ impl MemoryEntry {
             return None;
         }
 
-        // Remove bullet point prefix if present (- or *)
+        // Require an explicit markdown bullet prefix (- or *) so non-bullet
+        // LLM prose or refusal text is never coerced into Facts (AGENTS.md Rule 3).
         let content_start = trimmed
             .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .unwrap_or(trimmed);
+            .or_else(|| trimmed.strip_prefix("* "))?;
 
         // Parse date if present: [YYYY-MM-DD] or [YYYY-MM-DD HH:MM]
         let (date, content) = if let Some(end_bracket) = content_start.find(']') {
@@ -721,11 +721,15 @@ impl MemoryEntry {
                 let rest = content_start[end_bracket + 1..].trim().to_string();
                 (Some(date_str.to_string()), rest)
             } else {
-                (None, content_start.to_string())
+                (None, content_start.trim().to_string())
             }
         } else {
-            (None, content_start.to_string())
+            (None, content_start.trim().to_string())
         };
+
+        if content.is_empty() {
+            return None;
+        }
 
         Some(Self {
             date,

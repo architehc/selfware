@@ -67,7 +67,7 @@ pub(crate) async fn build_activation_plan(
 
     let root = resolve_root(requested_root, safety)?;
     let graph = load_advisory_graph(&root, safety).await;
-    let census = localized_census(task, &root, safety).await?;
+    let (census, query_rewritten) = localized_census(task, &root, safety, max_artifacts).await?;
     let ordered = candidate_order(
         task,
         &root,
@@ -78,6 +78,12 @@ pub(crate) async fn build_activation_plan(
     );
 
     let mut warnings = Vec::new();
+    if query_rewritten {
+        push_warning(
+            &mut warnings,
+            "activation localization query exceeded bounded query limits and was rewritten; ranking covers only the bounded query subset".to_string(),
+        );
+    }
     if census.truncated {
         push_warning(
             &mut warnings,
@@ -198,7 +204,7 @@ pub(crate) async fn build_activation_plan(
             graph_sha256: graph.digest,
             activation_census_sha256: census.manifest_sha256,
             activation_census_complete,
-            activation_ranking_complete: !census.ranking_truncated,
+            activation_ranking_complete: !census.ranking_truncated && !query_rewritten,
             working_set_sha256,
             plan_sha256: "0".repeat(64),
         },
@@ -266,23 +272,152 @@ fn reject_private_root(root: &Path, form: &str) -> Result<()> {
     Ok(())
 }
 
+const LOCALIZE_STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+    "our", "out", "day", "get", "has", "him", "his", "how", "its", "may", "new", "now", "old",
+    "see", "two", "who", "boy", "did", "she", "use", "her", "way", "many",
+];
+
+fn normalize_localize_term(raw: &str) -> Option<String> {
+    let norm = raw.trim_matches('_').to_lowercase();
+    (norm.len() > 2 && !LOCALIZE_STOP_WORDS.contains(&norm.as_str())).then_some(norm)
+}
+
+fn bounded_localization_query(task: &str) -> (String, bool) {
+    use crate::tools::localize_issue::{
+        MAX_LOCALIZE_QUERY_BYTES, MAX_LOCALIZE_QUERY_TOKENS, MAX_LOCALIZE_QUERY_UNIQUE_TERMS,
+    };
+
+    if task.len() <= MAX_LOCALIZE_QUERY_BYTES {
+        let mut total = 0usize;
+        let mut unique = HashSet::new();
+        let mut within_limits = true;
+        for norm in task
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter_map(normalize_localize_term)
+        {
+            total += 1;
+            unique.insert(norm);
+            if total > MAX_LOCALIZE_QUERY_TOKENS || unique.len() > MAX_LOCALIZE_QUERY_UNIQUE_TERMS {
+                within_limits = false;
+                break;
+            }
+        }
+        if within_limits {
+            return (task.to_string(), false);
+        }
+    }
+
+    // Collect bounded unique-term order and frequencies across normalized non-stopword tokens.
+    let mut unique_order: Vec<String> = Vec::new();
+    let mut freq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut total_tokens = 0usize;
+    let mut unique_overflow = false;
+    for norm in task
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter_map(normalize_localize_term)
+    {
+        if norm.len() > MAX_LOCALIZE_QUERY_BYTES {
+            unique_overflow = true;
+            continue;
+        }
+        total_tokens = total_tokens.saturating_add(1);
+        if let Some(count) = freq.get_mut(&norm) {
+            *count = count.saturating_add(1);
+        } else if unique_order.len() < MAX_LOCALIZE_QUERY_UNIQUE_TERMS {
+            unique_order.push(norm.clone());
+            freq.insert(norm, 1);
+        } else {
+            unique_overflow = true;
+        }
+    }
+
+    let mut out = String::new();
+    let mut emitted_tokens = 0usize;
+    let push_term = |out: &mut String, emitted_tokens: &mut usize, term: &str| -> bool {
+        if *emitted_tokens >= MAX_LOCALIZE_QUERY_TOKENS {
+            return false;
+        }
+        let add_len = if out.is_empty() {
+            term.len()
+        } else {
+            term.len() + 1
+        };
+        if out.len() + add_len > MAX_LOCALIZE_QUERY_BYTES {
+            return false;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(term);
+        *emitted_tokens += 1;
+        true
+    };
+
+    if !unique_overflow {
+        // `unique <= MAX_LOCALIZE_QUERY_UNIQUE_TERMS`: preserve term frequencies!
+        // First guarantee every unique term appears once (while within byte/token limits),
+        // then distribute remaining token/byte capacity proportionally to extra occurrences.
+        let base = unique_order.len();
+        for term in &unique_order {
+            if !push_term(&mut out, &mut emitted_tokens, term) {
+                break;
+            }
+        }
+        let rem_slots = MAX_LOCALIZE_QUERY_TOKENS.saturating_sub(emitted_tokens);
+        let extra_total = total_tokens.saturating_sub(base);
+        if rem_slots > 0 && extra_total > 0 {
+            for term in &unique_order {
+                let extra = freq.get(term).copied().unwrap_or(1).saturating_sub(1);
+                if extra == 0 {
+                    continue;
+                }
+                let target_extra = if extra_total <= rem_slots {
+                    extra
+                } else {
+                    ((extra as u128 * rem_slots as u128) / extra_total as u128) as usize
+                };
+                for _ in 0..target_extra {
+                    if !push_term(&mut out, &mut emitted_tokens, term) {
+                        return (out, true);
+                    }
+                }
+            }
+        }
+        return (out, true);
+    }
+
+    for term in &unique_order {
+        if !push_term(&mut out, &mut emitted_tokens, term) {
+            break;
+        }
+    }
+    (out, true)
+}
+
 async fn localized_census(
     task: &str,
     root: &Path,
     safety: &SafetyConfig,
-) -> Result<crate::tools::localize_issue::LocalizationCensus> {
-    let task = task.to_string();
+    max_artifacts: usize,
+) -> Result<(crate::tools::localize_issue::LocalizationCensus, bool)> {
+    let (query, query_rewritten) = bounded_localization_query(task);
     let root_string = root.to_string_lossy().into_owned();
     let safety = safety.clone();
-    crate::tools::workspace_root::spawn_blocking(move || {
-        crate::tools::localize_issue::localize_issue_with_census_sync(
-            &task,
+    let max_candidates = max_artifacts
+        .saturating_mul(8)
+        .max(crate::tools::localize_issue::DEFAULT_LOCALIZE_CANDIDATES);
+    let census = crate::tools::workspace_root::spawn_blocking(move || {
+        crate::tools::localize_issue::localize_issue_with_census_and_limit_sync(
+            &query,
             &root_string,
             Some(&safety),
+            max_candidates,
         )
     })
     .await
-    .context("artifact localization task panicked")?
+    .context("artifact localization task panicked")??;
+    Ok((census, query_rewritten))
 }
 
 async fn recomputed_localization_census(
@@ -422,6 +557,7 @@ fn candidate_order(
     graph: Option<&GraphIndex>,
     max_artifacts: usize,
 ) -> Vec<CandidateDraft> {
+    let terms = crate::evolve::graph_index::split_terms(task);
     let mut seeds = Vec::new();
     for candidate in localized {
         let Some(path) = normalize_candidate_path(root, &candidate.file) else {
@@ -435,12 +571,20 @@ fn candidate_order(
         }
         let node = graph.and_then(|index| file_node_for_path(index, &path));
         let classification = classification_from_path(&path);
+        let focus_symbol = valid_focus_symbol(&candidate.function)
+            .then(|| candidate.function.clone())
+            .or_else(|| {
+                node.and_then(|file_node| {
+                    graph.and_then(|index| {
+                        best_graph_focus_symbol(index, &file_node.id, None, &terms)
+                    })
+                })
+            });
         seeds.push(CandidateDraft {
             path,
             graph_node_id: node.map(|node| node.id.clone()),
             classification,
-            focus_symbol: valid_focus_symbol(&candidate.function)
-                .then(|| candidate.function.clone()),
+            focus_symbol,
             reasons: vec![candidate.reason.clone()],
         });
     }
@@ -474,6 +618,8 @@ fn candidate_order(
                     continue;
                 }
                 let classification = classification_from_path(&path);
+                let focus_symbol =
+                    best_graph_focus_symbol(index, &node.id, Some(&neighbor), &terms);
                 push_candidate(
                     &mut ordered,
                     &mut seen,
@@ -481,7 +627,7 @@ fn candidate_order(
                         path,
                         graph_node_id: Some(node.id.clone()),
                         classification,
-                        focus_symbol: None,
+                        focus_symbol,
                         reasons: vec![format!("graph neighbor of {node_id}")],
                     },
                 );
@@ -493,7 +639,6 @@ fn candidate_order(
     }
 
     if let Some(index) = graph {
-        let terms = crate::evolve::graph_index::split_terms(task);
         let mut lexical: Vec<(usize, &Node)> = index
             .graph
             .nodes
@@ -518,6 +663,7 @@ fn candidate_order(
                 continue;
             }
             let classification = classification_from_path(&path);
+            let focus_symbol = best_graph_focus_symbol(index, &node.id, None, &terms);
             push_candidate(
                 &mut ordered,
                 &mut seen,
@@ -525,7 +671,7 @@ fn candidate_order(
                     path,
                     graph_node_id: Some(node.id.clone()),
                     classification,
-                    focus_symbol: None,
+                    focus_symbol,
                     reasons: vec![format!("{hits} graph lexical match(es)")],
                 },
             );
@@ -533,6 +679,70 @@ fn candidate_order(
     }
     ordered.truncate(max_artifacts.saturating_mul(8));
     ordered
+}
+
+fn best_graph_focus_symbol(
+    index: &GraphIndex,
+    file_node_id: &str,
+    neighbor_id: Option<&str>,
+    terms: &[String],
+) -> Option<String> {
+    let neighbor_symbol = neighbor_id.and_then(|target_id| {
+        let target = index.node(target_id)?;
+        if target.layer != NodeLayer::Symbol || target.parent_id.as_deref() != Some(file_node_id) {
+            return None;
+        }
+        let sym = target.id.rsplit("::").next().unwrap_or(&target.id);
+        valid_focus_symbol(sym).then(|| (target, sym.to_string()))
+    });
+
+    if let Some((target, sym)) = &neighbor_symbol {
+        if !terms.is_empty() && crate::evolve::graph_index::lexical_hits(target, terms) > 0 {
+            return Some(sym.clone());
+        }
+    }
+
+    if !terms.is_empty() {
+        let mut best: Option<(usize, usize, &str, String)> = None;
+        for node in &index.graph.nodes {
+            if node.layer != NodeLayer::Symbol || node.parent_id.as_deref() != Some(file_node_id) {
+                continue;
+            }
+            let sym = node.id.rsplit("::").next().unwrap_or(&node.id);
+            if !valid_focus_symbol(sym) {
+                continue;
+            }
+            let sym_lower = sym.to_ascii_lowercase();
+            let mut score = crate::evolve::graph_index::lexical_hits(node, terms);
+            if terms.contains(&sym_lower) {
+                score = score.saturating_add(2);
+            }
+            if score == 0 {
+                continue;
+            }
+            let start_line = node
+                .line_range
+                .map(|(start, _)| start)
+                .unwrap_or(usize::MAX);
+            let replace = match &best {
+                None => true,
+                Some((best_score, best_line, best_id, _)) => {
+                    score > *best_score
+                        || (score == *best_score
+                            && (start_line < *best_line
+                                || (start_line == *best_line && node.id.as_str() < *best_id)))
+                }
+            };
+            if replace {
+                best = Some((score, start_line, node.id.as_str(), sym.to_string()));
+            }
+        }
+        if let Some((_, _, _, sym)) = best {
+            return Some(sym);
+        }
+    }
+
+    neighbor_symbol.map(|(_, sym)| sym)
 }
 
 fn push_candidate(
@@ -581,24 +791,63 @@ fn owning_file_node<'a>(index: &'a GraphIndex, id: &str) -> Option<&'a Node> {
     }
 }
 
+const MAX_ROUTES_PER_ARTIFACT: usize = 32;
+
 fn trusted_routes_for_assignments(
     assignments: &[PrimitiveAssignment],
     max_rounds: u8,
 ) -> BTreeSet<AllowedRoute> {
-    if max_rounds <= 1 {
+    if max_rounds <= 1 || assignments.len() <= 1 {
         return BTreeSet::new();
     }
 
     let mut routes = BTreeSet::new();
-    for source in assignments {
-        for destination in assignments {
-            if source.key == destination.key {
-                continue;
+    let n = assignments.len();
+    if n <= MAX_ROUTES_PER_ARTIFACT + 1 {
+        for source in assignments {
+            for destination in assignments {
+                if source.key == destination.key {
+                    continue;
+                }
+                routes.insert(AllowedRoute {
+                    from: source.key.clone(),
+                    to: destination.key.clone(),
+                });
             }
-            routes.insert(AllowedRoute {
-                from: source.key.clone(),
-                to: destination.key.clone(),
-            });
+        }
+        return routes;
+    }
+
+    for (idx, source) in assignments.iter().enumerate() {
+        let mut selected = HashSet::with_capacity(MAX_ROUTES_PER_ARTIFACT);
+        let mut try_add = |target_idx: usize| -> bool {
+            if selected.len() < MAX_ROUTES_PER_ARTIFACT
+                && target_idx != idx
+                && selected.insert(target_idx)
+            {
+                routes.insert(AllowedRoute {
+                    from: source.key.clone(),
+                    to: assignments[target_idx].key.clone(),
+                });
+            }
+            selected.len() >= MAX_ROUTES_PER_ARTIFACT
+        };
+
+        for offset in 1..=16 {
+            try_add((idx + offset) % n);
+        }
+        for offset in 1..=8 {
+            try_add((idx + n - (offset % n)) % n);
+        }
+        let mut chord = 32usize;
+        while chord < n {
+            try_add((idx + chord) % n);
+            chord = chord.saturating_mul(2);
+        }
+        for offset in 17..n {
+            if try_add((idx + offset) % n) {
+                break;
+            }
         }
     }
     routes

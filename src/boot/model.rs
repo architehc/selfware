@@ -265,8 +265,7 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
 /// - Other `lfm3-*` models default to `65_536` (64k)
 /// - `bonsai*` (`Ternary-Bonsai-2.5-27B-PTQ1_0`) defaults to `32_768` (32k `q8_0` KV < 8 GiB)
 /// - `inkling*` (`Inkling-2-Mini-GSQ-RCO-Q2_K_XL`) defaults to `32_768` (32k bounded SWA `LLAMA_ARG_SWA_FULL=0`)
-/// - `functiongemma*` aliases default to `32_768` (32k native context)
-/// - `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`) defaults to `8_192`
+/// - `functiongemma*` and `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`) default to `32_768` (32k native context)
 pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option<usize>) -> usize {
     if let Some(ctx) = configured_ctx.filter(|&c| c > 0) {
         return ctx;
@@ -288,7 +287,10 @@ pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option
         BONSAI_CTX_32K
     } else if lower.contains("inkling") {
         INKLING_CTX_32K
-    } else if lower.contains("functiongemma") {
+    } else if lower == "boot-assistant"
+        || lower.contains("boot-assistant")
+        || lower.contains("functiongemma")
+    {
         FUNCTIONGEMMA_CTX_32K
     } else {
         8_192
@@ -618,11 +620,13 @@ pub(crate) async fn ensure_llama_server_with_spec(
                 return Ok(expected_bin);
             }
             Some(spec) => {
-                eprintln!(
-                    "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
-                    bin_dir.display(),
-                    spec.archive_name
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
+                        bin_dir.display(),
+                        spec.archive_name
+                    );
+                }
             }
         }
     } else if legacy_root_bin.is_file() {
@@ -643,24 +647,30 @@ pub(crate) async fn ensure_llama_server_with_spec(
         Ok(installed) => Ok(installed),
         Err(err) => {
             if let Some(path_hit) = find_llama_server_in_path(path_env) {
-                eprintln!(
-                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); falling back to PATH binary {}.",
-                    path_hit.display()
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); falling back to PATH binary {}.",
+                        path_hit.display()
+                    );
+                }
                 return Ok(path_hit);
             }
             if is_usable_executable_file(&expected_bin) {
-                eprintln!(
-                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
-                    expected_bin.display()
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
+                        expected_bin.display()
+                    );
+                }
                 return Ok(expected_bin);
             }
             if is_usable_executable_file(&legacy_root_bin) {
-                eprintln!(
-                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
-                    legacy_root_bin.display()
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
+                        legacy_root_bin.display()
+                    );
+                }
                 return Ok(legacy_root_bin);
             }
             Err(err)
@@ -720,11 +730,13 @@ async fn download_verified_archive(
     use futures::StreamExt;
 
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    println!(
-        "  Downloading llama-server runtime {} ({} MB)...",
-        spec.archive_name,
-        spec.size_bytes / 1_000_000
-    );
+    if !crate::output::is_tui_active() {
+        println!(
+            "  Downloading llama-server runtime {} ({} MB)...",
+            spec.archive_name,
+            spec.size_bytes / 1_000_000
+        );
+    }
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(600));
     if spec
         .url
@@ -750,6 +762,7 @@ async fn download_verified_archive(
     }
     let (partial, mut file) = crate::session::checkpoint::create_atomic_temp_file(dest, 0o600)
         .with_context(|| format!("creating temporary archive beside {}", dest.display()))?;
+    let mut temp_guard = TempFileGuard::new(partial.clone());
     let download_result = async {
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
@@ -764,22 +777,17 @@ async fn download_verified_archive(
     }
     .await;
     drop(file);
-    if let Err(error) = download_result {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error);
-    }
+    download_result?;
     if sha256_file(&partial)? != spec.sha256 {
-        let _ = std::fs::remove_file(&partial);
         bail!(
             "downloaded llama-server archive {} failed sha256 verification (expected {})",
             spec.archive_name,
             spec.sha256
         );
     }
-    if let Err(error) = crate::session::checkpoint::replace_atomically(&partial, dest) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error).with_context(|| format!("moving {} into place", dest.display()));
-    }
+    crate::session::checkpoint::replace_atomically(&partial, dest)
+        .with_context(|| format!("moving {} into place", dest.display()))?;
+    temp_guard.disarm();
     Ok(())
 }
 
@@ -807,10 +815,12 @@ pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathB
         if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
             return Ok(path);
         }
-        eprintln!(
-            "  boot model at {} failed sha256 verification — deleting and re-downloading.",
-            path.display()
-        );
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+                path.display()
+            );
+        }
         std::fs::remove_file(&path)?;
     }
     let exe_dir = std::env::current_exe()
@@ -860,10 +870,12 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
         if meta.file_type().is_file() && verify_model_file(&path)? {
             return Ok(path);
         }
-        eprintln!(
-            "  boot model at {} failed sha256 verification — deleting and re-downloading.",
-            path.display()
-        );
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+                path.display()
+            );
+        }
         std::fs::remove_file(&path)?;
     }
     let lfm3_path = dir.join(LFM3_1GB_MODEL_FILE_NAME);
@@ -871,10 +883,12 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
         if meta.file_type().is_file() && verify_model_file(&lfm3_path)? {
             return Ok(lfm3_path);
         }
-        eprintln!(
-            "  boot model at {} failed sha256 verification — deleting and re-downloading.",
-            lfm3_path.display()
-        );
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+                lfm3_path.display()
+            );
+        }
         std::fs::remove_file(&lfm3_path)?;
     }
     if let Some(bundled) = find_bundled_model() {
@@ -1042,6 +1056,26 @@ pub fn format_download_preflight_banner(
     lines.join("\n")
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> Result<()> {
     use futures::StreamExt;
     use std::io::IsTerminal;
@@ -1059,10 +1093,12 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
         avail_disk_mb,
         disk_measured,
     );
-    println!(
-        "{}",
-        format_download_preflight_banner(spec, dest, &readiness)
-    );
+    if !crate::output::is_tui_active() {
+        println!(
+            "{}",
+            format_download_preflight_banner(spec, dest, &readiness)
+        );
+    }
     if readiness.disk_measured && !readiness.disk_ok {
         bail!(
             "insufficient disk space in {} to download {} (need {} MiB including temporary buffer, available {} MiB) — free disk space or set SELFWARE_BOOT_MODEL to an existing GGUF path",
@@ -1072,7 +1108,10 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
             readiness.available_disk_mb
         );
     }
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(3600));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(3600));
     if spec
         .url
         .trim_start()
@@ -1103,7 +1142,9 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
     }
     let (partial, mut file) = crate::session::checkpoint::create_atomic_temp_file(dest, 0o600)
         .with_context(|| format!("creating a temporary model beside {}", dest.display()))?;
-    let is_tty = std::io::stdout().is_terminal();
+    let mut temp_guard = TempFileGuard::new(partial.clone());
+    let tui_active = crate::output::is_tui_active();
+    let is_tty = !tui_active && std::io::stdout().is_terminal();
     let start_instant = std::time::Instant::now();
     let step_bytes = (spec.size_bytes / 10).max(16 * 1024 * 1024);
     let download_result = async {
@@ -1127,7 +1168,7 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
                     let _ = std::io::stdout().flush();
                     last_tty_update = std::time::Instant::now();
                 }
-            } else if downloaded >= next_report || downloaded == spec.size_bytes {
+            } else if !tui_active && (downloaded >= next_report || downloaded == spec.size_bytes) {
                 println!(
                     "{}",
                     format_download_progress_bar(downloaded, spec.size_bytes, elapsed)
@@ -1144,19 +1185,17 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
     }
     .await;
     drop(file);
-    if let Err(error) = download_result {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error);
+    download_result?;
+    crate::session::checkpoint::replace_atomically(&partial, dest)
+        .with_context(|| format!("moving {} into place", dest.display()))?;
+    temp_guard.disarm();
+    if !tui_active {
+        println!(
+            "  [PASS] Downloaded {} ({:.1} MiB) — verifying SHA256 integrity...",
+            spec.file_name,
+            spec.size_bytes as f64 / (1024.0 * 1024.0)
+        );
     }
-    if let Err(error) = crate::session::checkpoint::replace_atomically(&partial, dest) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error).with_context(|| format!("moving {} into place", dest.display()));
-    }
-    println!(
-        "  [PASS] Downloaded {} ({:.1} MiB) — verifying SHA256 integrity...",
-        spec.file_name,
-        spec.size_bytes as f64 / (1024.0 * 1024.0)
-    );
     Ok(())
 }
 
@@ -2091,6 +2130,15 @@ pub(crate) async fn is_boot_server_healthy_for_model(
     verify_boot_server_ready(&client, port, expected_model).await
 }
 
+pub(crate) async fn find_healthy_boot_server_port(expected_model: Option<&str>) -> Option<u16> {
+    for port in BOOT_PORT_RANGE {
+        if is_boot_server_healthy_for_model(port, expected_model).await {
+            return Some(port);
+        }
+    }
+    None
+}
+
 /// Fast health probe against a running local neural `llama-server` or
 /// in-process pure-Rust engine. Rejects both `StubHarness` and unrelated HTTP
 /// services that return a bare `{"status":"ok"}` without llama/native engine
@@ -2160,6 +2208,15 @@ fn background_native_server_slot() -> &'static std::sync::Mutex<Option<NativeBoo
 /// (`0` when inactive).
 pub fn native_boot_server_port() -> u16 {
     BACKGROUND_NATIVE_PORT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Return the actual effective context window (`handle.max_context()`) of the
+/// active in-process pure-Rust neural server, if one is running.
+pub fn active_native_boot_server_context() -> Option<usize> {
+    background_native_server_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
 }
 
 fn take_native_boot_server() -> Option<NativeBootServerGuard> {
@@ -3014,11 +3071,23 @@ pub(crate) fn should_use_in_process_rust_boot(
 /// Load a natively supported GGUF model in-process (on a blocking thread so the
 /// Tokio reactor stays responsive) and launch Selfware's pure-Rust OpenAI HTTP
 /// server on `127.0.0.1:<target_port>`, recording `EngineKind::InProcessRust`.
+#[allow(dead_code)]
 pub(crate) async fn spawn_native_boot_server(
     model_path: &Path,
     alias: &str,
     target_port: u16,
     effective_ctx: usize,
+) -> Result<String> {
+    spawn_native_boot_server_with_provenance(model_path, alias, target_port, effective_ctx, false)
+        .await
+}
+
+pub(crate) async fn spawn_native_boot_server_with_provenance(
+    model_path: &Path,
+    alias: &str,
+    target_port: u16,
+    effective_ctx: usize,
+    context_explicit: bool,
 ) -> Result<String> {
     shutdown_native_boot_server_async().await;
     let path_owned = model_path.to_path_buf();
@@ -3027,33 +3096,38 @@ pub(crate) async fn spawn_native_boot_server(
     let engine = tokio::task::spawn_blocking(move || -> Result<Box<dyn crate::engine::NativeCausalModel>> {
         let pf = crate::engine::inspect_gguf_file(&path_owned)?;
         match pf.architecture.trim().to_ascii_lowercase().as_str() {
-            "gemma3" => Ok(Box::new(crate::engine::NativeGemma3Engine::load_with_kv(
+            "gemma3" => Ok(Box::new(crate::engine::NativeGemma3Engine::load_with_kv_opts(
                 &path_owned,
                 effective_ctx,
                 kv_override,
+                context_explicit,
             )?)),
-            "lfm3" => Ok(Box::new(crate::engine::NativeLfm3Engine::load_with_kv(
+            "lfm3" => Ok(Box::new(crate::engine::NativeLfm3Engine::load_with_kv_opts(
                 &path_owned,
                 effective_ctx,
                 kv_override,
+                context_explicit,
             )?)),
-            "qwen35" => Ok(Box::new(crate::engine::NativeBonsaiEngine::load_with_kv(
+            "qwen35" => Ok(Box::new(crate::engine::NativeBonsaiEngine::load_with_kv_opts(
                 &path_owned,
                 effective_ctx,
                 kv_override,
+                context_explicit,
             )?)),
             "inkling2_loop" | "inkling2" => Ok(Box::new(
-                crate::engine::NativeInkling2Engine::load_with_kv(
+                crate::engine::NativeInkling2Engine::load_with_kv_opts(
                     &path_owned,
                     effective_ctx,
                     kv_override,
+                    context_explicit,
                 )?,
             )),
             "llama" | "qwen2" | "qwen3" | "mistral" => Ok(Box::new(
-                crate::engine::NativeLlamaEngine::load_with_kv(
+                crate::engine::NativeLlamaEngine::load_with_kv_opts(
                     &path_owned,
                     effective_ctx,
                     kv_override,
+                    context_explicit,
                 )?,
             )),
             other => bail!(
@@ -3064,6 +3138,15 @@ pub(crate) async fn spawn_native_boot_server(
     .await
     .context("in-process pure-Rust engine loader task panicked")??;
 
+    let actual_ctx = engine.max_context();
+    if actual_ctx < effective_ctx {
+        tracing::warn!(
+            alias = %alias,
+            requested_ctx = effective_ctx,
+            actual_ctx,
+            "In-process native boot server auto-capped context window to fit host RAM"
+        );
+    }
     let handle = crate::engine::spawn_native_openai_server_with_config(
         engine,
         "127.0.0.1",
@@ -3077,7 +3160,7 @@ pub(crate) async fn spawn_native_boot_server(
         *slot = Some(NativeBootServerGuard {
             handle,
             alias: alias.to_string(),
-            ctx_size: effective_ctx,
+            ctx_size: actual_ctx,
         });
     }
     BACKGROUND_NATIVE_PORT.store(bound_port, std::sync::atomic::Ordering::SeqCst);
@@ -3112,6 +3195,22 @@ pub async fn ensure_background_boot_server_for_model_with_context(
     model_id: Option<&str>,
     ctx_size: Option<usize>,
 ) -> Result<String> {
+    let env_explicit = std::env::var("SELFWARE_CONTEXT_LENGTH")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    ensure_background_boot_server_for_model_with_context_provenance(
+        model_id,
+        ctx_size,
+        env_explicit,
+    )
+    .await
+}
+
+pub async fn ensure_background_boot_server_for_model_with_context_provenance(
+    model_id: Option<&str>,
+    ctx_size: Option<usize>,
+    context_explicit: bool,
+) -> Result<String> {
     let target_ctx = resolve_boot_model_context(model_id, ctx_size);
     let requested_alias = model_id.map(str::trim).filter(|s| !s.is_empty());
     let force_native = env_flag_enabled("SELFWARE_NATIVE_ENGINE");
@@ -3131,7 +3230,8 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !native_alias.eq_ignore_ascii_case(req));
-            let ctx_mismatch = native_ctx != target_ctx;
+            let ctx_mismatch =
+                (requested_alias.is_some() || ctx_size.is_some()) && native_ctx != target_ctx;
             if !alias_mismatch && !ctx_mismatch {
                 set_active_boot_server_kind(Some(crate::engine::EngineKind::InProcessRust));
                 return Ok(format!("http://127.0.0.1:{}/v1", native_port));
@@ -3150,7 +3250,8 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         if !force_native && is_boot_server_healthy_for_model(guard_port, Some(&guard_alias)).await {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !guard_alias.eq_ignore_ascii_case(req));
-            let ctx_mismatch = guard_ctx != target_ctx;
+            let ctx_mismatch =
+                (requested_alias.is_some() || ctx_size.is_some()) && guard_ctx != target_ctx;
             if !alias_mismatch && !ctx_mismatch {
                 return Ok(format!("http://127.0.0.1:{}/v1", guard_port));
             }
@@ -3213,8 +3314,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             has_external_llama,
             arch_supported,
         ) {
-            let base_url =
-                spawn_native_boot_server(&model_path, alias, target_port, effective_ctx).await?;
+            let base_url = spawn_native_boot_server_with_provenance(
+                &model_path,
+                alias,
+                target_port,
+                effective_ctx,
+                context_explicit,
+            )
+            .await?;
             return Ok((base_url, crate::engine::EngineKind::InProcessRust));
         }
 
@@ -3244,9 +3351,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             let bin = match bin_res {
                 Ok(bin) => bin,
                 Err(_) if arch_supported => {
-                    let base_url =
-                        spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
-                            .await?;
+                    let base_url = spawn_native_boot_server_with_provenance(
+                        &model_path,
+                        alias,
+                        target_port,
+                        effective_ctx,
+                        context_explicit,
+                    )
+                    .await?;
                     return Ok((base_url, crate::engine::EngineKind::InProcessRust));
                 }
                 Err(err) => return Err(err),
@@ -3267,9 +3379,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             let bin = match ensure_llama_server(&boot_dir()).await {
                 Ok(bin) => bin,
                 Err(_) if arch_supported => {
-                    let base_url =
-                        spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
-                            .await?;
+                    let base_url = spawn_native_boot_server_with_provenance(
+                        &model_path,
+                        alias,
+                        target_port,
+                        effective_ctx,
+                        context_explicit,
+                    )
+                    .await?;
                     return Ok((base_url, crate::engine::EngineKind::InProcessRust));
                 }
                 Err(err) => return Err(err),
@@ -3296,9 +3413,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         {
             Ok(guard) => guard,
             Err(_) if arch_supported => {
-                let base_url =
-                    spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
-                        .await?;
+                let base_url = spawn_native_boot_server_with_provenance(
+                    &model_path,
+                    alias,
+                    target_port,
+                    effective_ctx,
+                    context_explicit,
+                )
+                .await?;
                 return Ok((base_url, crate::engine::EngineKind::InProcessRust));
             }
             Err(err) => return Err(err),

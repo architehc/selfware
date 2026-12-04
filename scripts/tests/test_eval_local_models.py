@@ -505,6 +505,77 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
                 self.assertEqual(saved["tier3_bonsai_2_5_27b_ptq1"]["status"], "not_run")
                 self.assertEqual(saved["tier4_inkling_2_mini_q2k_xl"]["status"], "not_run")
 
+    def test_functiongemma_parser_parity_whitespace_keys_escapes_and_multiline(self) -> None:
+        # 1. Whitespace before `{` (both space and newline+indent)
+        ws_calls = self.mod.parse_all_functiongemma_calls(
+            "<start_function_call>call:file_read {path:<escape>src/lib.rs<escape>}<end_function_call>\n"
+            "call:file_read\n  {path:<escape>Cargo.toml<escape>}\n<end_function_call>"
+        )
+        self.assertEqual(
+            ws_calls,
+            [("file_read", {"path": "src/lib.rs"}), ("file_read", {"path": "Cargo.toml"})],
+        )
+
+        # 2. Empty args, nested objects/arrays, booleans, None/null, numbers
+        rich_calls = self.mod.parse_all_functiongemma_calls(
+            "<start_function_call>call:git_status {}<end_function_call>"
+            "<start_function_call>call:complex{flag:True,off:False,empty:None,n:null,arr:[1,2,{k:<escape>v<escape>}]}<end_function_call>"
+        )
+        self.assertEqual(
+            rich_calls,
+            [
+                ("git_status", {}),
+                ("complex", {"flag": True, "off": False, "empty": None, "n": None, "arr": [1, 2, {"k": "v"}]}),
+            ],
+        )
+
+        # 3. Quoted non-identifier keys, `\u003cescape\u003e` round-trip, and raw control chars in "..."
+        escaped_calls = self.mod.parse_all_functiongemma_calls(
+            '<start_function_call>call:custom_tool{"k with space":"v1",<escape>a:b<escape>:true,'
+            'payload:"before \\u003cescape\\u003e after",multiline:"line1\nline2\tok"}<end_function_call>'
+        )
+        self.assertEqual(
+            escaped_calls,
+            [
+                (
+                    "custom_tool",
+                    {
+                        "k with space": "v1",
+                        "a:b": True,
+                        "payload": "before <escape> after",
+                        "multiline": "line1\nline2\tok",
+                    },
+                )
+            ],
+        )
+
+        # 4. Truncated first call before valid second call + escaped quotes/backslashes
+        recovery_calls = self.mod.parse_all_functiongemma_calls(
+            '<start_function_call>call:broken {a:1\n'
+            '<start_function_call>call:file_write{path:"C:\\\\tmp\\\\a.txt",note:"say \\"hi\\""}<end_function_call>'
+        )
+        self.assertEqual(
+            recovery_calls,
+            [("file_write", {"path": "C:\\tmp\\a.txt", "note": 'say "hi"'})],
+        )
+
+        # 5. Backslash before raw control characters (< 0x20, e.g. shell line continuation)
+        for raw_ws in ("\n", "\r", "\t", "\x00", "\x0b", "\x1f"):
+            cont_call = f'<start_function_call>call:shell_exec{{command:"echo \\{raw_ws}hello"}}<end_function_call>'
+            self.assertEqual(
+                self.mod.parse_all_functiongemma_calls(cont_call),
+                [("shell_exec", {"command": f"echo \\{raw_ws}hello"})],
+            )
+
+        # 6. Raw ASCII control character (< 0x20) inside "..." and invalid escape rejection
+        ctrl_call = '<start_function_call>call:shell_exec{command:"a\x0bb"}<end_function_call>'
+        self.assertEqual(
+            self.mod.parse_all_functiongemma_calls(ctrl_call),
+            [("shell_exec", {"command": "a\x0bb"})],
+        )
+        invalid_esc = '<start_function_call>call:shell_exec{command:"echo \\h"}<end_function_call>'
+        self.assertEqual(self.mod.parse_all_functiongemma_calls(invalid_esc), [])
+
 
 if __name__ == "__main__":
     unittest.main()

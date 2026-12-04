@@ -290,3 +290,76 @@ async fn resume_continues_turn_artifact_numbering() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn resume_preserves_over_80_messages_within_context_budget_and_populates_work_ledger() {
+    let fake_home = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["HOME"]);
+    env.set("HOME", fake_home.path().as_os_str());
+
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let endpoint = format!("{}/v1", server.url());
+
+    let mut prior = Agent::new(crate::test_support::mock_agent_config(&endpoint))
+        .await
+        .unwrap();
+    prior.messages = vec![
+        Message::system("system prompt".to_string()),
+        Message::user("Audit 90 steps without losing history".to_string()),
+    ];
+    let mut read_call = Message::assistant(String::new());
+    read_call.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: "call_resume_1".to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "file_read".to_string(),
+            arguments: r#"{"path":"src/resumed_target.rs"}"#.to_string(),
+        },
+    }]);
+    prior.messages.push(read_call);
+    prior.messages.push(Message::tool(
+        r#"{"content":"pub fn survived_resume() -> bool { true }\n","total_lines":1}"#.to_string(),
+        "call_resume_1".to_string(),
+    ));
+    for i in 0..45 {
+        prior
+            .messages
+            .push(Message::assistant(format!("step {i} observation")));
+        prior
+            .messages
+            .push(Message::user(format!("continue step {i}")));
+    }
+    let expected_len = prior.messages.len();
+    assert!(
+        expected_len > 90,
+        "precondition: >80 messages ({expected_len})"
+    );
+
+    let checkpoint = prior.to_checkpoint("resume-90-msgs", "Audit 90 steps without losing history");
+    save_under_fake_home(fake_home.path(), &checkpoint);
+
+    let resumed = Agent::resume(
+        crate::test_support::mock_agent_config(&endpoint),
+        "resume-90-msgs",
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        resumed.messages.len(),
+        expected_len,
+        "resume within max_context_tokens must not run micro_compact at >80 messages"
+    );
+    assert!(
+        !resumed
+            .messages
+            .iter()
+            .any(|m| m.content.text().contains("[MICRO-COMPACT")),
+        "no micro_compact banner should be injected when history fits budget"
+    );
+    let ledger = resumed.compressor.work_ledger();
+    assert_eq!(ledger.files().len(), 1);
+    assert_eq!(ledger.files()[0].path, "src/resumed_target.rs");
+
+    server.stop().await;
+}

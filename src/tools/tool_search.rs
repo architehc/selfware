@@ -29,6 +29,15 @@ pub trait ToolSearchable: Send + Sync {
     /// Search for tools matching the query string.
     /// Returns up to `limit` matching tool names.
     fn search(&self, query: &str, limit: usize) -> Vec<ToolSearchResult>;
+
+    /// Search for tools matching `query`, returning up to `limit` results alongside
+    /// the total un-truncated match count so callers can report `truncated` honestly.
+    fn search_with_total(&self, query: &str, limit: usize) -> (Vec<ToolSearchResult>, usize) {
+        let all = self.search(query, usize::MAX);
+        let total = all.len();
+        let bounded = all.into_iter().take(limit).collect();
+        (bounded, total)
+    }
 }
 
 /// Result of a tool search.
@@ -162,7 +171,7 @@ impl Tool for ToolSearchTool {
             .clamp(1, 20);
 
         let index = self.index.read().unwrap_or_else(|e| e.into_inner());
-        let results = index.search(query, limit);
+        let (results, total_matches) = index.search_with_total(query, limit);
         drop(index);
 
         let found_tools: Vec<Value> = results
@@ -179,6 +188,7 @@ impl Tool for ToolSearchTool {
             .collect();
 
         let count = found_tools.len();
+        let truncated = total_matches > count;
         if count == 0 {
             // An empty match is not a success — report it as such and steer the
             // model away from re-running the identical query in a loop.
@@ -186,6 +196,8 @@ impl Tool for ToolSearchTool {
                 "success": false,
                 "found_tools": [],
                 "count": 0,
+                "total_matches": total_matches,
+                "truncated": truncated,
                 "query": query,
                 "note": format!(
                     "No tools matched '{}'. Try different keywords, or proceed with \
@@ -195,12 +207,24 @@ impl Tool for ToolSearchTool {
             }));
         }
 
+        let note = if truncated {
+            format!(
+                "Showing {} of {} matching tools (increase `limit` up to 20 or refine `query` to see more). \
+                 These tools are now available for use in this session.",
+                count, total_matches
+            )
+        } else {
+            "These tools are now available for use in this session.".to_string()
+        };
+
         Ok(json!({
             "success": true,
             "found_tools": found_tools,
             "count": count,
+            "total_matches": total_matches,
+            "truncated": truncated,
             "query": query,
-            "note": "These tools are now available for use in this session."
+            "note": note
         }))
     }
 }
@@ -262,6 +286,8 @@ pub fn categorize_tool(name: &str) -> &'static str {
         "computer_control"
     } else if name == "shell_exec" || name == "pty_shell" {
         "shell"
+    } else if name == "subagent" {
+        "orchestration"
     } else if name.starts_with("grep_") || name.starts_with("glob_") || name.starts_with("symbol_")
     {
         "search"

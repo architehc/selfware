@@ -2990,6 +2990,14 @@ pub(crate) fn tool_call_is_observational(name: &str, args_str: &str) -> bool {
                     .map(shell_command_is_observational)
             })
             .unwrap_or(false),
+        "subagent" => serde_json::from_str::<Value>(args_str)
+            .ok()
+            .and_then(|args| {
+                args.get("action")
+                    .and_then(|value| value.as_str())
+                    .map(|a| matches!(a.trim(), "list" | "status" | "logs"))
+            })
+            .unwrap_or(false),
         _ => false,
     }
 }

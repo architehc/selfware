@@ -84,10 +84,28 @@ RULES:
     )
 }
 
+fn format_micro_target_block(path: &Path, content: &str) -> String {
+    let numbered: String = content
+        .lines()
+        .enumerate()
+        .map(|(i, line)| format!("{:3}| {}\n", i + 1, line))
+        .collect();
+    format!("\n=== {} ===\n{}", path.display(), numbered)
+}
+
 /// Filter and limit mutation targets for micro mode
-/// Returns the smallest files first, limited by MICRO_MAX_FILES
+/// Returns the smallest files first, limited by `MICRO_MAX_FILES` and measured
+/// token budget (`MICRO_MAX_CONTEXT_TOKENS`).
 pub fn select_micro_targets(all_targets: &[PathBuf], repo_root: &Path) -> Vec<(PathBuf, String)> {
-    let files_with_content: Vec<(PathBuf, usize, String)> = all_targets
+    select_micro_targets_with_budget(all_targets, repo_root, MICRO_MAX_CONTEXT_TOKENS)
+}
+
+pub fn select_micro_targets_with_budget(
+    all_targets: &[PathBuf],
+    repo_root: &Path,
+    token_budget: usize,
+) -> Vec<(PathBuf, String)> {
+    let files_with_content: Vec<(PathBuf, usize, usize, String)> = all_targets
         .iter()
         .filter_map(|p| {
             let rel = if p.is_absolute() {
@@ -105,28 +123,24 @@ pub fn select_micro_targets(all_targets: &[PathBuf], repo_root: &Path) -> Vec<(P
             }
             let full_path = repo_root.join(rel);
             let content = crate::evolve::graph::read_broad_discovery_utf8(&full_path).ok()?;
+            let rendered = format_micro_target_block(p, &content);
+            let tokens = crate::token_count::estimate_content_tokens(&rendered);
             let size = content.len();
-            Some((p.clone(), size, content))
+            Some((p.clone(), tokens, size, content))
         })
         .collect();
 
-    // Sort by size (smallest first)
+    // Sort by measured rendered token count (breaking ties by byte length)
     let mut files_sorted = files_with_content;
-    files_sorted.sort_by_key(|(_, size, _)| *size);
+    files_sorted.sort_by_key(|(_, tokens, size, _)| (*tokens, *size));
 
-    // Take top N smallest files that fit in measured token + char budget (AGENTS.md Rule 4)
     let mut selected = Vec::new();
-    let mut total_chars = 0usize;
     let mut total_tokens = 0usize;
 
-    for (path, _size, content) in files_sorted.into_iter().take(MICRO_MAX_FILES) {
-        let tokens = crate::token_count::estimate_content_tokens(&content);
-        if total_chars + content.len() > MICRO_MAX_CONTEXT_CHARS
-            || total_tokens + tokens > MICRO_MAX_CONTEXT_TOKENS
-        {
+    for (path, tokens, _size, content) in files_sorted.into_iter().take(MICRO_MAX_FILES) {
+        if total_tokens.saturating_add(tokens) > token_budget {
             break;
         }
-        total_chars += content.len();
         total_tokens += tokens;
         selected.push((path, content));
     }
@@ -134,21 +148,12 @@ pub fn select_micro_targets(all_targets: &[PathBuf], repo_root: &Path) -> Vec<(P
     selected
 }
 
-/// Build micro-mode context with aggressive truncation
+/// Build micro-mode context with measured line-numbered formatting.
 pub fn build_micro_context(targets: &[(PathBuf, String)]) -> String {
-    let mut context = String::with_capacity(MICRO_MAX_CONTEXT_CHARS);
-
+    let mut context = String::new();
     for (path, content) in targets {
-        // Add line numbers for reference
-        let numbered: String = content
-            .lines()
-            .enumerate()
-            .map(|(i, line)| format!("{:3}| {}\n", i + 1, line))
-            .collect();
-
-        context.push_str(&format!("\n=== {} ===\n{}", path.display(), numbered));
+        context.push_str(&format_micro_target_block(path, content));
     }
-
     context
 }
 

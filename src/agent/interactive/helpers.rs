@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::agent::{PendingMessage, PendingMessageOrigin};
+use crate::input::paste::{find_chip_at_backspace, PasteStore};
 
 /// Check if input is an exit command (shared with the TUI and multi-chat
 /// loops — see [`crate::input::command_registry::is_exit_command`]).
@@ -90,6 +91,9 @@ pub(crate) fn repl_help_rows() -> Vec<String> {
                 "/explain <path>     Explain code in a file",
                 "/plan <task>        Plan with read-only tools",
                 "/execute, /modify   Run / discard the plan",
+                "/orchestrate <task> Orchestrate with subagents",
+                "/subagent <cmd>     Manage live subagents",
+                "/agents             List subagents and roster",
                 "/swarm <task>       Run a task with the dev swarm",
                 "/queue <msg>        Queue a message for later",
             ],
@@ -144,6 +148,9 @@ pub(crate) fn repl_help_rows() -> Vec<String> {
 /// `/mode yolo` and `/analyze` are commands; `/tmp/foo.rs` and `/` are not
 /// (a second `/` before any whitespace means it's a path).
 pub(crate) fn looks_like_slash_command(input: &str) -> bool {
+    if input.contains(['\n', '\r']) {
+        return false;
+    }
     let Some(rest) = input.strip_prefix('/') else {
         return false;
     };
@@ -384,6 +391,7 @@ pub(crate) struct ListenerInputState {
     input_buf: String,
     showing_prompt: bool,
     trapped_during_pause: u64,
+    paste_store: PasteStore,
 }
 
 impl ListenerInputState {
@@ -422,18 +430,32 @@ impl ListenerInputState {
                 if *code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
                     return ListenerAction::Cancel(CancelNotice::CtrlC);
                 }
-                if (*code == KeyCode::Char('j') || *code == KeyCode::Char('m'))
-                    && modifiers.contains(KeyModifiers::CONTROL)
-                {
+                if *code == KeyCode::Char('m') && modifiers.contains(KeyModifiers::CONTROL) {
                     if prompt_owns_input {
                         self.trapped_during_pause += 1;
                         return ListenerAction::Trapped;
                     }
                     return self.on_enter();
                 }
+                if *code == KeyCode::Char('j') && modifiers.contains(KeyModifiers::CONTROL) {
+                    if prompt_owns_input {
+                        self.trapped_during_pause += 1;
+                        return ListenerAction::Trapped;
+                    }
+                    self.showing_prompt = true;
+                    self.input_buf.push('\n');
+                    return ListenerAction::RenderPrompt;
+                }
                 if prompt_owns_input {
                     self.trapped_during_pause += 1;
                     return ListenerAction::Trapped;
+                }
+                if *code == KeyCode::Enter
+                    && modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.showing_prompt = true;
+                    self.input_buf.push('\n');
+                    return ListenerAction::RenderPrompt;
                 }
                 if modifiers.contains(KeyModifiers::CONTROL)
                     || modifiers.contains(KeyModifiers::ALT)
@@ -443,8 +465,19 @@ impl ListenerInputState {
                 match code {
                     KeyCode::Enter => self.on_enter(),
                     KeyCode::Backspace => {
-                        if self.input_buf.pop().is_some() {
+                        let deleted = if let Some((start, end)) = find_chip_at_backspace(
+                            &self.input_buf,
+                            self.input_buf.len(),
+                            &self.paste_store,
+                        ) {
+                            self.input_buf.drain(start..end);
+                            true
+                        } else {
+                            self.input_buf.pop().is_some()
+                        };
+                        if deleted {
                             if self.input_buf.is_empty() {
+                                self.paste_store.clear();
                                 self.showing_prompt = false;
                                 ListenerAction::ClearPrompt
                             } else {
@@ -467,8 +500,16 @@ impl ListenerInputState {
                     self.trapped_during_pause += 1;
                     return ListenerAction::Trapped;
                 }
+                let insertion = self.paste_store.ingest_paste(text);
+                let Some(inserted) = insertion.as_insert_text() else {
+                    return if self.showing_prompt {
+                        ListenerAction::RenderPrompt
+                    } else {
+                        ListenerAction::None
+                    };
+                };
                 self.showing_prompt = true;
-                self.input_buf.push_str(text);
+                self.input_buf.push_str(inserted);
                 ListenerAction::RenderPrompt
             }
             _ => ListenerAction::None,
@@ -484,14 +525,24 @@ impl ListenerInputState {
         if self.input_buf.is_empty() {
             return ListenerAction::None;
         }
-        let msg = strip_trailing_submission_newlines(&self.input_buf).to_string();
+        let raw = strip_trailing_submission_newlines(&self.input_buf).to_string();
+        if is_effectively_empty_message(&raw) {
+            self.input_buf.clear();
+            self.paste_store.clear();
+            self.showing_prompt = false;
+            return ListenerAction::ClearPrompt;
+        }
+        if self.paste_store.is_empty() && is_exit_command(raw.trim()) {
+            // Buffer dismissal happens in `apply`, which owns the visible line.
+            return ListenerAction::Cancel(CancelNotice::ExitCommand);
+        }
+        let msg = self.paste_store.expand_and_clear(&raw);
         if is_effectively_empty_message(&msg) {
             self.input_buf.clear();
             self.showing_prompt = false;
             return ListenerAction::ClearPrompt;
         }
         if is_exit_command(msg.trim()) {
-            // Buffer dismissal happens in `apply`, which owns the visible line.
             return ListenerAction::Cancel(CancelNotice::ExitCommand);
         }
         self.input_buf.clear();
@@ -513,6 +564,7 @@ impl ListenerInputState {
 
     /// Load a queued message back into the edit buffer (Up-arrow recall).
     pub(crate) fn load_buffer(&mut self, content: String) {
+        self.paste_store.clear();
         self.input_buf = content;
         self.showing_prompt = true;
     }
@@ -520,6 +572,7 @@ impl ListenerInputState {
     /// Clear the buffer and the prompt-display flag (after cancel).
     fn dismiss(&mut self) {
         self.input_buf.clear();
+        self.paste_store.clear();
         self.showing_prompt = false;
     }
 
@@ -538,6 +591,10 @@ pub(crate) trait InputEventSource {
     fn read_event(&mut self) -> std::io::Result<crossterm::event::Event>;
     /// Enter/leave raw mode around event reads (no-op for scripted sources).
     fn set_raw_mode(&mut self, enable: bool) -> std::io::Result<()>;
+    /// Enable/disable terminal bracketed paste (`2004h`/`2004l`; default no-op for scripted sources).
+    fn set_bracketed_paste(&mut self, _enable: bool) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) struct CrosstermEventSource;
@@ -560,34 +617,75 @@ impl InputEventSource for CrosstermEventSource {
             crossterm::terminal::disable_raw_mode()
         }
     }
+
+    fn set_bracketed_paste(&mut self, enable: bool) -> std::io::Result<()> {
+        use std::io::IsTerminal;
+        let mut stdout = std::io::stdout();
+        if !stdout.is_terminal() {
+            return Ok(());
+        }
+        if enable {
+            crossterm::execute!(stdout, crossterm::event::EnableBracketedPaste)
+        } else {
+            crossterm::execute!(stdout, crossterm::event::DisableBracketedPaste)
+        }
+    }
 }
 
 /// Re-enable output post-processing (`OPOST | ONLCR`) after crossterm's raw
 /// mode, which turns it off along with input processing. Without it every
 /// plain `\n` printed while the ESC listener runs moves down without
 /// returning to column 0, so task output "staircases" across the terminal
-/// (UX field test, 0.9.0). Input stays raw: keys are still read one at a
-/// time and Ctrl+C still arrives as a key event. Termios is per terminal
-/// device, so setting it on stdout covers the tty crossterm reads from.
-/// `disable_raw_mode` restores the saved original settings as before.
-fn keep_output_newlines() {
+/// (UX field test, 0.9.0).
+///
+/// When stdout is piped (`selfware -p ... | tee log.txt`), crossterm opens
+/// `/dev/tty` for raw mode, so checking only `stdout().is_terminal()` missed
+/// the controlling terminal and left stderr/tty output staircasing. We probe
+/// `STDOUT_FILENO`, `STDERR_FILENO`, and `/dev/tty` so `OPOST | ONLCR` holds
+/// on whichever terminal device is attached.
+pub(crate) fn keep_tty_output_newlines() {
     #[cfg(unix)]
     {
         use std::io::IsTerminal;
-        if !std::io::stdout().is_terminal() {
-            return;
-        }
-        // SAFETY: tcgetattr/tcsetattr on the process's own stdout fd with a
-        // zero-initialised termios that tcgetattr fills before it is read.
-        unsafe {
-            let fd = libc::STDOUT_FILENO;
+
+        unsafe fn enable_opost_on_fd(fd: libc::c_int) -> bool {
             let mut term: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(fd, &mut term) == 0 {
                 term.c_oflag |= libc::OPOST | libc::ONLCR;
-                let _ = libc::tcsetattr(fd, libc::TCSANOW, &term);
+                libc::tcsetattr(fd, libc::TCSANOW, &term) == 0
+            } else {
+                false
+            }
+        }
+
+        let mut applied = false;
+        if std::io::stdout().is_terminal() {
+            // SAFETY: tcgetattr/tcsetattr on STDOUT_FILENO with zeroed termios.
+            applied |= unsafe { enable_opost_on_fd(libc::STDOUT_FILENO) };
+        }
+        if std::io::stderr().is_terminal() {
+            // SAFETY: tcgetattr/tcsetattr on STDERR_FILENO with zeroed termios.
+            applied |= unsafe { enable_opost_on_fd(libc::STDERR_FILENO) };
+        }
+        if !applied {
+            // SAFETY: `/dev/tty` is a static NUL-terminated path; opened with
+            // O_NOCTTY | O_CLOEXEC and closed immediately after termios update.
+            unsafe {
+                let tty_fd = libc::open(
+                    c"/dev/tty".as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+                );
+                if tty_fd >= 0 {
+                    let _ = enable_opost_on_fd(tty_fd);
+                    let _ = libc::close(tty_fd);
+                }
             }
         }
     }
+}
+
+fn keep_output_newlines() {
+    keep_tty_output_newlines();
 }
 
 /// The listener loop, generic over the event source. Owns the input stream
@@ -606,6 +704,14 @@ pub(crate) struct EscListenerLoop<S: InputEventSource> {
     /// Lifetime count of events discarded during prompt handoffs — returned
     /// from [`run`](Self::run) for tests and diagnostics.
     total_trapped: u64,
+    /// Tracks whether raw mode + bracketed paste are currently active on `source`.
+    raw_active: bool,
+}
+
+impl<S: InputEventSource> Drop for EscListenerLoop<S> {
+    fn drop(&mut self) {
+        self.deactivate_terminal();
+    }
 }
 
 impl<S: InputEventSource> EscListenerLoop<S> {
@@ -626,6 +732,24 @@ impl<S: InputEventSource> EscListenerLoop<S> {
             stop,
             queued,
             total_trapped: 0,
+            raw_active: false,
+        }
+    }
+
+    fn activate_terminal(&mut self) -> std::io::Result<()> {
+        if !self.raw_active {
+            self.source.set_raw_mode(true)?;
+            let _ = self.source.set_bracketed_paste(true);
+            self.raw_active = true;
+        }
+        Ok(())
+    }
+
+    fn deactivate_terminal(&mut self) {
+        if self.raw_active {
+            let _ = self.source.set_bracketed_paste(false);
+            let _ = self.source.set_raw_mode(false);
+            self.raw_active = false;
         }
     }
 
@@ -649,6 +773,7 @@ impl<S: InputEventSource> EscListenerLoop<S> {
                 // the prompt closes — the prompt then owns it atomically.
                 if !self.pause_ack.load(Ordering::Acquire) {
                     let cancel = self.drain_trapped_events();
+                    self.deactivate_terminal();
                     let trapped = self.state.take_trapped_count();
                     if trapped > 0 {
                         self.total_trapped += trapped;
@@ -671,7 +796,7 @@ impl<S: InputEventSource> EscListenerLoop<S> {
             }
             self.pause_ack.store(false, Ordering::Release);
 
-            if self.source.set_raw_mode(true).is_err() {
+            if self.activate_terminal().is_err() {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -681,12 +806,10 @@ impl<S: InputEventSource> EscListenerLoop<S> {
                 Ok(true) => Some(self.source.read_event()),
                 Ok(false) => None,
                 Err(_) => {
-                    let _ = self.source.set_raw_mode(false);
+                    self.deactivate_terminal();
                     break;
                 }
             };
-
-            let _ = self.source.set_raw_mode(false);
 
             if let Some(read_result) = event_result {
                 match read_result {
@@ -725,7 +848,7 @@ impl<S: InputEventSource> EscListenerLoop<S> {
         }
 
         self.pause_ack.store(false, Ordering::Release);
-        let _ = self.source.set_raw_mode(false);
+        self.deactivate_terminal();
         self.total_trapped
     }
 

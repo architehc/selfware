@@ -993,7 +993,7 @@ pub fn builtin_profiles() -> Vec<ModelDefaultsProfile> {
         ModelDefaultsProfile {
             name: "functiongemma",
             pattern: "*functiongemma*",
-            native_function_calling: Some(false),
+            native_function_calling: Some(true),
             streaming: Some(true),
             temperature: Some(0.1),
             max_tokens: Some(4_096),
@@ -1011,7 +1011,7 @@ pub fn builtin_profiles() -> Vec<ModelDefaultsProfile> {
         ModelDefaultsProfile {
             name: "functiongemma",
             pattern: "boot-assistant",
-            native_function_calling: Some(false),
+            native_function_calling: Some(true),
             streaming: Some(true),
             temperature: Some(0.1),
             max_tokens: Some(4_096),
@@ -1445,3 +1445,20 @@ impl UserExplicitFields {
 #[cfg(test)]
 #[path = "../../tests/unit/config/model_profiles/model_profiles_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod functiongemma_profile_tests {
+    use super::*;
+
+    #[test]
+    fn functiongemma_and_boot_assistant_profiles_enable_native_fc_and_low_temp() {
+        for model_id in ["boot-assistant", "functiongemma-270m-it-UD-Q6_K_XL.gguf"] {
+            let profile = match_profile(model_id).expect("FunctionGemma profile should match");
+            assert_eq!(profile.name, "functiongemma");
+            assert_eq!(profile.native_function_calling, Some(true));
+            assert_eq!(profile.temperature, Some(0.1));
+            assert_eq!(profile.max_tokens, Some(4_096));
+            assert_eq!(profile.context_length, Some(32_768));
+        }
+    }
+}

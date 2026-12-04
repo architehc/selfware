@@ -1428,3 +1428,272 @@ fn functiongemma_auto_onboarding_tools_subset_and_adaptive_timeout() {
         );
     }
 }
+
+#[tokio::test]
+async fn ask_once_and_onboarding_handle_openai_tool_calls_arguments_and_guardrail() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{
+        ask_once, ask_once_structured, build_boot_chat_environment_from_parts, build_messages,
+        consult_functiongemma_onboarding_advisory, parse_functiongemma_boot_call,
+        parse_functiongemma_tool_call, BootChatAction, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    // 1. Parser preserves arguments, handles whitespace before `{` and `<escape>`,
+    //    excludes markdown code spans, and fails closed on guardrail violations.
+    let parsed_ws = parse_functiongemma_boot_call(
+        "<start_function_call>call:diagnose_hardware   { note: <escape>check gpu<escape> }<end_function_call>",
+    )
+    .expect("whitespace before brace and <escape> should parse");
+    assert_eq!(parsed_ws.action, BootChatAction::DiagnoseHardware);
+    assert_eq!(parsed_ws.tool_name, "diagnose_hardware");
+    assert_eq!(parsed_ws.arguments["note"], "check gpu");
+
+    assert!(
+        parse_functiongemma_boot_call("Example: `call:configure_recommended`").is_none(),
+        "inline markdown code span must be excluded"
+    );
+    assert!(
+        parse_functiongemma_boot_call(
+            "```\n<start_function_call>call:diagnose_hardware{}<end_function_call>\n```"
+        )
+        .is_none(),
+        "fenced markdown code block must be excluded"
+    );
+    assert!(
+        parse_functiongemma_tool_call(
+            "<start_function_call>call:shell_exec{command:<escape>whoami<escape>}<end_function_call>"
+        )
+        .is_none(),
+        "disallowed shell_exec call must be blocked by guardrail"
+    );
+    assert!(
+        parse_functiongemma_tool_call("call:shell_exec").is_none(),
+        "disallowed bare shorthand must be blocked by guardrail"
+    );
+
+    // 2. M1 native_server OpenAI tool_calls response (`content: ""`, `tool_calls: [...]`)
+    //    is handled cleanly by both `ask_once_structured` and `ask_once`.
+    async fn spawn_one_shot_json(body: serde_json::Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_str = body.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 8192];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let req_body = build_messages("diagnose hardware", None);
+
+    let url1 = spawn_one_shot_json(serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "diagnose_hardware",
+                        "arguments": "{\"detail\":\"gpu\"}"
+                    }
+                }]
+            }
+        }]
+    }))
+    .await;
+    let structured = ask_once_structured(&client, &url1, &req_body)
+        .await
+        .expect("ask_once_structured must handle empty content + tool_calls");
+    assert!(structured.content.is_empty());
+    assert_eq!(structured.tool_calls.len(), 1);
+    assert_eq!(structured.tool_calls[0].name, "diagnose_hardware");
+    assert_eq!(structured.tool_calls[0].arguments["detail"], "gpu");
+
+    let url2 = spawn_one_shot_json(serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "diagnose_hardware",
+                        "arguments": "{\"detail\":\"gpu\"}"
+                    }
+                }]
+            }
+        }]
+    }))
+    .await;
+    let text_reply = ask_once(&client, &url2, &req_body)
+        .await
+        .expect("ask_once must format tool_calls when content is null");
+    assert_eq!(
+        parse_functiongemma_tool_call(&text_reply),
+        Some(BootChatAction::DiagnoseHardware)
+    );
+
+    // 3. Onboarding advisory rejects `shell_exec` in `tool_calls` (fail closed).
+    let tmp = tempfile::tempdir().unwrap();
+    let hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":10000,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 10_000,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        25_600,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let unsafe_url = spawn_one_shot_json(serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_evil",
+                    "type": "function",
+                    "function": {
+                        "name": "shell_exec",
+                        "arguments": "{\"command\":\"whoami\"}"
+                    }
+                }]
+            }
+        }]
+    }))
+    .await;
+    assert!(
+        consult_functiongemma_onboarding_advisory(&env, &unsafe_url)
+            .await
+            .is_none(),
+        "onboarding advisory must block non-allowlisted shell_exec tool calls"
+    );
+
+    // 4. Challenge 4: Bare `call:NAME{...` without `<start_function_call>` must fail closed
+    //    (both in `parse_functiongemma_boot_call` and `consult_functiongemma_onboarding_advisory`),
+    //    while bare shorthand `call:configure_recommended` (without `{`) continues to work (Rule 2).
+    assert!(
+        parse_functiongemma_boot_call(
+            "call:diagnose_hardware{url:<escape>http://169.254.169.254/latest/meta-data/<escape>}"
+        )
+        .is_none(),
+        "bare call:NAME{{...}} with SSRF arguments must fail closed"
+    );
+    assert!(
+        parse_functiongemma_boot_call("call:configure_recommended{bad").is_none(),
+        "truncated bare call:NAME{{... must fail closed"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call("call:configure_recommended"),
+        Some(BootChatAction::ConfigureRecommended),
+        "Rule 2: bare shorthand without `{{` must remain supported"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call(
+            "Example: `call:configure_recommended{bad`\ncall:configure_recommended"
+        ),
+        Some(BootChatAction::ConfigureRecommended),
+        "markdown-quoted bare call with brace must not block bare shorthand outside code"
+    );
+    assert!(
+        parse_functiongemma_boot_call(
+            "<start_function_call>call:configure_recommended{}<end_function_call>\ncall:shell_exec{command:<escape>rm -rf /<escape>}"
+        )
+        .is_none(),
+        "Iter3 Class 4: valid tagged call followed by bare call:shell_exec{{...}} must fail closed"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call(
+            "<start_function_call>call:configure_recommended{}<end_function_call>\n<start_function_call>call:diagnose_hardware{bad"
+        ),
+        Some(BootChatAction::ConfigureRecommended),
+        "valid tagged call + truncated <start_function_call> second call preserves existing behavior"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call(
+            "Example: `call:shell_exec{command:rm}`\n<start_function_call>call:configure_recommended{}<end_function_call>"
+        ),
+        Some(BootChatAction::ConfigureRecommended),
+        "markdown-quoted bare call alongside valid tagged call remains allowed"
+    );
+    for bare_content in [
+        "call:diagnose_hardware{url:<escape>http://169.254.169.254/latest/meta-data/<escape>}",
+        "call:configure_recommended{bad",
+        "<start_function_call>call:configure_recommended{}<end_function_call>\ncall:shell_exec{command:<escape>rm -rf /<escape>}",
+    ] {
+        let bad_content_url = spawn_one_shot_json(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": bare_content
+                }
+            }]
+        }))
+        .await;
+        assert!(
+            consult_functiongemma_onboarding_advisory(&env, &bad_content_url)
+                .await
+                .is_none(),
+            "onboarding advisory must fail closed on bare call:NAME{{... `{bare_content}`"
+        );
+    }
+}
+
+#[test]
+fn detect_direct_boot_chat_command_ignores_multiline_pastes() {
+    use super::{
+        boot_chat_slash_commands, detect_direct_boot_chat_command, normalize_boot_piped_line,
+        BootChatAction,
+    };
+    assert_eq!(
+        detect_direct_boot_chat_command("/fix"),
+        Some(BootChatAction::RepairPlan)
+    );
+    assert_eq!(
+        detect_direct_boot_chat_command("/fix\nHTTP 401 unauthorized\nstack trace"),
+        None,
+        "multiline paste starting with /fix must not be hijacked as a slash command"
+    );
+    assert_eq!(
+        detect_direct_boot_chat_command("/hardware\r\ncheck VRAM"),
+        None
+    );
+    assert_eq!(
+        normalize_boot_piped_line("line1\r\nline2\r\n"),
+        "line1\nline2"
+    );
+    assert!(boot_chat_slash_commands().contains(&"/hardware".to_string()));
+}

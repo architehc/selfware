@@ -341,6 +341,10 @@ impl Tool for ClarificationTool {
         {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        if std::io::stdout().is_terminal() {
+            let mut stdout = std::io::stdout();
+            let _ = crossterm::execute!(stdout, crossterm::event::DisableBracketedPaste);
+        }
         let _ = crossterm::terminal::disable_raw_mode();
         #[cfg(unix)]
         {
@@ -356,10 +360,10 @@ impl Tool for ClarificationTool {
         eprint!("  ❯ ");
         let _ = std::io::stderr().flush();
 
-        // Read on a joined, serialized OS thread that polls non-blockingly (`libc::poll` +
-        // 1-byte `libc::read` on Unix; `crossterm::event::poll` on Windows) WITHOUT ever
-        // locking `std::io::stdin()` (`StdinLock`), so timeout/cancel/shutdown joins
-        // within <= 50ms before `CLI_STDIN_READ_LOCK` drops or raw mode resumes.
+        // Read on a joined, serialized OS thread that polls non-blockingly (`crossterm::event::poll`
+        // for live TTYs on both Unix and Windows with bracketed paste; `libc::poll` + 1-byte
+        // `libc::read` for Unix non-TTY fds) WITHOUT locking `std::io::stdin()`, so
+        // timeout/cancel/shutdown joins within <= 50ms before `CLI_STDIN_READ_LOCK` drops.
         let reader_abort = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let reader_abort_thread = Arc::clone(&reader_abort);
@@ -370,7 +374,11 @@ impl Tool for ClarificationTool {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 #[cfg(unix)]
-                let res = read_line_polled_fd(libc::STDIN_FILENO, &reader_abort_thread);
+                let res = if std::io::stdin().is_terminal() {
+                    read_line_polled_crossterm(&reader_abort_thread)
+                } else {
+                    read_line_polled_fd(libc::STDIN_FILENO, &reader_abort_thread)
+                };
                 #[cfg(not(unix))]
                 let res = read_line_polled_crossterm(&reader_abort_thread);
                 let _ = tx.send(res);
@@ -456,23 +464,136 @@ fn read_line_polled_fd(fd: libc::c_int, abort: &AtomicBool) -> std::io::Result<O
     }
 }
 
-/// Non-Unix (Windows) non-blocking console reader using `crossterm::event::poll`
-/// in 25ms slices so `ask-user-read` never blocks in `std::io::stdin().read_line()`
-/// or holds `StdinLock` across timeouts/cancellations.
-#[cfg(not(unix))]
-fn read_line_polled_crossterm(abort: &AtomicBool) -> std::io::Result<Option<String>> {
+/// Result of processing one `crossterm::event::Event` during `ask_user`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClarifyInputAction {
+    Continue,
+    Cancel,
+    Submit(String),
+}
+
+/// Pure, platform-independent event handler for `ask_user` interactive input.
+/// Preserves multiline pastes (`Event::Paste`) and `Shift+Enter`/`Alt+Enter`/`Ctrl+J`
+/// newlines until bare `Enter` is pressed.
+fn handle_clarify_event(
+    event: crossterm::event::Event,
+    buf: &mut String,
+    out: &mut impl Write,
+) -> std::io::Result<ClarifyInputAction> {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
-    struct LocalRawGuard;
+    match event {
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            if key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                write!(out, "\r\n")?;
+                out.flush()?;
+                return Ok(ClarifyInputAction::Cancel);
+            }
+            if (key.code == KeyCode::Enter
+                && key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
+                || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
+            {
+                if buf.len() < MAX_CLARIFY_LINE_BYTES {
+                    buf.push('\n');
+                    write!(out, "\r\n")?;
+                    out.flush()?;
+                }
+                return Ok(ClarifyInputAction::Continue);
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    write!(out, "\r\n")?;
+                    out.flush()?;
+                    Ok(ClarifyInputAction::Submit(std::mem::take(buf)))
+                }
+                KeyCode::Backspace => {
+                    if let Some(ch) = buf.pop() {
+                        let cols = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if cols > 0 {
+                            let bs = "\x08".repeat(cols);
+                            let sp = " ".repeat(cols);
+                            write!(out, "{bs}{sp}{bs}")?;
+                            out.flush()?;
+                        }
+                    }
+                    Ok(ClarifyInputAction::Continue)
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && buf.len() + ch.len_utf8() <= MAX_CLARIFY_LINE_BYTES =>
+                {
+                    buf.push(ch);
+                    write!(out, "{ch}")?;
+                    out.flush()?;
+                    Ok(ClarifyInputAction::Continue)
+                }
+                _ => Ok(ClarifyInputAction::Continue),
+            }
+        }
+        Event::Paste(pasted) => {
+            let normalized = crate::input::paste::normalize_paste_payload(&pasted);
+            if normalized.is_empty() {
+                return Ok(ClarifyInputAction::Continue);
+            }
+            let remaining = MAX_CLARIFY_LINE_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                return Ok(ClarifyInputAction::Continue);
+            }
+            let mut end = remaining.min(normalized.len());
+            while end > 0 && !normalized.is_char_boundary(end) {
+                end -= 1;
+            }
+            let slice = &normalized[..end];
+            if !slice.is_empty() {
+                buf.push_str(slice);
+                for (i, line) in slice.split('\n').enumerate() {
+                    if i > 0 {
+                        write!(out, "\r\n")?;
+                    }
+                    write!(out, "{line}")?;
+                }
+                out.flush()?;
+            }
+            Ok(ClarifyInputAction::Continue)
+        }
+        _ => Ok(ClarifyInputAction::Continue),
+    }
+}
+
+/// Non-blocking TTY reader using `crossterm::event::poll` in 25ms slices with
+/// bracketed paste enabled so `ask-user-read` never blocks in `StdinLock` or
+/// truncates multiline pastes at the first newline.
+fn read_line_polled_crossterm(abort: &AtomicBool) -> std::io::Result<Option<String>> {
+    struct LocalRawGuard {
+        bracketed_paste: bool,
+    }
     impl Drop for LocalRawGuard {
         fn drop(&mut self) {
+            if self.bracketed_paste {
+                let mut stdout = std::io::stdout();
+                let _ = crossterm::execute!(stdout, crossterm::event::DisableBracketedPaste);
+            }
             let _ = crossterm::terminal::disable_raw_mode();
         }
     }
 
     let _ = crossterm::terminal::enable_raw_mode();
-    let _raw_guard = LocalRawGuard;
+    crate::agent::interactive::keep_tty_output_newlines();
+    let bracketed_paste = if std::io::stdout().is_terminal() {
+        let mut stdout = std::io::stdout();
+        crossterm::execute!(stdout, crossterm::event::EnableBracketedPaste).is_ok()
+    } else {
+        false
+    };
+    let _raw_guard = LocalRawGuard { bracketed_paste };
     let mut buf = String::new();
+    let mut stderr = std::io::stderr();
 
     loop {
         if abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
@@ -484,52 +605,11 @@ fn read_line_polled_crossterm(abort: &AtomicBool) -> std::io::Result<Option<Stri
         if abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
             return Ok(None);
         }
-        match crossterm::event::read()? {
-            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                if key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL))
-                {
-                    eprintln!();
-                    return Ok(None);
-                }
-                match key.code {
-                    KeyCode::Enter => {
-                        eprintln!();
-                        return Ok(Some(buf));
-                    }
-                    KeyCode::Backspace => {
-                        if buf.pop().is_some() {
-                            eprint!("\x08 \x08");
-                            let _ = std::io::stderr().flush();
-                        }
-                    }
-                    KeyCode::Char(ch)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && buf.len() + ch.len_utf8() <= MAX_CLARIFY_LINE_BYTES =>
-                    {
-                        buf.push(ch);
-                        eprint!("{ch}");
-                        let _ = std::io::stderr().flush();
-                    }
-                    _ => {}
-                }
-            }
-            Event::Paste(pasted) => {
-                for ch in pasted.chars() {
-                    if ch == '\n' || ch == '\r' {
-                        eprintln!();
-                        return Ok(Some(buf));
-                    }
-                    if buf.len() + ch.len_utf8() > MAX_CLARIFY_LINE_BYTES {
-                        return Ok(Some(buf));
-                    }
-                    buf.push(ch);
-                    eprint!("{ch}");
-                }
-                let _ = std::io::stderr().flush();
-            }
-            _ => {}
+        let event = crossterm::event::read()?;
+        match handle_clarify_event(event, &mut buf, &mut stderr)? {
+            ClarifyInputAction::Continue => {}
+            ClarifyInputAction::Cancel => return Ok(None),
+            ClarifyInputAction::Submit(answer) => return Ok(Some(answer)),
         }
     }
 }

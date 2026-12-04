@@ -86,8 +86,7 @@ workflows:
     map:
       targets: [mapper]
     reduce:
-      language: rust
-      code: "fn reduce() {}"
+      agent: reducer
 "#
         }
         _ => panic!("Unknown workflow type"),
@@ -1064,4 +1063,101 @@ workflows:
             .any(|e| e.guardrail_name == "must_not_skip_pre_tool" && e.result == "fail"),
         "guardrail telemetry must be retained on unhosted pre_tool failure, got: {unhosted_events:?}"
     );
+}
+
+#[tokio::test]
+async fn test_swl_runtime_reasoning_fallback_empty_args_and_model_resolution() {
+    use selfware::api::ApiClient;
+    use selfware::config::Config;
+    use selfware::testing::mock_api::{MockLlmServer, MockResponse, MockToolCall};
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe_file = dir.path().join("probe.txt");
+    std::fs::write(&probe_file, "hello-swl-runtime").unwrap();
+
+    let server = MockLlmServer::builder()
+        .with_route(
+            "Inspector",
+            vec![
+                // Round 1: native tool call with empty "" arguments (normalizes to {}) on directory_tree
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "call-empty-args".to_string(),
+                    name: "directory_tree".to_string(),
+                    arguments: String::new(),
+                }]),
+                // Round 2: XML tool call inside reasoning_content (content empty)
+                MockResponse::TextWithReasoning {
+                    content: String::new(),
+                    reasoning: format!(
+                        "<tool>\n<name>file_read</name>\n<arguments>{{\"path\": \"{}\"}}</arguments>\n</tool>",
+                        probe_file.display()
+                    ),
+                },
+                // Round 3: Final reasoning-only text response
+                MockResponse::TextWithReasoning {
+                    content: String::new(),
+                    reasoning: "REASONING_FINAL_RESULT".to_string(),
+                },
+            ],
+            MockResponse::Text("REASONING_FINAL_RESULT".to_string()),
+        )
+        .build()
+        .await;
+
+    let mut cfg = Config {
+        endpoint: format!("{}/v1", server.url()),
+        model: "local-test-model".to_string(),
+        max_tokens: 4096,
+        retry: selfware::config::RetrySettings {
+            max_retries: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.safety.allowed_paths = vec!["/**".to_string()];
+
+    // Stale cloud model `claude-sonnet-4` resolves to `local-test-model` on single-model local server,
+    // and per-agent `max_tokens: 12288` is honored.
+    let swl = r#"
+version: "1.0"
+name: rt_iter2_parity
+agents:
+  inspector:
+    model:
+      name: claude-sonnet-4
+      max_tokens: 12288
+      temperature: 0.15
+    role: "Inspector"
+    instruction: "Inspect workspace"
+    tools: [directory_tree, file_read]
+    output_key: out
+workflows:
+  main:
+    type: sequential
+    steps:
+      - delegate: inspector
+"#;
+    let doc = parse_document(swl).unwrap();
+    let client = std::sync::Arc::new(ApiClient::new(&cfg).unwrap());
+    let runtime = SwlRuntime::new(client);
+    let root = selfware::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let res = selfware::tools::workspace_root::scope(
+        root,
+        runtime.execute_workflow(&doc, "main", HashMap::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, ExecutionStatus::Completed);
+    assert_eq!(
+        res.outputs.get("inspector").map(String::as_str),
+        Some("REASONING_FINAL_RESULT")
+    );
+
+    let bodies = server.captured_request_bodies().await;
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].contains("\"model\":\"local-test-model\""));
+    assert!(bodies[0].contains("\"max_tokens\":12288"));
+    assert!(!bodies[0].contains("DO NOT use <think> blocks"));
+    assert!(bodies[2].contains("hello-swl-runtime"));
+    server.stop().await;
 }

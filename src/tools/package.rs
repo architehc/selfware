@@ -137,7 +137,7 @@ impl Tool for NpmInstall {
         let safety = resolve_safety_config(self.safety_config.as_ref());
         validate_tool_path(path, &safety)?;
 
-        let mut cmd = Command::new("npm");
+        let mut cmd = Command::new(node_package_manager_bin("npm"));
         crate::safety::process_env::sanitize_command_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.arg("install");
@@ -178,13 +178,32 @@ impl Tool for NpmInstall {
 
         // Parse npm output for installed packages
         let installed = parse_npm_install_output(&stdout, &stderr);
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            16_384,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.success(),
             "packages": if packages.is_empty() { "all from package.json".to_string() } else { packages.join(", ") },
             "installed": installed,
-            "stdout": truncate_output(&stdout, 2000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.exit_code()
         }))
     }
@@ -276,7 +295,7 @@ impl Tool for NpmRun {
         let safety = resolve_safety_config(self.safety_config.as_ref());
         validate_tool_path(path, &safety)?;
 
-        let mut cmd = Command::new("npm");
+        let mut cmd = Command::new(node_package_manager_bin("npm"));
         crate::safety::process_env::sanitize_command_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.arg("run");
@@ -304,12 +323,31 @@ impl Tool for NpmRun {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            32_768,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.success(),
             "script": script,
-            "stdout": truncate_output(&stdout, 3000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.exit_code()
         }))
     }
@@ -564,6 +602,18 @@ impl Tool for PipInstall {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
         let installed = parse_pip_install_output(&stdout);
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            16_384,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.success(),
@@ -574,8 +624,15 @@ impl Tool for PipInstall {
                 packages.join(", ")
             },
             "installed": installed,
-            "stdout": truncate_output(&stdout, 2000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.exit_code()
         }))
     }
@@ -636,18 +693,60 @@ impl Tool for PipList {
         .await
         .context("Failed to run pip list")?;
 
+        if output.stdout_truncated {
+            anyhow::bail!(
+                "pip list output exceeded {} bytes ({} total bytes) and was truncated; refusing to parse partial JSON",
+                MAX_PACKAGE_OUTPUT_SIZE,
+                output.stdout_total_bytes
+            );
+        }
+
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            8_192,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
-        let packages: Vec<PipPackage> = serde_json::from_str(&stdout).unwrap_or_default();
+        let (packages, parse_error) = if output.success() {
+            let pkgs: Vec<PipPackage> =
+                serde_json::from_str(&stdout).context("Failed to parse pip list JSON output")?;
+            (pkgs, None)
+        } else {
+            match serde_json::from_str::<Vec<PipPackage>>(&stdout) {
+                Ok(pkgs) => (pkgs, None),
+                Err(err) => {
+                    let msg = if stdout.trim().is_empty() {
+                        format!(
+                            "pip list failed (exit code {:?}) with empty JSON output",
+                            output.exit_code()
+                        )
+                    } else {
+                        format!("Failed to parse pip list JSON output: {err}")
+                    };
+                    (Vec::new(), Some(msg))
+                }
+            }
+        };
 
         Ok(json!({
-            "success": output.success(),
+            "success": output.success() && parse_error.is_none(),
             "python": python,
             "packages": packages,
             "count": packages.len(),
             "outdated_only": outdated,
-            "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+            "parse_error": parse_error,
+            "stderr": if stderr.is_empty() && !stderr_meta.truncated { None } else { Some(stderr_meta.text) },
+            "truncated": stderr_meta.truncated,
+            "stdout_truncated": false,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": output.stdout_total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": 0_u64,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+            "exit_code": output.exit_code()
         }))
     }
 }
@@ -722,8 +821,22 @@ impl Tool for PipFreeze {
         .await
         .context("Failed to run pip freeze")?;
 
+        if output.stdout_truncated {
+            anyhow::bail!(
+                "pip freeze output exceeded {} bytes ({} total bytes) and was truncated; refusing to return or write an incomplete requirements file",
+                MAX_PACKAGE_OUTPUT_SIZE,
+                output.stdout_total_bytes
+            );
+        }
+
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            8_192,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         let packages: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
 
@@ -749,7 +862,15 @@ impl Tool for PipFreeze {
             "requirements": stdout.trim(),
             "count": packages.len(),
             "written_to": written_to,
-            "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+            "stderr": if stderr.is_empty() && !stderr_meta.truncated { None } else { Some(stderr_meta.text) },
+            "truncated": stderr_meta.truncated,
+            "stdout_truncated": false,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": output.stdout_total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": 0_u64,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+            "exit_code": output.exit_code()
         }))
     }
 }
@@ -849,7 +970,7 @@ impl Tool for YarnInstall {
         let safety = resolve_safety_config(self.safety_config.as_ref());
         validate_tool_path(path, &safety)?;
 
-        let mut cmd = Command::new("yarn");
+        let mut cmd = Command::new(node_package_manager_bin("yarn"));
         crate::safety::process_env::sanitize_command_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
 
@@ -880,12 +1001,31 @@ impl Tool for YarnInstall {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_meta = crate::tools::truncate_output_meta(
+            &stdout,
+            16_384,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &stderr,
+            16_384,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
 
         Ok(json!({
             "success": output.success(),
             "packages": if packages.is_empty() { "all from package.json".to_string() } else { packages.join(", ") },
-            "stdout": truncate_output(&stdout, 2000),
-            "stderr": truncate_output(&stderr, 1000),
+            "stdout": stdout_meta.text,
+            "stderr": stderr_meta.text,
+            "truncated": stdout_meta.truncated || stderr_meta.truncated,
+            "stdout_truncated": stdout_meta.truncated,
+            "stderr_truncated": stderr_meta.truncated,
+            "stdout_total_bytes": stdout_meta.total_bytes,
+            "stderr_total_bytes": stderr_meta.total_bytes,
+            "stdout_omitted_bytes": stdout_meta.omitted_bytes,
+            "stderr_omitted_bytes": stderr_meta.omitted_bytes,
             "exit_code": output.exit_code()
         }))
     }
@@ -1234,25 +1374,42 @@ struct PipPackage {
     latest_version: Option<String>,
 }
 
-/// Find the Python executable (python3 or python)
-async fn find_python() -> String {
-    // Try python3 first with a short timeout and output cap
-    let mut cmd = Command::new("python3");
-    crate::safety::process_env::sanitize_command_env(&mut cmd);
-    cmd.arg("--version");
-    if crate::tools::process_guard::run_command_bounded(
-        cmd,
-        std::time::Duration::from_secs(5),
-        4096,
-    )
-    .await
-    .is_ok_and(|o| o.success())
-    {
-        return "python3".to_string();
+fn node_package_manager_bin(base: &'static str) -> &'static str {
+    match (cfg!(windows), base) {
+        (true, "npm") => "npm.cmd",
+        (true, "yarn") => "yarn.cmd",
+        (true, "npx") => "npx.cmd",
+        _ => base,
     }
+}
 
-    // Fall back to python
-    "python".to_string()
+/// Find the Python executable (`python` first on Windows to avoid the Microsoft
+/// Store `python3.exe` alias stub; `python3` first on Unix).
+async fn find_python() -> String {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    for &candidate in candidates {
+        let mut cmd = Command::new(candidate);
+        crate::safety::process_env::sanitize_command_env(&mut cmd);
+        cmd.arg("--version");
+        if crate::tools::process_guard::run_command_bounded(
+            cmd,
+            std::time::Duration::from_secs(5),
+            4096,
+        )
+        .await
+        .is_ok_and(|o| {
+            o.success()
+                && (!String::from_utf8_lossy(&o.stdout).trim().is_empty()
+                    || !String::from_utf8_lossy(&o.stderr).trim().is_empty())
+        }) {
+            return candidate.to_string();
+        }
+    }
+    candidates[0].to_string()
 }
 
 /// Parse npm install output for installed packages
@@ -1302,7 +1459,8 @@ fn parse_pip_install_output(stdout: &str) -> Vec<String> {
     installed
 }
 
-/// Truncate output to max length with indicator
+/// Truncate output to max length with indicator (kept for unit tests).
+#[cfg(test)]
 fn truncate_output(output: &str, max_len: usize) -> String {
     super::truncate_output(output, max_len)
 }

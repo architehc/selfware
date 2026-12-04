@@ -464,8 +464,9 @@ impl Tool for HotspotsTool {
         let root = self.root.clone();
         run_blocking(move || {
             let index = shared_graph_index(&root)?;
-            let rows: Vec<Value> = index
-                .hotspots(metric, layer, exclude_prefix.as_deref(), k)
+            let (nodes, total_matching) =
+                index.hotspots_with_total(metric, layer, exclude_prefix.as_deref(), k);
+            let rows: Vec<Value> = nodes
                 .iter()
                 .map(|node| {
                     json!({
@@ -479,16 +480,30 @@ impl Tool for HotspotsTool {
                     })
                 })
                 .collect();
+            let dropped_count = total_matching.saturating_sub(rows.len());
+            let mut dropped = Map::new();
+            if dropped_count > 0 {
+                dropped.insert("hotspots".into(), json!(dropped_count));
+            }
             let mut payload = Map::new();
             payload.insert("metric".into(), json!(format!("{metric:?}").to_lowercase()));
             if let Some(prefix) = &exclude_prefix {
                 payload.insert("exclude_prefix".into(), json!(prefix));
             }
             payload.insert("k".into(), json!(rows.len()));
+            payload.insert("total_matching".into(), json!(total_matching));
             payload.insert("rows".into(), Value::Array(rows));
-            // Self-bounding output (k rows): no budget enforced, so the
-            // measured cost is reported as its own budget.
-            Ok(respond(&index, &root, payload, None, false, json!({})))
+            // Self-bounding output (k rows): no token budget enforced, so the
+            // measured cost is reported as its own budget while k-capping is
+            // reported honestly via `truncated` and `dropped.hotspots`.
+            Ok(respond(
+                &index,
+                &root,
+                payload,
+                None,
+                dropped_count > 0,
+                Value::Object(dropped),
+            ))
         })
         .await
     }
@@ -802,6 +817,7 @@ fn build_pack(
     let mut included: Vec<String> = Vec::new();
     let mut dropped_detail: Vec<Value> = Vec::new();
     let mut truncated = false;
+    let mut dropped_unreadable_or_error = false;
     let mut cheapest_cost: Option<usize> = None;
     for selection in &selections {
         if truncated {
@@ -815,6 +831,7 @@ fn build_pack(
         let content = match content_for(selection) {
             Ok(content) => content,
             Err(why) => {
+                dropped_unreadable_or_error = true;
                 dropped_detail.push(json!({
                     "id": selection.id,
                     "role": selection.role,
@@ -881,15 +898,18 @@ fn build_pack(
 
     let mut payload = Map::new();
     let fits = !documents.is_empty();
+    let effective_truncated = truncated || dropped_unreadable_or_error;
     payload.insert("fits".into(), json!(fits));
     if !fits {
-        // Nothing fit the budget — say so and name the cheapest seed's
-        // measured cost instead of silently shipping an empty pack.
+        // Nothing fit the budget (or no selected file could be read/projected) —
+        // say so and name the cheapest seed's measured cost when available.
         payload.insert("cheapest_cost_tokens".into(), json!(cheapest_cost));
-        payload.insert(
-            "note".into(),
-            json!("no selected document fits the token budget"),
-        );
+        let note = if cheapest_cost.is_none() && dropped_unreadable_or_error {
+            "no selected document could be read or projected"
+        } else {
+            "no selected document fits the token budget"
+        };
+        payload.insert("note".into(), json!(note));
     }
     payload.insert("detail".into(), json!(detail));
     payload.insert("included".into(), json!(included));
@@ -902,7 +922,7 @@ fn build_pack(
         root,
         payload,
         Some(budget),
-        truncated,
+        effective_truncated,
         Value::Object(dropped_counts),
     ))
 }
@@ -1297,10 +1317,19 @@ impl Tool for TestMapTool {
                     .chain(mirror_tests.iter())
                     .filter_map(|row| row["path"].as_str().map(String::from))
                     .collect();
-                payload.insert(
-                    "symbol_tests".into(),
-                    Value::Array(symbol_tests_for(&root, node, &linked_paths)),
-                );
+                let (symbol_tests, unreadable_files) = symbol_tests_for(&root, node, &linked_paths);
+                payload.insert("symbol_tests".into(), Value::Array(symbol_tests));
+                if unreadable_files > 0 {
+                    payload.insert("unreadable_test_files".into(), json!(unreadable_files));
+                }
+            }
+            let unreadable_test_files = payload
+                .get("unreadable_test_files")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let mut dropped = Map::new();
+            if unreadable_test_files > 0 {
+                dropped.insert("unreadable_test_files".into(), json!(unreadable_test_files));
             }
             payload.insert("tests".into(), Value::Array(tests));
             payload.insert("mirror_tests".into(), Value::Array(mirror_tests));
@@ -1309,7 +1338,14 @@ impl Tool for TestMapTool {
             }
             payload.insert("inline".into(), inline);
             payload.insert("also_run".into(), Value::Array(also_run));
-            Ok(respond(&index, &root, payload, None, false, json!({})))
+            Ok(respond(
+                &index,
+                &root,
+                payload,
+                None,
+                unreadable_test_files > 0,
+                Value::Object(dropped),
+            ))
         })
         .await
     }
@@ -1323,9 +1359,10 @@ impl Tool for TestMapTool {
 /// `test_<name>`, `<name>_test`, or any test fn named after it. Scans only
 /// the test files already linked to the parent (bounded, honest about the
 /// name-match heuristic via `source: "name_match"`).
-fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> Vec<Value> {
+fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> (Vec<Value>, usize) {
     let name = symbol.id.rsplit("::").next().unwrap_or(&symbol.id);
     let mut out = Vec::new();
+    let mut unreadable_files = 0usize;
     let mut seen = std::collections::HashSet::new();
     for rel in linked_paths {
         if !seen.insert(rel.clone()) {
@@ -1335,6 +1372,7 @@ fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> Vec<
             &root.join(rel),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         ) else {
+            unreadable_files += 1;
             continue;
         };
         for (index, line) in content.lines().enumerate() {
@@ -1361,7 +1399,7 @@ fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> Vec<
             }
         }
     }
-    out
+    (out, unreadable_files)
 }
 
 /// Mirror-tree test probe: the repo's `#[path]` test convention maps/// `src/a/b.rs` (or `src/a/b/mod.rs`) to `tests/unit/a/b/*` with node ids
@@ -1470,7 +1508,7 @@ impl Tool for CyclesTool {
         let root = self.root.clone();
         run_blocking(move || {
             let index = shared_graph_index(&root)?;
-            let cycles = index.dependency_cycles(k);
+            let (cycles, total_cycles) = index.dependency_cycles_with_total(k);
             let rows: Vec<Value> = cycles
                 .iter()
                 .map(|path| {
@@ -1498,11 +1536,24 @@ impl Tool for CyclesTool {
                     })
                 })
                 .collect();
+            let dropped_count = total_cycles.saturating_sub(rows.len());
+            let mut dropped = Map::new();
+            if dropped_count > 0 {
+                dropped.insert("cycles".into(), json!(dropped_count));
+            }
             let mut payload = Map::new();
             payload.insert("count".into(), json!(rows.len()));
+            payload.insert("total_cycles".into(), json!(total_cycles));
             payload.insert("k".into(), json!(k));
             payload.insert("rows".into(), Value::Array(rows));
-            Ok(respond(&index, &root, payload, None, false, json!({})))
+            Ok(respond(
+                &index,
+                &root,
+                payload,
+                None,
+                dropped_count > 0,
+                Value::Object(dropped),
+            ))
         })
         .await
     }

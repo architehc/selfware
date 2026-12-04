@@ -908,7 +908,7 @@ Try ONE of these strategies:\
         // concrete action unless the response contains extractable code that
         // the execution layer can auto-write immediately after this check.
         if self.current_task_requires_mutation()
-            && self.mutating_tool_call_count() == 0
+            && self.total_mutating_tool_calls() == 0
             && !super::execution::contains_unwritten_code(&effective_content)
         {
             return true;

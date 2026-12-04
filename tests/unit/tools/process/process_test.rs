@@ -657,3 +657,48 @@ async fn test_process_start_rejects_cwd_traversal_and_denied_env() {
         assert!(res.is_err(), "expected error for env={bad_env}");
     }
 }
+
+#[tokio::test]
+async fn test_process_logs_reports_truncated_and_omitted_lines() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let script = temp_dir.path().join("emit_logs.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 12 ]; do\n  echo \"log-line-$i\"\n  i=$((i + 1))\ndone\nsleep 30\n",
+    )
+    .unwrap();
+
+    let id = "test-process-logs-truncation";
+    ProcessStart
+        .execute(serde_json::json!({
+            "id": id,
+            "command": "sh",
+            "args": [script.to_str().unwrap()],
+            "health_check_pattern": "log-line-11",
+            "health_check_timeout_secs": 5
+        }))
+        .await
+        .unwrap();
+
+    let windowed = ProcessLogs
+        .execute(serde_json::json!({"id": id, "lines": 5}))
+        .await
+        .unwrap();
+    assert_eq!(windowed["log_count"], 5, "{windowed}");
+    assert_eq!(windowed["total_lines_emitted"], 12, "{windowed}");
+    assert_eq!(windowed["omitted_lines"], 7, "{windowed}");
+    assert_eq!(windowed["dropped_lines"], 0, "{windowed}");
+    assert_eq!(windowed["truncated"], true, "{windowed}");
+
+    let full = ProcessLogs
+        .execute(serde_json::json!({"id": id, "lines": 50}))
+        .await
+        .unwrap();
+    assert_eq!(full["log_count"], 12, "{full}");
+    assert_eq!(full["omitted_lines"], 0, "{full}");
+    assert_eq!(full["truncated"], false, "{full}");
+
+    let manager = PROCESS_MANAGER.read().await;
+    let _ = manager.stop(id, true).await;
+    let _ = manager.remove(id).await;
+}

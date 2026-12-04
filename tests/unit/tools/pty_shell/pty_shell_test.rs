@@ -173,10 +173,41 @@ fn test_validate_shell_argument_accepts_workspace_path_with_allowlist() {
 
 #[test]
 fn test_collect_output_truncation() {
-    let long_lines: Vec<String> = (0..2000).map(|i| format!("line {}", i)).collect();
+    let long_lines: Vec<String> = (0..5000)
+        .map(|i| format!("line {} padding_text", i))
+        .collect();
     let output = PtySession::collect_output(&long_lines);
-    // Should be within bounds.
+    // Should be within bounds and preserve both head and tail error lines.
     assert!(output.len() <= MAX_OUTPUT_BYTES + 100); // allow for truncation message
+    assert!(output.contains("line 0"), "head missing");
+    assert!(output.contains("line 4999"), "tail missing");
+    assert!(output.contains("output truncated"));
+}
+
+#[test]
+fn test_append_bounded_and_format_preserve_tail_errors() {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let first = format!("START_BANNER\n{}\n", "x".repeat(40_000));
+    let last = format!(
+        "{}\nEND_COMPILER_ERROR: E0425 cannot find value",
+        "y".repeat(20_000)
+    );
+    append_bounded(
+        &mut kept,
+        first.as_bytes(),
+        MAX_OUTPUT_BYTES,
+        &mut truncated,
+    );
+    append_bounded(&mut kept, last.as_bytes(), MAX_OUTPUT_BYTES, &mut truncated);
+    assert!(truncated);
+    let formatted = format_captured_output(&kept, truncated, None);
+    assert!(formatted.contains("START_BANNER"), "head missing");
+    assert!(
+        formatted.contains("END_COMPILER_ERROR: E0425"),
+        "tail error missing: {formatted}"
+    );
+    assert!(formatted.contains("output truncated"));
 }
 
 #[test]
@@ -311,6 +342,13 @@ async fn test_newline_free_output_is_drained_with_bounded_capture() {
         .unwrap();
     assert_eq!(result["exit_code"], 0);
     assert_eq!(result["timed_out"], false);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["stdout_truncated"], true);
+    assert_eq!(result["stderr_truncated"], true);
+    assert_eq!(result["stdout_total_bytes"], 262_144);
+    assert_eq!(result["stderr_total_bytes"], 262_144);
+    assert!(result["stdout_omitted_bytes"].as_u64().unwrap() > 200_000);
+    assert!(result["stderr_omitted_bytes"].as_u64().unwrap() > 200_000);
     for stream in ["stdout", "stderr"] {
         let captured = result[stream].as_str().unwrap();
         assert!(
@@ -323,9 +361,58 @@ async fn test_newline_free_output_is_drained_with_bounded_capture() {
         );
     }
 
+    // Follow-up `read` must preserve truncation honesty from `last_output`.
+    let read_res = tool
+        .execute(serde_json::json!({ "action": "read", "session_id": session_id }))
+        .await
+        .unwrap();
+    assert_eq!(read_res["truncated"], true);
+    assert_eq!(read_res["total_bytes"], 524_288);
+    assert!(read_res["omitted_bytes"].as_u64().unwrap() > 400_000);
+
     let _ = tool
         .execute(serde_json::json!({ "action": "close", "session_id": session_id }))
         .await;
+}
+
+#[test]
+fn test_pty_format_captured_output_utf8_boundary_and_line_truncation() {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut total_bytes = 0_u64;
+    // 15,000 4-byte emojis = 60,000 bytes (> 32,768), splitting `head_cap = 10,922` mid-emoji!
+    let emojis = "🦀".repeat(15_000);
+    append_bounded_tracked(
+        &mut kept,
+        emojis.as_bytes(),
+        MAX_OUTPUT_BYTES,
+        &mut truncated,
+        &mut total_bytes,
+    );
+    assert!(truncated);
+    assert_eq!(total_bytes, 60_000);
+    let formatted = format_captured_output_meta(&kept, truncated, total_bytes, None);
+    assert!(formatted.truncated);
+    assert_eq!(formatted.total_bytes, 60_000);
+    assert!(formatted.omitted_bytes > 20_000);
+    assert!(
+        !formatted.text.contains('\u{FFFD}'),
+        "head_cap / tail_cap split must not produce UTF-8 replacement characters"
+    );
+
+    // Line-only truncation (< 32,768 bytes, > 500 lines) must propagate `truncated = true`.
+    let many_short_lines = "e\n".repeat(600);
+    let line_fmt = format_captured_output_meta(
+        many_short_lines.as_bytes(),
+        false,
+        many_short_lines.len() as u64,
+        Some(MAX_STDERR_LINES),
+    );
+    assert!(
+        line_fmt.truncated,
+        "MAX_STDERR_LINES truncation must set truncated=true"
+    );
+    assert!(line_fmt.omitted_bytes > 0);
 }
 
 #[cfg(unix)]

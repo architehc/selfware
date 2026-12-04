@@ -272,3 +272,29 @@ fn report_and_inbox_helpers_preserve_only_accepted_messages() {
     let inboxes = inbox_by_recipient(&outcome.accepted);
     assert_eq!(inboxes["artifact-002"], outcome.accepted);
 }
+
+#[test]
+fn broker_accepts_long_exact_snapshot_line_over_256_tokens() {
+    let plan = plan();
+    let mut broker = MessageBroker::new(&plan);
+    let long_line = format!(
+        "pub fn wide_exact_snapshot_marker({}) -> bool {{ true }}",
+        (0..140)
+            .map(|i| format!("arg_{i}: usize"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(
+        estimate_content_tokens(&long_line) > MAX_EVIDENCE_QUOTE_TOKENS,
+        "test line must exceed MAX_EVIDENCE_QUOTE_TOKENS"
+    );
+    let lines = vec![(7, long_line.clone())];
+    let accepted = broker
+        .accept_one("artifact-001", 1, proposal(&long_line), &lines)
+        .expect("exact delivered snapshot lines over 256 tokens must be accepted");
+    assert_eq!(accepted.evidence[0].line, 7);
+    assert_eq!(
+        accepted.evidence[0].sha256,
+        format!("{:x}", Sha256::digest(long_line.as_bytes()))
+    );
+}

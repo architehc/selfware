@@ -251,30 +251,42 @@ impl Tool for HttpRequest {
             }
             buf.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&buf).into_owned();
+        let decoded_slice: &[u8] = if hit_cap {
+            match std::str::from_utf8(&buf) {
+                Ok(_) => &buf,
+                Err(err) if err.error_len().is_none() => &buf[..err.valid_up_to()],
+                Err(_) => &buf,
+            }
+        } else {
+            &buf
+        };
+        let raw_body = String::from_utf8_lossy(decoded_slice).into_owned();
 
-        // Truncate body if too large
-        let truncated = hit_cap || body.len() > 50000;
-        let body = if truncated {
-            let safe_truncate: String = body.chars().take(50000).collect();
-            if hit_cap {
+        // Truncate body if too large; parse JSON before appending any truncation
+        // marker and only when the response body was captured completely.
+        let truncated = hit_cap || raw_body.len() > 50000;
+        let body_json: Option<Value> = if !truncated && content_type.contains("application/json") {
+            serde_json::from_str(&raw_body).ok()
+        } else {
+            None
+        };
+
+        let (body, bytes_returned) = if truncated {
+            let safe_truncate: String = raw_body.chars().take(50000).collect();
+            let returned = safe_truncate.len();
+            let formatted = if hit_cap {
                 format!("{safe_truncate}...[truncated at 50 KiB cap]")
             } else {
                 format!(
                     "{}...[truncated, {} bytes total]",
                     safe_truncate,
-                    body.len()
+                    raw_body.len()
                 )
-            }
+            };
+            (formatted, returned)
         } else {
-            body
-        };
-
-        // Try to parse as JSON if content type suggests it
-        let body_json: Option<Value> = if content_type.contains("application/json") {
-            serde_json::from_str(&body).ok()
-        } else {
-            None
+            let returned = raw_body.len();
+            (raw_body, returned)
         };
 
         Ok(serde_json::json!({
@@ -284,6 +296,8 @@ impl Tool for HttpRequest {
             "body": body,
             "body_json": body_json,
             "duration_ms": duration_ms,
+            "bytes_returned": bytes_returned,
+            "cap_bytes": BODY_CAP,
             "truncated": truncated
         }))
     }

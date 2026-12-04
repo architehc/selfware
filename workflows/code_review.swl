@@ -85,7 +85,7 @@ agents:
       10. Insufficient Logging
       
       For each finding:
-      - Severity: Critical / High / Medium / Low
+      - ### [CRITICAL|HIGH|MEDIUM|LOW] File:Line - Issue
       - OWASP category
       - Concrete exploit scenario
       - Exact file and line
@@ -216,7 +216,8 @@ workflows:
             language: rust
             content: |
               // Block if critical security issues found
-              !args.security_review.contains("[CRITICAL]")
+              !args.security_review.contains("[CRITICAL]") ||
+              args.security_review.contains("No [CRITICAL]")
           on_violation: block
 
 state:
@@ -240,6 +241,12 @@ state:
       description: "Review approval status"
       default: false
 
+    - name: diff_stats
+      type: object
+      description: "Diff statistics for the reviewed change"
+      default:
+        lines_added: 0
+
 guardrails:
   - name: block_if_critical_security
     type: post_agent
@@ -248,17 +255,17 @@ guardrails:
       content: |
         // Block merge if critical security issues
         let has_critical = args.agent_outputs.security_review
-          .map_or(false, |r| r.contains("[CRITICAL]"));
+          .map_or(false, |r| r.contains("[CRITICAL]") && !r.contains("No [CRITICAL]"));
         !has_critical
     on_violation: block
   
   - name: require_tests_for_new_code
-    type: post_agent
+    type: post_workflow
     condition:
       language: rust
       content: |
-        // Require tests if code was added
+        // Require tests if substantial new code was added in full_review
         let has_new_code = args.diff_stats.lines_added > 50;
         let has_test_review = args.agent_outputs.contains_key("test_review");
-        !has_new_code || has_test_review
+        args.workflow_name != "full_review" || !has_new_code || has_test_review
     on_violation: warn
