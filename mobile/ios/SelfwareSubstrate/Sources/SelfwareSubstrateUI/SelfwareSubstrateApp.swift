@@ -46,6 +46,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var typedInstruction: String = ""
     @Published public var statusMessage: String?
     @Published public var thermalLevel: MobileThermalLevel = .fromProcessInfo()
+    /// Transient celebration state after a completed morph/action; auto-relaxes to `.idle`.
+    @Published public var recentSuccessActive: Bool = false
+    /// Non-nil when the most recent operation failed; cleared on next instruction or success.
+    @Published public var lastOperationError: String?
 
     public let voiceEngine: VoiceGuideEngine
     public let modelInstaller: LocalModelInstaller
@@ -53,6 +57,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public let vaultDirectory: URL
 
     private var client: (any SelfwareSubstrateManaging)?
+    private var successRelaxTask: Task<Void, Never>?
 
     public init(
         client: (any SelfwareSubstrateManaging)? = nil,
@@ -83,11 +88,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
         if let injected = client {
             self.client = injected
         } else {
-            self.client = Self.tryInitializeNativeClient(
+            switch Self.tryInitializeNativeClient(
                 modelsDirectory: resolvedModels,
                 vaultDirectory: resolvedVault,
                 privacyMode: .sovereignDeviceOnly
-            )
+            ) {
+            case .success(let native):
+                self.client = native
+            case .failure(let error):
+                self.client = nil
+                self.statusMessage = "Native substrate init failed: \(error.localizedDescription)"
+            }
         }
 
         self.voiceEngine.onTranscriptFinalized = { [weak self] transcript in
@@ -113,13 +124,100 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     public var isNeuralLiveActive: Bool {
-        inferenceMode == .neuralLive || (modelsReport?.isNeuralLiveReady ?? false)
+        inferenceMode == .neuralLive
+    }
+
+    /// Derives Phi the Fox's live mood from the active tab, morph state, voice state, and recent outcomes.
+    public func derivedPhiMood(isPrivacyTab: Bool = false) -> PhiMood {
+        Self.derivePhiMood(
+            isPrivacyTab: isPrivacyTab,
+            isMorphing: isMorphing,
+            morphStreamPreview: morphStreamPreview,
+            voiceState: voiceEngine.state,
+            recentSuccessActive: recentSuccessActive,
+            hasError: lastOperationError != nil
+        )
+    }
+
+    /// Pure deterministic mood resolver for Phi the Fox across all substrate states.
+    public static func derivePhiMood(
+        isPrivacyTab: Bool,
+        isMorphing: Bool,
+        morphStreamPreview: String,
+        voiceState: VoiceGuideState,
+        recentSuccessActive: Bool,
+        hasError: Bool
+    ) -> PhiMood {
+        if isPrivacyTab {
+            return .guard
+        }
+        if isMorphing {
+            return morphStreamPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .evolve : .flow
+        }
+        switch voiceState {
+        case .listening(_, let partial):
+            return partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .greeting : .curious
+        case .requestingPermission:
+            return .greeting
+        case .routingIntent:
+            return .thinking
+        case .buildingMicroApp(_, let streamed):
+            return streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .evolve : .flow
+        case .error, .unavailableOnDevice:
+            return .error
+        case .speaking:
+            return recentSuccessActive ? .success : .greeting
+        case .idle:
+            if hasError {
+                return .error
+            }
+            if recentSuccessActive {
+                return .success
+            }
+            return .idle
+        }
+    }
+
+    /// Briefly celebrates a completed morph or widget action with `.success`, then auto-relaxes to `.idle`.
+    public func triggerSuccessPulse(durationSeconds: Double = 3.5) {
+        lastOperationError = nil
+        recentSuccessActive = true
+        successRelaxTask?.cancel()
+        let sleepMs = max(250, Int((durationSeconds * 1000.0).rounded()))
+        successRelaxTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(sleepMs))
+            guard !Task.isCancelled, let self else { return }
+            self.recentSuccessActive = false
+        }
+    }
+
+    /// Honest compute badge strictly reflecting what the Rust mobile runtime verified and executed.
+    public var activeComputeBackendLabel: String {
+        guard isNeuralLiveActive else {
+            return "OFFLINE DETERMINISTIC"
+        }
+        let backend = modelsReport?.backend.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if backend.lowercased().contains("metal") {
+            return "NEURAL LIVE (METAL)"
+        }
+        if !backend.isEmpty {
+            return "NEURAL LIVE (\(backend.uppercased()))"
+        }
+        return "NEURAL LIVE"
     }
 
     public var honestInferenceBadgeLabel: String {
-        isNeuralLiveActive
-            ? InferenceMode.neuralLive.displayBadge
-            : InferenceMode.offlineDeterministic.displayBadge
+        guard isNeuralLiveActive else {
+            return InferenceMode.offlineDeterministic.displayBadge
+        }
+        let backend = modelsReport?.backend.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if backend.lowercased().contains("metal") {
+            return InferenceMode.neuralLive.displayBadge
+        }
+        if !backend.isEmpty {
+            return "Neural Live (FunctionGemma + LFM3 · \(backend))"
+        }
+        return "Neural Live (FunctionGemma + LFM3)"
     }
 
     /// Calls `sw_mobile_load_models(handle, models_dir_utf8)` off the main thread to verify & load
@@ -216,14 +314,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let airGap = (mode == .sovereignDeviceOnly)
         airGapHardLock = airGap
         sovereignLanPairingEnabled = !airGap
-        if let native = Self.tryInitializeNativeClient(
+        switch Self.tryInitializeNativeClient(
             modelsDirectory: modelsDirectory,
             vaultDirectory: vaultDirectory,
             privacyMode: mode
         ) {
+        case .success(let native):
             client = native
+            statusMessage = nil
             refreshFromCore()
             loadLocalModels()
+        case .failure(let error):
+            statusMessage = "Failed to switch privacy mode: \(error.localizedDescription)"
         }
     }
 
@@ -238,6 +340,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
 
         statusMessage = nil
+        lastOperationError = nil
         isMorphing = true
         morphPrompt = trimmed
         morphStreamPreview = ""
@@ -307,15 +410,22 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         self.activeAppState = self.activeAppState.merging(rendered.stringStateValues) { _, live in live }
                     }
 
-                    let reply = result.spokenReply.isEmpty
-                        ? "Ready."
-                        : result.spokenReply
+                    let reply: String
+                    if !result.spokenReply.isEmpty {
+                        reply = result.spokenReply
+                    } else if let morphedBundle = result.bundle {
+                        reply = "\(morphedBundle.name) version \(morphedBundle.version) is ready."
+                    } else {
+                        reply = "Ready."
+                    }
+                    self.triggerSuccessPulse()
                     self.voiceEngine.speakLocalReply(reply)
                 }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isMorphing = false
+                    self.lastOperationError = error.localizedDescription
                     self.statusMessage = error.localizedDescription
                     self.voiceEngine.cancel()
                 }
@@ -332,7 +442,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         activeTab: String? = nil
     ) {
         guard let client, let currentAppId = activeApp?.appId else {
-            statusMessage = "Cannot dispatch action: no active micro-app."
+            lastOperationError = "Cannot dispatch action: no active micro-app."
+            statusMessage = lastOperationError
             return
         }
 
@@ -355,6 +466,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         self.activeRenderedState = result.renderedState
                         self.activeAppState = self.activeAppState.merging(result.renderedState.stringStateValues) { _, live in live }
                     }
+                    self.triggerSuccessPulse()
                     if let exportPath = result.exportPath, !exportPath.isEmpty {
                         self.statusMessage = "Exported encrypted file locally: \(exportPath)"
                     }
@@ -364,6 +476,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
             } catch {
                 await MainActor.run { [weak self] in
+                    self?.lastOperationError = error.localizedDescription
                     self?.statusMessage = error.localizedDescription
                 }
             }
@@ -376,8 +489,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
             let reverted = try client.rollbackMicroApp(appId: appId)
             apps = try client.listMicroApps()
             selectApp(reverted)
+            triggerSuccessPulse()
             voiceEngine.speakLocalReply("Rolled back \(reverted.name) to version \(reverted.version).")
         } catch {
+            lastOperationError = error.localizedDescription
             statusMessage = error.localizedDescription
         }
     }
@@ -386,7 +501,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         modelsDirectory: URL,
         vaultDirectory: URL,
         privacyMode: PrivacyMode
-    ) -> SelfwareSubstrateClient? {
+    ) -> Result<SelfwareSubstrateClient, Error> {
         let tier = DeviceJetsamTier.detect()
         let recommendedContext: UInt32
         switch tier {
@@ -394,15 +509,20 @@ public final class SubstrateAppCoordinator: ObservableObject {
         case .ram6GB: recommendedContext = 4096
         case .ram8GBPlus: recommendedContext = 8192
         }
-        return try? SelfwareSubstrateClient(
-            modelsDirectory: modelsDirectory,
-            vaultDirectory: vaultDirectory,
-            privacyMode: privacyMode,
-            maxContext: recommendedContext,
-            kvPrecision: .rotatedQ4_0
-        )
+        return Result {
+            try SelfwareSubstrateClient(
+                modelsDirectory: modelsDirectory,
+                vaultDirectory: vaultDirectory,
+                privacyMode: privacyMode,
+                maxContext: recommendedContext,
+                kvPrecision: .rotatedQ4_0
+            )
+        }
     }
 }
+
+/// Public alias ensuring both `SubstrateRootView` and `SelfwareSubstrateRootView` share 100% of the UI.
+public typealias SelfwareSubstrateRootView = SubstrateRootView
 
 /// Thread-safe token buffer used inside `sw_mobile_voice_command` streaming callback.
 private final class MorphTokenBuffer: @unchecked Sendable {
@@ -419,21 +539,80 @@ private final class MorphTokenBuffer: @unchecked Sendable {
 
 /// Root navigation shell wiring the Voice Morph Canvas, Privacy Ledger, Model Manager, and OS lifecycle signals.
 public struct SubstrateRootView: View {
+    private enum SubstrateTab: Hashable {
+        case canvas
+        case privacy
+        case models
+    }
+
     @ObservedObject public var coordinator: SubstrateAppCoordinator
+    @ObservedObject private var voiceEngine: VoiceGuideEngine
     @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var isCommandFieldFocused: Bool
+    @State private var selectedTab: SubstrateTab = .canvas
 
     public init(coordinator: SubstrateAppCoordinator) {
         self.coordinator = coordinator
+        self._voiceEngine = ObservedObject(wrappedValue: coordinator.voiceEngine)
+    }
+
+    private var phiMood: PhiMood {
+        coordinator.derivedPhiMood(isPrivacyTab: selectedTab == .privacy)
+    }
+
+    private var isSpeaking: Bool {
+        if case .speaking = voiceEngine.state { return true }
+        return !voiceEngine.speakingTranscript.isEmpty
+    }
+
+    private var phiSpeechBubbleText: String {
+        if coordinator.isMorphing {
+            if !coordinator.morphStreamPreview.isEmpty {
+                return "Morphing \"\(coordinator.morphPrompt)\" · \(String(coordinator.morphStreamPreview.suffix(64)))"
+            }
+            return "Morphing \"\(coordinator.morphPrompt)\" strictly on-device..."
+        }
+        switch voiceEngine.state {
+        case .listening(_, let partial):
+            if partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Listening strictly on-device — tell me what private app to become."
+            }
+            return "\"\(partial)\""
+        case .requestingPermission:
+            return "Requesting on-device microphone and speech recognition permission..."
+        case .routingIntent(let transcript):
+            return "Routing \"\(transcript)\" locally with FunctionGemma 270M..."
+        case .buildingMicroApp(let instruction, let streamed):
+            if streamed.isEmpty {
+                return "Synthesizing \"\(instruction)\"..."
+            }
+            return "Synthesizing \"\(instruction)\" · \(String(streamed.suffix(56)))"
+        case .speaking(let reply):
+            return reply
+        case .unavailableOnDevice(let reason):
+            return reason
+        case .error(let message):
+            return message
+        case .idle:
+            if let errorMsg = coordinator.lastOperationError {
+                return errorMsg
+            }
+            if coordinator.recentSuccessActive, !voiceEngine.latestSpokenReply.isEmpty {
+                return voiceEngine.latestSpokenReply
+            }
+            return "Hi! I'm Phi. Tap me to speak — I'll morph this screen into any private on-device app."
+        }
     }
 
     public var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             NavigationStack {
                 voiceMorphWorkspaceView
             }
             .tabItem {
                 Label("Canvas", systemImage: "waveform.circle.fill")
             }
+            .tag(SubstrateTab.canvas)
 
             NavigationStack {
                 PrivacyLedgerView(
@@ -447,6 +626,7 @@ public struct SubstrateRootView: View {
             .tabItem {
                 Label("Privacy", systemImage: "lock.shield.fill")
             }
+            .tag(SubstrateTab.privacy)
 
             NavigationStack {
                 ModelManagerView(
@@ -458,6 +638,7 @@ public struct SubstrateRootView: View {
             .tabItem {
                 Label("Models", systemImage: "cpu.fill")
             }
+            .tag(SubstrateTab.models)
         }
         .tint(coordinator.dynamicAccentColor)
         .preferredColorScheme(.dark)
@@ -475,52 +656,46 @@ public struct SubstrateRootView: View {
     }
 
     private var voiceMorphWorkspaceView: some View {
-        ZStack(alignment: .bottomTrailing) {
-            VStack(spacing: 0) {
-                if !coordinator.apps.isEmpty {
-                    appSwitcherStrip
-                    Divider().background(SelfwarePalette.hairline)
-                }
-
-                if coordinator.isMorphing {
-                    streamingMorphBanner
-                }
-
-                if let active = coordinator.activeApp {
-                    SubstrateRendererView(
-                        bundle: active,
-                        renderedState: coordinator.activeRenderedState,
-                        inferenceMode: coordinator.isNeuralLiveActive ? .neuralLive : .offlineDeterministic,
-                        appState: $coordinator.activeAppState,
-                        onDispatchAction: { actionId, inputs, searchQuery, activeTab in
-                            coordinator.handleWidgetAction(
-                                actionId: actionId,
-                                inputs: inputs,
-                                searchQuery: searchQuery,
-                                activeTab: activeTab
-                            )
-                        },
-                        onVoicePrompt: { prompt in
-                            coordinator.voiceEngine.startListening(seedPrompt: prompt)
-                        },
-                        onRollback: { appId in
-                            coordinator.rollbackApp(appId: appId)
-                        }
-                    )
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                } else {
-                    heroVoiceMorphCanvas
-                }
-
+        VStack(spacing: 0) {
+            if !coordinator.apps.isEmpty {
+                appSwitcherStrip
                 Divider().background(SelfwarePalette.hairline)
-                voiceCommandDock
             }
-            .background(SelfwarePalette.canvas.ignoresSafeArea())
 
-            floatingVoiceMorphOrb
-                .padding(.trailing, 18)
-                .padding(.bottom, 96)
+            if coordinator.isMorphing {
+                streamingMorphBanner
+            }
+
+            if let active = coordinator.activeApp {
+                SubstrateRendererView(
+                    bundle: active,
+                    renderedState: coordinator.activeRenderedState,
+                    inferenceMode: coordinator.isNeuralLiveActive ? .neuralLive : .offlineDeterministic,
+                    appState: $coordinator.activeAppState,
+                    onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                        coordinator.handleWidgetAction(
+                            actionId: actionId,
+                            inputs: inputs,
+                            searchQuery: searchQuery,
+                            activeTab: activeTab
+                        )
+                    },
+                    onVoicePrompt: { prompt in
+                        coordinator.voiceEngine.startListening(seedPrompt: prompt)
+                    },
+                    onRollback: { appId in
+                        coordinator.rollbackApp(appId: appId)
+                    }
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            } else {
+                heroVoiceMorphCanvas
+            }
+
+            Divider().background(SelfwarePalette.hairline)
+            voiceCommandDock
         }
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
         .navigationTitle(coordinator.activeApp?.name ?? "Voice Morph Canvas")
     }
 
@@ -613,7 +788,7 @@ public struct SubstrateRootView: View {
         )
     }
 
-    // MARK: - Hero "Speak to Become Any App" Canvas
+    // MARK: - Hero "Speak to Become Any App" Canvas with Animated Phi (Φ)
 
     private var heroVoiceMorphCanvas: some View {
         ScrollView {
@@ -625,72 +800,52 @@ public struct SubstrateRootView: View {
                         level: coordinator.airGapHardLock ? .verified : .info
                     )
                     HonestStatusBadge(
-                        coordinator.isNeuralLiveActive ? "NEURAL LIVE (METAL)" : "OFFLINE DETERMINISTIC",
+                        coordinator.activeComputeBackendLabel,
                         level: coordinator.isNeuralLiveActive ? .verified : .partial
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Speak to become any app.")
-                        .font(.largeTitle.weight(.bold))
-                        .foregroundStyle(SelfwarePalette.textPrimary)
-                    Text(
-                        "100% on-device FunctionGemma 270M + LFM3-1.7B GSQ-RCO morphs this screen into native 120 Hz SwiftUI widgets encrypted with your iOS Keychain vault."
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(SelfwarePalette.textSecondary)
-                }
+                // Centerpiece animated Phi the Fox + sleek live speech bubble (tap Phi directly to talk)
+                VStack(spacing: 14) {
+                    phiSpeechBubble
 
-                // Interactive centerpiece morph orb card
-                Button {
-                    toggleVoiceCapture()
-                } label: {
-                    HStack(spacing: 14) {
-                        ZStack {
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        colors: [
-                                            (isListening ? SelfwarePalette.statusBlocked : coordinator.dynamicAccentColor),
-                                            (isListening ? SelfwarePalette.statusBlocked : coordinator.dynamicAccentColor).opacity(0.18),
-                                        ],
-                                        center: .center,
-                                        startRadius: 4,
-                                        endRadius: 30
-                                    )
-                                )
-                                .frame(width: 56, height: 56)
-                            Image(systemName: isListening ? "stop.fill" : "waveform")
-                                .font(.title2.weight(.bold))
-                                .foregroundStyle(Color.white)
+                    PhiMascotView(
+                        mood: phiMood,
+                        viseme: voiceEngine.currentViseme,
+                        isListening: isListening,
+                        isSpeaking: isSpeaking,
+                        audioLevel: voiceEngine.audioLevel,
+                        style: .hero,
+                        onTap: {
+                            toggleVoiceCapture()
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(isListening ? "Listening strictly on-device..." : "Tap Voice Morph Orb to Speak")
-                                .font(.headline)
-                                .foregroundStyle(SelfwarePalette.textPrimary)
-                            Text(coordinator.honestInferenceBadgeLabel)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(
-                                    coordinator.isNeuralLiveActive
-                                        ? SelfwarePalette.statusVerified
-                                        : SelfwarePalette.statusPartial
-                                )
-                        }
-                        Spacer()
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity)
-                    .background(SelfwarePalette.panel)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .strokeBorder(
-                                (isListening ? SelfwarePalette.statusBlocked : coordinator.dynamicAccentColor).opacity(0.6),
-                                lineWidth: 1.5
-                            )
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+
+                    VStack(spacing: 4) {
+                        Text(isListening ? "Tap Phi to Stop & Morph" : "Tap Phi to Speak")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                        Text(coordinator.honestInferenceBadgeLabel)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(
+                                coordinator.isNeuralLiveActive
+                                    ? SelfwarePalette.statusVerified
+                                    : SelfwarePalette.statusPartial
+                            )
+                    }
                 }
-                .buttonStyle(.plain)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity)
+                .background(SelfwarePalette.panel)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20)
+                        .strokeBorder(
+                            (isListening ? SelfwarePalette.statusVerified : phiMood.spec.accentColor).opacity(0.45),
+                            lineWidth: 1.25
+                        )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 20))
 
                 // Quick voice example chips
                 VStack(alignment: .leading, spacing: 10) {
@@ -740,73 +895,111 @@ public struct SubstrateRootView: View {
                 }
             }
             .padding(20)
-            .padding(.bottom, 84)
+            .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    // MARK: - Prominent Floating Voice Morph Orb
-
-    private var floatingVoiceMorphOrb: some View {
-        let orbColor = isListening ? SelfwarePalette.statusBlocked : coordinator.dynamicAccentColor
-        return Button {
-            toggleVoiceCapture()
-        } label: {
-            ZStack {
+    private var phiSpeechBubble: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
                 Circle()
-                    .fill(orbColor.opacity(isListening || coordinator.isMorphing ? 0.32 : 0.18))
-                    .frame(width: 68, height: 68)
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [orbColor, SelfwarePalette.phiGold],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 54, height: 54)
-                    .shadow(color: orbColor.opacity(0.55), radius: 12, x: 0, y: 4)
-                Image(systemName: isListening ? "stop.fill" : (coordinator.isMorphing ? "sparkles" : "waveform"))
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(Color.white)
+                    .fill(phiMood.spec.accentColor)
+                    .frame(width: 8, height: 8)
+                Text(phiMood.spec.statusText.uppercased())
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(phiMood.spec.accentColor)
+                Spacer()
+                Text("100% ON-DEVICE")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textMuted)
             }
+            Text(phiSpeechBubbleText)
+                .font(.callout)
+                .foregroundStyle(SelfwarePalette.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isListening ? "Stop On-Device Voice Morph Capture" : "Start Voice Morph Orb")
-        .accessibilityHint("Captures 100 percent on-device voice commands to build or morph micro-apps.")
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panelAlt)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(phiMood.spec.accentColor.opacity(0.35), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - Bottom Voice & Text Command Dock
+    // MARK: - Bottom Voice & Text Command Dock with Compact Interactive Phi
 
     private var voiceCommandDock: some View {
         VStack(alignment: .leading, spacing: 8) {
             voiceStateBanner
 
-            HStack(spacing: 8) {
-                TextField("Speak or type to morph this app...", text: $coordinator.typedInstruction)
+            HStack(spacing: 12) {
+                dockedPhiCompanion
+
+                TextField("Speak or type any voice morph command...", text: $coordinator.typedInstruction)
                     .textFieldStyle(.roundedBorder)
+                    .focused($isCommandFieldFocused)
                     .submitLabel(.send)
                     .onSubmit {
-                        let text = coordinator.typedInstruction
-                        coordinator.typedInstruction = ""
-                        coordinator.handleUserInstruction(text)
+                        submitTypedInstruction()
                     }
+                    #if os(macOS)
+                    .font(.body)
+                    #endif
 
                 Button {
-                    let text = coordinator.typedInstruction
-                    coordinator.typedInstruction = ""
-                    coordinator.handleUserInstruction(text)
+                    submitTypedInstruction()
                 } label: {
+                    #if os(macOS)
+                    Label("Morph", systemImage: "arrow.up.circle.fill")
+                        .font(.callout.weight(.semibold))
+                    #else
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.title2)
+                    #endif
                 }
-                .disabled(coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                #if os(macOS)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: [.command])
+                #endif
+                .disabled(
+                    coordinator.isMorphing
+                        || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
                 .tint(coordinator.dynamicAccentColor)
                 .accessibilityLabel("Run Local Voice Morph Command")
             }
         }
         .padding(12)
         .background(SelfwarePalette.panel)
+    }
+
+    private var dockedPhiCompanion: some View {
+        PhiMascotView(
+            mood: phiMood,
+            viseme: voiceEngine.currentViseme,
+            isListening: isListening,
+            isSpeaking: isSpeaking,
+            audioLevel: voiceEngine.audioLevel,
+            style: .compact,
+            size: 46,
+            onTap: {
+                toggleVoiceCapture()
+            }
+        )
+        #if os(macOS)
+        .help(isListening ? "Stop On-Device Voice Capture" : "Tap Phi to speak a Voice Morph command strictly on-device")
+        #endif
+    }
+
+    private func submitTypedInstruction() {
+        let text = coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !coordinator.isMorphing else { return }
+        coordinator.typedInstruction = ""
+        coordinator.handleUserInstruction(text)
     }
 
     private var isListening: Bool {

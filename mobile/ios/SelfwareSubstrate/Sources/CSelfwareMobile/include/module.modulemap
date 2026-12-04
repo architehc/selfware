@@ -1,4 +1,4 @@
-module CSelfwareMobile [system] {
+module CSelfwareMobileABI [system] {
     header "c_selfware_mobile.h"
     export *
 }

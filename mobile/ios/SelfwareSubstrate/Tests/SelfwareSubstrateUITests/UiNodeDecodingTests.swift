@@ -625,4 +625,136 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertEqual(ledger.activeModels.first?.id, "lfm3-1.7b-gsq-1gb")
         XCTAssertEqual(ledger.activeModels.first?.quantization, "IQ4_XS_RCO")
     }
+
+    func testDecodesExactRustFfiEnvelopesForLoadModelsVoiceCommandAndDispatch() throws {
+        // Matches `sw_mobile_load_models` in `crates/selfware-mobile/src/ffi.rs`.
+        let rustLoadModelsJson = """
+        {
+          "ok": true,
+          "report": {
+            "models_dir": "/Users/test/Library/Application Support/selfware/boot",
+            "residency_policy": "dual_resident",
+            "router_loaded": true,
+            "router_model_id": "functiongemma-270m-it",
+            "router_backend": "apple-metal",
+            "builder_available": true,
+            "builder_loaded": false,
+            "builder_model_id": "lfm3-1.7b-gsq-1gb",
+            "kv_precision": "RotatedQ4_0",
+            "builder_max_context": 4096,
+            "verified_badges": [
+              {
+                "model_id": "functiongemma-270m-it",
+                "quant_format": "UD-Q6_K_XL",
+                "sha256_verified": true,
+                "size_bytes": 286162144,
+                "kv_precision": "RotatedQ4_0"
+              }
+            ],
+            "warnings": []
+          },
+          "verified_models": [
+            {
+              "model_id": "functiongemma-270m-it",
+              "quant_format": "UD-Q6_K_XL",
+              "sha256_verified": true,
+              "size_bytes": 286162144,
+              "kv_precision": "RotatedQ4_0"
+            },
+            {
+              "model_id": "lfm3-1.7b-gsq-1gb",
+              "quant_format": "IQ4_XS_RCO",
+              "sha256_verified": true,
+              "size_bytes": 999984736,
+              "kv_precision": "RotatedQ4_0"
+            }
+          ]
+        }
+        """
+        let loadReport = try JSONDecoder().decode(
+            LoadedModelsReport.self,
+            from: XCTUnwrap(rustLoadModelsJson.data(using: .utf8))
+        )
+        XCTAssertTrue(loadReport.ok)
+        XCTAssertTrue(loadReport.isNeuralLiveReady)
+        XCTAssertEqual(loadReport.backend, "apple-metal")
+        XCTAssertEqual(loadReport.memoryMode, "dual_resident")
+        XCTAssertEqual(loadReport.verifiedModels.count, 2)
+
+        // Matches `sw_mobile_voice_command` in `crates/selfware-mobile/src/ffi.rs`.
+        let rustVoiceJson = """
+        {
+          "ok": true,
+          "tool": "create_micro_app",
+          "inference_mode": "neural_live",
+          "router_telemetry": { "elapsed_ms": 22.5 },
+          "builder_telemetry": { "elapsed_ms": 510.0 },
+          "bundle": {
+            "id": "pomodoro_focus",
+            "title": "Pomodoro Focus",
+            "version": 1,
+            "accent_hex": "#E07A24",
+            "description": "Local focus timer",
+            "ui_tree": {
+              "type": "VStack",
+              "id": "root",
+              "children": [
+                { "type": "Timer", "id": "t1", "title": "Focus", "duration_seconds": 1500 }
+              ]
+            }
+          },
+          "snapshot_versions": [1],
+          "rendered_state": {
+            "app_id": "pomodoro_focus",
+            "version": 1,
+            "accent_hex": "#E07A24",
+            "metrics": {},
+            "progress": {},
+            "collections": {},
+            "state_values": {},
+            "record_counts": {}
+          }
+        }
+        """
+        let voiceRes = try JSONDecoder().decode(
+            VoiceCommandResult.self,
+            from: XCTUnwrap(rustVoiceJson.data(using: .utf8))
+        )
+        XCTAssertTrue(voiceRes.ok)
+        XCTAssertEqual(voiceRes.inferenceMode, .neuralLive)
+        XCTAssertEqual(voiceRes.toolName, "create_micro_app")
+        XCTAssertEqual(voiceRes.activeAppId, "pomodoro_focus")
+        XCTAssertEqual(voiceRes.timingsMs["route_ms"] ?? 0.0, 22.5, accuracy: 0.01)
+        XCTAssertEqual(voiceRes.timingsMs["build_ms"] ?? 0.0, 510.0, accuracy: 0.01)
+        XCTAssertEqual(voiceRes.timingsMs["total_ms"] ?? 0.0, 532.5, accuracy: 0.01)
+
+        // Matches `sw_mobile_dispatch_action` in `crates/selfware-mobile/src/ffi.rs`.
+        let rustDispatchJson = """
+        {
+          "ok": true,
+          "result": {
+            "app_id": "pomodoro_focus",
+            "action_id": "save_session"
+          },
+          "rendered_state": {
+            "app_id": "pomodoro_focus",
+            "version": 1,
+            "metrics": { "sessions": "1" },
+            "progress": {},
+            "collections": {},
+            "state_values": {},
+            "record_counts": { "sessions": 1 }
+          },
+          "spoken_reply": "Saved focus session."
+        }
+        """
+        let dispatchRes = try JSONDecoder().decode(
+            ActionDispatchResult.self,
+            from: XCTUnwrap(rustDispatchJson.data(using: .utf8))
+        )
+        XCTAssertTrue(dispatchRes.ok)
+        XCTAssertEqual(dispatchRes.appId, "pomodoro_focus")
+        XCTAssertEqual(dispatchRes.actionId, "save_session")
+        XCTAssertEqual(dispatchRes.spokenReply, "Saved focus session.")
+    }
 }

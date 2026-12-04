@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.PrivacyMode
+import java.util.Locale
 
 /**
  * Live Android Privacy Ledger combining:
@@ -52,6 +53,7 @@ fun PrivacyLedgerScreen(
     strongBoxBacked: Boolean,
     onRefresh: () -> Unit,
     onPrivacyModeChanged: (PrivacyMode) -> Unit,
+    viseme: PhiViseme = PhiViseme.REST,
     modifier: Modifier = Modifier
 ) {
     val uid = remember { Process.myUid() }
@@ -78,6 +80,54 @@ fun PrivacyLedgerScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // 0. Privacy Shield Phi Header
+        LedgerCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PhiMascot(
+                    mood = PhiMood.GUARD,
+                    viseme = viseme,
+                    size = PhiMascotSize.COMPACT
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Sovereign Privacy Ledger",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = SelfwareColors.TextPrimary
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PhiStatusPill(mood = PhiMood.GUARD)
+                        HonestStatusBadge(badgeLabel, badgeLevel)
+                    }
+                    Text(
+                        text = if (zeroEgressVerified && airGapHardLock) {
+                            "Phi's air-gap shield is active: 0 B cloud egress verified by Rust + Android TrafficStats."
+                        } else {
+                            "Live egress telemetry inspected directly from Rust core and Android OS counters."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary
+                    )
+                }
+            }
+        }
+
         // 1. OS + Rust Egress Accounting
         LedgerCard {
             Row(
@@ -198,7 +248,7 @@ fun PrivacyLedgerScreen(
             MetricLine("KV Cache Footprint", formatBytes(ledger.kvCacheBytes), SelfwareColors.TextPrimary)
             MetricLine(
                 "Compression vs F16",
-                String.format("%.2fx (18B / 32-elem block)", ledger.kvCompressionRatio),
+                String.format(Locale.US, "%.2fx (18B / 32-elem block)", ledger.kvCompressionRatio),
                 SelfwareColors.TextPrimary
             )
         }
@@ -309,9 +359,9 @@ internal fun formatBytes(bytes: Long): String {
     val mib = kib * 1024.0
     val gib = mib * 1024.0
     return when {
-        bytes >= gib -> String.format("%.2f GiB", bytes / gib)
-        bytes >= mib -> String.format("%.1f MiB", bytes / mib)
-        bytes >= kib -> String.format("%.1f KiB", bytes / kib)
+        bytes >= gib -> String.format(Locale.US, "%.2f GiB", bytes / gib)
+        bytes >= mib -> String.format(Locale.US, "%.1f MiB", bytes / mib)
+        bytes >= kib -> String.format(Locale.US, "%.1f KiB", bytes / kib)
         else -> "$bytes B"
     }
 }

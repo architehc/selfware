@@ -1,4 +1,4 @@
-import CSelfwareMobile
+import CSelfwareMobileABI
 import Foundation
 import Security
 
@@ -196,16 +196,81 @@ public final class SelfwareKeychainVaultKey: Sendable {
         return item as? Data
     }
 
+    #if os(macOS) || targetEnvironment(simulator)
+    /// Development preview / unsigned simulator helper: attempts platform Keychain first, and ONLY if
+    /// an unsigned macOS SwiftPM executable or unsigned iOS Simulator build lacks Keychain entitlements
+    /// (`errSecMissingEntitlement`, `-34018`), falls back to an owner-only (`0600`), backup-excluded
+    /// 32-byte key file inside the local vault directory. Physical iOS devices NEVER use this fallback.
+    public func loadOrCreateKey32WithDevelopmentFallback(fallbackFileURL: URL) throws -> (key: Data, fromKeychain: Bool) {
+        do {
+            let keychainKey = try loadOrCreateKey32()
+            return (keychainKey, true)
+        } catch let error as SelfwareCoreError {
+            guard case .keychainFailure(let status) = error else {
+                throw error
+            }
+            var fallbackEligible: Set<OSStatus> = [
+                errSecMissingEntitlement,
+                errSecInteractionNotAllowed,
+                errSecAuthFailed,
+                errSecUserCanceled,
+                errSecNotAvailable,
+            ]
+            #if os(macOS)
+            fallbackEligible.insert(errSecNoSuchKeychain)
+            #endif
+            guard fallbackEligible.contains(status) else {
+                throw error
+            }
+            let fm = FileManager.default
+            if fm.fileExists(atPath: fallbackFileURL.path) {
+                let existing = try Data(contentsOf: fallbackFileURL)
+                guard existing.count == Self.keyLength else {
+                    throw SelfwareCoreError.invalidVaultKeyLength(existing.count)
+                }
+                return (existing, false)
+            }
+            var rawKey = Data(count: Self.keyLength)
+            let randomStatus: Int32 = rawKey.withUnsafeMutableBytes { bytes in
+                guard let baseAddress = bytes.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, Self.keyLength, baseAddress)
+            }
+            guard randomStatus == errSecSuccess else {
+                throw SelfwareCoreError.keychainFailure(randomStatus)
+            }
+            try rawKey.write(to: fallbackFileURL, options: [.atomic])
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackFileURL.path)
+            var excluded = fallbackFileURL
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? excluded.setResourceValues(values)
+            return (rawKey, false)
+        }
+    }
+    #endif
+
+    #if os(macOS)
+    /// Preserved macOS alias forwarding to `loadOrCreateKey32WithDevelopmentFallback`.
+    public func loadOrCreateKey32WithMacOSFallback(fallbackFileURL: URL) throws -> (key: Data, fromKeychain: Bool) {
+        try loadOrCreateKey32WithDevelopmentFallback(fallbackFileURL: fallbackFileURL)
+    }
+    #endif
+
     /// Marks local model and vault directories as excluded from iCloud / Finder backups.
     public static func ensureBackupExcludedDirectory(at url: URL) throws {
         let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
+        let alreadyExisted = fm.fileExists(atPath: url.path)
+        if !alreadyExisted {
             try fm.createDirectory(at: url, withIntermediateDirectories: true)
         }
         var mutableURL = url
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
-        try mutableURL.setResourceValues(values)
+        if alreadyExisted {
+            try? mutableURL.setResourceValues(values)
+        } else {
+            try mutableURL.setResourceValues(values)
+        }
     }
 }
 
@@ -1449,6 +1514,30 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
 
 // MARK: - Phase 4a Voice Morph Canvas Result Models
 
+private struct RustLoadedModelsInnerReport: Decodable {
+    let models_dir: String?
+    let residency_policy: String?
+    let router_loaded: Bool?
+    let router_backend: String?
+    let builder_available: Bool?
+    let builder_loaded: Bool?
+    let builder_backend: String?
+    let kv_precision: KvPrecision?
+    let verified_badges: [VerifiedModelEntry]?
+}
+
+private struct RustNeuralTelemetrySnippet: Decodable {
+    let elapsed_ms: Double?
+}
+
+private struct RustActionInnerResult: Decodable {
+    let app_id: String?
+    let action_id: String?
+    let rendered_state: RenderedAppState?
+    let spoken_reply: String?
+    let export_path: String?
+}
+
 /// Response from `sw_mobile_load_models(handle, models_dir_utf8)`.
 public struct LoadedModelsReport: Codable, Equatable, Sendable {
     public let ok: Bool
@@ -1489,29 +1578,44 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case ok
+        case report
         case modelsDir, models_dir
-        case routerReady, router_ready
-        case builderReady, builder_ready
-        case backend
+        case routerReady, router_ready, router_loaded
+        case builderReady, builder_ready, builder_loaded, builder_available
+        case backend, router_backend, builder_backend
         case kvPrecision, kv_precision
-        case verifiedModels, verified_models
-        case memoryMode, memory_mode
+        case verifiedModels, verified_models, verified_badges
+        case memoryMode, memory_mode, residency_policy
         case error
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let inner = try? c.decodeIfPresent(RustLoadedModelsInnerReport.self, forKey: .report)
+
         self.ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
-        self.modelsDir = c.decodeFirst(String.self, forKeys: [.models_dir, .modelsDir]) ?? ""
-        self.routerReady = c.decodeFirst(Bool.self, forKeys: [.router_ready, .routerReady]) ?? false
-        self.builderReady = c.decodeFirst(Bool.self, forKeys: [.builder_ready, .builderReady]) ?? false
-        self.backend = (try? c.decode(String.self, forKey: .backend)) ?? "cpu"
-        self.kvPrecision =
-            (try? c.decode(KvPrecision.self, forKey: .kv_precision))
+        self.modelsDir = inner?.models_dir
+            ?? c.decodeFirst(String.self, forKeys: [.models_dir, .modelsDir])
+            ?? ""
+        self.routerReady = inner?.router_loaded
+            ?? c.decodeFirst(Bool.self, forKeys: [.router_ready, .routerReady, .router_loaded])
+            ?? false
+        let innerBuilderReady: Bool? = inner.map { ($0.builder_loaded ?? false) || ($0.builder_available ?? false) }
+        self.builderReady = innerBuilderReady
+            ?? c.decodeFirst(Bool.self, forKeys: [.builder_ready, .builderReady, .builder_loaded, .builder_available])
+            ?? false
+        self.backend = inner?.router_backend
+            ?? inner?.builder_backend
+            ?? c.decodeFirst(String.self, forKeys: [.backend, .router_backend, .builder_backend])
+            ?? "cpu"
+        self.kvPrecision = inner?.kv_precision
+            ?? (try? c.decode(KvPrecision.self, forKey: .kv_precision))
             ?? (try? c.decode(KvPrecision.self, forKey: .kvPrecision))
             ?? .rotatedQ4_0
-        if let entries = c.decodeFirst([VerifiedModelEntry].self, forKeys: [.verified_models, .verifiedModels]) {
+        if let entries = c.decodeFirst([VerifiedModelEntry].self, forKeys: [.verified_models, .verifiedModels, .verified_badges]) {
             self.verifiedModels = entries
+        } else if let innerBadges = inner?.verified_badges {
+            self.verifiedModels = innerBadges
         } else if let names = c.decodeFirst([String].self, forKeys: [.verified_models, .verifiedModels]) {
             self.verifiedModels = names.map { name in
                 VerifiedModelEntry(
@@ -1529,7 +1633,9 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
         } else {
             self.verifiedModels = []
         }
-        self.memoryMode = c.decodeFirst(String.self, forKeys: [.memory_mode, .memoryMode]) ?? "offline"
+        self.memoryMode = inner?.residency_policy
+            ?? c.decodeFirst(String.self, forKeys: [.memory_mode, .memoryMode, .residency_policy])
+            ?? "offline"
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
     }
 
@@ -1587,13 +1693,14 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case ok
         case inferenceMode, inference_mode
-        case toolName, tool_name
+        case toolName, tool_name, tool
         case spokenReply, spoken_reply
         case activeAppId, active_app_id
         case bundle
         case renderedState, rendered_state
-        case privacyLedger, privacy_ledger
+        case privacyLedger, privacy_ledger, ledger
         case timingsMs, timings_ms
+        case router_telemetry, builder_telemetry
         case snapshot_versions
         case error
     }
@@ -1604,18 +1711,22 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         self.inferenceMode =
             c.decodeFirst(InferenceMode.self, forKeys: [.inference_mode, .inferenceMode])
             ?? .offlineDeterministic
-        self.toolName = c.decodeFirst(String.self, forKeys: [.tool_name, .toolName]) ?? ""
+        self.toolName = c.decodeFirst(String.self, forKeys: [.tool_name, .toolName, .tool]) ?? ""
         self.spokenReply = c.decodeFirst(String.self, forKeys: [.spoken_reply, .spokenReply]) ?? ""
-        self.activeAppId = c.decodeFirst(String.self, forKeys: [.active_app_id, .activeAppId])
         let decodedState = c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
         self.renderedState = decodedState
         let snapVersions = (try? c.decodeIfPresent([Int].self, forKey: .snapshot_versions)) ?? []
+        let resolvedBundle: MicroAppBundle?
         if let decodedBundle = try? c.decodeIfPresent(MicroAppBundle.self, forKey: .bundle) {
-            self.bundle = decodedBundle.withSnapshotVersions(snapVersions, renderedState: decodedState)
+            resolvedBundle = decodedBundle.withSnapshotVersions(snapVersions, renderedState: decodedState)
         } else {
-            self.bundle = nil
+            resolvedBundle = nil
         }
-        self.privacyLedger = c.decodeFirst(PrivacyLedger.self, forKeys: [.privacy_ledger, .privacyLedger])
+        self.bundle = resolvedBundle
+        self.activeAppId = c.decodeFirst(String.self, forKeys: [.active_app_id, .activeAppId])
+            ?? resolvedBundle?.appId
+            ?? decodedState?.appId
+        self.privacyLedger = c.decodeFirst(PrivacyLedger.self, forKeys: [.privacy_ledger, .privacyLedger, .ledger])
         if let rawTimings = c.decodeFirst([String: Double].self, forKeys: [.timings_ms, .timingsMs]) {
             self.timingsMs = rawTimings
         } else if let rawDyn = c.decodeFirst([String: JsonValue].self, forKeys: [.timings_ms, .timingsMs]) {
@@ -1627,7 +1738,15 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
             }
             self.timingsMs = mapped
         } else {
-            self.timingsMs = [:]
+            var measured: [String: Double] = [:]
+            let routeMs = (try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .router_telemetry))?.elapsed_ms
+            let buildMs = (try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .builder_telemetry))?.elapsed_ms
+            if let routeMs { measured["route_ms"] = routeMs }
+            if let buildMs { measured["build_ms"] = buildMs }
+            if routeMs != nil || buildMs != nil {
+                measured["total_ms"] = (routeMs ?? 0.0) + (buildMs ?? 0.0)
+            }
+            self.timingsMs = measured
         }
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
     }
@@ -1677,6 +1796,7 @@ public struct ActionDispatchResult: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case ok
+        case result
         case appId, app_id
         case actionId, action_id
         case renderedState, rendered_state
@@ -1687,15 +1807,23 @@ public struct ActionDispatchResult: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let inner = try? c.decodeIfPresent(RustActionInnerResult.self, forKey: .result)
         self.ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
-        let appId = c.decodeFirst(String.self, forKeys: [.app_id, .appId]) ?? ""
+        let decodedState = c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
+            ?? inner?.rendered_state
+        let appId = c.decodeFirst(String.self, forKeys: [.app_id, .appId])
+            ?? inner?.app_id
+            ?? decodedState?.appId
+            ?? ""
         self.appId = appId
-        self.actionId = c.decodeFirst(String.self, forKeys: [.action_id, .actionId]) ?? ""
-        self.renderedState =
-            c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
-            ?? RenderedAppState(appId: appId)
+        self.actionId = c.decodeFirst(String.self, forKeys: [.action_id, .actionId])
+            ?? inner?.action_id
+            ?? ""
+        self.renderedState = decodedState ?? RenderedAppState(appId: appId)
         self.spokenReply = c.decodeFirst(String.self, forKeys: [.spoken_reply, .spokenReply])
+            ?? inner?.spoken_reply
         self.exportPath = c.decodeFirst(String.self, forKeys: [.export_path, .exportPath])
+            ?? inner?.export_path
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
     }
 
@@ -1815,6 +1943,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     public let privacyMode: PrivacyMode
     public let maxContext: UInt32
     public let kvPrecision: KvPrecision
+    public let vaultKeyBackedByKeychain: Bool
 
     public init(
         modelsDirectory: URL,
@@ -1827,7 +1956,20 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
         try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: vaultDirectory)
 
+        #if os(macOS) || targetEnvironment(simulator)
+        #if os(macOS)
+        let fallbackKeyName = ".selfware-macos-preview.key"
+        #else
+        let fallbackKeyName = ".selfware-ios-simulator.key"
+        #endif
+        let fallbackKeyURL = vaultDirectory.appendingPathComponent(fallbackKeyName)
+        let keyLoad = try keychain.loadOrCreateKey32WithDevelopmentFallback(fallbackFileURL: fallbackKeyURL)
+        var vaultKey = keyLoad.key
+        self.vaultKeyBackedByKeychain = keyLoad.fromKeychain
+        #else
         var vaultKey = try keychain.loadOrCreateKey32()
+        self.vaultKeyBackedByKeychain = true
+        #endif
         guard vaultKey.count == SelfwareKeychainVaultKey.keyLength else {
             throw SelfwareCoreError.invalidVaultKeyLength(vaultKey.count)
         }

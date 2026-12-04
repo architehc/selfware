@@ -1,0 +1,93 @@
+name: SelfwareSubstrate
+options:
+  bundleIdPrefix: design.selfware
+  deploymentTarget:
+    iOS: "17.0"
+  minimumXcodeGenVersion: "2.38.0"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+packages:
+  SelfwareSubstrate:
+    path: ../SelfwareSubstrate
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    MARKETING_VERSION: "0.10.0"
+    CURRENT_PROJECT_VERSION: "1"
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
+targets:
+  SelfwareSubstrate:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: SelfwareSubstrate
+        PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate
+        SWIFT_VERSION: "5.9"
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        SUPPORTS_MACCATALYST: false
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SELFWARE_IOS_APP_ENTRY"
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
+      - package: SelfwareSubstrate
+        product: SelfwareCoreBridge
+      - package: SelfwareSubstrate
+        product: SelfwareSubstrateUI
+      - framework: Frameworks/SelfwareCore.xcframework
+        embed: false
+      - sdk: Metal.framework
+      - sdk: Speech.framework
+      - sdk: AVFoundation.framework
+      - sdk: Security.framework
+      - sdk: Foundation.framework
+
+  SelfwareSubstrateTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_NAME: SelfwareSubstrateTests
+        PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.tests
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SelfwareSubstrate.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/SelfwareSubstrate"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: SelfwareSubstrate
+
+schemes:
+  SelfwareSubstrate:
+    build:
+      targets:
+        SelfwareSubstrate: all
+        SelfwareSubstrateTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SelfwareSubstrateTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

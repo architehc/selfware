@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Workshop Obsidian rounded icon plate -->
+    <path
+        android:fillColor="#0A0C0E"
+        android:pathData="M24,6h60a18,18 0,0 1,18 18v60a18,18 0,0 1,-18 18h-60a18,18 0,0 1,-18 -18v-60a18,18 0,0 1,18 -18z" />
+    <!-- Subtle inner hairline ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#212830"
+        android:strokeWidth="2.5"
+        android:pathData="M54,18a36,36 0,1 0,0 72a36,36 0,1 0,0 -72z" />
+    <!-- Selfware Amber voice morph orb ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E07A24"
+        android:strokeWidth="5"
+        android:pathData="M54,28a26,26 0,1 0,0 52a26,26 0,1 0,0 -52z" />
+    <!-- Gold acoustic voice-morph bars -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M42,48 L42,60 M54,39 L54,69 M66,48 L66,60" />
+</vector>

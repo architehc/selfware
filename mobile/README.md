@@ -4,6 +4,78 @@
 
 ---
 
+## Quick-Start Testing & Sideloading
+
+Try the full 24-widget Voice Morph loop immediately on Apple Silicon, in your terminal, on any ARM64 Android phone, or on an iPhone via Xcode / TestFlight:
+
+### 1. Live macOS SwiftUI Preview App (Apple Silicon Metal)
+
+Runs the real SwiftUI 24-widget Voice Morph Canvas linked directly against `libselfware_mobile.a` — executing on-device **FunctionGemma 270M + LFM3-1.7B GSQ-RCO** on Apple Metal with zero Xcode project setup:
+
+```bash
+./mobile/ios/run_macos_preview.sh
+```
+
+- Uses `SELFWARE_MODELS_DIR` (defaults to `~/Library/Application Support/selfware/boot`) for SHA-256 verified GGUF weights and `SELFWARE_VAULT_DIR` (defaults to `~/Library/Application Support/SelfwareSubstrate/vault`) for the AES-256-GCM encrypted vault.
+- Pass `--build-only` to verify compilation and linking without launching the GUI, or `--release` for an optimized SwiftUI build.
+
+### 2. Interactive Terminal Voice-Morph REPL (macOS / Linux)
+
+Test live voice routing, streaming LFM3 micro-app synthesis, reactive `sw_mobile_dispatch_action` state updates, atomic rollback, and the Sovereign Privacy Ledger interactively in your terminal:
+
+```bash
+cargo run --release -p selfware-mobile --example voice_morph_harness -- --interactive
+```
+
+*(Omit `-- --interactive` to run the automated 3-turn end-to-end verification session.)*
+
+### 3. 1-Command Android APK Sideload (ARM64 Android 12+ / API 31+)
+
+Every CI run of `.github/workflows/mobile-ci.yml` compiles both `libselfware_mobile.so` and `libselfware_mobile_jni.so`, runs JVM unit tests, and publishes a ready-to-install APK artifact (`android-arm64-v8a-apk`):
+
+```bash
+# Download the latest sideloadable arm64-v8a debug APK from GitHub Actions
+RUN_ID=$(gh run list --workflow mobile-ci.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run download "$RUN_ID" -n android-arm64-v8a-apk
+
+# Sideload directly onto a USB-connected Android 12+ (arm64-v8a) phone
+adb install -r selfware-substrate-arm64-debug.apk
+```
+
+Optional — sideload offline GGUF weights over USB while keeping **Air-Gap Hard Lock** turned ON (then tap **Scan & Load Local GGUF Weights** in the **Models** tab):
+
+```bash
+adb push functiongemma-270m-it-UD-Q6_K_XL.gguf /data/local/tmp/
+adb push LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf /data/local/tmp/
+adb shell 'run-as design.selfware.substrate mkdir -p no_backup/models && \
+  run-as design.selfware.substrate cp /data/local/tmp/functiongemma-270m-it-UD-Q6_K_XL.gguf no_backup/models/ && \
+  run-as design.selfware.substrate cp /data/local/tmp/LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf no_backup/models/ && \
+  rm -f /data/local/tmp/functiongemma-270m-it-UD-Q6_K_XL.gguf /data/local/tmp/LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf'
+```
+
+### 4. 1-Click iPhone Xcode / TestFlight Build (iOS 17+)
+
+`mobile/ios/SelfwareSubstrateApp/project.yml` generates a ready-to-sign Xcode project linking `SelfwareCore.xcframework` and the `SelfwareSubstrate` Swift package:
+
+```bash
+# Option A: Download pre-built SelfwareCore.xcframework + SelfwareSubstrate.xcodeproj from CI
+RUN_ID=$(gh run list --workflow mobile-ci.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run download "$RUN_ID" -n SelfwareCore-xcframework -D /tmp/selfware-ios
+mkdir -p mobile/ios/SelfwareSubstrateApp/Frameworks
+cp -R /tmp/selfware-ios/build/SelfwareCore.xcframework mobile/ios/SelfwareSubstrateApp/Frameworks/
+
+# Option B: Generate locally after building build/SelfwareCore.xcframework (Section 2.1)
+brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+xcodegen generate \
+  --spec mobile/ios/SelfwareSubstrateApp/project.yml \
+  --project mobile/ios/SelfwareSubstrateApp
+
+# Open in Xcode -> pick your Apple Team under Signing & Capabilities -> ⌘R (iPhone) or Product > Archive (TestFlight)
+open mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
+```
+
+---
+
 ## 1. Architecture of the Self-Building Voice-Guided Substrate
 
 ```
@@ -65,11 +137,30 @@ Both SwiftUI (`SubstrateRendererView.swift`) and Material 3 Jetpack Compose (`Su
   2. Tapping the floating **Voice Morph Orb** (or any example chip on the *"Speak to become any app"* canvas) invokes `sw_mobile_voice_command`, streaming LFM3 tokens into the live morph banner, rendering the resulting 24-widget app + `RenderedAppState`, displaying an honest **`Neural Live`** vs **`Offline Deterministic`** badge, speaking `spoken_reply` via offline TTS, and offering 1-tap **Undo / Rollback**.
   3. Every interactive control (`Button`, `Form`, `Checklist`, `Slider`, `SegmentedControl`, `Timer`, `SearchBar`, `TabGroup`) dispatches directly to `sw_mobile_dispatch_action`, updating `RenderedAppState` in place with zero cloud egress.
 
+### Animated Mascot Phi (Φ) — Parametric Fox, 12 Moods & 10-Viseme Lip-Sync
+
+Both native apps embed **Phi (Φ) the Fox** as a 100% native vector companion rendered at 120 Hz — [`PhiMascotView.swift`](ios/SelfwareSubstrate/Sources/SelfwareSubstrateUI/PhiMascotView.swift) (SwiftUI `Canvas`/`Path` on iOS 17+ and macOS 14+) and [`PhiMascot.kt`](android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate/ui/PhiMascot.kt) (Jetpack Compose `Canvas` on Android 12+) — with **zero WebView, zero video assets, and zero network calls**:
+
+- **Parametric Fox Geometry (ported verbatim from [`src/evolve/web/phi/phi_fox.js`](../src/evolve/web/phi/phi_fox.js))**:
+  - **Body**: seated superellipse `|x/a|^n + |(y - 0.55)/b|^n = 1` (`softness` `n ∈ [2.0, 3.2]`, rest `2.4`).
+  - **Head**: symmetric tapered oval with mirrored Gaussian ear peaks (`ears ∈ [0.62, 1.04]`, rest `0.82`) plus peak-anchored inner-ear patches.
+  - **Tail**: inward golden spiral whose centerline radius shrinks by `φ = (1 + √5) / 2` every quarter turn (`curl ∈ [0.78, 1.18]`, rest `1.0`) with a cream tip (`u ∈ [0.70, 1.0]`).
+  - **Canonical Palette**: fur `#D4A373`, shade `#B98A5E`, tail `#B87333`, cream `#FFF2DF`, ink `#241B16`, sage `#8F9779`, and spark `#E8C468`.
+- **12 Canonical Moods (aligned with [`src/evolve/web/phi/phi_expression.js`](../src/evolve/web/phi/phi_expression.js))**:
+  - `greeting` (*Hello*), `thinking` (*Thinking*), `working` (*Working*), `success` (*Bloom*), `error` (*Concerned*), `idle` (*Resting*), `curious` (*Inspect*), `evolve` (*Evolve*), `flow` (*Flow*), `guard` (*Guarded*), `spark` (*Eureka*), and `sleep` (*Dormant*).
+  - Each mood smoothly interpolates facial parameters (brow angle/lift/asymmetry, eyelid openness, happy eye arcs, pupil scale, ear tilt, smile curve, tail sway energy, accent color, and head-space accessories such as thought bubbles, sprout, reticle, `Φ` glyph, speedlines, air-gap shield, sparkles, or `Z`s).
+- **10 Preston Blair Lip-Sync Visemes Synced to On-Device TTS (aligned with [`phi_rig.js`](../src/evolve/web/phi/phi_rig.js) & [`phi_viseme.js`](../src/evolve/web/phi/phi_viseme.js))**:
+  - `rest` (closed neutral), `mbp` (M/B/P bilabial closure), `fv` (F/V labiodental), `l_th` (L/TH/DH lingual-dental), `wq` (W/Q tight pucker), `ai` (A/I/AY/AW open jaw), `e` (E/EE/EH/IH wide smile), `o` (O/OH/OW/AO open round), `u` (U/OO/UW pursed round), and `etc` (alveolar/velar consonants).
+  - Driven locally in real time by on-device speech synthesis (`AVSpeechSynthesizer` on iOS/macOS SwiftUI and Android `TextToSpeech` `UtteranceProgressListener` on Jetpack Compose) using the shared 9-parameter continuous mouth topology (lip outline, cavity, teeth, and tongue) so interrupted utterances never snap or pop.
+
 ### Directory Layout
 
-- `mobile/ios/SelfwareSubstrate/` — Swift 5.9+ / SwiftUI iOS 17+ Swift Package (`CSelfwareMobile`, `SelfwareCoreBridge`, `SelfwareSubstrateUI`, `SelfwareSubstrateUITests`).
-- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`minSdk = 31`, `targetSdk = 35`, `arm64-v8a`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `libselfware_mobile_jni.so`).
-- `.github/workflows/mobile-ci.yml` — Automated Rust host tests, iOS `SelfwareCore.xcframework` packaging, and Android `arm64-v8a` `libselfware_mobile.so` + `libselfware_mobile_jni.so` ELF & JNI symbol verification.
+- `mobile/ios/SelfwareSubstrate/` — Swift 5.9+ / SwiftUI iOS 17+ & macOS 14+ Swift Package (`CSelfwareMobile`, `SelfwareCoreBridge`, `SelfwareSubstrateUI` including `PhiMascotView.swift`, `SelfwareSubstrateMacApp`, `SelfwareSubstrateUITests`).
+- `mobile/ios/SelfwareSubstrateApp/` — XcodeGen iOS App wrapper (`project.yml`, `Info.plist`, `Sources/AppEntry.swift`, `SelfwareSubstrateTests`) linking `SelfwareCore.xcframework` for 1-click Xcode, iOS Simulator XCTest, & TestFlight builds.
+- `mobile/ios/run_macos_preview.sh` — One-command Apple Silicon Metal live preview launcher.
+- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`minSdk = 31`, `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
+- `scripts/mobile_simulator_validation.sh` — Standard 5-Stage Simulator & Physical-Device Validation Suite (Rust Core, macOS SwiftUI Preview, iOS Simulator/iPhone S1–S3, Android Emulator/Device S1–S3, and structured JSON/Markdown reporting).
+- `.github/workflows/mobile-ci.yml` — Automated Rust host tests + validation script syntax check, iOS `SelfwareCore.xcframework` + XcodeGen `.xcodeproj` + `SelfwareSubstrateTests`, and Android `arm64-v8a` `libselfware_mobile.so` + 13-symbol `libselfware_mobile_jni.so` + JVM tests + sideloadable `android-arm64-v8a-apk` build.
 
 ---
 
@@ -105,17 +196,19 @@ xcodebuild -create-xcframework \
   -headers build/ios-headers \
   -output build/SelfwareCore.xcframework
 
-# 4. Open or link inside Xcode
-#    Add `mobile/ios/SelfwareSubstrate` as a local Swift Package, link
-#    `build/SelfwareCore.xcframework`, and define `SELFWARE_IOS_APP_ENTRY` in
-#    Swift Compiler Active Compilation Conditions for the iOS App target.
-cd mobile/ios/SelfwareSubstrate
-swift build
+# 4. Build the SwiftPM package and generate the Xcode iOS App project via XcodeGen
+(cd mobile/ios/SelfwareSubstrate && swift build)
+mkdir -p mobile/ios/SelfwareSubstrateApp/Frameworks
+cp -R build/SelfwareCore.xcframework mobile/ios/SelfwareSubstrateApp/Frameworks/
+xcodegen generate \
+  --spec mobile/ios/SelfwareSubstrateApp/project.yml \
+  --project mobile/ios/SelfwareSubstrateApp
+open mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
 ```
 
 ### 2.2 Android (`cargo-ndk` + Gradle `arm64-v8a`)
 
-Prerequisites: Rust stable, `cargo-ndk`, Android SDK 35 + NDK r26+, JDK 17.
+Prerequisites: Rust stable, `cargo-ndk`, Android SDK 35 + NDK r26+, JDK 17, Gradle 8.10.2.
 
 ```bash
 # 1. Install Android arm64 target and cargo-ndk
@@ -132,9 +225,12 @@ cargo ndk \
 readelf -h mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so \
   | grep -E "Class:|Machine:"
 
-# 4. Build the Jetpack Compose APK (Gradle CMake also compiles libselfware_mobile_jni.so) / run JVM unit tests
+# 4. Run JVM unit tests and build the sideloadable arm64-v8a debug APK
+#    (Gradle runs CMake to build libselfware_mobile_jni.so automatically unless a prebuilt
+#    libselfware_mobile_jni.so is already staged in jniLibs/arm64-v8a/ or -PskipCmakeJni=true is passed.)
 cd mobile/android/SelfwareSubstrate
 gradle :app:testDebugUnitTest :app:assembleDebug
+# Output APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### 2.3 Runnable Host Voice Morph Harness (macOS / Linux)
@@ -142,8 +238,50 @@ gradle :app:testDebugUnitTest :app:assembleDebug
 Test the full FunctionGemma 270M + LFM3-1.7B GSQ-RCO Voice Morph loop, action dispatch (`RenderedAppState`), and encrypted rollback directly from the command line without an emulator:
 
 ```bash
+# Automated 3-turn verification session
 cargo run --release -p selfware-mobile --example voice_morph_harness
+
+# Interactive voice-morph REPL
+cargo run --release -p selfware-mobile --example voice_morph_harness -- --interactive
 ```
+
+### 2.4 Standard Simulator & Physical-Device Validation Suite
+
+[`scripts/mobile_simulator_validation.sh`](../scripts/mobile_simulator_validation.sh) runs the repeatable **5-Stage Mobile Validation Suite (S1–S5)** across Rust Core, macOS SwiftUI Preview, iOS Simulator / Physical iPhone, and Android Emulator / Physical Android Phone. It auto-discovers `DEVELOPER_DIR` (`/Applications/Xcode.app/Contents/Developer`) and `ANDROID_HOME` (`/opt/homebrew/share/android-commandlinetools` or `~/Library/Android/sdk`), cleans up any temporary XcodeGen/SwiftPM outputs and emulators it started (unless `--keep-emulators` is passed), and reports every stage honestly as `PASS`, `FAIL`, or `SKIP (tool/device absent)` in both `mobile_validation_report.json` and `mobile_validation_report.md`:
+
+| Stage | Flag | What Is Verified |
+|---|---|---|
+| **Stage 1 — Rust Core** | `--rust` | `cargo test -p selfware-mobile` with exact pass/fail count and measured latency. |
+| **Stage 2 — macOS SwiftUI Preview** | `--macos` | `mobile/ios/run_macos_preview.sh --build-only` static link against `libselfware_mobile.a` + `Metal.framework` (cleans `.build/`). |
+| **Stage 3 — iOS Simulator / Device (S1–S3)** | `--ios` | **S1:** Build/stage `SelfwareCore.xcframework` + XcodeGen. **S2:** Boot target simulator (prefers booted simulator, then `iPhone 17 Pro`, then newest iPhone) and run `xcodebuild test` (`SelfwareSubstrateTests`). **S3:** Install & launch `design.selfware.substrate`, confirm 4s zero-crash PID liveness, capture `ios_simulator_phi.png`. |
+| **Stage 4 — Android Emulator / Device (S1–S3)** | `--android` | **S1:** `gradle :app:testDebugUnitTest` (if SDK 35 present) and verify `lib/arm64-v8a/libselfware_mobile.so` + `libselfware_mobile_jni.so` in APK. **S2:** Attach USB device or boot `TestAVD` until `sys.boot_completed=1`. **S3:** `adb install -r`, run `connectedDebugAndroidTest` (when available) + launch `.MainActivity`, confirm 5s zero-crash PID + zero `FATAL EXCEPTION`/`UnsatisfiedLinkError` in logcat, capture `android_emulator_phi.png`, and audit zero plaintext vault leaks (`SWMV` AES-256-GCM). |
+| **Stage 5 — Structured Report** | *(always)* | Emits `mobile_validation_report.json` and `mobile_validation_report.md` inside `--artifacts-dir` (default `./target/mobile-validation-artifacts`) and exits non-zero if any executed stage fails. |
+
+#### Run on Simulators Right Now
+
+```bash
+# Full 5-stage suite on local macOS + iOS Simulator + Android AVD
+./scripts/mobile_simulator_validation.sh --all
+
+# Pass a CI-downloaded Android APK and keep simulators open for visual inspection
+./scripts/mobile_simulator_validation.sh --all \
+  --apk selfware-substrate-arm64-debug.apk \
+  --keep-emulators
+```
+
+#### Run on Physical USB iPhone & Android Devices
+
+```bash
+# 1. Real USB-connected iPhone (discover UDID via `xcrun xctrace list devices`)
+./scripts/mobile_simulator_validation.sh --ios --ios-udid <udid>
+
+# 2. Real USB-connected Android 12+ (arm64-v8a) phone (discover serial via `adb devices`)
+./scripts/mobile_simulator_validation.sh --android \
+  --android-serial <serial> \
+  --apk selfware-substrate-arm64-debug.apk
+```
+
+Artifacts (`ios_simulator_phi.png`, `android_emulator_phi.png`, `mobile_validation_report.json`, `mobile_validation_report.md`, and stage logs) are written strictly under `--artifacts-dir` (default `./target/mobile-validation-artifacts`) so tracked source directories stay clean.
 
 ---
 

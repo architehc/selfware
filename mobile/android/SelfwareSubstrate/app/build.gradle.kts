@@ -58,10 +58,19 @@ android {
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+    // CI pre-builds `libselfware_mobile_jni.so` with `aarch64-linux-android31-clang` and verifies
+    // all 13 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
+    // staged in `jniLibs/arm64-v8a/` (or when `-PskipCmakeJni=true` is passed) so AGP never hits a
+    // duplicate `lib/arm64-v8a/libselfware_mobile_jni.so` merge conflict, while local Android Studio
+    // builds without the prebuilt `.so` still compile `selfware_jni.c` automatically via CMake.
+    val prebuiltJniSo = file("src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so")
+    val skipCmakeJni = project.findProperty("skipCmakeJni")?.toString()?.toBoolean() == true
+    if (!skipCmakeJni && !prebuiltJniSo.exists()) {
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+                version = "3.22.1"
+            }
         }
     }
 
@@ -93,5 +102,12 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

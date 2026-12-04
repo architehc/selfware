@@ -8,9 +8,19 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import design.selfware.substrate.ui.PhiViseme
+import design.selfware.substrate.ui.PhiVisemeMapper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
@@ -51,6 +61,16 @@ class VoiceGuideManager(
 
     private val _captureMode = MutableStateFlow(VoiceCaptureMode.PUSH_TO_TALK)
     val captureMode: StateFlow<VoiceCaptureMode> = _captureMode.asStateFlow()
+
+    private val _currentViseme = MutableStateFlow(PhiViseme.REST)
+    val currentViseme: StateFlow<PhiViseme> = _currentViseme.asStateFlow()
+
+    private val visemeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var visemeClockJob: Job? = null
+    @Volatile
+    private var activeUtteranceId: String? = null
+    @Volatile
+    private var activeUtteranceText: String = ""
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -167,6 +187,7 @@ class VoiceGuideManager(
 
     fun cancel() {
         stopRecognizerInternal()
+        stopVisemeClock()
         tts?.stop()
         if (isOnDeviceSpeechSupported) {
             _state.value = VoiceGuideState.Idle
@@ -178,10 +199,12 @@ class VoiceGuideManager(
     }
 
     /**
-     * Speaks a reply strictly offline (`KEY_FEATURE_NETWORK_SYNTHESIS = "false"` and local voice only).
+     * Speaks a reply strictly offline (`KEY_FEATURE_NETWORK_SYNTHESIS = "false"` and local voice only),
+     * synchronizing [currentViseme] with the spoken text via [PhiVisemeMapper].
      */
     fun speakLocalReply(reply: String) {
         val text = reply.trim()
+        stopVisemeClock()
         if (text.isEmpty()) {
             _state.value = VoiceGuideState.Idle
             return
@@ -192,20 +215,59 @@ class VoiceGuideManager(
             return
         }
 
+        val utteranceId = UUID.randomUUID().toString()
+        activeUtteranceId = utteranceId
+        activeUtteranceText = text
         _state.value = VoiceGuideState.Speaking(text)
         val params = Bundle().apply {
             // Explicitly prohibit network TTS synthesis.
             putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "false")
         }
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, UUID.randomUUID().toString())
+        val queued = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        if (queued == TextToSpeech.ERROR) {
+            stopVisemeClock()
+            _state.value = VoiceGuideState.Idle
+        }
     }
 
     fun shutdown() {
         stopRecognizerInternal()
+        stopVisemeClock()
+        visemeScope.cancel()
         tts?.stop()
         tts?.shutdown()
         tts = null
         ttsReady = false
+    }
+
+    private fun startVisemeClock(utteranceId: String, text: String) {
+        visemeClockJob?.cancel()
+        val frames = PhiVisemeMapper.mapTextToVisemes(text)
+        if (frames.isEmpty()) {
+            _currentViseme.value = PhiViseme.REST
+            return
+        }
+        visemeClockJob = visemeScope.launch {
+            try {
+                for (frame in frames) {
+                    if (!isActive || activeUtteranceId != utteranceId) break
+                    _currentViseme.value = frame.viseme
+                    delay(frame.durationMs.coerceAtLeast(20L))
+                }
+            } finally {
+                if (activeUtteranceId == utteranceId || !isActive) {
+                    _currentViseme.value = PhiViseme.REST
+                }
+            }
+        }
+    }
+
+    private fun stopVisemeClock() {
+        activeUtteranceId = null
+        activeUtteranceText = ""
+        visemeClockJob?.cancel()
+        visemeClockJob = null
+        _currentViseme.value = PhiViseme.REST
     }
 
     private fun initOfflineTts() {
@@ -229,8 +291,17 @@ class VoiceGuideManager(
             }
 
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) = Unit
+                override fun onStart(utteranceId: String?) {
+                    val expected = activeUtteranceId
+                    if (utteranceId != null && utteranceId == expected) {
+                        startVisemeClock(utteranceId, activeUtteranceText)
+                    }
+                }
+
                 override fun onDone(utteranceId: String?) {
+                    if (utteranceId == null || utteranceId == activeUtteranceId) {
+                        stopVisemeClock()
+                    }
                     if (_state.value is VoiceGuideState.Speaking) {
                         _state.value = VoiceGuideState.Idle
                     }
@@ -238,6 +309,27 @@ class VoiceGuideManager(
 
                 @Deprecated("Deprecated in Android API")
                 override fun onError(utteranceId: String?) {
+                    if (utteranceId == null || utteranceId == activeUtteranceId) {
+                        stopVisemeClock()
+                    }
+                    if (_state.value is VoiceGuideState.Speaking) {
+                        _state.value = VoiceGuideState.Idle
+                    }
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    if (utteranceId == null || utteranceId == activeUtteranceId) {
+                        stopVisemeClock()
+                    }
+                    if (_state.value is VoiceGuideState.Speaking) {
+                        _state.value = VoiceGuideState.Idle
+                    }
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    if (utteranceId == null || utteranceId == activeUtteranceId) {
+                        stopVisemeClock()
+                    }
                     if (_state.value is VoiceGuideState.Speaking) {
                         _state.value = VoiceGuideState.Idle
                     }

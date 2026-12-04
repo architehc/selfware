@@ -24,16 +24,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Card
@@ -59,9 +58,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -85,6 +82,11 @@ import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.ui.HonestStatusBadge
 import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.ModelManagerScreen
+import design.selfware.substrate.ui.PhiMascot
+import design.selfware.substrate.ui.PhiMascotSize
+import design.selfware.substrate.ui.PhiMood
+import design.selfware.substrate.ui.PhiStatusPill
+import design.selfware.substrate.ui.PhiViseme
 import design.selfware.substrate.ui.PrivacyLedgerScreen
 import design.selfware.substrate.ui.SelfwareColors
 import design.selfware.substrate.ui.SelfwareSubstrateTheme
@@ -124,6 +126,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var strongBoxBacked by mutableStateOf(false)
     private var typedInstruction by mutableStateOf("")
     private var statusMessage by mutableStateOf<String?>(null)
+    private var lastOperationSucceeded by mutableStateOf(false)
+    private var lastOperationFailed by mutableStateOf(false)
     private var thermalLevel by mutableStateOf(MobileThermalLevel.NOMINAL)
     private var ledger by mutableStateOf(defaultEmptyLedger())
 
@@ -209,6 +213,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private fun SubstrateAppScaffold() {
         val voiceState by voiceGuide.state.collectAsState()
         val captureMode by voiceGuide.captureMode.collectAsState()
+        val currentViseme by voiceGuide.currentViseme.collectAsState()
+        val phiMood = resolvePhiMood(
+            selectedTab = selectedTab,
+            voiceState = voiceState,
+            isMorphing = isMorphing,
+            morphStreamPreview = morphStreamPreview,
+            lastOperationSucceeded = lastOperationSucceeded,
+            hasError = lastOperationFailed
+        )
 
         Scaffold(
             containerColor = SelfwareColors.Canvas,
@@ -242,7 +255,12 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     .background(SelfwareColors.Canvas)
             ) {
                 when (selectedTab) {
-                    0 -> VoiceMorphCanvasTab(voiceState = voiceState, captureMode = captureMode)
+                    0 -> VoiceMorphCanvasTab(
+                        voiceState = voiceState,
+                        captureMode = captureMode,
+                        phiMood = phiMood,
+                        phiViseme = currentViseme
+                    )
                     1 -> PrivacyLedgerScreen(
                         ledger = ledger,
                         airGapHardLock = airGapHardLock,
@@ -250,6 +268,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         strongBoxBacked = strongBoxBacked,
                         onRefresh = { refreshFromCore() },
                         onPrivacyModeChanged = { nextMode -> initializeClient(nextMode) },
+                        viseme = currentViseme,
                         modifier = Modifier.fillMaxSize()
                     )
                     2 -> ModelManagerScreen(
@@ -266,7 +285,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     @Composable
     private fun VoiceMorphCanvasTab(
         voiceState: VoiceGuideState,
-        captureMode: VoiceCaptureMode
+        captureMode: VoiceCaptureMode,
+        phiMood: PhiMood,
+        phiViseme: PhiViseme
     ) {
         val accentColor = parseHexColorOrAmber(activeRenderedState?.accentHex ?: activeApp?.accentHex)
         val isListening = voiceState is VoiceGuideState.Listening
@@ -289,6 +310,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 activeApp = null
                                 activeRenderedState = null
                                 activeAppState = emptyMap()
+                                lastOperationSucceeded = false
                             },
                             label = { Text("New Morph", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
                             leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp)) },
@@ -336,6 +358,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 fontSize = 11.sp,
                                 color = accentColor
                             )
+                            PhiStatusPill(mood = phiMood)
                         }
                         LinearProgressIndicator(
                             modifier = Modifier.fillMaxWidth(),
@@ -384,6 +407,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     HeroVoiceMorphCanvas(
                         accentColor = accentColor,
                         isListening = isListening,
+                        voiceState = voiceState,
+                        phiMood = phiMood,
+                        phiViseme = phiViseme,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -420,7 +446,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                             enabled = typedInstruction.isNotBlank()
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Send,
+                                imageVector = Icons.AutoMirrored.Filled.Send,
                                 contentDescription = "Run local voice morph command",
                                 tint = accentColor
                             )
@@ -429,45 +455,61 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             }
 
-            // Prominent floating glowing Voice Morph Orb
-            val orbColor = if (isListening) SelfwareColors.StatusBlocked else accentColor
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 18.dp, bottom = 104.dp)
-                    .size(66.dp)
-                    .clip(CircleShape)
-                    .background(orbColor.copy(alpha = if (isListening || isMorphing) 0.34f else 0.18f))
-                    .clickable {
-                        if (isListening) {
-                            voiceGuide.stopListeningAndCommit()
-                        } else {
-                            requestMicAndStartVoice(seedPrompt = null)
-                        }
-                    }
-                    .semantics {
-                        contentDescription = if (isListening) "Stop voice morph capture" else "Start Voice Morph Orb"
-                    }
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
+            // Compact animated Phi companion dock when an active Micro-App is open.
+            if (activeApp != null) {
+                val dockBorderColor = if (isListening) SelfwareColors.StatusBlocked else accentColor
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+                    border = BorderStroke(1.5.dp, dockBorderColor.copy(alpha = 0.7f)),
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
-                        .size(54.dp)
-                        .shadow(10.dp, CircleShape)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(orbColor, SelfwareColors.PhiGold)
-                            )
-                        )
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 104.dp)
+                        .shadow(10.dp, RoundedCornerShape(999.dp))
+                        .clickable {
+                            if (isListening) {
+                                voiceGuide.stopListeningAndCommit()
+                            } else {
+                                requestMicAndStartVoice(seedPrompt = null)
+                            }
+                        }
+                        .semantics {
+                            contentDescription = if (isListening) "Stop voice morph capture" else "Ask Phi voice companion"
+                        }
                 ) {
-                    Icon(
-                        imageVector = if (isListening) Icons.Default.Stop else Icons.Default.GraphicEq,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(start = 6.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
+                    ) {
+                        PhiMascot(
+                            mood = phiMood,
+                            viseme = phiViseme,
+                            size = PhiMascotSize.COMPACT,
+                            isListening = isListening
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (isListening) "Stop" else "Ask Phi",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = if (isListening) SelfwareColors.StatusBlocked else SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = phiMood.spec.label,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        Icon(
+                            imageVector = if (isListening) Icons.Default.Stop else Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = dockBorderColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -477,13 +519,36 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private fun HeroVoiceMorphCanvas(
         accentColor: Color,
         isListening: Boolean,
+        voiceState: VoiceGuideState,
+        phiMood: PhiMood,
+        phiViseme: PhiViseme,
         modifier: Modifier = Modifier
     ) {
+        val phiSpeechBubbleText = when (voiceState) {
+            is VoiceGuideState.Listening ->
+                voiceState.partialTranscript.ifBlank { "Listening strictly on-device... tap Phi to finish." }
+            is VoiceGuideState.RoutingIntent ->
+                "Routing \"${voiceState.transcript}\" locally with FunctionGemma..."
+            is VoiceGuideState.BuildingMicroApp ->
+                "Morphing \"${voiceState.instruction}\" into native Compose widgets..."
+            is VoiceGuideState.Speaking ->
+                voiceState.reply
+            is VoiceGuideState.Error ->
+                voiceState.message
+            is VoiceGuideState.UnavailableOnDevice ->
+                "Tap a prompt below or type an instruction — on-device speech pack is not installed yet."
+            VoiceGuideState.Idle -> if (isMorphing) {
+                "Morphing \"$morphPrompt\" locally..."
+            } else {
+                "Hi! I'm Phi. Tap me to speak on-device or choose a micro-app morph below."
+            }
+        }
+
         Column(
             modifier = modifier
                 .verticalScroll(rememberScrollState())
-                .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 92.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 HonestStatusBadge(
@@ -496,71 +561,80 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 )
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Hero Animated Phi the Fox Stage + Status Pill + Live Speech Bubble
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(
+                    1.5.dp,
+                    (if (isListening) SelfwareColors.StatusBlocked else accentColor).copy(alpha = 0.55f)
+                ),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    PhiMascot(
+                        mood = phiMood,
+                        viseme = phiViseme,
+                        size = PhiMascotSize.HERO,
+                        isListening = isListening,
+                        onClick = {
+                            if (isListening) {
+                                voiceGuide.stopListeningAndCommit()
+                            } else {
+                                requestMicAndStartVoice(seedPrompt = null)
+                            }
+                        }
+                    )
+
+                    PhiStatusPill(mood = phiMood)
+
+                    // Live speech bubble
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt),
+                        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
+                                contentDescription = null,
+                                tint = if (isListening) SelfwareColors.StatusBlocked else accentColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = phiSpeechBubbleText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = "Speak to become any app.",
-                    style = MaterialTheme.typography.headlineMedium,
+                    style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = SelfwareColors.TextPrimary
                 )
                 Text(
                     text = "On-device FunctionGemma 270M + LFM3-1.7B GSQ-RCO morphs this screen into native Material 3 Jetpack Compose widgets encrypted with Android StrongBox/TEE.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = SelfwareColors.TextSecondary
                 )
-            }
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                border = BorderStroke(1.5.dp, (if (isListening) SelfwareColors.StatusBlocked else accentColor).copy(alpha = 0.6f)),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        if (isListening) voiceGuide.stopListeningAndCommit()
-                        else requestMicAndStartVoice(seedPrompt = null)
-                    }
-            ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(CircleShape)
-                            .background(
-                                Brush.radialGradient(
-                                    colors = listOf(
-                                        if (isListening) SelfwareColors.StatusBlocked else accentColor,
-                                        (if (isListening) SelfwareColors.StatusBlocked else accentColor).copy(alpha = 0.2f)
-                                    )
-                                )
-                            )
-                    ) {
-                        Icon(
-                            imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                            contentDescription = null,
-                            tint = Color.White
-                        )
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = if (isListening) "Listening strictly on-device..." else "Tap Voice Morph Orb to Speak",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SelfwareColors.TextPrimary
-                        )
-                        Text(
-                            text = if (isNeuralLiveActive) InferenceMode.NEURAL_LIVE.displayLabel else InferenceMode.OFFLINE_DETERMINISTIC.displayLabel,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            color = if (isNeuralLiveActive) SelfwareColors.StatusVerified else SelfwareColors.StatusPartial
-                        )
-                    }
-                }
             }
 
             Text(
@@ -719,9 +793,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             strongBoxBacked = nextClient.strongBoxBacked
             client = nextClient
             statusMessage = null
+            lastOperationFailed = false
             refreshFromCore()
             loadLocalModels()
         } catch (err: Exception) {
+            lastOperationFailed = true
             statusMessage = err.message ?: "Unable to initialize native Rust substrate."
         }
     }
@@ -778,6 +854,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
 
         statusMessage = null
+        lastOperationFailed = false
+        lastOperationSucceeded = false
         isMorphing = true
         morphPrompt = trimmed
         morphStreamPreview = ""
@@ -801,6 +879,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
                 withContext(Dispatchers.Main) {
                     isMorphing = false
+                    lastOperationSucceeded = true
+                    lastOperationFailed = false
                     inferenceMode = result.inferenceMode
                     lastTimingsMs = result.timingsMs
                     if (updatedLedger != null) {
@@ -841,6 +921,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
                     isMorphing = false
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
                     statusMessage = err.message
                     voiceGuide.cancel()
                 }
@@ -856,6 +938,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         activeTab: String?
     ) {
         val activeClient = client ?: run {
+            lastOperationFailed = true
             statusMessage = "Native libselfware_mobile.so is not loaded."
             return
         }
@@ -869,6 +952,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     activeTab = activeTab
                 )
                 withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = true
+                    lastOperationFailed = false
                     activeRenderedState = result.renderedState
                     activeAppState = activeAppState + result.renderedState.stringStateValues
                     result.exportPath?.takeIf { it.isNotEmpty() }?.let { path ->
@@ -880,6 +965,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
                     statusMessage = err.message
                 }
             }
@@ -893,12 +980,16 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 val reverted = activeClient.rollbackMicroApp(appId)
                 val updatedList = activeClient.listMicroApps()
                 withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = true
+                    lastOperationFailed = false
                     apps = updatedList
                     selectApp(reverted)
                     voiceGuide.speakLocalReply("Rolled back ${reverted.name} to version ${reverted.version}.")
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
                     statusMessage = err.message
                 }
             }
@@ -912,6 +1003,28 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             "Become an encrypted expense log",
             "Become a daily habit checklist"
         )
+
+        internal fun resolvePhiMood(
+            selectedTab: Int,
+            voiceState: VoiceGuideState,
+            isMorphing: Boolean,
+            morphStreamPreview: String,
+            lastOperationSucceeded: Boolean,
+            hasError: Boolean
+        ): PhiMood = when {
+            selectedTab == 1 -> PhiMood.GUARD
+            voiceState is VoiceGuideState.Error || hasError -> PhiMood.ERROR
+            isMorphing || voiceState is VoiceGuideState.BuildingMicroApp -> {
+                val streamed = (voiceState as? VoiceGuideState.BuildingMicroApp)?.streamedTokens.orEmpty()
+                if (morphStreamPreview.isNotEmpty() || streamed.isNotEmpty()) PhiMood.FLOW else PhiMood.EVOLVE
+            }
+            voiceState is VoiceGuideState.RoutingIntent -> PhiMood.THINKING
+            voiceState is VoiceGuideState.Listening -> {
+                if (voiceState.partialTranscript.isNotBlank()) PhiMood.CURIOUS else PhiMood.GREETING
+            }
+            voiceState is VoiceGuideState.Speaking || lastOperationSucceeded -> PhiMood.SUCCESS
+            else -> PhiMood.IDLE
+        }
 
         internal fun mapAndroidThermalStatus(status: Int): MobileThermalLevel = when (status) {
             PowerManager.THERMAL_STATUS_NONE,

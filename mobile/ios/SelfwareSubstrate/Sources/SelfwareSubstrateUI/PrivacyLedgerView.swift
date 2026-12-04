@@ -27,6 +27,7 @@ public struct PrivacyLedgerView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                phiPrivacyGuardianHeader
                 egressCounterCard
                 airGapControlCard
                 kvTelemetryCard
@@ -45,6 +46,52 @@ public struct PrivacyLedgerView: View {
                 .accessibilityLabel("Refresh Privacy Ledger")
             }
         }
+    }
+
+    // MARK: - Phi Privacy Guardian Header
+
+    private var phiPrivacyGuardianHeader: some View {
+        HStack(spacing: 14) {
+            PhiMascotView(
+                mood: .guard,
+                viseme: .rest,
+                isListening: false,
+                isSpeaking: false,
+                audioLevel: 0.0,
+                style: .compact,
+                size: 62
+            )
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(PhiMood.guard.spec.accentColor)
+                        .frame(width: 7, height: 7)
+                    Text(PhiMood.guard.spec.statusText.uppercased())
+                        .font(.caption.monospaced().weight(.bold))
+                        .foregroundStyle(PhiMood.guard.spec.accentColor)
+                }
+                Text("Sovereign Air-Gap Shield")
+                    .font(.headline)
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                Text(
+                    airGapHardLock
+                        ? "Zero cloud egress enforced. All voice transcripts, micro-apps, and vault records stay encrypted on-device."
+                        : "Local LAN pairing enabled. Cloud egress remains permanently disabled."
+                )
+                .font(.caption)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(PhiMood.guard.spec.accentColor.opacity(0.45), lineWidth: 1.2)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     // MARK: - Egress Counter (AGENTS.md Rule 3: Honest Status Only)

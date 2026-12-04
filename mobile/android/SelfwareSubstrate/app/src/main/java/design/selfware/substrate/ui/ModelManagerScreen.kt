@@ -21,7 +21,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,6 +40,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 
 data class AndroidModelCatalogEntry(
     val id: String,
@@ -147,18 +147,20 @@ fun ModelManagerScreen(
     }
 
     LaunchedEffect(modelsDir) {
-        withContext(Dispatchers.IO) {
-            DefaultAndroidModelCohort.forEach { entry ->
+        val scanned = withContext(Dispatchers.IO) {
+            DefaultAndroidModelCohort.associate { entry ->
                 val target = File(modelsDir, entry.filename)
-                if (target.exists()) {
+                val nextState = if (target.exists()) {
                     val hex = computeFileSha256Hex(target)
                     val matched = entry.expectedSha256.isEmpty() || hex.equals(entry.expectedSha256, ignoreCase = true)
-                    states[entry.id] = ModelDownloadState.Installed(hex, matched)
+                    ModelDownloadState.Installed(hex, matched)
                 } else {
-                    states[entry.id] = ModelDownloadState.NotInstalled
+                    ModelDownloadState.NotInstalled
                 }
+                entry.id to nextState
             }
         }
+        states.putAll(scanned)
     }
 
     Column(
@@ -186,7 +188,7 @@ fun ModelManagerScreen(
                     HonestStatusBadge(tierLabel, tierLevel)
                 }
                 Text(
-                    text = String.format("Total RAM: %.2f GiB · Available: %.2f GiB", totalRamGiB, availRamGiB),
+                    text = String.format(Locale.US, "Total RAM: %.2f GiB · Available: %.2f GiB", totalRamGiB, availRamGiB),
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
                     color = SelfwareColors.TextPrimary
@@ -271,7 +273,7 @@ fun ModelManagerScreen(
                                 color = SelfwareColors.PhiAmber
                             )
                             Text(
-                                text = String.format("Downloading %.0f%% (HTTP Range Resumable)", state.progress * 100f),
+                                text = String.format(Locale.US, "Downloading %.0f%% (HTTP Range Resumable)", state.progress * 100f),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
                                 color = SelfwareColors.TextSecondary
@@ -327,6 +329,15 @@ fun ModelManagerScreen(
     }
 }
 
+private suspend fun emitDownloadState(
+    next: ModelDownloadState,
+    onState: (ModelDownloadState) -> Unit
+) {
+    withContext(Dispatchers.Main) {
+        onState(next)
+    }
+}
+
 private suspend fun downloadResumableSha256(
     entry: AndroidModelCatalogEntry,
     modelsDir: File,
@@ -348,7 +359,7 @@ private suspend fun downloadResumableSha256(
         val code = conn.responseCode
         val append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
         if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
-            onState(ModelDownloadState.Failed("HTTP $code while downloading ${entry.filename}"))
+            emitDownloadState(ModelDownloadState.Failed("HTTP $code while downloading ${entry.filename}"), onState)
             return@withContext
         }
 
@@ -365,24 +376,24 @@ private suspend fun downloadResumableSha256(
                     output.write(buf, 0, n)
                     written += n
                     val ratio = (written.toFloat() / totalExpected.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                    onState(ModelDownloadState.Downloading(ratio))
+                    emitDownloadState(ModelDownloadState.Downloading(ratio), onState)
                 }
             }
         }
 
-        onState(ModelDownloadState.VerifyingSha256)
+        emitDownloadState(ModelDownloadState.VerifyingSha256, onState)
         val digestHex = computeFileSha256Hex(partFile)
         if (entry.expectedSha256.isNotEmpty() && !digestHex.equals(entry.expectedSha256, ignoreCase = true)) {
             partFile.delete()
-            onState(ModelDownloadState.Failed("SHA-256 mismatch: file rejected and deleted."))
+            emitDownloadState(ModelDownloadState.Failed("SHA-256 mismatch: file rejected and deleted."), onState)
             return@withContext
         }
 
         if (finalFile.exists()) finalFile.delete()
         check(partFile.renameTo(finalFile)) { "Failed to atomically install ${entry.filename}" }
-        onState(ModelDownloadState.Installed(digestHex, true))
+        emitDownloadState(ModelDownloadState.Installed(digestHex, true), onState)
     } catch (e: Exception) {
-        onState(ModelDownloadState.Failed(e.message ?: "Download failed"))
+        emitDownloadState(ModelDownloadState.Failed(e.message ?: "Download failed"), onState)
     }
 }
 

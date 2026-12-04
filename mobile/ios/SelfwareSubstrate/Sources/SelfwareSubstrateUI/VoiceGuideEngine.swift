@@ -36,6 +36,12 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     @Published public private(set) var latestTranscript: String = ""
     @Published public private(set) var latestSpokenReply: String = ""
     @Published public private(set) var onDeviceRecognitionSupported: Bool = false
+    /// Live Preston Blair mouth viseme driven by `AVSpeechSynthesizerDelegate.willSpeakRangeOfSpeechString`.
+    @Published public var currentViseme: PhiViseme = .rest
+    /// Active spoken utterance transcript while offline TTS is speaking (empty at rest).
+    @Published public var speakingTranscript: String = ""
+    /// Measured normalized microphone RMS level (`0.0...1.0`) while listening on-device.
+    @Published public private(set) var audioLevel: Double = 0.0
 
     private let locale: Locale
     private var speechRecognizer: SFSpeechRecognizer?
@@ -44,6 +50,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private let speechSynthesizer = AVSpeechSynthesizer()
     private var silenceCommitTask: Task<Void, Never>?
+    private var visemeStepTask: Task<Void, Never>?
 
     /// Callback invoked when a finalized local transcript is ready to route through FunctionGemma / LFM3.
     public var onTranscriptFinalized: ((String) -> Void)?
@@ -61,10 +68,15 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         let supported = recognizer?.supportsOnDeviceRecognition ?? false
         self.onDeviceRecognitionSupported = supported
         if !supported {
+            #if os(macOS)
+            let settingsHint = "System Settings -> Keyboard -> Dictation"
+            #else
+            let settingsHint = "iOS Settings -> General -> Keyboard -> Dictation"
+            #endif
             state = .unavailableOnDevice(
                 reason: "On-device speech recognition is unavailable for locale '\(locale.identifier)'. "
                     + "Selfware refuses to send voice audio to cloud servers. Download offline dictation "
-                    + "assets in iOS Settings -> General -> Keyboard -> Dictation or type instructions directly."
+                    + "assets in \(settingsHint) or type instructions directly."
             )
         } else if case .unavailableOnDevice = state {
             state = .idle
@@ -137,6 +149,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     public func cancel() {
         silenceCommitTask?.cancel()
         silenceCommitTask = nil
+        resetSpeechVisemes()
         tearDownAudioCapture()
         if speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
@@ -155,21 +168,57 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     public func speakLocalReply(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            resetSpeechVisemes()
             state = .idle
             return
         }
 
         latestSpokenReply = trimmed
+        speakingTranscript = trimmed
         state = .speaking(reply: trimmed)
 
         if speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
+        visemeStepTask?.cancel()
+        visemeStepTask = nil
 
         let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = selectLocalVoice(for: locale)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         speechSynthesizer.speak(utterance)
+    }
+
+    /// Steps `currentViseme` smoothly across the Preston Blair viseme sequence for a spoken word.
+    public func animateVisemes(forSpokenWord word: String, estimatedDurationMs: Double = 220.0) {
+        visemeStepTask?.cancel()
+        let frames = PhiVisemeMapper.timedVisemes(forWord: word, targetDurationMs: estimatedDurationMs)
+        guard let first = frames.first else {
+            currentViseme = .rest
+            return
+        }
+        currentViseme = first.viseme
+        guard frames.count > 1 else { return }
+
+        visemeStepTask = Task { @MainActor [weak self] in
+            for idx in 0..<frames.count {
+                guard let self, !Task.isCancelled else { return }
+                self.currentViseme = frames[idx].viseme
+                let sleepMs = max(24, Int(frames[idx].durationMs.rounded()))
+                try? await Task.sleep(for: .milliseconds(sleepMs))
+            }
+            guard let self, !Task.isCancelled else { return }
+            if case .speaking = self.state {
+                self.currentViseme = .rest
+            }
+        }
+    }
+
+    private func resetSpeechVisemes() {
+        visemeStepTask?.cancel()
+        visemeStepTask = nil
+        currentViseme = .rest
+        speakingTranscript = ""
     }
 
     // MARK: - Private Audio & Permission Helpers
@@ -236,8 +285,12 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         let inputNode = audioEngine.inputNode
         let recordingFormat = inputNode.outputFormat(forBus: 0)
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak request] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self, weak request] buffer, _ in
             request?.append(buffer)
+            let measuredLevel = Self.measureNormalizedRms(buffer)
+            Task { @MainActor [weak self] in
+                self?.audioLevel = measuredLevel
+            }
         }
 
         audioEngine.prepare()
@@ -302,16 +355,84 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
+        audioLevel = 0.0
+    }
+
+    /// Computes normalized microphone RMS amplitude (`0.0...1.0`) directly from PCM float samples.
+    private nonisolated static func measureNormalizedRms(_ buffer: AVAudioPCMBuffer) -> Double {
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0, let channelData = buffer.floatChannelData?[0] else {
+            return 0.0
+        }
+        var sumSquares: Double = 0.0
+        for idx in 0..<frameCount {
+            let sample = Double(channelData[idx])
+            sumSquares += sample * sample
+        }
+        let rms = sqrt(sumSquares / Double(frameCount))
+        // Map typical conversational microphone RMS (~0.005..0.18) smoothly onto 0...1.
+        let scaled = rms * 6.0
+        return max(0.0, min(1.0, scaled))
     }
 }
 
 extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
     nonisolated public func speechSynthesizer(
         _ synthesizer: AVSpeechSynthesizer,
+        didStart utterance: AVSpeechUtterance
+    ) {
+        let spokenText = utterance.speechString
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.speakingTranscript = spokenText
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        willSpeakRangeOfSpeechString characterRange: NSRange,
+        utterance: AVSpeechUtterance
+    ) {
+        let fullText = utterance.speechString
+        let nsText = fullText as NSString
+        guard characterRange.location != NSNotFound,
+              characterRange.location >= 0,
+              characterRange.location < nsText.length
+        else {
+            return
+        }
+        let safeLength = min(characterRange.length, nsText.length - characterRange.location)
+        guard safeLength > 0 else { return }
+        let wordSlice = nsText.substring(with: NSRange(location: characterRange.location, length: safeLength))
+        let estimatedDurationMs = max(120.0, min(360.0, Double(safeLength) * 46.0))
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.speakingTranscript = fullText
+            self.animateVisemes(forSpokenWord: wordSlice, estimatedDurationMs: estimatedDurationMs)
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
         didFinish utterance: AVSpeechUtterance
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.resetSpeechVisemes()
+            if case .speaking = self.state {
+                self.state = .idle
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didCancel utterance: AVSpeechUtterance
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.resetSpeechVisemes()
             if case .speaking = self.state {
                 self.state = .idle
             }

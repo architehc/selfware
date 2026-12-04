@@ -598,11 +598,17 @@ fun UiNodeRenderer(
         UiNodeKind.TextInput -> {
             val key = node.stateKey ?: node.id
             val currentValue = appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value.orEmpty()
+            val placeholderText = node.placeholder
+            val placeholderSlot: (@Composable () -> Unit)? = if (placeholderText != null) {
+                { Text(placeholderText) }
+            } else {
+                null
+            }
             OutlinedTextField(
                 value = currentValue,
                 onValueChange = { onStateChanged(key, it) },
                 label = { Text(node.title ?: node.placeholder ?: "Input") },
-                placeholder = node.placeholder?.let { { Text(it) } },
+                placeholder = placeholderSlot,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
@@ -716,6 +722,18 @@ fun UiNodeRenderer(
                         edgePadding = 4.dp
                     ) {
                         tabs.forEachIndexed { idx, tab ->
+                            val iconName = tab.icon
+                            val tabIconSlot: (@Composable () -> Unit)? = if (iconName != null) {
+                                {
+                                    Icon(
+                                        imageVector = mapTabIcon(iconName),
+                                        contentDescription = tab.title,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                null
+                            }
                             Tab(
                                 selected = idx == selectedIdx,
                                 onClick = {
@@ -728,15 +746,7 @@ fun UiNodeRenderer(
                                         )
                                     }
                                 },
-                                icon = tab.icon?.let { iconName ->
-                                    {
-                                        Icon(
-                                            imageVector = mapTabIcon(iconName),
-                                            contentDescription = tab.title,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                },
+                                icon = tabIconSlot,
                                 text = {
                                     Text(
                                         text = tab.title,
@@ -950,11 +960,23 @@ fun UiNodeRenderer(
                     IconButton(onClick = { nudge(-stepVal) }) {
                         Icon(Icons.Default.RemoveCircle, contentDescription = "Decrease", tint = accentColor)
                     }
+                    val numberPlaceholder = node.placeholder
+                    val numberPlaceholderSlot: (@Composable () -> Unit)? = if (numberPlaceholder != null) {
+                        { Text(numberPlaceholder) }
+                    } else {
+                        null
+                    }
+                    val numberUnit = node.unit?.takeIf { it.isNotEmpty() }
+                    val numberSuffixSlot: (@Composable () -> Unit)? = if (numberUnit != null) {
+                        { Text(numberUnit, fontFamily = FontFamily.Monospace) }
+                    } else {
+                        null
+                    }
                     OutlinedTextField(
                         value = currentText,
                         onValueChange = { onStateChanged(key, it) },
-                        placeholder = node.placeholder?.let { { Text(it) } },
-                        suffix = node.unit?.takeIf { it.isNotEmpty() }?.let { u -> { Text(u, fontFamily = FontFamily.Monospace) } },
+                        placeholder = numberPlaceholderSlot,
+                        suffix = numberSuffixSlot,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                         modifier = Modifier.weight(1f)
@@ -1243,7 +1265,7 @@ private fun resolveListItems(
             val title = (rec["title"] ?: rec["label"] ?: rec["name"] ?: rec["trigger"] ?: rec["category"] ?: rec["notes"] ?: "Entry ${idx + 1}").toString()
             val badge = rec["badge"]?.toString()
                 ?: rec["severity"]?.let { "$it/10" }
-                ?: rec["amount"]?.let { "$$it" }
+                ?: rec["amount"]?.let { "\$$it" }
                 ?: rec["status"]?.toString()
             val subtitle = rec.entries
                 .filter { (k, _) -> k !in setOf("id", "title", "label", "name", "badge") }

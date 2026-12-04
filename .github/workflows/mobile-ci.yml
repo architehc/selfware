@@ -7,6 +7,7 @@ on:
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "scripts/mobile_simulator_validation.sh"
       - ".github/workflows/mobile-ci.yml"
   pull_request:
     branches: [main]
@@ -14,6 +15,7 @@ on:
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "scripts/mobile_simulator_validation.sh"
       - ".github/workflows/mobile-ci.yml"
   workflow_dispatch:
 
@@ -61,8 +63,15 @@ jobs:
       - name: Run unit tests on selfware-mobile
         run: cargo test -p selfware-mobile --verbose
 
+      - name: Check mobile simulator validation harness script
+        run: |
+          set -euo pipefail
+          test -x scripts/mobile_simulator_validation.sh
+          bash -n scripts/mobile_simulator_validation.sh
+          scripts/mobile_simulator_validation.sh --help >/dev/null
+
   ios-xcframework:
-    name: Build iOS SelfwareCore.xcframework
+    name: Build iOS SelfwareCore.xcframework & Xcode Project
     runs-on: macos-15
     timeout-minutes: 45
 
@@ -113,7 +122,7 @@ jobs:
 
           ls -la build/SelfwareCore.xcframework
 
-      - name: Verify iOS Swift sources parse cleanly
+      - name: Verify iOS Swift sources parse cleanly and build SwiftPM package
         run: |
           set -euo pipefail
           cd mobile/ios/SelfwareSubstrate
@@ -121,16 +130,126 @@ jobs:
             swiftc -parse "$f"
           done
           swift package dump-package > /dev/null
+          swift build
 
-      - name: Upload SelfwareCore.xcframework artifact
+      - name: Generate and validate iOS Xcode project via XcodeGen
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          shopt -s nullglob
+          for f in mobile/ios/SelfwareSubstrateApp/Sources/*.swift mobile/ios/SelfwareSubstrateApp/Tests/*.swift; do
+            swiftc -parse "$f"
+          done
+          shopt -u nullglob
+          plutil -lint mobile/ios/SelfwareSubstrateApp/Info.plist
+          rm -rf mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
+          mkdir -p mobile/ios/SelfwareSubstrateApp/Frameworks
+          cp -R build/SelfwareCore.xcframework mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
+          xcodegen generate \
+            --spec mobile/ios/SelfwareSubstrateApp/project.yml \
+            --project mobile/ios/SelfwareSubstrateApp
+          test -d mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
+          test -f mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj/project.pbxproj
+          ls -la mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
+
+      - name: Compile iOS App for iOS Simulator (arm64) via xcodebuild
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
+            -scheme SelfwareSubstrate \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Build and run iOS Simulator tests (SelfwareSubstrateTests) via xcodebuild
+        run: |
+          set -euo pipefail
+          HAS_TEST_TARGET="$(python3 - <<'PY'
+          import json, subprocess
+          raw = subprocess.check_output(
+              ["xcodebuild", "-project", "mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj", "-list", "-json"],
+              text=True,
+          )
+          targets = json.loads(raw).get("project", {}).get("targets", [])
+          print("1" if "SelfwareSubstrateTests" in targets else "0")
+          PY
+          )"
+          if [ "$HAS_TEST_TARGET" != "1" ]; then
+            echo "Error: SelfwareSubstrateTests target not found in SelfwareSubstrate.xcodeproj" >&2
+            exit 1
+          fi
+
+          SIM_UDID="$(python3 - <<'PY'
+          import json, re, subprocess
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              ver = (int(m.group(1)), int(m.group(2)))
+              for d in devices:
+                  if not d.get("isAvailable", False):
+                      continue
+                  name = d.get("name", "")
+                  if "iPhone" not in name:
+                      continue
+                  is_booted = 1 if d.get("state") == "Booted" else 0
+                  is_preferred = 1 if name == "iPhone 17 Pro" else 0
+                  is_pro = 1 if "Pro" in name else 0
+                  num_m = re.search(r"iPhone\s+(\d+)", name)
+                  gen = int(num_m.group(1)) if num_m else 0
+                  candidates.append((is_booted, is_preferred, ver, gen, is_pro, name, d["udid"]))
+          if candidates:
+              candidates.sort(reverse=True)
+              print(candidates[0][6])
+          PY
+          )"
+
+          if [ -n "$SIM_UDID" ]; then
+            echo "Running SelfwareSubstrateTests on iOS Simulator ${SIM_UDID}"
+            trap 'xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true' EXIT
+            xcrun simctl boot "$SIM_UDID" >/dev/null 2>&1 || true
+            xcrun simctl bootstatus "$SIM_UDID" -b
+            xcodebuild \
+              -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
+              -scheme SelfwareSubstrate \
+              -configuration Debug \
+              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+              -only-testing:SelfwareSubstrateTests \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              test
+          else
+            echo "No iPhone Simulator available on runner; building SelfwareSubstrateTests via build-for-testing"
+            xcodebuild \
+              -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
+              -scheme SelfwareSubstrate \
+              -configuration Debug \
+              -destination 'generic/platform=iOS Simulator' \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              build-for-testing
+          fi
+
+      - name: Upload SelfwareCore.xcframework and XcodeGen project artifacts
         uses: actions/upload-artifact@v4
         with:
           name: SelfwareCore-xcframework
-          path: build/SelfwareCore.xcframework
+          path: |
+            build/SelfwareCore.xcframework
+            mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
           if-no-files-found: error
 
   android-arm64-aar:
-    name: Build Android arm64-v8a Native Library
+    name: Build Android arm64-v8a Native Library & Sideloadable APK
     runs-on: ubuntu-22.04
     timeout-minutes: 45
 
@@ -146,19 +265,31 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Locate Android NDK
+      - name: Locate Android SDK and NDK
         run: |
           set -euo pipefail
+          SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_PATH" ]; then
+            echo "Android SDK not found on runner." >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
+          if [ ! -d "$SDK_PATH/platforms/android-35" ] && [ -x "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
           NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
-          if [ -z "$NDK_PATH" ] && [ -d "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" ]; then
-            NDK_PATH="$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          if [ -z "$NDK_PATH" ] && [ -d "$SDK_PATH/ndk" ]; then
+            NDK_PATH="$(find "$SDK_PATH/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           fi
           if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
             echo "Android NDK not found on runner." >&2
             exit 1
           fi
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
-          echo "Using Android NDK at $NDK_PATH"
+          echo "Using Android SDK at $SDK_PATH and NDK at $NDK_PATH"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -198,13 +329,23 @@ jobs:
             -Wl,-soname,libselfware_mobile_jni.so \
             -o "$JNI_SO"
           readelf -h "$JNI_SO" | grep -E "Machine:[[:space:]]+AArch64"
-          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInit"
-          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeLoadModels"
-          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand"
-          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDispatchAction"
-          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp"
-          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent"
-          nm -D --defined-only "$JNI_SO" | grep -q "Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy"
+          for sym in \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInit \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeDeviceJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeLoadModels \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDispatchAction \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRouteVoiceIntent \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeListMicroAppsJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeGetMicroAppJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRollbackMicroApp \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePrivacyLedgerJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy
+          do
+            nm -D --defined-only "$JNI_SO" | grep -q "$sym"
+          done
 
       - name: Validate Android XML manifests and resources
         run: |
@@ -218,6 +359,38 @@ jobs:
               print(f"XML OK: {p}")
           PY
 
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Run Android JVM unit tests and assemble arm64-v8a debug + androidTest APKs
+        run: |
+          set -euo pipefail
+          cd mobile/android/SelfwareSubstrate
+          gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+
+      - name: Verify sideloadable APK contents and stage artifact
+        run: |
+          set -euo pipefail
+          APK_SRC="mobile/android/SelfwareSubstrate/app/build/outputs/apk/debug/app-debug.apk"
+          TEST_APK_SRC="mobile/android/SelfwareSubstrate/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+          test -f "$APK_SRC"
+          test -f "$TEST_APK_SRC"
+          ls -lh "$APK_SRC" "$TEST_APK_SRC"
+          unzip -l "$APK_SRC" | grep -q "lib/arm64-v8a/libselfware_mobile.so"
+          unzip -l "$APK_SRC" | grep -q "lib/arm64-v8a/libselfware_mobile_jni.so"
+          unzip -l "$APK_SRC" | grep -E "lib/arm64-v8a/libselfware_mobile"
+          cp "$APK_SRC" selfware-substrate-arm64-debug.apk
+          cp "$TEST_APK_SRC" selfware-substrate-arm64-debug-androidTest.apk
+          ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk
+
       - name: Upload Android arm64-v8a native library artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -225,4 +398,13 @@ jobs:
           path: |
             mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so
             mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so
+          if-no-files-found: error
+
+      - name: Upload sideloadable Android arm64-v8a APKs (app + androidTest)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-v8a-apk
+          path: |
+            selfware-substrate-arm64-debug.apk
+            selfware-substrate-arm64-debug-androidTest.apk
           if-no-files-found: error

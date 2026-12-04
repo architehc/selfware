@@ -726,7 +726,7 @@ object SelfwareJsonParser {
                 accentHex = parsed.accentHex ?: renderedState?.accentHex
             )
         }
-        val ledger = (obj.optJSONObject("privacy_ledger") ?: obj.optJSONObject("privacyLedger"))
+        val ledger = (obj.optJSONObject("privacy_ledger") ?: obj.optJSONObject("privacyLedger") ?: obj.optJSONObject("ledger"))
             ?.let { parsePrivacyLedgerObject(obj, it) }
 
         val timings = mutableMapOf<String, Double>()
@@ -742,7 +742,7 @@ object SelfwareJsonParser {
         return VoiceCommandResult(
             ok = obj.optBoolean("ok", false),
             inferenceMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode")),
-            toolName = obj.firstString("tool_name", "toolName") ?: "",
+            toolName = obj.firstString("tool_name", "toolName", "tool") ?: "",
             spokenReply = obj.firstString("spoken_reply", "spokenReply") ?: "",
             activeAppId = obj.firstString("active_app_id", "activeAppId") ?: bundle?.appId,
             bundle = bundle,
@@ -867,15 +867,36 @@ object SelfwareJsonParser {
 
     fun parseDeviceProbeReport(json: String): DeviceProbeReport {
         val obj = JSONObject(json)
+        val profile = obj.optJSONObject("profile")
+        val plan = obj.optJSONObject("plan")
+        val totalRamBytes = obj.firstLong("total_ram_bytes", "totalRamBytes", defaultValue = -1L)
+            .takeIf { it >= 0L }
+            ?: profile?.firstLong("total_ram_mb", "totalRamMb", defaultValue = 0L)?.times(1024L * 1024L)
+            ?: 0L
+        val availableRamBytes = obj.firstLong("available_ram_bytes", "availableRamBytes", defaultValue = -1L)
+            .takeIf { it >= 0L }
+            ?: profile?.firstLong("available_ram_mb", "availableRamMb", defaultValue = 0L)?.times(1024L * 1024L)
+            ?: 0L
+        val deviceTier = obj.firstString("jetsam_tier", "device_tier", "deviceTier")
+            ?: plan?.firstString("recommended_tier", "recommendedTier")
+            ?: "mobile"
+        val recommendedKv = obj.opt("recommended_kv_precision")
+            ?: obj.opt("recommendedKvPrecision")
+            ?: plan?.opt("kv_precision")
+            ?: plan?.opt("kvPrecision")
+        val maxContext = obj.firstNullableInt("recommended_max_context", "recommendedMaxContext")
+            ?: plan?.firstNullableInt("max_context_tokens", "maxContextTokens")
+            ?: 4096
+        val gpuBackend = obj.firstString("gpu_backend", "gpuBackend")
+            ?: plan?.firstString("backend")
+            ?: "Vulkan/CPU"
         return DeviceProbeReport(
-            totalRamBytes = obj.firstLong("total_ram_bytes", "totalRamBytes", defaultValue = 0L),
-            availableRamBytes = obj.firstLong("available_ram_bytes", "availableRamBytes", defaultValue = 0L),
-            deviceTier = obj.firstString("jetsam_tier", "device_tier", "deviceTier") ?: "mobile",
-            recommendedKvPrecision = KvPrecision.fromJsonAny(
-                obj.opt("recommended_kv_precision") ?: obj.opt("recommendedKvPrecision")
-            ),
-            recommendedMaxContext = obj.firstInt("recommended_max_context", "recommendedMaxContext", defaultValue = 4096),
-            gpuBackend = obj.firstString("gpu_backend", "gpuBackend") ?: "Vulkan/CPU"
+            totalRamBytes = totalRamBytes,
+            availableRamBytes = availableRamBytes,
+            deviceTier = deviceTier,
+            recommendedKvPrecision = KvPrecision.fromJsonAny(recommendedKv),
+            recommendedMaxContext = maxContext,
+            gpuBackend = gpuBackend
         )
     }
 
