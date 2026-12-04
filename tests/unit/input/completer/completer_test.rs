@@ -273,3 +273,18 @@ fn slash_menu_does_not_list_aliases_next_to_their_canonical_command() {
         .collect();
     assert_eq!(exact.first().map(String::as_str), Some("/q"));
 }
+
+#[test]
+fn unix_absolute_path_with_second_slash_completes_as_path_not_command() {
+    let commands = crate::input::command_registry::command_names();
+    let completer = SelfwareCompleter::new(vec![], commands);
+    assert!(
+        matches!(completer.detect_context("/home/ivo", 9), CompletionContext::Path(p) if p == "/home/ivo")
+    );
+    assert!(
+        matches!(completer.detect_context("/home/ivo /etc/", 15), CompletionContext::Path(p) if p == "/etc/")
+    );
+    assert!(
+        matches!(completer.detect_context("/unknowncmd ./src/", 18), CompletionContext::Path(p) if p == "./src/")
+    );
+}

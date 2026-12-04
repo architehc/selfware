@@ -2,8 +2,12 @@
 //!
 //! Highlights commands, paths, and tool names as you type.
 
+use std::sync::{Arc, Mutex};
+
 use nu_ansi_term::{Color, Style};
 use reedline::{Highlighter, StyledText};
+
+use super::paste::PasteStore;
 
 /// Highlighter for Selfware input with organic colors
 pub struct SelfwareHighlighter {
@@ -15,8 +19,14 @@ pub struct SelfwareHighlighter {
     keyword_style: Style,
     /// Style for strings
     string_style: Style,
+    /// Style for `[Pasted text #k +N lines]` chips
+    chip_style: Style,
     /// Default style
     default_style: Style,
+    /// Optional paste store for styling registered chips
+    paste_store: Option<Arc<Mutex<PasteStore>>>,
+    /// Optional snapshot of `(line, cursor)` updated during `highlight`
+    buffer_snapshot: Option<Arc<Mutex<Option<(String, usize)>>>>,
 }
 
 impl SelfwareHighlighter {
@@ -31,9 +41,24 @@ impl SelfwareHighlighter {
             keyword_style: Style::new().fg(Color::Rgb(96, 108, 56)),
             // Soil brown for strings
             string_style: Style::new().fg(Color::Rgb(188, 108, 37)),
+            // Soft cyan for compact paste chips
+            chip_style: Style::new().fg(Color::LightCyan).bold(),
             // Default
             default_style: Style::new(),
+            paste_store: None,
+            buffer_snapshot: None,
         }
+    }
+
+    /// Attach shared paste store and buffer snapshot tracking for `SelfwareEditor`.
+    pub(crate) fn with_paste_tracking(
+        mut self,
+        paste_store: Arc<Mutex<PasteStore>>,
+        buffer_snapshot: Arc<Mutex<Option<(String, usize)>>>,
+    ) -> Self {
+        self.paste_store = Some(paste_store);
+        self.buffer_snapshot = Some(buffer_snapshot);
+        self
     }
 
     /// Check if a word is a command
@@ -110,11 +135,37 @@ impl Default for SelfwareHighlighter {
 }
 
 impl Highlighter for SelfwareHighlighter {
-    fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
+    fn highlight(&self, line: &str, cursor: usize) -> StyledText {
+        if let Some(ref snapshot) = self.buffer_snapshot {
+            if let Ok(mut guard) = snapshot.lock() {
+                *guard = Some((line.to_string(), cursor));
+            }
+        }
+
         let mut styled = StyledText::new();
 
         if line.is_empty() {
             return styled;
+        }
+
+        if let Some(ref store) = self.paste_store {
+            if let Ok(guard) = store.lock() {
+                let chip_spans = guard.find_chip_spans(line);
+                if !chip_spans.is_empty() {
+                    let mut pos = 0;
+                    for (start, end) in chip_spans {
+                        if start > pos {
+                            styled.push((self.default_style, line[pos..start].to_string()));
+                        }
+                        styled.push((self.chip_style, line[start..end].to_string()));
+                        pos = end;
+                    }
+                    if pos < line.len() {
+                        styled.push((self.default_style, line[pos..].to_string()));
+                    }
+                    return styled;
+                }
+            }
         }
 
         // Find all string positions

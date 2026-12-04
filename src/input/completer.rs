@@ -253,8 +253,12 @@ impl SelfwareCompleter {
             return CompletionContext::Path(prefix.to_string());
         }
 
-        // If starts with /, complete commands
-        if before_cursor.starts_with('/') {
+        // If the first token starts with / and no space has been typed yet, complete
+        // slash commands unless a second `/` indicates a Unix path (e.g. `/home/ivo`).
+        if before_cursor.starts_with('/') && !before_cursor.contains(char::is_whitespace) {
+            if before_cursor[1..].contains('/') {
+                return CompletionContext::Path(before_cursor.to_string());
+            }
             return CompletionContext::Command(before_cursor.to_string());
         }
 

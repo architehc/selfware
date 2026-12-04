@@ -6,6 +6,7 @@
 pub mod command_registry;
 mod completer;
 mod highlighter;
+pub mod paste;
 mod prompt;
 mod submit_menu;
 
@@ -14,18 +15,25 @@ pub use command_registry::{
 };
 pub use completer::SelfwareCompleter;
 pub use highlighter::SelfwareHighlighter;
+pub use paste::{
+    find_chip_at_backspace, find_chip_at_delete, normalize_multiline_paste,
+    normalize_paste_payload, normalize_singleline_paste, PasteInsertion, PasteStore,
+    CHIP_CHAR_THRESHOLD, CHIP_LINE_THRESHOLD,
+};
 pub use prompt::SelfwarePrompt;
 pub use submit_menu::SubmitOnExactAcceptMenu;
 
 use anyhow::Result;
+use paste::PasteAwareEditMode;
 use reedline::{
     default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    ColumnarMenu, DefaultHinter, DefaultValidator, EditCommand, Emacs, FileBackedHistory, KeyCode,
-    KeyModifiers, Keybindings, MenuBuilder, Reedline, ReedlineEvent, ReedlineMenu, Signal, Vi,
+    ColumnarMenu, DefaultHinter, DefaultValidator, EditCommand, Emacs, FileBackedHistory, History,
+    HistoryItem, HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, Keybindings, MenuBuilder,
+    Reedline, ReedlineEvent, ReedlineMenu, SearchQuery, Signal, Vi,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Input mode for the editor
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -52,6 +60,10 @@ pub struct InputConfig {
     pub tool_names: Vec<String>,
     /// Available commands for completion
     pub commands: Vec<String>,
+    /// Optional custom left prompt prefix (e.g., `"boot"` or `"🤖 "`)
+    pub prompt_left: Option<String>,
+    /// Optional custom prompt indicator (e.g., `"> "` or `"❯ "`)
+    pub prompt_indicator: Option<String>,
 }
 
 impl Default for InputConfig {
@@ -64,6 +76,8 @@ impl Default for InputConfig {
             show_hints: true,
             tool_names: vec![],
             commands: command_registry::command_names(),
+            prompt_left: None,
+            prompt_indicator: None,
         }
     }
 }
@@ -71,6 +85,64 @@ impl Default for InputConfig {
 /// Get the default history path
 fn dirs_history_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|p| p.join("selfware").join("history.txt"))
+}
+
+/// History wrapper that expands `[Pasted text #k +N lines]` chips before saving
+/// so `Up`-arrow recall and history files always contain the lossless pasted prompt.
+struct ExpandingHistory<H: History> {
+    inner: H,
+    paste_store: Arc<Mutex<PasteStore>>,
+}
+
+impl<H: History> ExpandingHistory<H> {
+    fn new(inner: H, paste_store: Arc<Mutex<PasteStore>>) -> Self {
+        Self { inner, paste_store }
+    }
+}
+
+impl<H: History> History for ExpandingHistory<H> {
+    fn save(&mut self, mut h: HistoryItem) -> reedline::Result<HistoryItem> {
+        if let Ok(store) = self.paste_store.lock() {
+            h.command_line = store.expand_chips(&h.command_line);
+        }
+        self.inner.save(h)
+    }
+
+    fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
+        self.inner.load(id)
+    }
+
+    fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
+        self.inner.count(query)
+    }
+
+    fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
+        self.inner.search(query)
+    }
+
+    fn update(
+        &mut self,
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> reedline::Result<()> {
+        self.inner.update(id, updater)
+    }
+
+    fn clear(&mut self) -> reedline::Result<()> {
+        self.inner.clear()
+    }
+
+    fn delete(&mut self, h: HistoryItemId) -> reedline::Result<()> {
+        self.inner.delete(h)
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.inner.session()
+    }
 }
 
 /// Modern line editor with IDE-like features
@@ -81,24 +153,45 @@ pub struct SelfwareEditor {
     /// Set by the completion menu when an Enter-accept left the line
     /// unchanged (see `submit_menu`): the line is then submitted.
     exact_accept: Arc<AtomicBool>,
+    /// Per-prompt lossless chip store shared with `PasteAwareEditMode`,
+    /// `SelfwareHighlighter`, and `ExpandingHistory`.
+    paste_store: Arc<Mutex<PasteStore>>,
+    /// Latest `(buffer, cursor_bytes)` snapshot from `SelfwareHighlighter`
+    /// for atomic Backspace/Delete of paste chips.
+    buffer_snapshot: Arc<Mutex<Option<(String, usize)>>>,
 }
 
 impl SelfwareEditor {
+    /// Create a new editor with a custom prompt prefix and indicator.
+    pub fn with_custom_prompt(
+        mut config: InputConfig,
+        left: impl Into<String>,
+        indicator: impl Into<String>,
+    ) -> Result<Self> {
+        config.prompt_left = Some(left.into());
+        config.prompt_indicator = Some(indicator.into());
+        Self::new(config)
+    }
+
     /// Create a new editor with configuration
     pub fn new(config: InputConfig) -> Result<Self> {
+        let paste_store = Arc::new(Mutex::new(PasteStore::new()));
+        let buffer_snapshot = Arc::new(Mutex::new(None));
+
         // Set up history
-        let history = if let Some(path) = &config.history_path {
+        let base_history = if let Some(path) = &config.history_path {
             // Ensure parent directory exists
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            Box::new(FileBackedHistory::with_file(
-                config.max_history,
-                path.clone(),
-            )?)
+            FileBackedHistory::with_file(config.max_history, path.clone())?
         } else {
-            Box::new(FileBackedHistory::new(config.max_history)?)
+            FileBackedHistory::new(config.max_history)?
         };
+        let history = Box::new(ExpandingHistory::new(
+            base_history,
+            Arc::clone(&paste_store),
+        ));
 
         // Set up completer
         let completer = Box::new(SelfwareCompleter::new(
@@ -106,8 +199,11 @@ impl SelfwareEditor {
             config.commands.clone(),
         ));
 
-        // Set up highlighter
-        let highlighter = Box::new(SelfwareHighlighter::new());
+        // Set up highlighter (tracks buffer/cursor snapshot & styles paste chips)
+        let highlighter = Box::new(
+            SelfwareHighlighter::new()
+                .with_paste_tracking(Arc::clone(&paste_store), Arc::clone(&buffer_snapshot)),
+        );
 
         // Set up hinter
         let hinter = Box::new(DefaultHinter::default());
@@ -127,11 +223,16 @@ impl SelfwareEditor {
         // Set up keybindings
         let keybindings = Self::build_keybindings(config.mode);
 
-        // Build the editor
-        let edit_mode: Box<dyn reedline::EditMode> = match config.mode {
+        // Build the editor with paste-aware edit mode wrapper
+        let base_edit_mode: Box<dyn reedline::EditMode> = match config.mode {
             InputMode::Emacs => Box::new(Emacs::new(keybindings)),
             InputMode::Vi => Box::new(Vi::new(keybindings, default_vi_normal_keybindings())),
         };
+        let edit_mode: Box<dyn reedline::EditMode> = Box::new(PasteAwareEditMode::new(
+            base_edit_mode,
+            Arc::clone(&paste_store),
+            Arc::clone(&buffer_snapshot),
+        ));
 
         // Set up validator
         let validator = Box::new(DefaultValidator);
@@ -172,18 +273,30 @@ impl SelfwareEditor {
         // Add Ctrl+R for history search
         editor = editor.with_history_exclusion_prefix(Some(" ".into()));
 
-        let prompt = SelfwarePrompt::new();
+        let prompt = if config.prompt_left.is_some() || config.prompt_indicator.is_some() {
+            SelfwarePrompt::with_custom_prefix(
+                config.prompt_left.clone().unwrap_or_default(),
+                config
+                    .prompt_indicator
+                    .clone()
+                    .unwrap_or_else(|| "❯ ".to_string()),
+            )
+        } else {
+            SelfwarePrompt::new()
+        };
 
         Ok(Self {
             editor,
             prompt,
             config,
             exact_accept,
+            paste_store,
+            buffer_snapshot,
         })
     }
 
     /// Build keybindings for the given mode
-    fn build_keybindings(mode: InputMode) -> Keybindings {
+    pub(crate) fn build_keybindings(mode: InputMode) -> Keybindings {
         let mut keybindings = match mode {
             InputMode::Emacs => default_emacs_keybindings(),
             InputMode::Vi => default_vi_insert_keybindings(),
@@ -285,7 +398,33 @@ impl SelfwareEditor {
                 }
                 return Ok(self.submit_accepted_line());
             }
-            return classify_signal(signal);
+            let result = classify_signal(signal)?;
+            match result {
+                ReadlineResult::Line(line) => {
+                    let expanded = {
+                        let mut store = self.paste_store.lock().unwrap_or_else(|e| e.into_inner());
+                        store.expand_and_clear(&line)
+                    };
+                    if let Ok(mut snap) = self.buffer_snapshot.lock() {
+                        *snap = None;
+                    }
+                    return Ok(ReadlineResult::Line(expanded));
+                }
+                ReadlineResult::HostCommand(cmd) => {
+                    // Keep `paste_store` alive across `HostCommand` (e.g. Ctrl+Y / Shift+Tab)
+                    // because reedline suspends and preserves the buffer across host commands.
+                    return Ok(ReadlineResult::HostCommand(cmd));
+                }
+                ReadlineResult::Interrupt | ReadlineResult::Eof => {
+                    if let Ok(mut store) = self.paste_store.lock() {
+                        store.clear();
+                    }
+                    if let Ok(mut snap) = self.buffer_snapshot.lock() {
+                        *snap = None;
+                    }
+                    return Ok(result);
+                }
+            }
         }
     }
 
@@ -294,7 +433,20 @@ impl SelfwareEditor {
     /// recorded in history, and the editor starts empty next time.
     fn submit_accepted_line(&mut self) -> ReadlineResult {
         use std::io::Write;
-        let line = self.editor.current_buffer_contents().trim_end().to_string();
+        // Strip only completion-menu trailing spaces (`append_whitespace: true`)
+        // so intentional trailing newlines/tabs stay intact.
+        let raw_line = self
+            .editor
+            .current_buffer_contents()
+            .trim_end_matches(' ')
+            .to_string();
+        let line = {
+            let mut store = self.paste_store.lock().unwrap_or_else(|e| e.into_inner());
+            store.expand_and_clear(&raw_line)
+        };
+        if let Ok(mut snap) = self.buffer_snapshot.lock() {
+            *snap = None;
+        }
         self.editor.run_edit_commands(&[EditCommand::Clear]);
         if !line.trim().is_empty() {
             let _ = self
@@ -327,6 +479,8 @@ impl SelfwareEditor {
         let new_editor = SelfwareEditor::new(self.config.clone())?;
         self.editor = new_editor.editor;
         self.exact_accept = new_editor.exact_accept;
+        self.paste_store = new_editor.paste_store;
+        self.buffer_snapshot = new_editor.buffer_snapshot;
         Ok(new_mode)
     }
 }

@@ -6,6 +6,7 @@ use reedline::{Prompt, PromptEditMode, PromptHistorySearch, PromptHistorySearchS
 use std::borrow::Cow;
 
 /// The Selfware workshop prompt
+#[derive(Debug, Clone)]
 pub struct SelfwarePrompt {
     /// Model name (for display)
     model: String,
@@ -13,6 +14,10 @@ pub struct SelfwarePrompt {
     step: usize,
     /// Context usage percentage (0.0 - 100.0)
     context_pct: f64,
+    /// Optional custom left prefix (overrides fox/garden glyphs)
+    custom_left: Option<String>,
+    /// Optional custom prompt indicator (overrides default `❯ `)
+    custom_indicator: Option<String>,
 }
 
 impl SelfwarePrompt {
@@ -22,6 +27,8 @@ impl SelfwarePrompt {
             model: String::new(),
             step: 0,
             context_pct: 0.0,
+            custom_left: None,
+            custom_indicator: None,
         }
     }
 
@@ -31,6 +38,8 @@ impl SelfwarePrompt {
             model: model.to_string(),
             step,
             context_pct: 0.0,
+            custom_left: None,
+            custom_indicator: None,
         }
     }
 
@@ -40,6 +49,19 @@ impl SelfwarePrompt {
             model: model.to_string(),
             step,
             context_pct,
+            custom_left: None,
+            custom_indicator: None,
+        }
+    }
+
+    /// Create a prompt with a custom left prefix and indicator (e.g., `boot> ` or `🤖 ❯ `).
+    pub fn with_custom_prefix(left: impl Into<String>, indicator: impl Into<String>) -> Self {
+        Self {
+            model: String::new(),
+            step: 0,
+            context_pct: 0.0,
+            custom_left: Some(left.into()),
+            custom_indicator: Some(indicator.into()),
         }
     }
 
@@ -68,6 +90,9 @@ impl Default for SelfwarePrompt {
 #[allow(mismatched_lifetime_syntaxes)]
 impl Prompt for SelfwarePrompt {
     fn render_prompt_left(&self) -> Cow<str> {
+        if let Some(ref left) = self.custom_left {
+            return Cow::Borrowed(left.as_str());
+        }
         if self.step > 0 {
             Cow::Owned(format!("{} {} ", self.fox(), self.garden_glyph()))
         } else {
@@ -95,6 +120,12 @@ impl Prompt for SelfwarePrompt {
     }
 
     fn render_prompt_indicator(&self, edit_mode: PromptEditMode) -> Cow<str> {
+        if let Some(ref indicator) = self.custom_indicator {
+            return match edit_mode {
+                PromptEditMode::Vi(reedline::PromptViMode::Normal) => Cow::Borrowed("❮ "),
+                _ => Cow::Borrowed(indicator.as_str()),
+            };
+        }
         match edit_mode {
             PromptEditMode::Default | PromptEditMode::Emacs => Cow::Borrowed("❯ "),
             PromptEditMode::Vi(vi_mode) => match vi_mode {
