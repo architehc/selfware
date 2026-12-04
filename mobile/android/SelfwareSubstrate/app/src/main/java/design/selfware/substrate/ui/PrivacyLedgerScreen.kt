@@ -108,9 +108,8 @@ fun PrivacyLedgerScreen(
                             color = SelfwareColors.TextPrimary
                         )
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         PhiStatusPill(mood = PhiMood.GUARD)
                         HonestStatusBadge(badgeLabel, badgeLevel)

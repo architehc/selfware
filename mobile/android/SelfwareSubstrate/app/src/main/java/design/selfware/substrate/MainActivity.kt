@@ -464,7 +464,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 14.dp, bottom = 104.dp)
+                        .padding(end = 14.dp, bottom = 148.dp)
                         .shadow(10.dp, RoundedCornerShape(999.dp))
                         .clickable {
                             if (isListening) {

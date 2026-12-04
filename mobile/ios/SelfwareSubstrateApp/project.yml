@@ -28,6 +28,23 @@ targets:
       - path: Sources
     info:
       path: Info.plist
+      properties:
+        CFBundleDisplayName: Selfware Substrate
+        UILaunchScreen:
+          UIColorName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSMicrophoneUsageDescription: "Selfware Substrate captures your voice strictly on-device so Phi can morph micro-apps locally with zero cloud egress."
+        NSSpeechRecognitionUsageDescription: "Selfware Substrate runs Apple on-device speech recognition locally without sending audio to cloud servers."
     settings:
       base:
         PRODUCT_NAME: SelfwareSubstrate

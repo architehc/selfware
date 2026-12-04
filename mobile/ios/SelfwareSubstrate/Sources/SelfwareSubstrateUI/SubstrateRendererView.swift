@@ -459,6 +459,24 @@ public struct UiNodeView: View {
         }
     }
 
+    private func firstStringValue(in rec: [String: JsonValue], keys: [String]) -> String? {
+        for key in keys {
+            if let value = rec[key]?.stringValue {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private func firstDoubleValue(in rec: [String: JsonValue], keys: [String]) -> Double? {
+        for key in keys {
+            if let value = rec[key]?.doubleValue {
+                return value
+            }
+        }
+        return nil
+    }
+
     private func resolvedChartPoints(maxCount: Int?) -> [UiChartPoint] {
         if !node.points.isEmpty {
             if let limit = maxCount, limit > 0, node.points.count > limit {
@@ -470,24 +488,17 @@ public struct UiNodeView: View {
         guard !records.isEmpty else { return [] }
         let xKey = node.xField ?? "label"
         let yKey = node.yField ?? "value"
-        let mapped: [UiChartPoint] = records.enumerated().compactMap { idx, rec in
-            let label =
-                rec[xKey]?.stringValue
-                ?? rec["date"]?.stringValue
-                ?? rec["day"]?.stringValue
-                ?? rec["time"]?.stringValue
-                ?? rec["title"]?.stringValue
-                ?? "#\(idx + 1)"
-            let yVal =
-                rec[yKey]?.doubleValue
-                ?? rec["value"]?.doubleValue
-                ?? rec["severity"]?.doubleValue
-                ?? rec["amount"]?.doubleValue
-                ?? rec["count"]?.doubleValue
-                ?? rec["ml"]?.doubleValue
-            guard let yVal else { return nil }
+        let labelKeys = [xKey, "date", "day", "time", "title"]
+        let valueKeys = [yKey, "value", "severity", "amount", "count", "ml"]
+        var mapped: [UiChartPoint] = []
+        mapped.reserveCapacity(records.count)
+        for (idx, rec) in records.enumerated() {
+            guard let yVal = firstDoubleValue(in: rec, keys: valueKeys) else {
+                continue
+            }
+            let label = firstStringValue(in: rec, keys: labelKeys) ?? "#\(idx + 1)"
             let id = rec["id"]?.stringValue ?? "\(label)-\(idx)"
-            return UiChartPoint(id: id, label: label, value: yVal)
+            mapped.append(UiChartPoint(id: id, label: label, value: yVal))
         }
         if let limit = maxCount, limit > 0, mapped.count > limit {
             return Array(mapped.suffix(limit))
@@ -498,29 +509,34 @@ public struct UiNodeView: View {
     private func resolvedListItems() -> [UiListItem] {
         let records = filteredCollectionRecords(for: node.collection ?? node.stateKey)
         if !records.isEmpty {
-            return records.enumerated().map { idx, rec in
+            let titleKeys = ["title", "label", "name", "trigger", "category", "notes"]
+            let excludedKeys: Set<String> = ["id", "title", "label", "name", "badge"]
+            var items: [UiListItem] = []
+            items.reserveCapacity(records.count)
+            for (idx, rec) in records.enumerated() {
                 let id = rec["id"]?.stringValue ?? "\(node.id)-rec-\(idx)"
-                let title =
-                    rec["title"]?.stringValue
-                    ?? rec["label"]?.stringValue
-                    ?? rec["name"]?.stringValue
-                    ?? rec["trigger"]?.stringValue
-                    ?? rec["category"]?.stringValue
-                    ?? rec["notes"]?.stringValue
-                    ?? "Entry \(idx + 1)"
-                let badge =
-                    rec["badge"]?.stringValue
-                    ?? rec["severity"].map { "\($0.stringValue)/10" }
-                    ?? rec["amount"].map { "$\($0.stringValue)" }
-                    ?? rec["status"]?.stringValue
-                let subtitleParts = rec
-                    .filter { key, _ in !["id", "title", "label", "name", "badge"].contains(key) }
-                    .sorted(by: { $0.key < $1.key })
-                    .prefix(3)
-                    .map { "\($0.key): \($0.value.stringValue)" }
+                let title = firstStringValue(in: rec, keys: titleKeys) ?? "Entry \(idx + 1)"
+                let badge: String?
+                if let explicit = rec["badge"]?.stringValue {
+                    badge = explicit
+                } else if let severity = rec["severity"]?.stringValue {
+                    badge = "\(severity)/10"
+                } else if let amount = rec["amount"]?.stringValue {
+                    badge = "$\(amount)"
+                } else {
+                    badge = rec["status"]?.stringValue
+                }
+                let sortedKeys = rec.keys.filter { !excludedKeys.contains($0) }.sorted()
+                var subtitleParts: [String] = []
+                for key in sortedKeys.prefix(3) {
+                    if let val = rec[key]?.stringValue {
+                        subtitleParts.append("\(key): \(val)")
+                    }
+                }
                 let subtitle = subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")
-                return UiListItem(id: id, title: title, subtitle: subtitle, badge: badge)
+                items.append(UiListItem(id: id, title: title, subtitle: subtitle, badge: badge))
             }
+            return items
         }
         let query = (searchQueries[node.collection ?? node.stateKey ?? ""] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)

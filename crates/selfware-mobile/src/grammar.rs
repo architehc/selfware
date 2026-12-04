@@ -1881,10 +1881,7 @@ impl MicroAppGrammarMask {
             // Fast path B (~1k prefiltered structural tokens instead of 35k space-prefixed words).
             self.allowed_bits[..words_needed].fill(0);
             let mut first_ok = [false; 256];
-            for b in [
-                b' ', b'{', b'}', b'[', b']', b':', b',', b'"', b'-', b't', b'f', b'n', b'0', b'1',
-                b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9',
-            ] {
+            for b in *b" {}[]:,\"-tfn0123456789" {
                 let mut probe = self.state;
                 first_ok[b as usize] = probe.feed_byte(b);
             }
