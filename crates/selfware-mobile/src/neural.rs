@@ -9,6 +9,7 @@
 //! `advise_release_weight_pages()`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,16 +21,18 @@ use crate::engine::{
     resume_gpu_from_background, KvPrecision, MetalLifecycleGuard, NativeCausalModel,
     NativeChatMessage, NativeGemma3Engine, NativeLfm3Engine,
 };
+use crate::grammar::{
+    normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
+};
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
 use crate::privacy::{
     verify_model_file, PrivacyError, PrivacyLedger, PrivacyMode, VerifiedModelBadge,
 };
 use crate::voice_router::{
-    extract_first_json_object, parse_and_validate_builder_output, parse_functiongemma_tool_call,
-    plan_mobile_runtime, route_voice_intent_deterministic_with_active, MobileDeviceProfile,
-    MobileToolName, RoutedVoiceCommand, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
-    FUNCTIONGEMMA_MOBILE_TOOLS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
-    TIER2_SLQ_BUILDER_MODEL_ID,
+    extract_first_json_object, parse_functiongemma_tool_call, plan_mobile_runtime,
+    route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
+    RoutedVoiceCommand, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS,
+    MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -194,6 +197,9 @@ pub struct NeuralBuildOutcome {
     pub raw_output: String,
     /// Honest measured neural telemetry.
     pub telemetry: NeuralTelemetry,
+    /// Measured schema-guided logit mask statistics for this synthesis turn.
+    #[serde(default)]
+    pub grammar_stats: GrammarMaskStats,
 }
 
 /// Snapshot of lifecycle actions performed on loaded neural engines.
@@ -220,6 +226,9 @@ pub struct MobileNeuralRuntime {
     builder_max_context: usize,
     router_engine: Option<NativeGemma3Engine>,
     builder_engine: Option<NativeLfm3Engine>,
+    builder_grammar_vocab: Option<Arc<MicroAppGrammarVocab>>,
+    last_grammar_stats: GrammarMaskStats,
+    cumulative_grammar_stats: GrammarMaskStats,
     isolated_gpu_guard: Option<MetalLifecycleGuard>,
     gpu_backgrounded: bool,
 }
@@ -233,6 +242,11 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             .field("builder_loaded", &self.builder_engine.is_some())
             .field("builder_available", &self.builder_path.is_some())
             .field("builder_max_context", &self.builder_max_context)
+            .field(
+                "grammar_vocab_cached",
+                &self.builder_grammar_vocab.is_some(),
+            )
+            .field("last_grammar_stats", &self.last_grammar_stats)
             .field("gpu_backgrounded", &self.gpu_backgrounded)
             .finish()
     }
@@ -251,6 +265,9 @@ impl MobileNeuralRuntime {
             builder_max_context: 8_192,
             router_engine: None,
             builder_engine: None,
+            builder_grammar_vocab: None,
+            last_grammar_stats: GrammarMaskStats::default(),
+            cumulative_grammar_stats: GrammarMaskStats::default(),
             isolated_gpu_guard: None,
             gpu_backgrounded: false,
         }
@@ -280,6 +297,9 @@ impl MobileNeuralRuntime {
             .as_ref()
             .map(NativeCausalModel::max_context)
             .unwrap_or(8_192);
+        let builder_grammar_vocab = builder_engine
+            .as_ref()
+            .map(|e| Arc::new(MicroAppGrammarVocab::from_tokenizer(e.tokenizer())));
         Self {
             privacy_mode,
             residency_policy,
@@ -290,6 +310,9 @@ impl MobileNeuralRuntime {
             builder_max_context,
             router_engine,
             builder_engine,
+            builder_grammar_vocab,
+            last_grammar_stats: GrammarMaskStats::default(),
+            cumulative_grammar_stats: GrammarMaskStats::default(),
             isolated_gpu_guard: Some(MetalLifecycleGuard::new()),
             gpu_backgrounded: false,
         }
@@ -332,6 +355,16 @@ impl MobileNeuralRuntime {
     /// Current RAM residency policy.
     pub const fn residency_policy(&self) -> ResidencyPolicy {
         self.residency_policy
+    }
+
+    /// Grammar constraint telemetry recorded on the most recent LFM3 synthesis turn.
+    pub const fn last_grammar_stats(&self) -> GrammarMaskStats {
+        self.last_grammar_stats
+    }
+
+    /// Cumulative grammar constraint telemetry across all LFM3 synthesis turns.
+    pub const fn cumulative_grammar_stats(&self) -> GrammarMaskStats {
+        self.cumulative_grammar_stats
     }
 
     /// Scan `models_dir` for exact pinned mobile GGUF weights, cryptographically verify
@@ -712,6 +745,17 @@ impl MobileNeuralRuntime {
         let mut chat_prompt = format_chat_prompt_for_arch("lfm3", &initial_messages, None);
         chat_prompt.push_str(LFM3_JSON_PRIME);
 
+        let grammar_vocab = if let Some(cached) = &self.builder_grammar_vocab {
+            Arc::clone(cached)
+        } else {
+            let engine_ref = self.builder_engine.as_ref().ok_or_else(|| {
+                NeuralError::BuilderUnavailable("LFM3 engine missing".to_string())
+            })?;
+            let built = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine_ref.tokenizer()));
+            self.builder_grammar_vocab = Some(Arc::clone(&built));
+            built
+        };
+
         let engine = self
             .builder_engine
             .as_mut()
@@ -720,14 +764,25 @@ impl MobileNeuralRuntime {
             .as_str()
             .to_string();
 
-        // Attempt 1 (temp = 0.2, max_tokens = 1400).
-        let (res1, reused1) =
-            run_lfm3_json_generation(engine, &chat_prompt, "", 1_400, 0.2, 42, &mut on_token)?;
+        // Attempt 1 with schema-guided JSON/enum token-mask decoding (temp = 0.2, max_tokens = 1400).
+        let mut grammar_mask = MicroAppGrammarMask::new(grammar_vocab);
+        let (res1, reused1) = run_lfm3_json_generation(
+            engine,
+            &chat_prompt,
+            1_400,
+            0.2,
+            42,
+            &mut grammar_mask,
+            &mut on_token,
+        )?;
+        let stats1 = grammar_mask.stats();
         let out1 = res1.text;
 
         let first_err =
             match parse_and_normalize_bundle(&out1, existing_bundle, &model_label, privacy_mode) {
                 Ok(bundle) => {
+                    self.last_grammar_stats = stats1;
+                    self.cumulative_grammar_stats.merge(stats1);
                     let telemetry = NeuralTelemetry {
                         inference_mode: InferenceMode::NeuralLive,
                         model_id: model_label,
@@ -747,6 +802,7 @@ impl MobileNeuralRuntime {
                         bundle,
                         raw_output: out1,
                         telemetry,
+                        grammar_stats: stats1,
                     });
                 }
                 Err(err) => err,
@@ -769,8 +825,20 @@ impl MobileNeuralRuntime {
         let mut repair_prompt = format_chat_prompt_for_arch("lfm3", &repair_messages, None);
         repair_prompt.push_str(LFM3_JSON_PRIME);
 
-        let (res2, reused2) =
-            run_lfm3_json_generation(engine, &repair_prompt, "", 1_400, 0.0, 43, &mut on_token)?;
+        grammar_mask.reset();
+        let (res2, reused2) = run_lfm3_json_generation(
+            engine,
+            &repair_prompt,
+            1_400,
+            0.0,
+            43,
+            &mut grammar_mask,
+            &mut on_token,
+        )?;
+        let mut combined_grammar_stats = stats1;
+        combined_grammar_stats.merge(grammar_mask.stats());
+        self.last_grammar_stats = combined_grammar_stats;
+        self.cumulative_grammar_stats.merge(combined_grammar_stats);
         let out2 = res2.text;
 
         let total_decode_ms = res1.decode_ms + res2.decode_ms;
@@ -801,6 +869,7 @@ impl MobileNeuralRuntime {
                 bundle,
                 raw_output: out2,
                 telemetry: combined_telemetry,
+                grammar_stats: combined_grammar_stats,
             }),
             Err(second_err) => {
                 let mut failed_tel = combined_telemetry;
@@ -849,6 +918,7 @@ impl MobileNeuralRuntime {
         let builder_evicted = if let Some(builder) = self.builder_engine.take() {
             weight_pages_released |= builder.advise_release_weight_pages();
             drop(builder);
+            self.builder_grammar_vocab = None;
             true
         } else {
             false
@@ -890,6 +960,7 @@ impl MobileNeuralRuntime {
         if let Some(builder) = self.builder_engine.take() {
             let _ = builder.advise_release_weight_pages();
         }
+        self.builder_grammar_vocab = None;
         if let Some(router) = self.router_engine.take() {
             let _ = router.advise_release_weight_pages();
         }
@@ -912,6 +983,7 @@ impl MobileNeuralRuntime {
             if let Some(builder) = self.builder_engine.take() {
                 let _ = builder.advise_release_weight_pages();
             }
+            self.builder_grammar_vocab = None;
         }
         let engine = NativeGemma3Engine::load_with_kv(
             &path,
@@ -925,6 +997,13 @@ impl MobileNeuralRuntime {
 
     fn ensure_builder_loaded(&mut self) -> Result<(), NeuralError> {
         if self.builder_engine.is_some() {
+            if self.builder_grammar_vocab.is_none() {
+                if let Some(engine) = &self.builder_engine {
+                    self.builder_grammar_vocab = Some(Arc::new(
+                        MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()),
+                    ));
+                }
+            }
             return Ok(());
         }
         let Some(path) = self.builder_path.clone() else {
@@ -943,6 +1022,8 @@ impl MobileNeuralRuntime {
             Some(KvPrecision::RotatedQ4_0),
         )
         .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
+        let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
+        self.builder_grammar_vocab = Some(grammar_vocab);
         self.builder_engine = Some(engine);
         Ok(())
     }
@@ -951,33 +1032,41 @@ impl MobileNeuralRuntime {
 fn run_lfm3_json_generation<F>(
     engine: &mut NativeLfm3Engine,
     prompt: &str,
-    primed_prefix: &str,
     max_tokens: usize,
     temperature: f32,
     seed: u64,
+    grammar_mask: &mut MicroAppGrammarMask,
     on_token: &mut F,
 ) -> Result<(crate::engine::NativeStreamResult, usize), NeuralError>
 where
     F: FnMut(&str),
 {
-    let mut accumulated = primed_prefix.to_string();
-    let mut on_piece = |piece: &str| -> bool {
+    let mut accumulated = String::new();
+    let mut extra_after_complete = 0usize;
+    let on_piece = |piece: &str| -> bool {
         on_token(piece);
         accumulated.push_str(piece);
-        // Stop cleanly once a complete top-level JSON object has closed.
-        !has_complete_json_object(&accumulated)
+        // Let the grammar mask force a clean EOG stop right after root `}` closes so
+        // LFM3 records its turn-boundary KV prefix checkpoint; keep a bounded failsafe
+        // in case a fail-open step ever emits trailing text.
+        if has_complete_json_object(&accumulated) {
+            extra_after_complete += 1;
+            return extra_after_complete < 4;
+        }
+        true
     };
-    NativeCausalModel::generate_streaming_with_prefix_reuse(
-        engine,
-        prompt,
-        max_tokens,
-        temperature,
-        40,
-        0.95,
-        seed,
-        &mut on_piece,
-    )
-    .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}")))
+    engine
+        .generate_streaming_with_prefix_reuse_and_logit_mask(
+            prompt,
+            max_tokens,
+            temperature,
+            40,
+            0.95,
+            seed,
+            on_piece,
+            |logits, last_sampled| grammar_mask.apply_logits(logits, last_sampled),
+        )
+        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}")))
 }
 
 fn has_complete_json_object(raw: &str) -> bool {
@@ -992,20 +1081,11 @@ fn parse_and_normalize_bundle(
 ) -> Result<MicroAppBundle, String> {
     let extracted = extract_first_json_object(raw)
         .ok_or_else(|| "no complete top-level JSON object found in model output".to_string())?;
-    let mut bundle =
-        parse_and_validate_builder_output(extracted, privacy_mode).map_err(|e| e.to_string())?;
-    if let Some(prev) = existing_bundle {
-        bundle.id = prev.id.clone();
-        bundle.version = prev.version.saturating_add(1);
-    } else if bundle.version == 0 {
-        bundle.version = 1;
-    }
-    if bundle.created_by_model.trim().is_empty() {
-        bundle.created_by_model = model_id.to_string();
-    }
-    if bundle.kv_precision.trim().is_empty() {
-        bundle.kv_precision = MOBILE_KV_PRECISION.to_string();
-    }
+    let raw_val: Value =
+        serde_json::from_str(extracted).map_err(|e| format!("JSON syntax parse failed: {e}"))?;
+    let normalized = normalize_lfm3_bundle_json(&raw_val, model_id, existing_bundle);
+    let bundle: MicroAppBundle = serde_json::from_value(normalized)
+        .map_err(|e| format!("MicroAppBundle schema decode failed: {e}"))?;
     validate_micro_app_bundle(&bundle, privacy_mode).map_err(|e| e.to_string())?;
     Ok(bundle)
 }
@@ -1093,6 +1173,9 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "router_available": rt.has_router(),
         "builder_loaded": rt.is_builder_loaded(),
         "builder_available": rt.has_builder(),
+        "grammar_vocab_cached": rt.builder_grammar_vocab.is_some(),
+        "last_grammar_stats": rt.last_grammar_stats(),
+        "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
         "kv_precision": MOBILE_KV_PRECISION,
         "gpu_backgrounded": rt.is_backgrounded(),
     })

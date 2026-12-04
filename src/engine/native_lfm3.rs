@@ -3015,6 +3015,8 @@ pub struct NativeLfm3Engine {
     logits_seq_len: Option<usize>,
 }
 
+type Lfm3LogitMask<'a> = &'a mut dyn FnMut(&mut [f32], Option<u32>);
+
 impl NativeLfm3Engine {
     /// Load and memory-map an LFM3 GGUF model from `path` with a lazily paged
     /// `Q8_0` quantized KV cache + fixed `ShortConv` recurrent state sized up
@@ -5937,6 +5939,45 @@ impl NativeLfm3Engine {
         0
     }
 
+    /// Stream generation with lossless KV/`ShortConv` prefix reuse and a per-step
+    /// logit-mask hook for constrained decoding (e.g., schema-guided JSON/enum
+    /// token masks).
+    ///
+    /// Before sampling each generated token, `on_logits(&mut logits, last_sampled)`
+    /// receives the mutable vocabulary logit buffer (`len == vocab_size`) and the
+    /// token ID sampled on the previous step (`None` before step 0, `Some(prev)`
+    /// before subsequent steps). Existing `generate_streaming` and
+    /// `generate_streaming_with_prefix_reuse` calls pass `None` and remain on the
+    /// unmodified hot path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming_with_prefix_reuse_and_logit_mask<F, M>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        mut on_piece: F,
+        mut on_logits: M,
+    ) -> Result<(NativeStreamResult, usize)>
+    where
+        F: FnMut(&str) -> bool,
+        M: FnMut(&mut [f32], Option<u32>),
+    {
+        self.generate_streaming_inner(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            true,
+            &mut on_piece,
+            Some(&mut on_logits),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming_inner(
         &mut self,
@@ -5948,6 +5989,7 @@ impl NativeLfm3Engine {
         seed: u64,
         reuse_prefix: bool,
         on_piece: &mut dyn FnMut(&str) -> bool,
+        mut logit_mask: Option<Lfm3LogitMask<'_>>,
     ) -> Result<(NativeStreamResult, usize)> {
         let prompt_ids = self.tokenizer.encode(prompt);
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
@@ -6037,6 +6079,11 @@ impl NativeLfm3Engine {
             ));
         }
 
+        if let Some(mask) = logit_mask.as_deref_mut() {
+            mask(&mut self.scratch.logits, None);
+            // Masked logits must not be replayed as unmasked cached logits on exact-prompt Case 0.
+            self.logits_seq_len = None;
+        }
         let mut next_tok = sample_logits(&self.scratch.logits, temperature, top_k, top_p, &mut rng);
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
@@ -6072,6 +6119,10 @@ impl NativeLfm3Engine {
             debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
             decode_steps += 1;
             pos += 1;
+            if let Some(mask) = logit_mask.as_deref_mut() {
+                mask(&mut self.scratch.logits, Some(next_tok));
+                self.logits_seq_len = None;
+            }
             next_tok = sample_logits(&self.scratch.logits, temperature, top_k, top_p, &mut rng);
         }
 
@@ -6164,6 +6215,7 @@ impl NativeCausalModel for NativeLfm3Engine {
             seed,
             false,
             on_piece,
+            None,
         )?;
         Ok(res)
     }
@@ -6187,6 +6239,7 @@ impl NativeCausalModel for NativeLfm3Engine {
             seed,
             true,
             on_piece,
+            None,
         )
     }
 
