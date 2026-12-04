@@ -2023,14 +2023,6 @@ __device__ __forceinline__ void selfware_smem_fwht_inplace(
     __syncthreads();
 }
 
-__device__ __forceinline__ float selfware_dequant_q4_0_elem(const u8* blk18, u32 in_blk) {
-    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
-    u32 byte_idx = 2u + (in_blk & 15u);
-    u32 shift = (in_blk >> 4) << 2;
-    i32 q = (i32)((blk18[byte_idx] >> shift) & 0x0Fu) - 8;
-    return (float)q * d;
-}
-
 __device__ __forceinline__ float selfware_bf16_to_f32(u16 b) {
     return __uint_as_float((u32)b << 16);
 }
@@ -2041,6 +2033,14 @@ __device__ __forceinline__ u16 selfware_load_u16_le(const u8* p) {
 
 __device__ __forceinline__ u32 selfware_load_u32_le(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+__device__ __forceinline__ float selfware_dequant_q4_0_elem(const u8* blk18, u32 in_blk) {
+    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
+    u32 byte_idx = 2u + (in_blk & 15u);
+    u32 shift = (in_blk >> 4) << 2;
+    i32 q = (i32)((blk18[byte_idx] >> shift) & 0x0Fu) - 8;
+    return (float)q * d;
 }
 
 // Wavefront-agnostic reduction supporting both RDNA Wave32 and CDNA Wave64.
@@ -3494,32 +3494,37 @@ fn check_hiprtc(code: HiprtcResult, op: &str) -> Result<()> {
     }
 }
 
-/// Platform-ordered shared library candidates for the ROCm HIP runtime.
+/// Platform-ordered shared library candidates for the ROCm HIP runtime (ROCm 6.x–7.x+).
 pub fn hip_library_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
-        &["amdhip64_6.dll", "amdhip64.dll"]
+        &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"]
     }
     #[cfg(target_os = "linux")]
     {
         &[
+            "libamdhip64.so.7",
             "libamdhip64.so.6",
             "libamdhip64.so",
+            "/opt/rocm/lib/libamdhip64.so.7",
             "/opt/rocm/lib/libamdhip64.so.6",
             "/opt/rocm/lib/libamdhip64.so",
         ]
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        &["libamdhip64.dylib", "libamdhip64.so.6"]
+        &["libamdhip64.dylib", "libamdhip64.so.7", "libamdhip64.so.6"]
     }
 }
 
-/// Platform-ordered shared library candidates for ROCm HIPRTC runtime JIT.
+/// Platform-ordered shared library candidates for ROCm HIPRTC runtime JIT (ROCm 6.x–7.x+).
 pub fn hiprtc_library_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
         &[
+            "hiprtc0702.dll",
+            "hiprtc0701.dll",
+            "hiprtc0700.dll",
             "hiprtc0604.dll",
             "hiprtc0603.dll",
             "hiprtc0602.dll",
@@ -3531,16 +3536,68 @@ pub fn hiprtc_library_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "linux")]
     {
         &[
+            "libhiprtc.so.7",
             "libhiprtc.so.6",
             "libhiprtc.so",
+            "/opt/rocm/lib/libhiprtc.so.7",
             "/opt/rocm/lib/libhiprtc.so.6",
             "/opt/rocm/lib/libhiprtc.so",
         ]
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        &["libhiprtc.dylib", "libhiprtc.so.6"]
+        &["libhiprtc.dylib", "libhiprtc.so.7", "libhiprtc.so.6"]
     }
+}
+
+/// Expand ROCm library search candidates across `ROCM_PATH`, `HIP_PATH`, and `/opt/rocm-*`.
+fn expand_rocm_library_candidates(base_candidates: &[&str], lib_basenames: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    for env_key in ["ROCM_PATH", "HIP_PATH"] {
+        if let Ok(root) = std::env::var(env_key) {
+            let trimmed = root.trim();
+            if !trimmed.is_empty() {
+                for subdir in ["lib", "lib64", "bin"] {
+                    let dir = std::path::Path::new(trimmed).join(subdir);
+                    for base in lib_basenames {
+                        let p = dir.join(base);
+                        if p.is_file() {
+                            push_unique(p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &c in base_candidates {
+        push_unique(c.to_string());
+    }
+    if let Ok(entries) = std::fs::read_dir("/opt") {
+        let mut rocm_dirs: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("rocm-"))
+            })
+            .collect();
+        rocm_dirs.sort_by(|a, b| b.cmp(a));
+        for dir in rocm_dirs {
+            for base in lib_basenames {
+                let p = dir.join("lib").join(base);
+                if p.is_file() {
+                    push_unique(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Official ROCm `hipDeviceAttribute_t` enum discriminants (`hip/hip_runtime_api.h`).
@@ -3666,10 +3723,21 @@ impl HipDriverApi {
     /// required HIP Driver API symbols.
     pub fn load() -> Result<Self> {
         let mut errors = Vec::new();
-        for &candidate in hip_library_candidates() {
+        let candidates = expand_rocm_library_candidates(
+            hip_library_candidates(),
+            &[
+                "libamdhip64.so.7",
+                "libamdhip64.so.6",
+                "libamdhip64.so",
+                "amdhip64_7.dll",
+                "amdhip64_6.dll",
+                "amdhip64.dll",
+            ],
+        );
+        for candidate in &candidates {
             // SAFETY: Probing standard platform ROCm HIP runtime library names.
-            match unsafe { libloading::Library::new(candidate) } {
-                Ok(lib) => match Self::from_library(candidate.to_string(), lib) {
+            match unsafe { libloading::Library::new(candidate.as_str()) } {
+                Ok(lib) => match Self::from_library(candidate.clone(), lib) {
                     Ok(api) => return Ok(api),
                     Err(err) => errors.push(format!("{candidate}: {err}")),
                 },
@@ -3991,10 +4059,24 @@ impl std::fmt::Debug for HiprtcApi {
 impl HiprtcApi {
     /// Probe and dynamically load `libhiprtc` if installed on the host.
     pub fn try_load() -> Option<Self> {
-        for &candidate in hiprtc_library_candidates() {
+        let candidates = expand_rocm_library_candidates(
+            hiprtc_library_candidates(),
+            &[
+                "libhiprtc.so.7",
+                "libhiprtc.so.6",
+                "libhiprtc.so",
+                "hiprtc0702.dll",
+                "hiprtc0701.dll",
+                "hiprtc0700.dll",
+                "hiprtc0604.dll",
+                "hiprtc0600.dll",
+                "hiprtc.dll",
+            ],
+        );
+        for candidate in &candidates {
             // SAFETY: Probing standard ROCm HIPRTC runtime library names.
-            if let Ok(lib) = unsafe { libloading::Library::new(candidate) } {
-                if let Ok(api) = Self::from_library(candidate.to_string(), lib) {
+            if let Ok(lib) = unsafe { libloading::Library::new(candidate.as_str()) } {
+                if let Ok(api) = Self::from_library(candidate.clone(), lib) {
                     return Some(api);
                 }
             }

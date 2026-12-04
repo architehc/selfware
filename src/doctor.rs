@@ -1030,9 +1030,10 @@ pub(crate) fn glob_root(pattern: &str) -> String {
         pattern.to_string()
     };
 
+    let normalized = expanded.replace('\\', "/");
     let mut root = String::new();
-    let starts_abs = expanded.starts_with('/');
-    let segments: Vec<&str> = expanded.split('/').collect();
+    let starts_abs = normalized.starts_with('/');
+    let segments: Vec<&str> = normalized.split('/').collect();
     for (i, seg) in segments.iter().enumerate() {
         if seg.contains('*') || seg.contains('?') || seg.contains('[') {
             break;
@@ -1185,31 +1186,48 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
     ];
 
     let node_tools: Vec<CheckFut> = vec![
-        ck("npx", Category::NodeTools, false, &["npx"], &["--version"]),
+        ck(
+            "npx",
+            Category::NodeTools,
+            false,
+            &["npx", "npx.cmd"],
+            &["--version"],
+        ),
         ck(
             "eslint",
             Category::NodeTools,
             false,
-            &["eslint"],
+            &["eslint", "eslint.cmd"],
             &["--version"],
         ),
         ck(
             "prettier",
             Category::NodeTools,
             false,
-            &["prettier"],
+            &["prettier", "prettier.cmd"],
             &["--version"],
         ),
-        ck("tsc", Category::NodeTools, false, &["tsc"], &["--version"]),
+        ck(
+            "tsc",
+            Category::NodeTools,
+            false,
+            &["tsc", "tsc.cmd"],
+            &["--version"],
+        ),
         ck(
             "vitest",
             Category::NodeTools,
             false,
-            &["vitest"],
+            &["vitest", "vitest.cmd"],
             &["--version"],
         ),
     ];
 
+    const GO_NULL_ARGS: &[&str] = if cfg!(windows) {
+        &["-e", "NUL"]
+    } else {
+        &["-e", "/dev/null"]
+    };
     let go_tools: Vec<CheckFut> = vec![
         ck(
             "golangci-lint",
@@ -1218,13 +1236,7 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
             &["golangci-lint"],
             &["--version"],
         ),
-        ck(
-            "gofmt",
-            Category::GoTools,
-            false,
-            &["gofmt"],
-            &["-e", "/dev/null"],
-        ),
+        ck("gofmt", Category::GoTools, false, &["gofmt"], GO_NULL_ARGS),
     ];
 
     let container: Vec<CheckFut> = vec![

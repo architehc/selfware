@@ -3308,6 +3308,40 @@ pub fn resolve_auto_kv_plan(
     })
 }
 
+/// Resolve automatic KV-cache precision and context length while honoring
+/// explicit user context provenance (`context_explicit`).
+///
+/// When `context_explicit == true` and `effective_context < requested_ctx`,
+/// returns a typed error naming the maximum fitting context and `--ctx-size` /
+/// `RotatedQ4_0` options instead of silently shrinking an explicitly requested
+/// context window.
+pub fn resolve_auto_kv_plan_with_provenance(
+    available_ram_mb: u64,
+    weight_bytes: u64,
+    is_mmap: bool,
+    layer_specs: &[KvLayerSpec],
+    requested_ctx: usize,
+    context_explicit: bool,
+) -> Result<AutoKvSelection> {
+    let auto = resolve_auto_kv_plan(
+        available_ram_mb,
+        weight_bytes,
+        is_mmap,
+        layer_specs,
+        requested_ctx,
+    )?;
+    if auto.effective_context < requested_ctx && context_explicit {
+        bail!(
+            "explicitly configured context window ({requested_ctx} tokens) exceeds safe host RAM budget ({available_ram_mb} MiB available) even with RotatedQ4_0 KV compression: maximum fitting context is {} tokens ({}). Lower `--ctx-size` / `context_length` to <= {} or free host RAM (or use `RotatedQ4_0` / `--kv q4-rot` within <= {} tokens)",
+            auto.effective_context,
+            auto.reason,
+            auto.effective_context,
+            auto.effective_context,
+        );
+    }
+    Ok(auto)
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================

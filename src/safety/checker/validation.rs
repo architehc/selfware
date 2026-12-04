@@ -239,18 +239,56 @@ pub(crate) fn is_denied_process_env_var(name: &str, value: Option<&str>) -> bool
         let Some(val) = value else {
             return true;
         };
-        return val.split(':').any(|entry| {
-            let trimmed = entry.trim();
-            trimmed == "/tmp"
-                || trimmed.starts_with("/tmp/")
-                || trimmed == "/var/tmp"
-                || trimmed.starts_with("/var/tmp/")
-                || trimmed == "/dev/shm"
-                || trimmed.starts_with("/dev/shm/")
-                || trimmed.split('/').any(|seg| seg == "..")
+        return split_path_list_portable(val).into_iter().any(|entry| {
+            let trimmed = entry.trim().trim_matches('"');
+            let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
+            lower == "/tmp"
+                || lower.starts_with("/tmp/")
+                || lower == "/var/tmp"
+                || lower.starts_with("/var/tmp/")
+                || lower == "/dev/shm"
+                || lower.starts_with("/dev/shm/")
+                || lower.ends_with("/windows/temp")
+                || lower.contains("/windows/temp/")
+                || lower.ends_with("/appdata/local/temp")
+                || lower.contains("/appdata/local/temp/")
+                || lower == "%temp%"
+                || lower.starts_with("%temp%/")
+                || lower == "%tmp%"
+                || lower.starts_with("%tmp%/")
+                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
         });
     }
     DENIED_ENV_VARS.contains(&upper.as_str())
+}
+
+/// Split a `PATH` / `PYTHONPATH` / `LD_LIBRARY_PATH` value across both `;` and `:`
+/// separators without splitting Windows drive-letter prefixes (`C:\...` or `C:/...`).
+fn split_path_list_portable(val: &str) -> Vec<&str> {
+    if val.contains(';') {
+        return val.split(';').collect();
+    }
+    let bytes = val.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let seg_len = i - start;
+            let is_win_drive = seg_len == 1
+                && bytes[start].is_ascii_alphabetic()
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|&next| next == b'\\' || next == b'/');
+            if !is_win_drive {
+                parts.push(&val[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    parts.push(&val[start..]);
+    parts
 }
 
 /// Programs whose `eval $(<program> …)` shell-integration line is a
@@ -1614,6 +1652,58 @@ impl SafetyChecker {
                 if let Some(path) = args.get("file_path").and_then(|v| v.as_str()) {
                     if !path.is_empty() {
                         self.check_path(path)?;
+                    }
+                }
+            }
+            "subagent" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !matches!(
+                    action,
+                    "spawn"
+                        | "list"
+                        | "status"
+                        | "logs"
+                        | "pause"
+                        | "resume"
+                        | "steer"
+                        | "send"
+                        | "wait"
+                        | "abort"
+                        | "kill"
+                        | "reap"
+                ) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                        command: tool_name.to_string(),
+                        reason: format!("Invalid subagent action '{}'", action),
+                    }));
+                }
+                for path_key in ["workspace", "workspace_root", "path", "cwd"] {
+                    if let Some(p) = args.get(path_key).and_then(|v| v.as_str()) {
+                        if !p.is_empty() {
+                            self.check_path(p)?;
+                            let probe =
+                                std::path::Path::new(p).join("__subagent_workspace_probe__");
+                            if let Err(err) = self.check_path(&probe.to_string_lossy()) {
+                                if !matches!(
+                                    err,
+                                    SelfwareError::Safety(SafetyError::PathNotAllowed { .. })
+                                ) {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                for text_key in ["task", "message", "role"] {
+                    if let Some(text) = args.get(text_key).and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            self.check_content_for_secrets(text)?;
+                        }
                     }
                 }
             }

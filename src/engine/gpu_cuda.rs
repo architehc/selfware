@@ -930,6 +930,15 @@ fn try_preload_nvrtc_builtins(nvrtc_path: &Path) -> Option<libloading::Library> 
     if parent.as_os_str().is_empty() || !parent.is_dir() {
         return None;
     }
+    let nvrtc_name = nvrtc_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let version_hint = nvrtc_name
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .find(|tok| !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit()))
+        .unwrap_or("")
+        .to_string();
     let entries = std::fs::read_dir(parent).ok()?;
     let mut builtins: Vec<PathBuf> = entries
         .flatten()
@@ -943,7 +952,15 @@ fn try_preload_nvrtc_builtins(nvrtc_path: &Path) -> Option<libloading::Library> 
             }
         })
         .collect();
-    builtins.sort_by(|a, b| b.cmp(a));
+    builtins.sort_by(|a, b| {
+        let a_match = !version_hint.is_empty()
+            && a.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains(&version_hint));
+        let b_match = !version_hint.is_empty()
+            && b.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains(&version_hint));
+        b_match.cmp(&a_match).then_with(|| b.cmp(a))
+    });
     for candidate in builtins {
         // SAFETY: Preloading sibling `nvrtc-builtins` shared library from the same CUDA directory.
         if let Ok(lib) = unsafe { libloading::Library::new(&candidate) } {
@@ -1344,8 +1361,8 @@ pub mod ptx_emitter {
                 (12, 2) => (8, 2),
                 (12, 3) => (8, 3),
                 (12, 4) => (8, 4),
-                (12, 5) => (8, 5),
-                (12, 6..=7) => (8, 6),
+                (12, 5..=6) => (8, 5),
+                (12, 7) => (8, 6),
                 (12, 8) => (8, 7),
                 (12, _) => (8, 8),
                 _ => (9, 0),
@@ -2779,14 +2796,6 @@ __device__ __forceinline__ void selfware_smem_fwht_inplace(
     __syncthreads();
 }
 
-__device__ __forceinline__ float selfware_dequant_q4_0_elem(const u8* blk18, u32 in_blk) {
-    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
-    u32 byte_idx = 2u + (in_blk & 15u);
-    u32 shift = (in_blk >> 4) << 2;
-    i32 q = (i32)((blk18[byte_idx] >> shift) & 0x0Fu) - 8;
-    return (float)q * d;
-}
-
 __device__ __forceinline__ float selfware_bf16_to_f32(u16 b) {
     return __uint_as_float((u32)b << 16);
 }
@@ -2797,6 +2806,14 @@ __device__ __forceinline__ u16 selfware_load_u16_le(const u8* p) {
 
 __device__ __forceinline__ u32 selfware_load_u32_le(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+__device__ __forceinline__ float selfware_dequant_q4_0_elem(const u8* blk18, u32 in_blk) {
+    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
+    u32 byte_idx = 2u + (in_blk & 15u);
+    u32 shift = (in_blk >> 4) << 2;
+    i32 q = (i32)((blk18[byte_idx] >> shift) & 0x0Fu) - 8;
+    return (float)q * d;
 }
 
 __device__ __forceinline__ float selfware_warp_sum(float v) {

@@ -209,6 +209,16 @@ impl HardwareProfile {
             .map(|(ord, _)| ord)
     }
 
+    /// Single-card usable discrete VRAM (in MiB) on the primary discrete GPU.
+    /// Used by single-device pure-Rust native engines (`GpuComputeExecutor::open_cuda` /
+    /// `open_amd`) that upload all layers onto one GPU rather than splitting across cards.
+    pub fn single_device_discrete_vram_mb(&self) -> u64 {
+        self.primary_gpu()
+            .filter(|g| !g.unified_memory && g.vram_total_mb > 0)
+            .map(|g| g.usable_discrete_vram_mb())
+            .unwrap_or(0)
+    }
+
     /// Pooled usable discrete VRAM (in MiB) across discrete GPUs matching the
     /// primary GPU's vendor (supports multi-GPU splits such as `2x24GB CUDA`
     /// while ignoring tiny iGPUs from another vendor).
@@ -1008,6 +1018,20 @@ fn init_nvml_with_fallbacks() -> Option<nvml_wrapper::Nvml> {
 }
 
 fn probe_nvidia_nvml(gpus: &mut Vec<GpuDevice>, cuda_driver_version: &mut Option<(u32, u32)>) {
+    // Honor `CUDA_VISIBLE_DEVICES` (`""` / `"-1"` / `"none"` -> 0 visible CUDA GPUs;
+    // comma-separated indices `"1,0"` or `"GPU-..."` UUID prefixes filter & order).
+    let visible_env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    if let Some(ref raw) = visible_env {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed == "-1"
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("void")
+        {
+            return;
+        }
+    }
+
     let nvidia_before = gpus
         .iter()
         .filter(|g| g.vendor == GpuVendor::Nvidia)
@@ -1021,10 +1045,12 @@ fn probe_nvidia_nvml(gpus: &mut Vec<GpuDevice>, cuda_driver_version: &mut Option
             *cuda_driver_version = Some(ver);
         }
         if let Ok(count) = nvml.device_count() {
+            let mut discovered: Vec<(u32, Option<String>, GpuDevice)> = Vec::new();
             for idx in 0..count {
                 let Ok(dev) = nvml.device_by_index(idx) else {
                     continue;
                 };
+                let uuid = dev.uuid().ok();
                 let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU #{idx}"));
                 let (vram_total_mb, vram_free_mb, vram_free_measured) = match dev.memory_info() {
                     Ok(m) => (m.total / (1024 * 1024), m.free / (1024 * 1024), true),
@@ -1034,15 +1060,41 @@ fn probe_nvidia_nvml(gpus: &mut Vec<GpuDevice>, cuda_driver_version: &mut Option
                     .cuda_compute_capability()
                     .ok()
                     .map(|cc| format!("sm_{}{}", cc.major, cc.minor));
-                gpus.push(GpuDevice {
-                    vendor: GpuVendor::Nvidia,
-                    name,
-                    vram_total_mb,
-                    vram_free_mb,
-                    vram_free_measured,
-                    unified_memory: false,
-                    arch_tag,
-                });
+                discovered.push((
+                    idx,
+                    uuid,
+                    GpuDevice {
+                        vendor: GpuVendor::Nvidia,
+                        name,
+                        vram_total_mb,
+                        vram_free_mb,
+                        vram_free_measured,
+                        unified_memory: false,
+                        arch_tag,
+                    },
+                ));
+            }
+            if let Some(ref raw) = visible_env {
+                for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if let Ok(want_idx) = tok.parse::<u32>() {
+                        if let Some((_, _, dev)) =
+                            discovered.iter().find(|(i, _, _)| *i == want_idx)
+                        {
+                            gpus.push(dev.clone());
+                        }
+                    } else if let Some((_, _, dev)) = discovered.iter().find(|(_, u, _)| {
+                        u.as_deref().is_some_and(|uuid| {
+                            uuid.starts_with(tok) || uuid.eq_ignore_ascii_case(tok)
+                        })
+                    }) {
+                        gpus.push(dev.clone());
+                    } else {
+                        // Unrecognized token (e.g. MIG slice): stop enumerating per CUDA runtime semantics.
+                        break;
+                    }
+                }
+            } else {
+                gpus.extend(discovered.into_iter().map(|(_, _, d)| d));
             }
         }
     }
@@ -1051,18 +1103,19 @@ fn probe_nvidia_nvml(gpus: &mut Vec<GpuDevice>, cuda_driver_version: &mut Option
         .iter()
         .filter(|g| g.vendor == GpuVendor::Nvidia)
         .count();
-    if nvidia_after == nvidia_before {
+    if nvidia_after == nvidia_before && visible_env.is_none() {
         if let super::gpu_cuda::CudaProbeStatus::Available(devs) =
             super::gpu_cuda::CudaComputeBackend::probe()
         {
             for d in devs {
                 let arch_tag = Some(d.sm_arch());
+                let free_mb = d.free_mem_bytes / (1024 * 1024);
                 gpus.push(GpuDevice {
                     vendor: GpuVendor::Nvidia,
                     name: d.name,
                     vram_total_mb: d.total_mem_bytes / (1024 * 1024),
-                    vram_free_mb: 0,
-                    vram_free_measured: false,
+                    vram_free_mb: free_mb,
+                    vram_free_measured: d.free_mem_bytes > 0,
                     unified_memory: false,
                     arch_tag,
                 });

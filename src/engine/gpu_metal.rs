@@ -2132,6 +2132,111 @@ mod imp {
             Ok(())
         }
 
+        /// Encode batched `out[t*dim + i] = x[t*dim + i] * rsqrt(mean(x_t^2) + eps) * weight[i]`
+        /// across `batch_size` contiguous tokens in ONE threadgroup-grid dispatch.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_rmsnorm_region_batch(
+            &mut self,
+            x: &MetalBuffer,
+            x_byte_offset: usize,
+            weight_region: &MetalWeightRegion,
+            weight_byte_offset: usize,
+            weight_qtype: GgmlType,
+            out: &MetalBuffer,
+            out_byte_offset: usize,
+            dim: usize,
+            batch_size: usize,
+            eps: f32,
+        ) -> Result<()> {
+            if batch_size == 0 {
+                return Ok(());
+            }
+            validate_rmsnorm(dim, dim, dim, eps)?;
+            let total_elems = batch_size
+                .checked_mul(dim)
+                .ok_or_else(|| anyhow!("rmsnorm_region_batch element count overflow"))?;
+            let (weight_type, elem_bytes) =
+                validate_dense_scalar_qtype(weight_qtype, "rmsnorm_region_batch")?;
+            validate_f32_buf_slice(
+                x.byte_len(),
+                x_byte_offset,
+                total_elems,
+                "rmsnorm_region_batch x",
+            )?;
+            validate_f32_buf_slice(
+                out.byte_len(),
+                out_byte_offset,
+                total_elems,
+                "rmsnorm_region_batch out",
+            )?;
+            let w_bytes = dim
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| anyhow!("rmsnorm_region_batch weight byte length overflow"))?;
+            let (w_buf, local_w_off) = weight_region.resolve_slice(weight_byte_offset, w_bytes)?;
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = RmsNormRegionParams {
+                weight_byte_offset: local_w_off,
+                dim: u32::try_from(dim).context("rmsnorm_region_batch dim exceeds u32::MAX")?,
+                eps,
+                weight_type,
+                _pad: 0,
+            };
+            let sels = &self.backend.sels;
+            let grid = MtlSize {
+                width: batch_size,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_rmsnorm_region.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    x.as_mtl_ptr(),
+                    x_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    w_buf.as_mtl_ptr(),
+                    0,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    out.as_mtl_ptr(),
+                    out_byte_offset,
+                    2,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const RmsNormRegionParams).cast::<c_void>(),
+                    std::mem::size_of::<RmsNormRegionParams>(),
+                    3,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
         /// Encode `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]`, reading
         /// norm weights (`F32`, `F16`, or `BF16`) directly from a zero-copy
         /// [`MetalWeightRegion`] without uploading separate weight buffers.
@@ -8856,14 +8961,17 @@ kernel void rmsnorm_region_f32(
     device const uchar* weights    [[buffer(1)]],
     device float* out              [[buffer(2)]],
     constant RmsNormRegionParams& p [[buffer(3)]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]]
+    uint token_id [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]],
+    uint sg_id    [[simdgroup_index_in_threadgroup]]
 ) {
+    device const float* x_t = x + ulong(token_id) * ulong(p.dim);
+    device float* out_t = out + ulong(token_id) * ulong(p.dim);
     threadgroup float sg_sums[8];
     float local_sq = 0.0f;
     for (uint i = tid; i < p.dim; i += 256u) {
-        float v = x[i];
+        float v = x_t[i];
         local_sq = fma(v, v, local_sq);
     }
     float s = simd_sum(local_sq);
@@ -8882,7 +8990,7 @@ kernel void rmsnorm_region_f32(
     const float inv_rms = sg_sums[0];
     for (uint i = tid; i < p.dim; i += 256u) {
         float w = read_dense_scalar(weights, p.weight_byte_offset, i, p.weight_type);
-        out[i] = x[i] * inv_rms * w;
+        out_t[i] = x_t[i] * inv_rms * w;
     }
 }
 
@@ -8891,14 +8999,17 @@ kernel void rmsnorm_unit_offset_region_f32(
     device const uchar* weights     [[buffer(1)]],
     device float* out               [[buffer(2)]],
     constant RmsNormRegionParams& p [[buffer(3)]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]]
+    uint token_id [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]],
+    uint sg_id    [[simdgroup_index_in_threadgroup]]
 ) {
+    device const float* x_t = x + ulong(token_id) * ulong(p.dim);
+    device float* out_t = out + ulong(token_id) * ulong(p.dim);
     threadgroup float sg_sums[8];
     float local_sq = 0.0f;
     for (uint i = tid; i < p.dim; i += 256u) {
-        float v = x[i];
+        float v = x_t[i];
         local_sq = fma(v, v, local_sq);
     }
     float s = simd_sum(local_sq);
@@ -8917,7 +9028,7 @@ kernel void rmsnorm_unit_offset_region_f32(
     const float inv_rms = sg_sums[0];
     for (uint i = tid; i < p.dim; i += 256u) {
         float w = 1.0f + read_dense_scalar(weights, p.weight_byte_offset, i, p.weight_type);
-        out[i] = x[i] * inv_rms * w;
+        out_t[i] = x_t[i] * inv_rms * w;
     }
 }
 
@@ -8998,13 +9109,13 @@ kernel void gdn_recurrent_step_f32(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
     if (vh >= p.num_v_heads) return;
 
     // Qwen3.5 broadcasts K/Q across V heads via modulo: kh = vh % num_k_heads.
     const uint kh = vh % p.num_k_heads;
-    const uint n_sg = tg_size >> 5;
 
     threadgroup float* tg_q  = tg_mem;
     threadgroup float* tg_k  = tg_mem + p.key_dim;
@@ -9338,9 +9449,9 @@ kernel void bonsai_qkv_prep_kv_write_f32(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     threadgroup float* tg_vec = tg_mem;
     threadgroup float* tg_sg  = tg_mem + p.head_dim;
@@ -9696,7 +9807,8 @@ kernel void kv_write_q4_rot(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
     if (tg_id >= 2u * p.n_head_kv) return;
     const bool is_key = (tg_id < p.n_head_kv);
@@ -9716,7 +9828,6 @@ kernel void kv_write_q4_rot(
 
     tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
 
-    const uint n_sg = tg_size >> 5;
     for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
         simd_quantize_q4_0_block(tg_vec + b * 32u, dst + ulong(b) * 18ul, lane);
     }
@@ -9736,9 +9847,9 @@ kernel void bonsai_qkv_prep_kv_write_q4_rot_f32(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     const uint n_q4_blocks = p.padded_head_dim >> 5;
     const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
@@ -9867,9 +9978,9 @@ kernel void gemma3_qkv_prep_kv_write_f16(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     threadgroup float* tg_vec = tg_mem;
     threadgroup float* tg_sg  = tg_mem + p.head_dim;
@@ -9982,9 +10093,9 @@ kernel void gemma3_qkv_prep_kv_write_q4_rot(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     const uint n_q4_blocks = p.padded_head_dim >> 5;
     const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
@@ -10154,9 +10265,9 @@ kernel void lfm3_qkv_prep_kv_write_f16(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     const float pos_f = float(p.pos);
     threadgroup float* tg_vec = tg_mem;
@@ -10267,9 +10378,9 @@ kernel void lfm3_qkv_prep_kv_write_q4_rot(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     const float pos_f = float(p.pos);
     const uint n_q4_blocks = p.padded_head_dim >> 5;
@@ -12172,6 +12283,23 @@ mod imp {
             _out: &MetalBuffer,
             _out_byte_offset: usize,
             _dim: usize,
+            _eps: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_rmsnorm_region_batch(
+            &mut self,
+            _x: &MetalBuffer,
+            _x_byte_offset: usize,
+            _weight_region: &MetalWeightRegion,
+            _weight_byte_offset: usize,
+            _weight_qtype: GgmlType,
+            _out: &MetalBuffer,
+            _out_byte_offset: usize,
+            _dim: usize,
+            _batch_size: usize,
             _eps: f32,
         ) -> Result<()> {
             bail!("{UNAVAILABLE_MSG}")

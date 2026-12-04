@@ -267,6 +267,7 @@ pub fn sanitize_std_command_env_preserve(cmd: &mut std::process::Command, preser
 /// requires authentication.
 const DEFAULT_KEEP: &[&str] = &[
     "PATH",
+    "Path",
     "HOME",
     "LANG",
     "GIT_AUTHOR_NAME",
@@ -303,6 +304,7 @@ const DEFAULT_KEEP: &[&str] = &[
     "COMSPEC",
     "ComSpec",
     "PATHEXT",
+    "PathExt",
     "USERPROFILE",
     "HOMEDRIVE",
     "HOMEPATH",
