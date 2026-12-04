@@ -118,6 +118,51 @@ import kotlin.math.roundToInt
 
 private const val MAX_RENDER_DEPTH = 24
 
+private val SUPPRESSED_UNIT_TOKENS = setOf("none", "null", "n/a", "unitless")
+private val PREFIX_CURRENCY_UNITS = setOf("$", "€", "£")
+private val COMPACT_UNIT_PREFIXES = setOf('%', '°', '/', '×')
+
+/**
+ * Returns a trimmed displayable unit string, or `null` when [unit] is blank or a placeholder
+ * sentinel (`"none"`, `"null"`, `"n/a"`, `"unitless"`, case-insensitive).
+ */
+fun cleanDisplayUnit(unit: String?): String? {
+    val trimmed = unit?.trim() ?: return null
+    if (trimmed.isEmpty() || trimmed.lowercase(Locale.US) in SUPPRESSED_UNIT_TOKENS) {
+        return null
+    }
+    return trimmed
+}
+
+/** Returns `true` when [unit] is a standalone leading currency symbol (`$`, `€`, `£`). */
+fun isPrefixCurrencyUnit(unit: String?): Boolean {
+    val cleaned = cleanDisplayUnit(unit) ?: return false
+    return cleaned in PREFIX_CURRENCY_UNITS
+}
+
+/**
+ * Cleanly formats a numeric [value] together with an optional model-emitted [unit] across
+ * sliders, steppers, progress bars, metrics, and charts.
+ */
+fun formatNumericValueWithUnit(value: String, unit: String?): String {
+    val trimmedValue = value.trim()
+    val cleaned = cleanDisplayUnit(unit) ?: return trimmedValue
+    if (cleaned in PREFIX_CURRENCY_UNITS) {
+        return when {
+            trimmedValue.startsWith(cleaned) -> trimmedValue
+            trimmedValue.startsWith("-") -> "-$cleaned${trimmedValue.drop(1)}"
+            else -> "$cleaned$trimmedValue"
+        }
+    }
+    val first = cleaned[0]
+    val isCompactX = (first == 'x' || first == 'X') &&
+        (cleaned.length == 1 || !cleaned[1].isLetter())
+    if (first in COMPACT_UNIT_PREFIXES || isCompactX) {
+        return "$trimmedValue$cleaned"
+    }
+    return "$trimmedValue $cleaned"
+}
+
 typealias SubstrateActionDispatcher = (
     actionId: String,
     inputs: Map<String, Any?>,
@@ -141,7 +186,8 @@ fun SubstrateRenderer(
     onRollback: (String) -> Unit,
     modifier: Modifier = Modifier,
     renderedState: RenderedAppState? = bundle.renderedState,
-    inferenceMode: InferenceMode = InferenceMode.OFFLINE_DETERMINISTIC
+    inferenceMode: InferenceMode = InferenceMode.OFFLINE_DETERMINISTIC,
+    computeBackend: String? = null
 ) {
     val effectiveState = renderedState ?: bundle.renderedState
     val accentColor = parseHexColorOrAmber(effectiveState?.accentHex ?: bundle.accentHex)
@@ -207,7 +253,7 @@ fun SubstrateRenderer(
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         HonestStatusBadge(
-                            label = if (inferenceMode == InferenceMode.NEURAL_LIVE) "NEURAL LIVE" else "OFFLINE DETERMINISTIC",
+                            label = InferenceMode.formatComputeBadge(inferenceMode, computeBackend),
                             level = if (inferenceMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
                         )
                         val totalRecords = effectiveState?.recordCounts?.values?.sum() ?: 0
@@ -395,22 +441,33 @@ fun UiNodeRenderer(
                         color = SelfwareColors.TextMuted
                     )
                 }
+                val cleanUnit = cleanDisplayUnit(node.unit)
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
-                        text = resolvedValue,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 22.sp,
-                        color = SelfwareColors.TextPrimary
-                    )
-                    node.unit?.takeIf { it.isNotEmpty() }?.let { u ->
-                        Spacer(Modifier.width(6.dp))
+                    if (cleanUnit != null && isPrefixCurrencyUnit(cleanUnit) && resolvedValue != "—" && !resolvedValue.startsWith(cleanUnit)) {
                         Text(
-                            text = u,
+                            text = formatNumericValueWithUnit(resolvedValue, cleanUnit),
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            color = accentColor
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 22.sp,
+                            color = SelfwareColors.TextPrimary
                         )
+                    } else {
+                        Text(
+                            text = resolvedValue,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 22.sp,
+                            color = SelfwareColors.TextPrimary
+                        )
+                        if (cleanUnit != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = cleanUnit,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                color = accentColor
+                            )
+                        }
                     }
                 }
                 node.delta?.takeIf { it.isNotEmpty() }?.let { rawDelta ->
@@ -813,7 +870,7 @@ fun UiNodeRenderer(
                     )
                     val formatted = formatCompactDouble(sliderValue.toDouble())
                     Text(
-                        text = "$formatted${node.unit.orEmpty()}",
+                        text = formatNumericValueWithUnit(formatted, node.unit),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         color = accentColor
@@ -853,8 +910,15 @@ fun UiNodeRenderer(
             val key = node.valueKey ?: node.stateKey ?: node.id
             val goal = max(node.goal ?: 100.0, 1e-6)
             val ratio = resolveProgressRatio(node.id, key, node.value, goal, renderedState, appState)
-            val detail = if (!node.unit.isNullOrEmpty() && node.unit != "%") {
-                "${formatCompactDouble(ratio * goal)} / ${formatCompactDouble(goal)} ${node.unit}"
+            val cleanUnit = cleanDisplayUnit(node.unit)
+            val detail = if (cleanUnit != null && cleanUnit != "%") {
+                val achievedText = formatCompactDouble(ratio * goal)
+                val goalText = formatCompactDouble(goal)
+                if (isPrefixCurrencyUnit(cleanUnit)) {
+                    "${formatNumericValueWithUnit(achievedText, cleanUnit)} / ${formatNumericValueWithUnit(goalText, cleanUnit)}"
+                } else {
+                    "$achievedText / ${formatNumericValueWithUnit(goalText, cleanUnit)}"
+                }
             } else {
                 "${(ratio * 100.0).roundToInt()}%"
             }
@@ -966,7 +1030,7 @@ fun UiNodeRenderer(
                     } else {
                         null
                     }
-                    val numberUnit = node.unit?.takeIf { it.isNotEmpty() }
+                    val numberUnit = cleanDisplayUnit(node.unit)
                     val numberSuffixSlot: (@Composable () -> Unit)? = if (numberUnit != null) {
                         { Text(numberUnit, fontFamily = FontFamily.Monospace) }
                     } else {
@@ -1353,7 +1417,7 @@ private fun SubstrateLineChart(
                 )
                 points.lastOrNull()?.let { last ->
                     Text(
-                        text = String.format(Locale.US, "%.1f %s", last.value, unit.orEmpty()).trim(),
+                        text = formatNumericValueWithUnit(String.format(Locale.US, "%.1f", last.value), unit),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 12.sp,
@@ -1464,7 +1528,7 @@ private fun SubstrateBarChart(
                 )
                 points.maxByOrNull { it.value }?.let { peak ->
                     Text(
-                        text = String.format(Locale.US, "Peak %.1f %s", peak.value, unit.orEmpty()).trim(),
+                        text = "Peak ${formatNumericValueWithUnit(String.format(Locale.US, "%.1f", peak.value), unit)}",
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 12.sp,

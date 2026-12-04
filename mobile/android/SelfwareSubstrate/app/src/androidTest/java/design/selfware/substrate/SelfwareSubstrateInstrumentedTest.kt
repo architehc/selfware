@@ -167,32 +167,58 @@ class SelfwareSubstrateInstrumentedTest {
 
     @Test
     fun mainActivityLaunchesWithAnimatedPhiWithoutCrash() {
-        composeTestRule.waitForIdle()
-
         // Verify Hero animated Phi the Fox + mood status pill + Voice Morph Canvas render cleanly.
-        composeTestRule
-            .onNodeWithContentDescription("Phi the Fox", substring = true)
-            .assertIsDisplayed()
-        composeTestRule
-            .onNodeWithText("Phi · ", substring = true)
-            .assertIsDisplayed()
+        waitUntilContentDescriptionDisplayed("Phi the Fox", substring = true)
+        waitUntilTextDisplayed("Phi · ", substring = true)
         composeTestRule
             .onNodeWithText("Speak to become any app.")
             .performScrollTo()
             .assertIsDisplayed()
 
         // Verify Privacy Ledger tab renders compact Guard Phi with Privacy Shield without crash.
+        // PhiMascot runs a continuous infinite transition, so waitUntil gives Compose up to 5s
+        // to complete the tab-switch recomposition & layout pass before strictly asserting display.
         composeTestRule.onNodeWithText("Privacy").performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule
-            .onNodeWithText("Phi · Guarding")
-            .assertIsDisplayed()
+        waitUntilTextDisplayed("Phi · Guarding")
 
         // Return to Canvas tab cleanly.
         composeTestRule.onNodeWithText("Canvas").performClick()
-        composeTestRule.waitForIdle()
+        waitUntilContentDescriptionDisplayed("Phi the Fox", substring = true)
+    }
+
+    private fun waitUntilTextDisplayed(
+        text: String,
+        substring: Boolean = false,
+        timeoutMillis: Long = 5_000L
+    ) {
+        composeTestRule.waitUntil(timeoutMillis = timeoutMillis) {
+            runCatching {
+                composeTestRule
+                    .onNodeWithText(text, substring = substring)
+                    .assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         composeTestRule
-            .onNodeWithContentDescription("Phi the Fox", substring = true)
+            .onNodeWithText(text, substring = substring)
+            .assertIsDisplayed()
+    }
+
+    private fun waitUntilContentDescriptionDisplayed(
+        description: String,
+        substring: Boolean = false,
+        timeoutMillis: Long = 5_000L
+    ) {
+        composeTestRule.waitUntil(timeoutMillis = timeoutMillis) {
+            runCatching {
+                composeTestRule
+                    .onNodeWithContentDescription(description, substring = substring)
+                    .assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
+        composeTestRule
+            .onNodeWithContentDescription(description, substring = substring)
             .assertIsDisplayed()
     }
 }

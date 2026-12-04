@@ -757,4 +757,108 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertEqual(dispatchRes.actionId, "save_session")
         XCTAssertEqual(dispatchRes.spokenReply, "Saved focus session.")
     }
+
+    func testLoadedModelsReportHandlesNullAndBlankBuilderBackendFallback() throws {
+        let rustNullBuilderJson = """
+        {
+          "ok": true,
+          "report": {
+            "models_dir": "/var/mobile/models",
+            "residency_policy": "dual_resident",
+            "router_loaded": true,
+            "builder_loaded": false,
+            "builder_available": true,
+            "router_backend": "cpu-simd",
+            "builder_backend": null,
+            "kv_precision": "RotatedQ4_0"
+          }
+        }
+        """
+        let nullReport = try JSONDecoder().decode(
+            LoadedModelsReport.self,
+            from: XCTUnwrap(rustNullBuilderJson.data(using: .utf8))
+        )
+        XCTAssertTrue(nullReport.ok)
+        XCTAssertTrue(nullReport.routerReady)
+        XCTAssertTrue(nullReport.builderReady)
+        XCTAssertTrue(nullReport.isNeuralLiveReady)
+        XCTAssertEqual(nullReport.backend, "cpu-simd")
+        XCTAssertEqual(nullReport.memoryMode, "dual_resident")
+
+        let stringNullBuilderJson = """
+        {
+          "ok": true,
+          "report": {
+            "router_loaded": true,
+            "builder_loaded": true,
+            "router_backend": "cpu-simd",
+            "builder_backend": "null",
+            "residency": "single_resident_swap",
+            "kv_precision": "RotatedQ4_0"
+          }
+        }
+        """
+        let stringNullReport = try JSONDecoder().decode(
+            LoadedModelsReport.self,
+            from: XCTUnwrap(stringNullBuilderJson.data(using: .utf8))
+        )
+        XCTAssertEqual(stringNullReport.backend, "cpu-simd")
+        XCTAssertEqual(stringNullReport.memoryMode, "single_resident_swap")
+
+        let preferredBuilderBackendJson = """
+        {
+          "ok": true,
+          "report": {
+            "router_loaded": true,
+            "builder_loaded": true,
+            "router_backend": "cpu-simd",
+            "builder_backend": "apple-metal",
+            "residency_policy": "dual_resident",
+            "kv_precision": "RotatedQ4_0"
+          }
+        }
+        """
+        let preferredReport = try JSONDecoder().decode(
+            LoadedModelsReport.self,
+            from: XCTUnwrap(preferredBuilderBackendJson.data(using: .utf8))
+        )
+        XCTAssertEqual(preferredReport.backend, "apple-metal")
+    }
+
+    func testSelfwareUnitFormatterHandlesWordsRangesSentinelsSymbolsAndCurrencies() {
+        // Sentinels and blanks suppressed cleanly (fixes "1none").
+        for sentinel in [nil, "", "   ", "none", "None", "NONE", " none ", "null", "NULL", "n/a", "N/A", "unitless", "Unitless"] {
+            XCTAssertNil(SelfwareUnitFormatter.cleanUnit(sentinel), "Expected sentinel '\(sentinel ?? "nil")' to be suppressed")
+            XCTAssertEqual(SelfwareUnitFormatter.format(value: "1", unit: sentinel), "1")
+        }
+
+        // Compact symbols attach directly without spaces.
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "7", unit: "/10"), "7/10")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "95", unit: "%"), "95%")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "37", unit: "°"), "37°")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "37", unit: "°C"), "37°C")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "3", unit: "×"), "3×")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "3", unit: "x"), "3x")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "3", unit: "x10"), "3x10")
+
+        // Leading currency symbols prefix cleanly without duplicating or misformatting rates.
+        XCTAssertTrue(SelfwareUnitFormatter.isPrefixCurrency("$"))
+        XCTAssertTrue(SelfwareUnitFormatter.isPrefixCurrency("€"))
+        XCTAssertTrue(SelfwareUnitFormatter.isPrefixCurrency("£"))
+        XCTAssertFalse(SelfwareUnitFormatter.isPrefixCurrency("$/hr"))
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "12", unit: "$"), "$12")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "45", unit: "€"), "€45")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "9.99", unit: "£"), "£9.99")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "-12", unit: "$"), "-$12")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "$12", unit: "$"), "$12")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "12", unit: "$/hr"), "12 $/hr")
+
+        // Ranges and word units insert a single space (fixes "71-10").
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "7", unit: "1-10"), "7 1-10")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "500", unit: "mg"), "500 mg")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "250", unit: "  ml  "), "250 ml")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "25", unit: "min"), "25 min")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "72", unit: "bpm"), "72 bpm")
+        XCTAssertEqual(SelfwareUnitFormatter.format(value: "8", unit: "hrs"), "8 hrs")
+    }
 }

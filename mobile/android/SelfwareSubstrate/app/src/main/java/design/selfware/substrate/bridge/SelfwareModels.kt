@@ -2,6 +2,7 @@ package design.selfware.substrate.bridge
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /** Safe `#RRGGBB` hex parser falling back deterministically to Selfware Amber (`#E07A24`). */
 object HexColor {
@@ -30,9 +31,26 @@ enum class InferenceMode(val wireValue: String, val displayLabel: String) {
     OFFLINE_DETERMINISTIC("offline_deterministic", "Offline Deterministic");
 
     companion object {
-        fun fromWire(raw: String?): InferenceMode = when (raw?.trim()?.lowercase()) {
+        fun fromWire(raw: String?): InferenceMode = when (raw?.trim()?.lowercase(Locale.US)) {
             "neural_live", "neurallive", "live" -> NEURAL_LIVE
             else -> OFFLINE_DETERMINISTIC
+        }
+
+        /**
+         * Formats an honest status badge label reflecting both the verified inference mode and
+         * the active compute backend (e.g. `NEURAL LIVE (CPU-SIMD)`, `NEURAL LIVE (VULKAN)`,
+         * `NEURAL LIVE`, or `OFFLINE DETERMINISTIC`).
+         */
+        fun formatComputeBadge(mode: InferenceMode, backend: String? = null): String {
+            if (mode != NEURAL_LIVE) return "OFFLINE DETERMINISTIC"
+            val cleaned = backend?.trim().orEmpty()
+            if (cleaned.isEmpty() || cleaned.equals("null", ignoreCase = true)) {
+                return "NEURAL LIVE"
+            }
+            if (cleaned.contains("metal", ignoreCase = true)) {
+                return "NEURAL LIVE (METAL)"
+            }
+            return "NEURAL LIVE (${cleaned.uppercase(Locale.US)})"
         }
     }
 }
@@ -295,6 +313,14 @@ data class LoadedModelsReport(
 ) {
     val isNeuralLiveReady: Boolean
         get() = routerReady && builderReady
+
+    /** Alias for `memoryMode` reflecting Rust's `residency_policy` (`dual_resident`, `single_resident_swap`, etc.). */
+    val residency: String
+        get() = memoryMode
+
+    fun computeBackendBadge(
+        mode: InferenceMode = if (isNeuralLiveReady) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC
+    ): String = InferenceMode.formatComputeBadge(mode = mode, backend = backend)
 }
 
 /** Response from `sw_mobile_voice_command`. */
@@ -675,9 +701,18 @@ object SelfwareJsonParser {
     }
 
     fun parseLoadedModelsReport(json: String): LoadedModelsReport {
-        val obj = JSONObject(json)
+        val root = JSONObject(json)
+        val src = root.optJSONObject("report") ?: root
         val models = mutableListOf<VerifiedModelEntry>()
-        (obj.optJSONArray("verified_models") ?: obj.optJSONArray("verifiedModels"))?.let { arr ->
+        val rawModels = root.optJSONArray("verified_models")
+            ?: root.optJSONArray("verifiedModels")
+            ?: src.optJSONArray("verified_models")
+            ?: src.optJSONArray("verifiedModels")
+            ?: src.optJSONArray("verified_badges")
+            ?: src.optJSONArray("verifiedBadges")
+            ?: root.optJSONArray("verified_badges")
+            ?: root.optJSONArray("verifiedBadges")
+        rawModels?.let { arr ->
             for (i in 0 until arr.length()) {
                 when (val raw = arr.opt(i)) {
                     is JSONObject -> models.add(parseVerifiedModelEntry(raw, i))
@@ -698,16 +733,65 @@ object SelfwareJsonParser {
             }
         }
 
+        val routerReady = src.firstBool(
+            "router_loaded", "routerLoaded", "router_ready", "routerReady",
+            defaultValue = if (src !== root) {
+                root.firstBool("router_loaded", "routerLoaded", "router_ready", "routerReady", defaultValue = false)
+            } else {
+                false
+            }
+        )
+        val builderReady =
+            src.optBoolean("builder_loaded", false) ||
+            src.optBoolean("builderLoaded", false) ||
+            src.optBoolean("builder_available", false) ||
+            src.optBoolean("builderAvailable", false) ||
+            src.optBoolean("builder_ready", false) ||
+            src.optBoolean("builderReady", false) ||
+            (src !== root && (
+                root.optBoolean("builder_loaded", false) ||
+                root.optBoolean("builderLoaded", false) ||
+                root.optBoolean("builder_available", false) ||
+                root.optBoolean("builderAvailable", false) ||
+                root.optBoolean("builder_ready", false) ||
+                root.optBoolean("builderReady", false)
+            ))
+
+        val backend = src.firstNonBlankString(
+            "builder_backend", "builderBackend",
+            "router_backend", "routerBackend",
+            "backend"
+        ) ?: root.firstNonBlankString(
+            "builder_backend", "builderBackend",
+            "router_backend", "routerBackend",
+            "backend"
+        ) ?: "cpu"
+
+        val residency = src.firstNonBlankString(
+            "residency_policy", "residencyPolicy",
+            "residency",
+            "memory_mode", "memoryMode"
+        ) ?: root.firstNonBlankString(
+            "residency_policy", "residencyPolicy",
+            "residency",
+            "memory_mode", "memoryMode"
+        ) ?: "offline"
+
+        val rawKvPrecision = src.firstNonNullAny("kv_precision", "kvPrecision")
+            ?: root.firstNonNullAny("kv_precision", "kvPrecision")
+
         return LoadedModelsReport(
-            ok = obj.optBoolean("ok", false),
-            modelsDir = obj.firstString("models_dir", "modelsDir") ?: "",
-            routerReady = obj.firstBool("router_ready", "routerReady", defaultValue = false),
-            builderReady = obj.firstBool("builder_ready", "builderReady", defaultValue = false),
-            backend = obj.firstString("backend") ?: "cpu",
-            kvPrecision = KvPrecision.fromJsonAny(obj.opt("kv_precision") ?: obj.opt("kvPrecision")),
+            ok = root.optBoolean("ok", src.optBoolean("ok", false)),
+            modelsDir = src.firstNonBlankString("models_dir", "modelsDir")
+                ?: root.firstNonBlankString("models_dir", "modelsDir")
+                ?: "",
+            routerReady = routerReady,
+            builderReady = builderReady,
+            backend = backend,
+            kvPrecision = KvPrecision.fromJsonAny(rawKvPrecision),
             verifiedModels = models,
-            memoryMode = obj.firstString("memory_mode", "memoryMode") ?: "offline",
-            error = obj.firstString("error")
+            memoryMode = residency,
+            error = root.firstNonBlankString("error") ?: src.firstNonBlankString("error")
         )
     }
 
@@ -738,34 +822,63 @@ object SelfwareJsonParser {
                 if (!v.isNaN()) timings[k] = v
             }
         }
+        if (timings.isEmpty()) {
+            val routeMs = extractTelemetryElapsedMs(obj.optJSONObject("router_telemetry"))
+            val buildMs = extractTelemetryElapsedMs(obj.optJSONObject("builder_telemetry"))
+            if (routeMs != null) timings["route_ms"] = routeMs
+            if (buildMs != null) timings["build_ms"] = buildMs
+            if (routeMs != null || buildMs != null) {
+                timings["total_ms"] = (routeMs ?: 0.0) + (buildMs ?: 0.0)
+            }
+        }
 
         return VoiceCommandResult(
             ok = obj.optBoolean("ok", false),
             inferenceMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode")),
             toolName = obj.firstString("tool_name", "toolName", "tool") ?: "",
             spokenReply = obj.firstString("spoken_reply", "spokenReply") ?: "",
-            activeAppId = obj.firstString("active_app_id", "activeAppId") ?: bundle?.appId,
+            activeAppId = obj.firstString("active_app_id", "activeAppId") ?: bundle?.appId ?: renderedState?.appId,
             bundle = bundle,
             renderedState = renderedState,
             privacyLedger = ledger,
             timingsMs = timings,
-            error = obj.firstString("error")
+            error = obj.firstNonBlankString("error")
         )
+    }
+
+    private fun extractTelemetryElapsedMs(telemetry: JSONObject?): Double? {
+        if (telemetry == null) return null
+        telemetry.firstNullableDouble("elapsed_ms", "elapsedMs")?.let { return it }
+        val prefill = telemetry.firstNullableDouble("prefill_ms", "prefillMs")
+        val decode = telemetry.firstNullableDouble("decode_ms", "decodeMs")
+        return if (prefill != null || decode != null) (prefill ?: 0.0) + (decode ?: 0.0) else null
     }
 
     fun parseActionDispatchResult(json: String): ActionDispatchResult {
         val obj = JSONObject(json)
-        val appId = obj.firstString("app_id", "appId") ?: ""
-        val renderedObj = obj.optJSONObject("rendered_state") ?: obj.optJSONObject("renderedState")
-        val renderedState = renderedObj?.let { parseRenderedAppStateObject(it) } ?: RenderedAppState(appId = appId)
+        val inner = obj.optJSONObject("result")
+        val renderedObj = obj.optJSONObject("rendered_state")
+            ?: obj.optJSONObject("renderedState")
+            ?: inner?.optJSONObject("rendered_state")
+            ?: inner?.optJSONObject("renderedState")
+        val parsedState = renderedObj?.let { parseRenderedAppStateObject(it) }
+        val appId = obj.firstString("app_id", "appId")
+            ?: inner?.firstString("app_id", "appId")
+            ?: parsedState?.appId
+            ?: ""
+        val renderedState = parsedState ?: RenderedAppState(appId = appId)
         return ActionDispatchResult(
             ok = obj.optBoolean("ok", false),
             appId = appId,
-            actionId = obj.firstString("action_id", "actionId") ?: "",
+            actionId = obj.firstString("action_id", "actionId")
+                ?: inner?.firstString("action_id", "actionId")
+                ?: "",
             renderedState = renderedState,
-            spokenReply = obj.firstString("spoken_reply", "spokenReply"),
-            exportPath = obj.firstString("export_path", "exportPath"),
-            error = obj.firstString("error")
+            spokenReply = obj.firstString("spoken_reply", "spokenReply")
+                ?: inner?.firstString("spoken_reply", "spokenReply"),
+            exportPath = obj.firstString("export_path", "exportPath")
+                ?: inner?.firstString("export_path", "exportPath"),
+            error = obj.firstNonBlankString("error") ?: inner?.firstNonBlankString("error")
         )
     }
 
@@ -942,6 +1055,28 @@ object SelfwareJsonParser {
             if (has(k) && !isNull(k)) {
                 val value = optString(k)
                 if (value.isNotEmpty()) return value
+            }
+        }
+        return null
+    }
+
+    private fun JSONObject.firstNonBlankString(vararg keys: String): String? {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) {
+                val value = optString(k).trim()
+                if (value.isNotEmpty() && !value.equals("null", ignoreCase = true)) {
+                    return value
+                }
+            }
+        }
+        return null
+    }
+
+    private fun JSONObject.firstNonNullAny(vararg keys: String): Any? {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) {
+                val value = opt(k)
+                if (value != null && value != JSONObject.NULL) return value
             }
         }
         return null

@@ -207,7 +207,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     }
 
     private val isNeuralLiveActive: Boolean
-        get() = inferenceMode == InferenceMode.NEURAL_LIVE || (modelsReport?.isNeuralLiveReady == true)
+        get() = inferenceMode == InferenceMode.NEURAL_LIVE
+
+    private val activeComputeBackendLabel: String
+        get() = InferenceMode.formatComputeBadge(
+            mode = if (isNeuralLiveActive) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC,
+            backend = modelsReport?.backend
+        )
 
     @Composable
     private fun SubstrateAppScaffold() {
@@ -274,6 +280,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     2 -> ModelManagerScreen(
                         modelsDir = modelsDir,
                         airGapHardLock = airGapHardLock,
+                        modelsReport = modelsReport,
+                        inferenceMode = inferenceMode,
                         onModelsChanged = { loadLocalModels() },
                         modifier = Modifier.fillMaxSize()
                     )
@@ -388,6 +396,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         bundle = currentBundle,
                         renderedState = activeRenderedState,
                         inferenceMode = if (isNeuralLiveActive) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC,
+                        computeBackend = modelsReport?.backend,
                         appState = activeAppState,
                         onStateChanged = { k, v -> activeAppState = activeAppState + (k to v) },
                         onDispatchAction = { actionId, inputs, searchQuery, activeTab ->
@@ -556,7 +565,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
                 )
                 HonestStatusBadge(
-                    if (isNeuralLiveActive) "NEURAL LIVE" else "OFFLINE DETERMINISTIC",
+                    activeComputeBackendLabel,
                     if (isNeuralLiveActive) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
                 )
             }
@@ -817,6 +826,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    modelsReport = null
                     inferenceMode = InferenceMode.OFFLINE_DETERMINISTIC
                     statusMessage = err.message
                 }

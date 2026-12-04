@@ -2,6 +2,56 @@ import Foundation
 import SelfwareCoreBridge
 import SwiftUI
 
+/// Cleanly formats numeric values with optional model-emitted units across sliders, metrics,
+/// progress bars, number steppers, and charts, suppressing sentinel units (`"none"`, `"null"`,
+/// `"n/a"`, `"unitless"`) and adding clean spacing for words/ranges (`"7 1-10"`, `"500 mg"`).
+public enum SelfwareUnitFormatter {
+    private static let suppressedUnits: Set<String> = ["none", "null", "n/a", "unitless"]
+    private static let prefixCurrencies: Set<String> = ["$", "€", "£"]
+    private static let compactPrefixes: Set<Character> = ["%", "°", "/", "×"]
+
+    /// Returns a trimmed displayable unit string, or `nil` when empty or a sentinel placeholder.
+    public static func cleanUnit(_ unit: String?) -> String? {
+        guard let raw = unit else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !suppressedUnits.contains(trimmed.lowercased()) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Returns `true` when `unit` is a standalone leading currency symbol (`$`, `€`, `£`).
+    public static func isPrefixCurrency(_ unit: String?) -> Bool {
+        guard let cleaned = cleanUnit(unit) else { return false }
+        return prefixCurrencies.contains(cleaned)
+    }
+
+    /// Formats a numeric value string together with an optional unit string.
+    public static func format(value: String, unit: String?) -> String {
+        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let cleaned = cleanUnit(unit) else {
+            return trimmedValue
+        }
+        if prefixCurrencies.contains(cleaned) {
+            if trimmedValue.hasPrefix(cleaned) {
+                return trimmedValue
+            }
+            if trimmedValue.hasPrefix("-") {
+                return "-\(cleaned)\(trimmedValue.dropFirst())"
+            }
+            return "\(cleaned)\(trimmedValue)"
+        }
+        if let first = cleaned.first {
+            let isCompactX = (first == "x" || first == "X")
+                && (cleaned.count == 1 || !cleaned[cleaned.index(after: cleaned.startIndex)].isLetter)
+            if compactPrefixes.contains(first) || isCompactX {
+                return "\(trimmedValue)\(cleaned)"
+            }
+        }
+        return "\(trimmedValue) \(cleaned)"
+    }
+}
+
 /// Typed action dispatch callback invoked by all interactive native controls inside `SubstrateRendererView`.
 public typealias SubstrateActionDispatcher = (
     _ actionId: String,
@@ -17,6 +67,7 @@ public struct SubstrateRendererView: View {
     public let bundle: MicroAppBundle
     public let renderedState: RenderedAppState?
     public let inferenceMode: InferenceMode
+    public let computeBackend: String?
     @Binding public var appState: [String: String]
     public let onDispatchAction: SubstrateActionDispatcher
     public let onVoicePrompt: (String) -> Void
@@ -29,6 +80,7 @@ public struct SubstrateRendererView: View {
         bundle: MicroAppBundle,
         renderedState: RenderedAppState? = nil,
         inferenceMode: InferenceMode = .offlineDeterministic,
+        computeBackend: String? = nil,
         appState: Binding<[String: String]>,
         onDispatchAction: @escaping SubstrateActionDispatcher,
         onVoicePrompt: @escaping (String) -> Void,
@@ -37,6 +89,7 @@ public struct SubstrateRendererView: View {
         self.bundle = bundle
         self.renderedState = renderedState ?? bundle.renderedState
         self.inferenceMode = inferenceMode
+        self.computeBackend = computeBackend
         self._appState = appState
         self.onDispatchAction = onDispatchAction
         self.onVoicePrompt = onVoicePrompt
@@ -71,6 +124,20 @@ public struct SubstrateRendererView: View {
 
     private var dynamicAccentColor: Color {
         Color.fromHexOrAmber(effectiveRenderedState?.accentHex ?? bundle.accentHex)
+    }
+
+    private var inferenceBadgeLabel: String {
+        guard inferenceMode == .neuralLive else {
+            return "OFFLINE DETERMINISTIC"
+        }
+        let cleaned = computeBackend?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if cleaned.isEmpty || cleaned.lowercased() == "null" {
+            return "NEURAL LIVE"
+        }
+        if cleaned.lowercased().contains("metal") {
+            return "NEURAL LIVE (METAL)"
+        }
+        return "NEURAL LIVE (\(cleaned.uppercased()))"
     }
 
     public var body: some View {
@@ -133,7 +200,7 @@ public struct SubstrateRendererView: View {
             }
             HStack(spacing: 8) {
                 HonestStatusBadge(
-                    inferenceMode == .neuralLive ? "NEURAL LIVE" : "OFFLINE DETERMINISTIC",
+                    inferenceBadgeLabel,
                     level: inferenceMode == .neuralLive ? .verified : .partial
                 )
                 if let totalRecords = effectiveRenderedState?.recordCounts.values.reduce(0, +), totalRecords > 0 {
@@ -590,6 +657,16 @@ public struct UiNodeView: View {
             return node.value ?? "—"
         }()
 
+        let cleanUnit = SelfwareUnitFormatter.cleanUnit(node.unit)
+        let formattedAccessibilityValue: String = {
+            let base = SelfwareUnitFormatter.format(value: resolvedValue, unit: cleanUnit)
+            if let delta = node.delta, !delta.isEmpty {
+                let resolvedDelta = renderedState?.metrics[delta] ?? delta
+                return "\(base) \(resolvedDelta)"
+            }
+            return base
+        }()
+
         return VStack(alignment: .leading, spacing: 4) {
             if let title = node.title {
                 Text(title.uppercased())
@@ -597,14 +674,25 @@ public struct UiNodeView: View {
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(resolvedValue)
-                    .font(.title2.monospaced().weight(.bold))
-                    .monospacedDigit()
-                    .foregroundStyle(SelfwarePalette.textPrimary)
-                if let unit = node.unit, !unit.isEmpty {
-                    Text(unit)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(accentColor)
+                if let cleanUnit,
+                   SelfwareUnitFormatter.isPrefixCurrency(cleanUnit),
+                   resolvedValue != "—",
+                   !resolvedValue.hasPrefix(cleanUnit)
+                {
+                    Text(SelfwareUnitFormatter.format(value: resolvedValue, unit: cleanUnit))
+                        .font(.title2.monospaced().weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                } else {
+                    Text(resolvedValue)
+                        .font(.title2.monospaced().weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    if let cleanUnit {
+                        Text(cleanUnit)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(accentColor)
+                    }
                 }
             }
             if let delta = node.delta, !delta.isEmpty {
@@ -626,7 +714,7 @@ public struct UiNodeView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title ?? "Metric")
-        .accessibilityValue("\(resolvedValue) \(node.unit ?? "") \(node.delta ?? "")")
+        .accessibilityValue(formattedAccessibilityValue)
     }
 
     private var listView: some View {
@@ -946,6 +1034,7 @@ public struct UiNodeView: View {
             let v = currentBinding.wrappedValue
             return stepVal.rounded() == stepVal ? String(Int(v.rounded())) : String(format: "%.1f", v)
         }()
+        let formattedDisplay = SelfwareUnitFormatter.format(value: displayNum, unit: node.unit)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -953,7 +1042,7 @@ public struct UiNodeView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer()
-                Text("\(displayNum)\(node.unit ?? "")")
+                Text(formattedDisplay)
                     .font(.callout.monospaced().weight(.bold))
                     .monospacedDigit()
                     .foregroundStyle(accentColor)
@@ -991,7 +1080,7 @@ public struct UiNodeView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title ?? "Slider")
-        .accessibilityValue("\(displayNum)\(node.unit ?? "")")
+        .accessibilityValue(formattedDisplay)
     }
 
     private var progressBarView: some View {
@@ -1017,9 +1106,13 @@ public struct UiNodeView: View {
         let barTint = resolvedNodeAccent
         let percentText = "\(Int((ratio * 100.0).rounded()))%"
         let detailText: String = {
-            if let unit = node.unit, !unit.isEmpty, unit != "%" {
-                let achieved = ratio * goal
-                return "\(formatCompactNumber(achieved)) / \(formatCompactNumber(goal)) \(unit)"
+            if let cleanUnit = SelfwareUnitFormatter.cleanUnit(node.unit), cleanUnit != "%" {
+                let achieved = formatCompactNumber(ratio * goal)
+                let target = formatCompactNumber(goal)
+                if SelfwareUnitFormatter.isPrefixCurrency(cleanUnit) {
+                    return "\(SelfwareUnitFormatter.format(value: achieved, unit: cleanUnit)) / \(SelfwareUnitFormatter.format(value: target, unit: cleanUnit))"
+                }
+                return "\(achieved) / \(SelfwareUnitFormatter.format(value: target, unit: cleanUnit))"
             }
             return percentText
         }()
@@ -1094,7 +1187,7 @@ public struct UiNodeView: View {
                     #endif
                     .accessibilityLabel(node.title ?? "Number Input")
 
-                if let unit = node.unit, !unit.isEmpty {
+                if let unit = SelfwareUnitFormatter.cleanUnit(node.unit) {
                     Text(unit)
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textSecondary)
@@ -1307,7 +1400,7 @@ private struct SubstrateLineChartView: View {
                 }
                 Spacer()
                 if let last = points.last {
-                    Text("\(String(format: "%.1f", last.value)) \(unit ?? "")")
+                    Text(SelfwareUnitFormatter.format(value: String(format: "%.1f", last.value), unit: unit))
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(accentColor)
                 }
@@ -1406,7 +1499,7 @@ private struct SubstrateBarChartView: View {
                 }
                 Spacer()
                 if let maxPoint = points.max(by: { $0.value < $1.value }) {
-                    Text("Peak \(String(format: "%.1f", maxPoint.value)) \(unit ?? "")")
+                    Text("Peak \(SelfwareUnitFormatter.format(value: String(format: "%.1f", maxPoint.value), unit: unit))")
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(accentColor)
                 }

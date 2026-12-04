@@ -652,7 +652,7 @@ pub fn permute_gdn_v_tiled_to_grouped_into(
 // ============================================================================
 
 /// CPU prompt-prefill micro-batch width for `k_quants::matvec_batch_q8_0`.
-const CPU_PREFILL_BATCH_SIZE: usize = 8;
+const CPU_PREFILL_BATCH_SIZE: usize = 16;
 
 /// Metal prompt-prefill micro-batch width for `encode_matvec_multi_token`
 /// (matches `matmul_mt_ptq1_0`'s 16-token cooperative SRAM tile).

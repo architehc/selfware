@@ -8,8 +8,13 @@ import design.selfware.substrate.bridge.MobileThermalLevel
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.UiNodeKind
+import design.selfware.substrate.ui.cleanDisplayUnit
+import design.selfware.substrate.ui.formatNumericValueWithUnit
+import design.selfware.substrate.ui.isPrefixCurrencyUnit
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -436,5 +441,243 @@ class UiNodeParsingTest {
         assertEquals(0L, ledger.cloudBytesSent)
         assertEquals("lfm3-1.7b-gsq-1gb", ledger.activeModels.first().id)
         assertEquals("IQ4_XS_RCO", ledger.activeModels.first().quantization)
+    }
+
+    @Test
+    fun parsesNestedRustFfiLoadedModelsReportAndLegacyFlatJson() {
+        // Exact Rust `sw_mobile_load_models` envelope: router loaded in RAM, builder verified on disk (lazy-loaded).
+        val rustNestedJson = """
+            {
+              "ok": true,
+              "report": {
+                "models_dir": "/data/user/0/design.selfware.substrate/no_backup/models",
+                "residency_policy": "dual_resident",
+                "router_loaded": true,
+                "router_model_id": "functiongemma-270m-it",
+                "router_backend": "cpu-simd",
+                "builder_available": true,
+                "builder_loaded": false,
+                "builder_model_id": "lfm3-1.7b-gsq-1gb",
+                "builder_backend": null,
+                "kv_precision": "RotatedQ4_0",
+                "builder_max_context": 4096,
+                "verified_badges": [
+                  {
+                    "model_id": "functiongemma-270m-it",
+                    "quant_format": "UD-Q6_K_XL",
+                    "sha256_verified": true,
+                    "size_bytes": 286162144,
+                    "kv_precision": "RotatedQ4_0"
+                  }
+                ],
+                "warnings": []
+              },
+              "verified_models": [
+                {
+                  "model_id": "functiongemma-270m-it",
+                  "quant_format": "UD-Q6_K_XL",
+                  "sha256_verified": true,
+                  "size_bytes": 286162144,
+                  "kv_precision": "RotatedQ4_0"
+                },
+                {
+                  "model_id": "lfm3-1.7b-gsq-1gb",
+                  "quant_format": "IQ4_XS_RCO",
+                  "sha256_verified": true,
+                  "size_bytes": 999984736,
+                  "kv_precision": "RotatedQ4_0"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val nested = SelfwareJsonParser.parseLoadedModelsReport(rustNestedJson)
+        assertTrue(nested.ok)
+        assertTrue(nested.routerReady)
+        assertTrue(nested.builderReady)
+        assertTrue(nested.isNeuralLiveReady)
+        assertEquals("cpu-simd", nested.backend)
+        assertEquals("dual_resident", nested.memoryMode)
+        assertEquals("dual_resident", nested.residency)
+        assertEquals(KvPrecision.ROTATED_Q4_0, nested.kvPrecision)
+        assertEquals(2, nested.verifiedModels.size)
+        assertEquals("NEURAL LIVE (CPU-SIMD)", nested.computeBackendBadge())
+
+        // Treat literal "null" and blank builder_backend cleanly as unset, falling back to router_backend.
+        val stringNullBackendJson = """
+            {
+              "ok": true,
+              "report": {
+                "router_loaded": true,
+                "builder_loaded": true,
+                "router_backend": "cpu-simd",
+                "builder_backend": "null",
+                "residency": "single_resident_swap",
+                "kv_precision": "RotatedQ4_0",
+                "verified_badges": [
+                  {
+                    "model_id": "lfm3-1.7b-gsq-1gb",
+                    "quant_format": "IQ4_XS_RCO",
+                    "sha256_verified": true,
+                    "size_bytes": 999984736
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val stringNull = SelfwareJsonParser.parseLoadedModelsReport(stringNullBackendJson)
+        assertTrue(stringNull.isNeuralLiveReady)
+        assertEquals("cpu-simd", stringNull.backend)
+        assertEquals("single_resident_swap", stringNull.residency)
+        assertEquals(1, stringNull.verifiedModels.size)
+
+        // Prefer builder_backend over router_backend when both are set.
+        val builderBackendPreferredJson = """
+            {
+              "ok": true,
+              "report": {
+                "router_loaded": true,
+                "builder_loaded": true,
+                "router_backend": "cpu-simd",
+                "builder_backend": "vulkan",
+                "residency_policy": "dual_resident",
+                "kv_precision": "RotatedQ4_0"
+              }
+            }
+        """.trimIndent()
+        val preferred = SelfwareJsonParser.parseLoadedModelsReport(builderBackendPreferredJson)
+        assertEquals("vulkan", preferred.backend)
+        assertEquals("NEURAL LIVE (VULKAN)", preferred.computeBackendBadge())
+
+        // Router only (no builder available/loaded) must NOT report Neural Live ready.
+        val routerOnlyJson = """
+            {
+              "ok": true,
+              "report": {
+                "router_loaded": true,
+                "builder_loaded": false,
+                "builder_available": false,
+                "router_backend": "cpu-simd",
+                "builder_backend": "   ",
+                "residency_policy": "single_resident_swap",
+                "kv_precision": "RotatedQ4_0"
+              }
+            }
+        """.trimIndent()
+        val routerOnly = SelfwareJsonParser.parseLoadedModelsReport(routerOnlyJson)
+        assertTrue(routerOnly.routerReady)
+        assertFalse(routerOnly.builderReady)
+        assertFalse(routerOnly.isNeuralLiveReady)
+        assertEquals("OFFLINE DETERMINISTIC", routerOnly.computeBackendBadge())
+
+        // Legacy flat JSON backwards compatibility.
+        val legacyFlatJson = """
+            {
+              "ok": true,
+              "models_dir": "/data/models",
+              "router_ready": true,
+              "builder_ready": true,
+              "backend": "cpu-simd",
+              "kv_precision": "RotatedQ4_0",
+              "verified_models": ["functiongemma-270m-it-UD-Q6_K_XL.gguf"],
+              "memory_mode": "co_resident"
+            }
+        """.trimIndent()
+        val legacy = SelfwareJsonParser.parseLoadedModelsReport(legacyFlatJson)
+        assertTrue(legacy.ok)
+        assertTrue(legacy.routerReady)
+        assertTrue(legacy.builderReady)
+        assertTrue(legacy.isNeuralLiveReady)
+        assertEquals("cpu-simd", legacy.backend)
+        assertEquals("co_resident", legacy.memoryMode)
+
+        // Honest badge formatting helper edge cases.
+        assertEquals("NEURAL LIVE", InferenceMode.formatComputeBadge(InferenceMode.NEURAL_LIVE, null))
+        assertEquals("NEURAL LIVE", InferenceMode.formatComputeBadge(InferenceMode.NEURAL_LIVE, "  "))
+        assertEquals("NEURAL LIVE", InferenceMode.formatComputeBadge(InferenceMode.NEURAL_LIVE, "null"))
+        assertEquals("NEURAL LIVE (CPU-SIMD)", InferenceMode.formatComputeBadge(InferenceMode.NEURAL_LIVE, "cpu-simd"))
+        assertEquals("NEURAL LIVE (METAL)", InferenceMode.formatComputeBadge(InferenceMode.NEURAL_LIVE, "apple-metal"))
+        assertEquals("OFFLINE DETERMINISTIC", InferenceMode.formatComputeBadge(InferenceMode.OFFLINE_DETERMINISTIC, "cpu-simd"))
+
+        // Nested Rust `sw_mobile_dispatch_action` and `sw_mobile_voice_command` telemetry envelopes.
+        val rustDispatchEnvelope = """
+            {
+              "ok": true,
+              "result": {
+                "app_id": "migraine_tracker",
+                "action_id": "append_entry"
+              },
+              "rendered_state": {
+                "app_id": "migraine_tracker",
+                "version": 1,
+                "metrics": { "avg_severity": "7" },
+                "record_counts": { "daily_logs": 1 }
+              },
+              "spoken_reply": "Logged severity 7."
+            }
+        """.trimIndent()
+        val dispatchRes = SelfwareJsonParser.parseActionDispatchResult(rustDispatchEnvelope)
+        assertTrue(dispatchRes.ok)
+        assertEquals("migraine_tracker", dispatchRes.appId)
+        assertEquals("append_entry", dispatchRes.actionId)
+        assertEquals("Logged severity 7.", dispatchRes.spokenReply)
+
+        val rustVoiceTelemetry = """
+            {
+              "ok": true,
+              "tool": "create_micro_app",
+              "inference_mode": "neural_live",
+              "router_telemetry": { "prefill_ms": 12.0, "decode_ms": 10.5 },
+              "builder_telemetry": { "prefill_ms": 110.0, "decode_ms": 400.0 },
+              "rendered_state": {
+                "app_id": "migraine_tracker",
+                "version": 1
+              }
+            }
+        """.trimIndent()
+        val voiceRes = SelfwareJsonParser.parseVoiceCommandResult(rustVoiceTelemetry)
+        assertEquals("migraine_tracker", voiceRes.activeAppId)
+        assertEquals(22.5, voiceRes.timingsMs["route_ms"] ?: 0.0, 0.01)
+        assertEquals(510.0, voiceRes.timingsMs["build_ms"] ?: 0.0, 0.01)
+        assertEquals(532.5, voiceRes.timingsMs["total_ms"] ?: 0.0, 0.01)
+    }
+
+    @Test
+    fun formatsNumericValuesWithUnitsCleanlyAcrossAllCategories() {
+        // Sentinels and blanks suppressed cleanly (fixes "1none").
+        val sentinels = listOf(null, "", "   ", "none", "None", "NONE", " none ", "null", "NULL", "n/a", "N/A", "unitless", "Unitless")
+        for (sentinel in sentinels) {
+            assertNull("Expected sentinel '$sentinel' to be suppressed", cleanDisplayUnit(sentinel))
+            assertEquals("1", formatNumericValueWithUnit("1", sentinel))
+        }
+
+        // Compact symbols attach directly.
+        assertEquals("7/10", formatNumericValueWithUnit("7", "/10"))
+        assertEquals("95%", formatNumericValueWithUnit("95", "%"))
+        assertEquals("37°", formatNumericValueWithUnit("37", "°"))
+        assertEquals("37°C", formatNumericValueWithUnit("37", "°C"))
+        assertEquals("3×", formatNumericValueWithUnit("3", "×"))
+        assertEquals("3x", formatNumericValueWithUnit("3", "x"))
+        assertEquals("3x10", formatNumericValueWithUnit("3", "x10"))
+
+        // Leading currency symbols prefix cleanly.
+        assertTrue(isPrefixCurrencyUnit("$"))
+        assertTrue(isPrefixCurrencyUnit("€"))
+        assertTrue(isPrefixCurrencyUnit("£"))
+        assertFalse(isPrefixCurrencyUnit("$/hr"))
+        assertEquals("$12", formatNumericValueWithUnit("12", "$"))
+        assertEquals("€45", formatNumericValueWithUnit("45", "€"))
+        assertEquals("£9.99", formatNumericValueWithUnit("9.99", "£"))
+        assertEquals("-$12", formatNumericValueWithUnit("-12", "$"))
+        assertEquals("$12", formatNumericValueWithUnit("$12", "$"))
+        assertEquals("12 $/hr", formatNumericValueWithUnit("12", "$/hr"))
+
+        // Ranges and word units insert a single space (fixes "71-10").
+        assertEquals("7 1-10", formatNumericValueWithUnit("7", "1-10"))
+        assertEquals("500 mg", formatNumericValueWithUnit("500", "mg"))
+        assertEquals("250 ml", formatNumericValueWithUnit("250", "  ml  "))
+        assertEquals("25 min", formatNumericValueWithUnit("25", "min"))
+        assertEquals("72 bpm", formatNumericValueWithUnit("72", "bpm"))
+        assertEquals("8 hrs", formatNumericValueWithUnit("8", "hrs"))
     }
 }

@@ -31,6 +31,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.InferenceMode
+import design.selfware.substrate.bridge.LoadedModelsReport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,6 +109,12 @@ sealed interface ModelDownloadState {
 fun ModelManagerScreen(
     modelsDir: File,
     airGapHardLock: Boolean,
+    modelsReport: LoadedModelsReport? = null,
+    inferenceMode: InferenceMode = if (modelsReport?.isNeuralLiveReady == true) {
+        InferenceMode.NEURAL_LIVE
+    } else {
+        InferenceMode.OFFLINE_DETERMINISTIC
+    },
     onModelsChanged: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -193,6 +201,29 @@ fun ModelManagerScreen(
                     fontWeight = FontWeight.SemiBold,
                     color = SelfwareColors.TextPrimary
                 )
+                val runtimeMode = if (inferenceMode == InferenceMode.NEURAL_LIVE || modelsReport?.isNeuralLiveReady == true) {
+                    InferenceMode.NEURAL_LIVE
+                } else {
+                    InferenceMode.OFFLINE_DETERMINISTIC
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HonestStatusBadge(
+                        label = InferenceMode.formatComputeBadge(runtimeMode, modelsReport?.backend),
+                        level = if (runtimeMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                    )
+                    if (modelsReport != null) {
+                        Text(
+                            text = "${modelsReport.residency} · ${modelsReport.kvPrecision.name}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = SelfwareColors.TextMuted
+                        )
+                    }
+                }
                 Text(tierNotes, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary)
                 OutlinedButton(
                     onClick = onModelsChanged,

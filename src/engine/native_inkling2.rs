@@ -61,7 +61,7 @@ use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0, row_byte_size, uses_q8_0_activation, vec_dot_row_q8_0,
+    dequantize_row, matvec_batch_q8_0, matvec_rows_q8_0, row_byte_size, uses_q8_0_activation,
     Q8_0Activation,
 };
 use super::kv_cache::{
@@ -921,9 +921,10 @@ impl Drop for WorkerFinishGuard<'_> {
     }
 }
 
-/// Dynamically claim disjoint row tiles via `next_row` and run fast quantized
-/// dot products (`vec_dot_row_q8_0`) so heterogeneous P+E CPU cores stay load-
-/// balanced with zero per-call heap allocations.
+/// Dynamically claim disjoint 4-row-aligned row tiles via `next_row` and run
+/// 4-row shared-activation quantized dot products (`matvec_rows_q8_0`) so
+/// heterogeneous P+E CPU cores stay load-balanced with zero per-call heap
+/// allocations.
 ///
 /// # Safety
 /// Caller guarantees `w`, `x`, `act_q8`, and `out` remain live for the entire
@@ -942,15 +943,19 @@ unsafe fn execute_matvec_dynamic(job: MatvecJob, next_row: &AtomicUsize) -> bool
         let end = (start + job.tile_rows).min(job.total_rows);
         let out_chunk =
             std::slice::from_raw_parts_mut((job.out_ptr as *mut f32).add(start), end - start);
-
-        for (local_i, slot) in out_chunk.iter_mut().enumerate() {
-            let row = start + local_i;
-            let row_off = row * job.row_bytes;
-            let row_slice = &w[row_off..row_off + job.row_bytes];
-            match vec_dot_row_q8_0(job.qtype, row_slice, x, act_q8, job.isa) {
-                Ok(val) => *slot = val,
-                Err(_) => return false,
-            }
+        let w_chunk = &w[start * job.row_bytes..end * job.row_bytes];
+        if matvec_rows_q8_0(
+            job.qtype,
+            w_chunk,
+            job.row_bytes,
+            x,
+            act_q8,
+            out_chunk,
+            job.isa,
+        )
+        .is_err()
+        {
+            return false;
         }
     }
 }
@@ -1004,7 +1009,12 @@ impl MatvecPool {
                         let _finish = WorkerFinishGuard { shared: &s };
                         if let Some(j) = job {
                             // SAFETY: Caller waits on `done_cv` until all `WorkerFinishGuard`s drop.
-                            let ok = unsafe { execute_matvec_dynamic(j, &s.next_row) };
+                            // Catch unwinds so a worker never exits permanently and deadlocks future jobs.
+                            let ok =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                                    execute_matvec_dynamic(j, &s.next_row)
+                                }))
+                                .unwrap_or(false);
                             if !ok {
                                 s.had_error.store(true, Ordering::Relaxed);
                             }
@@ -1043,21 +1053,11 @@ impl MatvecPool {
 
         let work_ops = mat.out_rows.saturating_mul(mat.in_cols);
         if self.num_threads <= 1 || mat.out_rows < 64 || work_ops < 524_288 {
-            for (row, slot) in out.iter_mut().enumerate() {
-                let row_off = row * mat.row_bytes;
-                *slot = vec_dot_row_q8_0(
-                    mat.qtype,
-                    &w[row_off..row_off + mat.row_bytes],
-                    x,
-                    act_q8,
-                    isa,
-                )?;
-            }
-            return Ok(());
+            return matvec_rows_q8_0(mat.qtype, w, mat.row_bytes, x, act_q8, out, isa);
         }
 
         let n_workers = self.workers.len();
-        let tile_rows = (mat.out_rows / (self.num_threads * 4)).clamp(16, 256);
+        let tile_rows = ((mat.out_rows / (self.num_threads * 4)).clamp(16, 256) + 3) & !3;
         self.shared.had_error.store(false, Ordering::Relaxed);
         self.shared.next_row.store(0, Ordering::Relaxed);
 
@@ -1404,7 +1404,7 @@ const GPU_MIN_MATVEC_OPS: usize = 262_144;
 
 /// Maximum prompt tokens micro-batched together during CPU prompt prefill
 /// (`k_quants::matvec_batch_q8_0`).
-const PREFILL_CPU_BATCH_SIZE: usize = 8;
+const PREFILL_CPU_BATCH_SIZE: usize = 16;
 
 /// Maximum prompt tokens micro-batched together during Metal GPU prompt prefill
 /// (`MetalBatchEncoder::encode_matvec_multi_token`).
@@ -8232,7 +8232,7 @@ mod tests {
 
     #[test]
     fn inkling2_batched_prefill_matches_single_token_prefill_identically() {
-        // 1. CPU micro Inkling-2: prompt length 11 (> PREFILL_CPU_BATCH_SIZE = 8,
+        // 1. CPU micro Inkling-2: prompt length 19 (> PREFILL_CPU_BATCH_SIZE = 16,
         //    > SWA window 4, > log_scale_floor 4, with looped core + non-zero loop
         //    controllers + 4-stream ShortConv + shared expert).
         let bytes = build_micro_inkling2_gguf(&default_micro_spec());
@@ -8253,7 +8253,9 @@ mod tests {
         )
         .unwrap();
 
-        let prompt_toks = [65u32, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75];
+        let prompt_toks = [
+            65u32, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+        ];
         for (pos, &tok) in prompt_toks.iter().enumerate() {
             single_eng
                 .forward_step(tok, pos, pos + 1 == prompt_toks.len())

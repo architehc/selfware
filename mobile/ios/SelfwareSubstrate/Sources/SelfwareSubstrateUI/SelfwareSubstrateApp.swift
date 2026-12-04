@@ -671,6 +671,7 @@ public struct SubstrateRootView: View {
                     bundle: active,
                     renderedState: coordinator.activeRenderedState,
                     inferenceMode: coordinator.isNeuralLiveActive ? .neuralLive : .offlineDeterministic,
+                    computeBackend: coordinator.modelsReport?.backend,
                     appState: $coordinator.activeAppState,
                     onDispatchAction: { actionId, inputs, searchQuery, activeTab in
                         coordinator.handleWidgetAction(

@@ -2530,6 +2530,134 @@ fn apply_mobile_thermal_thread_cap(
     }
 }
 
+const ARM_CPU_IMPLEMENTER: u32 = 0x41;
+const QUALCOMM_CPU_IMPLEMENTER: u32 = 0x51;
+
+#[inline]
+fn is_known_arm_little_core(implementer: u32, part: u32) -> bool {
+    implementer == ARM_CPU_IMPLEMENTER
+        && matches!(
+            part,
+            0xd03 // Cortex-A53
+                | 0xd04 // Cortex-A35
+                | 0xd05 // Cortex-A55
+                | 0xd46 // Cortex-A510
+                | 0xd80 // Cortex-A520
+        )
+}
+
+#[inline]
+fn is_known_mobile_big_core(implementer: u32, part: u32) -> bool {
+    match implementer {
+        ARM_CPU_IMPLEMENTER => matches!(
+            part,
+            0xd07
+                ..=0xd0e // Cortex-A57..A76AE
+                | 0xd40
+                | 0xd41
+                | 0xd44
+                | 0xd47
+                | 0xd48
+                | 0xd49
+                | 0xd4a
+                | 0xd4b
+                | 0xd4d
+                | 0xd4e
+                | 0xd81 // Cortex-A720
+                | 0xd82 // Cortex-X4
+                | 0xd84 // Cortex-X925 / Neoverse V3
+                | 0xd85 // Cortex-X925
+                | 0xd87 // Cortex-A725
+        ),
+        QUALCOMM_CPU_IMPLEMENTER => matches!(
+            part,
+            0x001 // Qualcomm Oryon (Snapdragon 8 Elite)
+                | 0x802 // Kryo 385 Gold
+                | 0x804 // Kryo 485 Gold
+        ),
+        _ => false,
+    }
+}
+
+#[inline]
+fn parse_cpuinfo_u32(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+/// Parse Linux/Android `/proc/cpuinfo` into sorted `(cpu_id, implementer, part)`
+/// entries for every CPU stanza that reports both `CPU implementer` and
+/// `CPU part`.
+pub fn parse_proc_cpuinfo_parts(proc_cpuinfo: &str) -> Vec<(usize, u32, u32)> {
+    let mut entries = Vec::new();
+    let mut current_cpu: Option<usize> = None;
+    let mut current_impl: Option<u32> = None;
+    let mut current_part: Option<u32> = None;
+
+    let flush = |entries: &mut Vec<(usize, u32, u32)>,
+                 cpu: &mut Option<usize>,
+                 imp: &mut Option<u32>,
+                 part: &mut Option<u32>| {
+        if let (Some(id), Some(i), Some(p)) = (*cpu, *imp, *part) {
+            entries.push((id, i, p));
+        }
+        *cpu = None;
+        *imp = None;
+        *part = None;
+    };
+
+    for line in proc_cpuinfo.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(
+                &mut entries,
+                &mut current_cpu,
+                &mut current_impl,
+                &mut current_part,
+            );
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key == "processor" {
+            if let Ok(cpu_id) = val.parse::<usize>() {
+                flush(
+                    &mut entries,
+                    &mut current_cpu,
+                    &mut current_impl,
+                    &mut current_part,
+                );
+                current_cpu = Some(cpu_id);
+            }
+        } else if current_cpu.is_some() {
+            if key.eq_ignore_ascii_case("CPU implementer") {
+                current_impl = parse_cpuinfo_u32(val);
+            } else if key.eq_ignore_ascii_case("CPU part") {
+                current_part = parse_cpuinfo_u32(val);
+            }
+        }
+    }
+    flush(
+        &mut entries,
+        &mut current_cpu,
+        &mut current_impl,
+        &mut current_part,
+    );
+    entries.sort_unstable_by_key(|&(id, _, _)| id);
+    entries.dedup_by_key(|entry| entry.0);
+    entries
+}
+
 /// Pure, host-testable Android big.LITTLE P-core count planner.
 ///
 /// Given `(cpu_id, capacity)` pairs read from Android
@@ -2561,6 +2689,95 @@ pub fn parse_android_pcore_count(
         .filter(|&&(_, cap)| u64::from(cap) * 100 >= threshold)
         .count();
     apply_mobile_thermal_thread_cap(pcores, thermal)
+}
+
+fn parse_android_pcore_count_with_parsed_parts(
+    cpu_capacities: &[(usize, u32)],
+    cpu_parts: &[(usize, u32, u32)],
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    if cpu_parts.is_empty() {
+        return parse_android_pcore_count(cpu_capacities, thermal);
+    }
+
+    if cpu_capacities.is_empty() {
+        let non_little_count = cpu_parts
+            .iter()
+            .filter(|&&(_, imp, part)| !is_known_arm_little_core(imp, part))
+            .count();
+        let chosen = if non_little_count == 0 {
+            // Uniform All-Little SoC (e.g. 4x Cortex-A55) with sysfs blocked:
+            // retain all reported cores rather than collapsing to 1 thread.
+            cpu_parts.len()
+        } else {
+            non_little_count
+        };
+        return apply_mobile_thermal_thread_cap(chosen, thermal);
+    }
+
+    let parts_by_cpu: std::collections::HashMap<usize, (u32, u32)> = cpu_parts
+        .iter()
+        .map(|&(cpu_id, imp, part)| (cpu_id, (imp, part)))
+        .collect();
+
+    let mut non_little_caps = Vec::with_capacity(cpu_capacities.len());
+    let mut all_remaining_known_big = true;
+
+    for &(cpu_id, cap) in cpu_capacities {
+        match parts_by_cpu.get(&cpu_id) {
+            Some(&(imp, part)) if is_known_arm_little_core(imp, part) => {
+                // Exclude known ARM Efficiency/Little cores regardless of max clock.
+            }
+            Some(&(imp, part)) => {
+                if !is_known_mobile_big_core(imp, part) {
+                    all_remaining_known_big = false;
+                }
+                non_little_caps.push((cpu_id, cap));
+            }
+            None => {
+                all_remaining_known_big = false;
+                non_little_caps.push((cpu_id, cap));
+            }
+        }
+    }
+
+    if non_little_caps.is_empty() {
+        // Uniform All-Little SoC (e.g. 4x Cortex-A55): fall back cleanly to
+        // capacity/frequency filtering across all cores.
+        return parse_android_pcore_count(cpu_capacities, thermal);
+    }
+
+    if all_remaining_known_big {
+        return apply_mobile_thermal_thread_cap(non_little_caps.len(), thermal);
+    }
+
+    parse_android_pcore_count(&non_little_caps, thermal)
+}
+
+/// Pure, host-testable Android big.LITTLE and All-Big-Core P-core count planner
+/// combining sysfs capacities/frequencies with `/proc/cpuinfo` `CPU implementer`
+/// and `CPU part` identification.
+///
+/// Using `/proc/cpuinfo` microarchitecture IDs resolves two real Android 15
+/// topology failure modes that raw `cpuinfo_max_freq` ratios cannot distinguish:
+/// - High-clocked ARM Little E-cores (e.g. Pixel 9 Tensor G4 `Cortex-A520` at
+///   1.95 GHz vs 3.105 GHz `Cortex-X4` = 62.8%) are explicitly excluded so they
+///   do not stall parallel matvec barriers.
+/// - All-Big-Core flagships (e.g. Dimensity 9300+ `4x Cortex-A720` at 2.00 GHz
+///   plus `4x Cortex-X4` up to 3.40 GHz = 58.8%, and Snapdragon 8 Elite
+///   `6x Oryon Perf` + `2x Oryon Prime`) retain all Performance/Big cores
+///   (clamped to `1..=8` with thermal scaling).
+/// - When `/proc/cpuinfo` is absent or contains unknown CPU part IDs, falls
+///   back cleanly to [`parse_android_pcore_count`] on the non-little cores.
+pub fn parse_android_pcore_count_with_cpu_parts(
+    cpu_capacities: &[(usize, u32)],
+    proc_cpuinfo: Option<&str>,
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    let cpu_parts = proc_cpuinfo
+        .map(parse_proc_cpuinfo_parts)
+        .unwrap_or_default();
+    parse_android_pcore_count_with_parsed_parts(cpu_capacities, &cpu_parts, thermal)
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -2608,28 +2825,56 @@ fn read_cpu_capacities_from_sysfs(sys_cpu_dir: &std::path::Path) -> Vec<(usize, 
     chosen
 }
 
+#[cfg(any(target_os = "android", test))]
+fn detect_android_pcore_threads_from_sources(
+    sys_cpu_dir: &std::path::Path,
+    proc_cpuinfo: Option<&str>,
+    available_parallelism: usize,
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    let avail = available_parallelism.max(1);
+    let caps = read_cpu_capacities_from_sysfs(sys_cpu_dir);
+    let cpu_parts = proc_cpuinfo
+        .map(parse_proc_cpuinfo_parts)
+        .unwrap_or_default();
+    if !caps.is_empty() || !cpu_parts.is_empty() {
+        let pcores = parse_android_pcore_count_with_parsed_parts(&caps, &cpu_parts, thermal);
+        return pcores.clamp(1, avail);
+    }
+    apply_mobile_thermal_thread_cap(avail, thermal)
+}
+
 /// Detect the recommended mobile Performance-core thread count for parallel
 /// quantized matvec execution under the given [`MobileThermalLevel`](crate::engine::hardware_probe::MobileThermalLevel).
 ///
 /// On Android, inspects `/sys/devices/system/cpu/cpu*/cpu_capacity` (falling
-/// back to `cpufreq/cpuinfo_max_freq`) and delegates to
-/// [`parse_android_pcore_count`]. On other platforms, uses
+/// back to `cpufreq/cpuinfo_max_freq`) together with `/proc/cpuinfo` CPU part
+/// IDs, delegates to [`parse_android_pcore_count_with_cpu_parts`], and clamps
+/// to [`std::thread::available_parallelism`] so worker threads never
+/// oversubscribe Android's cgroup cpuset. On other platforms, uses
 /// [`std::thread::available_parallelism`] clamped to `1..=8` with the same
 /// thermal throttling curve.
 pub fn detect_mobile_pcore_threads(
     thermal: crate::engine::hardware_probe::MobileThermalLevel,
 ) -> usize {
-    #[cfg(target_os = "android")]
-    {
-        let caps = read_cpu_capacities_from_sysfs(std::path::Path::new("/sys/devices/system/cpu"));
-        if !caps.is_empty() {
-            return parse_android_pcore_count(&caps, thermal);
-        }
-    }
     let avail = std::thread::available_parallelism()
         .map(usize::from)
-        .unwrap_or(1);
-    apply_mobile_thermal_thread_cap(avail, thermal)
+        .unwrap_or(1)
+        .max(1);
+    #[cfg(target_os = "android")]
+    {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+        detect_android_pcore_threads_from_sources(
+            std::path::Path::new("/sys/devices/system/cpu"),
+            cpuinfo.as_deref(),
+            avail,
+            thermal,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        apply_mobile_thermal_thread_cap(avail, thermal)
+    }
 }
 
 /// Advise the OS kernel (`libc::madvise(..., MADV_DONTNEED)` on Unix) that
@@ -3197,6 +3442,375 @@ mod tests {
         assert_eq!(
             parse_android_pcore_count(&parsed_freq, MobileThermalLevel::Nominal),
             4
+        );
+    }
+
+    fn format_arm_proc_cpuinfo(cores: &[(usize, u32, u32)], footer: Option<&str>) -> String {
+        let mut out = String::from("Processor\t: AArch64 Processor rev 1 (aarch64)\n");
+        for &(cpu_id, implementer, part) in cores {
+            out.push_str(&format!(
+                "processor\t: {cpu_id}\n\
+                 BogoMIPS\t: 49.15\n\
+                 Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics asimddp i8mm\n\
+                 CPU implementer\t: 0x{implementer:02x}\n\
+                 CPU architecture: 8\n\
+                 CPU variant\t: 0x0\n\
+                 CPU part\t: 0x{part:03x}\n\
+                 CPU revision\t: 1\n\n"
+            ));
+        }
+        if let Some(extra) = footer {
+            out.push_str(extra);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn android_flagship_cpu_parts_and_all_big_core_detection() {
+        use crate::engine::hardware_probe::MobileThermalLevel;
+
+        // 1. Pixel 9 (Google Tensor G4):
+        //    4x Cortex-A520 (0xd80, 1.95 GHz) + 3x Cortex-A720 (0xd81, 2.60 GHz)
+        //    + 1x Cortex-X4 (0xd82, 3.105 GHz).
+        //    Note: 1.95 / 3.105 = 62.8% >= 60%, so pure max-freq fallback overcounts to 8,
+        //    whereas CPU part identification cleanly excludes the 4x Cortex-A520 E-cores.
+        let pixel9_freqs = [
+            (0usize, 1_950_000u32),
+            (1, 1_950_000),
+            (2, 1_950_000),
+            (3, 1_950_000),
+            (4, 2_600_000),
+            (5, 2_600_000),
+            (6, 2_600_000),
+            (7, 3_105_000),
+        ];
+        let pixel9_parts = [
+            (0usize, 0x41u32, 0xd80u32),
+            (1, 0x41, 0xd80),
+            (2, 0x41, 0xd80),
+            (3, 0x41, 0xd80),
+            (4, 0x41, 0xd81),
+            (5, 0x41, 0xd81),
+            (6, 0x41, 0xd81),
+            (7, 0x41, 0xd82),
+        ];
+        let pixel9_cpuinfo = format_arm_proc_cpuinfo(&pixel9_parts, Some("Hardware\t: Tensor G4"));
+        assert_eq!(parse_proc_cpuinfo_parts(&pixel9_cpuinfo), pixel9_parts);
+        // Backwards-compatible pure capacity/freq parser keeps its exact 60% ratio rule.
+        assert_eq!(
+            parse_android_pcore_count(&pixel9_freqs, MobileThermalLevel::Nominal),
+            8
+        );
+        // Upgraded CPU-part-aware parser excludes all 4x Cortex-A520 E-cores.
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel9_freqs,
+                Some(&pixel9_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel9_freqs,
+                Some(&pixel9_cpuinfo),
+                MobileThermalLevel::Fair,
+            ),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel9_freqs,
+                Some(&pixel9_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            2
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel9_freqs,
+                Some(&pixel9_cpuinfo),
+                MobileThermalLevel::Critical,
+            ),
+            1
+        );
+        // Even if Android SELinux blocks all sysfs freq/capacity reads, `/proc/cpuinfo` still resolves 4.
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &[],
+                Some(&pixel9_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            4
+        );
+
+        // 2. Galaxy Tab S10 Plus (MediaTek Dimensity 9300+):
+        //    4x Cortex-A720 (0xd81, 2.00 GHz) + 3x Cortex-X4 (0xd82, 2.85 GHz)
+        //    + 1x Cortex-X4 (0xd82, 3.40 GHz) — ALL 8 CORES ARE BIG CORES!
+        //    Note: 2.00 / 3.40 = 58.8% < 60%, which previously dropped the 4x Cortex-A720 cores.
+        let tab_s10_freqs = [
+            (0usize, 2_000_000u32),
+            (1, 2_000_000),
+            (2, 2_000_000),
+            (3, 2_000_000),
+            (4, 2_850_000),
+            (5, 2_850_000),
+            (6, 2_850_000),
+            (7, 3_400_000),
+        ];
+        let tab_s10_parts = [
+            (0usize, 0x41u32, 0xd81u32),
+            (1, 0x41, 0xd81),
+            (2, 0x41, 0xd81),
+            (3, 0x41, 0xd81),
+            (4, 0x41, 0xd82),
+            (5, 0x41, 0xd82),
+            (6, 0x41, 0xd82),
+            (7, 0x41, 0xd82),
+        ];
+        let tab_s10_cpuinfo =
+            format_arm_proc_cpuinfo(&tab_s10_parts, Some("Hardware\t: MT6989W/CZA"));
+        assert_eq!(parse_proc_cpuinfo_parts(&tab_s10_cpuinfo), tab_s10_parts);
+        assert_eq!(
+            parse_android_pcore_count(&tab_s10_freqs, MobileThermalLevel::Nominal),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s10_freqs,
+                Some(&tab_s10_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s10_freqs,
+                Some(&tab_s10_cpuinfo),
+                MobileThermalLevel::Fair,
+            ),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s10_freqs,
+                Some(&tab_s10_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s10_freqs,
+                Some(&tab_s10_cpuinfo),
+                MobileThermalLevel::Critical,
+            ),
+            1
+        );
+
+        // 3. Galaxy S25 (Snapdragon 8 Elite):
+        //    6x Qualcomm Oryon Perf (0x51/0x001, 3.53 GHz) + 2x Qualcomm Oryon Prime (0x51/0x001, 4.47 GHz)
+        //    — ALL 8 CORES ARE PERFORMANCE ORYON CORES!
+        let s25_freqs = [
+            (0usize, 3_532_800u32),
+            (1, 3_532_800),
+            (2, 3_532_800),
+            (3, 3_532_800),
+            (4, 3_532_800),
+            (5, 3_532_800),
+            (6, 4_473_600),
+            (7, 4_473_600),
+        ];
+        let s25_parts: Vec<(usize, u32, u32)> = (0..8).map(|id| (id, 0x51u32, 0x001u32)).collect();
+        let s25_cpuinfo = format_arm_proc_cpuinfo(
+            &s25_parts,
+            Some("Hardware\t: Qualcomm Technologies, Inc Sun"),
+        );
+        assert_eq!(parse_proc_cpuinfo_parts(&s25_cpuinfo), s25_parts);
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &s25_freqs,
+                Some(&s25_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &s25_freqs,
+                Some(&s25_cpuinfo),
+                MobileThermalLevel::Fair,
+            ),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &s25_freqs,
+                Some(&s25_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &s25_freqs,
+                Some(&s25_cpuinfo),
+                MobileThermalLevel::Critical,
+            ),
+            1
+        );
+
+        // 4. Synthetic Android sysfs + cgroup cpuset clamping: never oversubscribe `available_parallelism`.
+        let s25_sysfs = tempfile::tempdir().expect("s25 sysfs tempdir");
+        for (cpu_id, khz) in s25_freqs {
+            let dir = s25_sysfs
+                .path()
+                .join(format!("cpu{cpu_id}"))
+                .join("cpufreq");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpuinfo_max_freq"), format!("{khz}\n")).unwrap();
+        }
+        assert_eq!(
+            detect_android_pcore_threads_from_sources(
+                s25_sysfs.path(),
+                Some(&s25_cpuinfo),
+                8,
+                MobileThermalLevel::Nominal,
+            ),
+            8
+        );
+        assert_eq!(
+            detect_android_pcore_threads_from_sources(
+                s25_sysfs.path(),
+                Some(&s25_cpuinfo),
+                6,
+                MobileThermalLevel::Nominal,
+            ),
+            6
+        );
+        assert_eq!(
+            detect_android_pcore_threads_from_sources(
+                s25_sysfs.path(),
+                Some(&s25_cpuinfo),
+                3,
+                MobileThermalLevel::Serious,
+            ),
+            3
+        );
+        assert_eq!(
+            detect_android_pcore_threads_from_sources(
+                s25_sysfs.path(),
+                Some(&s25_cpuinfo),
+                6,
+                MobileThermalLevel::Critical,
+            ),
+            1
+        );
+
+        // 5. Fallback, uniform All-Little SoC, >8 Big cores clamp, and parser formatting edge cases.
+        // Missing/non-ARM `/proc/cpuinfo` falls back to exact `parse_android_pcore_count`.
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s10_freqs,
+                None,
+                MobileThermalLevel::Nominal,
+            ),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s10_freqs,
+                Some("processor\t: 0\nvendor_id\t: GenuineIntel\n"),
+                MobileThermalLevel::Nominal,
+            ),
+            4
+        );
+
+        // Unknown non-little CPU parts fall back cleanly to 60% capacity threshold after excluding ARM little cores.
+        let mixed_unknown_freqs = [
+            (0usize, 1_900_000u32), // Known A520 little -> excluded
+            (1, 1_900_000),         // Known A520 little -> excluded
+            (2, 1_500_000),         // Unknown part (46.8% of 3.2 GHz) -> excluded by 60% fallback
+            (3, 1_500_000),         // Unknown part -> excluded by 60% fallback
+            (4, 2_700_000),         // Unknown mid/big (84.4%) -> kept by 60% fallback
+            (5, 3_200_000),         // Known Cortex-X4 -> kept
+        ];
+        let mixed_unknown_cpuinfo = format_arm_proc_cpuinfo(
+            &[
+                (0, 0x41, 0xd80),
+                (1, 0x41, 0xd80),
+                (2, 0x41, 0xd99),
+                (3, 0x41, 0xd99),
+                (4, 0x41, 0xd98),
+                (5, 0x41, 0xd82),
+            ],
+            None,
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &mixed_unknown_freqs,
+                Some(&mixed_unknown_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            2
+        );
+
+        // Uniform All-Little budget SoC (4x Cortex-A55) does not collapse to 1 thread.
+        let quad_a55_freqs = [
+            (0usize, 2_000_000u32),
+            (1, 2_000_000),
+            (2, 2_000_000),
+            (3, 2_000_000),
+        ];
+        let quad_a55_cpuinfo = format_arm_proc_cpuinfo(
+            &[
+                (0, 0x41, 0xd05),
+                (1, 0x41, 0xd05),
+                (2, 0x41, 0xd05),
+                (3, 0x41, 0xd05),
+            ],
+            None,
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &quad_a55_freqs,
+                Some(&quad_a55_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            4
+        );
+
+        // >8 Big cores (e.g. 12x Cortex-X925) still clamp to 1..=8 and scale thermally.
+        let twelve_x925_freqs: Vec<(usize, u32)> = (0..12).map(|id| (id, 3_600_000u32)).collect();
+        let twelve_x925_parts: Vec<(usize, u32, u32)> =
+            (0..12).map(|id| (id, 0x41u32, 0xd85u32)).collect();
+        let twelve_x925_cpuinfo = format_arm_proc_cpuinfo(&twelve_x925_parts, None);
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &twelve_x925_freqs,
+                Some(&twelve_x925_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &twelve_x925_freqs,
+                Some(&twelve_x925_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            4
+        );
+
+        // Compact `/proc/cpuinfo` without blank lines, uppercase hex, and out-of-order CPU IDs.
+        let compact_cpuinfo = "\
+            processor : 2\nCPU implementer : 0X51\nCPU part : 0X804\n\
+            processor : 0\nCPU implementer : 0x41\nCPU part : 0xD03\n\
+            processor : 1\nCPU implementer : 0x41\nCPU part : 0xd87";
+        assert_eq!(
+            parse_proc_cpuinfo_parts(compact_cpuinfo),
+            vec![(0, 0x41, 0xd03), (1, 0x41, 0xd87), (2, 0x51, 0x804)]
         );
     }
 }

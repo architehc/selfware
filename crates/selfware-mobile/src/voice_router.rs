@@ -1378,7 +1378,7 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
     let mut worker_threads = if profile.low_power_mode {
         p_cores.min(2)
     } else {
-        p_cores.min(6)
+        p_cores.min(8)
     };
 
     let (mut tier, mut builder_id, mut builder_quant, mut builder_size, mut max_ctx, mut peak_rss) =
@@ -1470,9 +1470,14 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
 /// Probe current host device CPU/RAM capabilities safely without external crates.
 pub fn probe_host_device_profile(privacy_mode: PrivacyMode) -> MobileDeviceProfile {
     let total_cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(4);
-    let performance_cores = (total_cores / 2).max(2).min(total_cores);
+        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+        .unwrap_or(4)
+        .max(1);
+    let detected_pcores = u32::try_from(crate::engine::quant_kernels::detect_mobile_pcore_threads(
+        crate::engine::hardware_probe::MobileThermalLevel::Nominal,
+    ))
+    .unwrap_or(total_cores);
+    let performance_cores = detected_pcores.clamp(1, total_cores);
     let efficiency_cores = total_cores.saturating_sub(performance_cores);
     let total_ram_mb = detect_total_ram_mb().unwrap_or(8_192);
     // Conservative available RAM estimate (~55% of total physical RAM on mobile sandboxes).

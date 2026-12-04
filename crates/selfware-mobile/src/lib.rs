@@ -751,6 +751,62 @@ mod tests {
     }
 
     #[test]
+    fn device_capability_planner_supports_8_pcore_flagships_and_host_probe() {
+        let mut all_big_flagship = MobileDeviceProfile {
+            platform: MobilePlatform::Android,
+            total_ram_mb: 12_288,
+            available_ram_mb: 6_800,
+            performance_cores: 8,
+            efficiency_cores: 0,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            low_power_mode: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        let nominal_plan = plan_mobile_runtime(&all_big_flagship);
+        assert_eq!(nominal_plan.worker_threads, 8);
+        assert_eq!(
+            nominal_plan.recommended_tier,
+            ModelTier::Tier2BuilderSlq1_6Gb
+        );
+
+        all_big_flagship.thermal_state = ThermalState::Fair;
+        assert_eq!(plan_mobile_runtime(&all_big_flagship).worker_threads, 8);
+
+        // >8 performance cores still clamp to the mobile 8-thread ceiling.
+        all_big_flagship.performance_cores = 12;
+        assert_eq!(plan_mobile_runtime(&all_big_flagship).worker_threads, 8);
+
+        // Low-power mode and Serious thermal still cap worker threads to 2; Critical caps to 1.
+        all_big_flagship.performance_cores = 8;
+        all_big_flagship.low_power_mode = true;
+        assert_eq!(plan_mobile_runtime(&all_big_flagship).worker_threads, 2);
+
+        all_big_flagship.low_power_mode = false;
+        all_big_flagship.thermal_state = ThermalState::Serious;
+        assert_eq!(plan_mobile_runtime(&all_big_flagship).worker_threads, 2);
+
+        all_big_flagship.thermal_state = ThermalState::Critical;
+        assert_eq!(plan_mobile_runtime(&all_big_flagship).worker_threads, 1);
+
+        // Host probe delegates to `detect_mobile_pcore_threads(Nominal)` instead of naive `total / 2`.
+        let host = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        let total_cores = std::thread::available_parallelism()
+            .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+            .unwrap_or(4)
+            .max(1);
+        let expected_pcores = u32::try_from(engine::quant_kernels::detect_mobile_pcore_threads(
+            engine::hardware_probe::MobileThermalLevel::Nominal,
+        ))
+        .unwrap_or(total_cores)
+        .clamp(1, total_cores);
+        assert_eq!(host.performance_cores, expected_pcores);
+        assert_eq!(host.performance_cores + host.efficiency_cores, total_cores);
+    }
+
+    #[test]
     fn c_abi_lifecycle_end_to_end_roundtrip() {
         let tmp = TestTempDir::new("ffi_e2e");
         let vault_cstr = CString::new(tmp.path().to_str().unwrap()).unwrap();

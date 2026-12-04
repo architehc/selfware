@@ -21,7 +21,7 @@
 
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -38,7 +38,8 @@ use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{kv_q4_rot_head_bytes, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0, uses_q8_0_activation, vec_dot_row_q8_0, Q8_0Activation,
+    dequantize_row, matvec_batch_q8_0_with_acts, matvec_rows_q8_0, uses_q8_0_activation,
+    Q8_0Activation,
 };
 use super::kv_cache::{
     resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
@@ -436,7 +437,7 @@ struct Gemma3LayerWeights {
 }
 
 // ============================================================================
-// Persistent zero-dependency std::thread Matvec Worker Pool
+// Persistent Dynamic-Tiled zero-dependency std::thread Matvec Worker Pool
 // ============================================================================
 
 #[derive(Clone, Copy)]
@@ -451,7 +452,7 @@ struct MatvecJob {
     qtype: GgmlType,
     isa: CpuIsa,
     total_rows: usize,
-    num_chunks: usize,
+    tile_rows: usize,
 }
 
 struct PoolState {
@@ -465,6 +466,7 @@ struct PoolShared {
     state: Mutex<PoolState>,
     work_cv: Condvar,
     done_cv: Condvar,
+    next_row: AtomicUsize,
     had_error: AtomicBool,
 }
 
@@ -486,45 +488,42 @@ impl Drop for WorkerFinishGuard<'_> {
     }
 }
 
-/// Compute row range `[start, end)` assigned to chunk `chunk_idx` out of `num_chunks`.
-#[inline]
-fn chunk_row_range(total_rows: usize, num_chunks: usize, chunk_idx: usize) -> (usize, usize) {
-    let base = total_rows / num_chunks;
-    let rem = total_rows % num_chunks;
-    let start = chunk_idx * base + chunk_idx.min(rem);
-    let len = base + usize::from(chunk_idx < rem);
-    (start, start + len)
-}
-
-/// Execute one disjoint row chunk of a `MatvecJob`.
+/// Dynamically claim disjoint 4-row-aligned row tiles via `next_row` and run
+/// 4-row shared-activation quantized dot products (`matvec_rows_q8_0`) so
+/// heterogeneous big.LITTLE mobile cores stay load-balanced.
 ///
 /// # Safety
 /// Caller guarantees `w`, `x`, `act_q8`, and `out` remain live for the entire
-/// job, `chunk_idx < job.num_chunks`, and each active thread runs a distinct
-/// `chunk_idx` so output sub-slices never alias.
-unsafe fn execute_matvec_chunk(job: MatvecJob, chunk_idx: usize) -> bool {
-    let (start_row, end_row) = chunk_row_range(job.total_rows, job.num_chunks, chunk_idx);
-    if start_row >= end_row {
-        return true;
-    }
+/// job (`done_cv` barrier), and `next_row` hands out strictly disjoint row
+/// intervals `[start, end)` so output sub-slices never alias.
+unsafe fn execute_matvec_dynamic(job: MatvecJob, next_row: &AtomicUsize) -> bool {
     let w = std::slice::from_raw_parts(job.w_ptr as *const u8, job.w_len);
     let x = std::slice::from_raw_parts(job.x_ptr as *const f32, job.x_len);
     let act_q8 = &*(job.act_q8_ptr as *const Q8_0Activation);
-    let out_chunk = std::slice::from_raw_parts_mut(
-        (job.out_ptr as *mut f32).add(start_row),
-        end_row - start_row,
-    );
 
-    for (local_i, slot) in out_chunk.iter_mut().enumerate() {
-        let row = start_row + local_i;
-        let row_off = row * job.row_bytes;
-        let row_slice = &w[row_off..row_off + job.row_bytes];
-        match vec_dot_row_q8_0(job.qtype, row_slice, x, act_q8, job.isa) {
-            Ok(val) => *slot = val,
-            Err(_) => return false,
+    loop {
+        let start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+        if start >= job.total_rows {
+            return true;
+        }
+        let end = (start + job.tile_rows).min(job.total_rows);
+        let out_chunk =
+            std::slice::from_raw_parts_mut((job.out_ptr as *mut f32).add(start), end - start);
+        let w_chunk = &w[start * job.row_bytes..end * job.row_bytes];
+        if matvec_rows_q8_0(
+            job.qtype,
+            w_chunk,
+            job.row_bytes,
+            x,
+            act_q8,
+            out_chunk,
+            job.isa,
+        )
+        .is_err()
+        {
+            return false;
         }
     }
-    true
 }
 
 struct MatvecPool {
@@ -545,6 +544,7 @@ impl MatvecPool {
             }),
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
+            next_row: AtomicUsize::new(0),
             had_error: AtomicBool::new(false),
         });
 
@@ -575,7 +575,12 @@ impl MatvecPool {
                         let _finish = WorkerFinishGuard { shared: &s };
                         if let Some(j) = job {
                             // SAFETY: Caller waits on `done_cv` until all `WorkerFinishGuard`s drop.
-                            let ok = unsafe { execute_matvec_chunk(j, worker_idx) };
+                            // Catch unwinds so a worker never exits permanently and deadlocks future jobs.
+                            let ok =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                                    execute_matvec_dynamic(j, &s.next_row)
+                                }))
+                                .unwrap_or(false);
                             if !ok {
                                 s.had_error.store(true, Ordering::Relaxed);
                             }
@@ -630,21 +635,13 @@ impl MatvecPool {
         // Small projections run inline without thread wake overhead.
         let work_ops = mat.out_rows.saturating_mul(mat.in_cols);
         if self.num_threads <= 1 || mat.out_rows < 64 || work_ops < 262_144 {
-            for (row, slot) in out.iter_mut().enumerate() {
-                let row_off = row * mat.row_bytes;
-                *slot = vec_dot_row_q8_0(
-                    mat.qtype,
-                    &w[row_off..row_off + mat.row_bytes],
-                    x,
-                    act_q8,
-                    isa,
-                )?;
-            }
-            return Ok(());
+            return matvec_rows_q8_0(mat.qtype, w, mat.row_bytes, x, act_q8, out, isa);
         }
 
         let n_workers = self.workers.len();
+        let tile_rows = ((mat.out_rows / (self.num_threads * 4)).clamp(16, 256) + 3) & !3;
         self.shared.had_error.store(false, Ordering::Relaxed);
+        self.shared.next_row.store(0, Ordering::Relaxed);
         let job = MatvecJob {
             w_ptr: w.as_ptr() as usize,
             w_len: w.len(),
@@ -656,7 +653,7 @@ impl MatvecPool {
             qtype: mat.qtype,
             isa,
             total_rows: mat.out_rows,
-            num_chunks: self.num_threads,
+            tile_rows,
         };
 
         {
@@ -671,9 +668,9 @@ impl MatvecPool {
             self.shared.work_cv.notify_all();
         }
 
-        // Calling thread computes chunk 0 concurrently with worker chunks 1..num_threads.
+        // Calling thread participates in dynamic work-stealing alongside workers.
         // SAFETY: `w`, `x`, `act_q8`, and `out` remain live until all workers finish below.
-        let main_ok = unsafe { execute_matvec_chunk(job, 0) };
+        let main_ok = unsafe { execute_matvec_dynamic(job, &self.shared.next_row) };
 
         {
             let mut guard = self
@@ -771,8 +768,8 @@ impl ScratchBuffers {
 // ============================================================================
 
 /// Default CPU micro-batch size for multi-token prompt prefill via
-/// [`matvec_batch_q8_0`].
-const CPU_PREFILL_BATCH_SIZE: usize = 8;
+/// [`matvec_batch_q8_0_with_acts`].
+const CPU_PREFILL_BATCH_SIZE: usize = 16;
 
 /// Default Apple Metal micro-batch size for multi-token prompt prefill via
 /// [`MetalComputeBackend::matvec_quant_multi_token`] /
@@ -783,6 +780,7 @@ struct PrefillBatchScratch {
     batch_cap: usize,
     xs: Vec<f32>,
     normed: Vec<f32>,
+    acts_q8: Vec<Q8_0Activation>,
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -802,6 +800,7 @@ impl PrefillBatchScratch {
             batch_cap: 0,
             xs: Vec::new(),
             normed: Vec::new(),
+            acts_q8: Vec::new(),
             q: Vec::new(),
             k: Vec::new(),
             v: Vec::new(),
@@ -823,6 +822,9 @@ impl PrefillBatchScratch {
         let half_rope = cfg.rope_dim / 2;
         self.xs.resize(batch * cfg.n_embd, 0.0);
         self.normed.resize(batch * cfg.n_embd, 0.0);
+        if self.acts_q8.len() < batch {
+            self.acts_q8.resize_with(batch, Q8_0Activation::new);
+        }
         self.q.resize(batch * cfg.n_head * cfg.head_dim_k, 0.0);
         self.k.resize(batch * cfg.n_head_kv * cfg.head_dim_k, 0.0);
         self.v.resize(batch * cfg.n_head_kv * cfg.head_dim_v, 0.0);
@@ -1438,11 +1440,32 @@ fn record_gpu_fallback(
     }
 }
 
-fn cpu_matvec_batch(
+fn quantize_batch_q8_into(
+    acts_q8: &mut Vec<Q8_0Activation>,
+    batch_size: usize,
+    in_cols: usize,
+    x_flat: &[f32],
+) -> Result<()> {
+    let x_used = &x_flat[..batch_size * in_cols];
+    if acts_q8.len() < batch_size {
+        acts_q8.resize_with(batch_size, Q8_0Activation::new);
+    }
+    for (act, x_tok) in acts_q8[..batch_size]
+        .iter_mut()
+        .zip(x_used.chunks_exact(in_cols))
+    {
+        act.quantize_into(x_tok)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_matvec_batch_with_acts(
     raw_file: &[u8],
     mat: &MatrixRef,
     batch_size: usize,
     x_flat: &[f32],
+    acts_q8: &[Q8_0Activation],
     out_flat: &mut [f32],
     isa: CpuIsa,
     num_threads: usize,
@@ -1452,16 +1475,54 @@ fn cpu_matvec_batch(
     let out_used = &mut out_flat[..batch_size * mat.out_rows];
     let xs: Vec<&[f32]> = x_used.chunks_exact(mat.in_cols).collect();
     let mut outs: Vec<&mut [f32]> = out_used.chunks_exact_mut(mat.out_rows).collect();
-    matvec_batch_q8_0(
+    matvec_batch_q8_0_with_acts(
         mat.qtype,
         w,
         mat.out_rows,
         mat.in_cols,
         &xs,
+        acts_q8,
         &mut outs,
         isa,
         num_threads,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_matvec_batch(
+    raw_file: &[u8],
+    mat: &MatrixRef,
+    batch_size: usize,
+    x_flat: &[f32],
+    acts_q8: &mut Vec<Q8_0Activation>,
+    out_flat: &mut [f32],
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    if uses_q8_0_activation(mat.qtype) {
+        quantize_batch_q8_into(acts_q8, batch_size, mat.in_cols, x_flat)?;
+        cpu_matvec_batch_with_acts(
+            raw_file,
+            mat,
+            batch_size,
+            x_flat,
+            &acts_q8[..batch_size],
+            out_flat,
+            isa,
+            num_threads,
+        )
+    } else {
+        cpu_matvec_batch_with_acts(
+            raw_file,
+            mat,
+            batch_size,
+            x_flat,
+            &[],
+            out_flat,
+            isa,
+            num_threads,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4365,7 +4426,7 @@ impl NativeGemma3Engine {
     /// positions `start_pos .. start_pos + token_ids.len()`.
     ///
     /// Batches Q/K/V, output projection, and GEGLU FFN across all `B` tokens
-    /// simultaneously (using [`matvec_batch_q8_0`] on CPU and
+    /// simultaneously (using [`matvec_batch_q8_0_with_acts`] on CPU and
     /// `encode_matvec_multi_token` / `matvec_quant_multi_token` on Metal),
     /// while running RoPE + KV append + causal SWA/Full attention strictly
     /// per-token in causal order so outputs match token-by-token prefill.
@@ -4510,29 +4571,48 @@ impl NativeGemma3Engine {
                 }
             }
             if !qkv_done {
-                cpu_matvec_batch(
+                let any_qkv_q8 = uses_q8_0_activation(layer.attn_q.qtype)
+                    || uses_q8_0_activation(layer.attn_k.qtype)
+                    || uses_q8_0_activation(layer.attn_v.qtype);
+                if any_qkv_q8 {
+                    quantize_batch_q8_into(
+                        &mut self.prefill_scratch.acts_q8,
+                        batch_size,
+                        n_embd,
+                        &self.prefill_scratch.normed,
+                    )?;
+                }
+                let acts_sub: &[Q8_0Activation] = if any_qkv_q8 {
+                    &self.prefill_scratch.acts_q8[..batch_size]
+                } else {
+                    &[]
+                };
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_q,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.q,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_k,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.k,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_v,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.v,
                     isa,
                     num_threads,
@@ -4629,6 +4709,7 @@ impl NativeGemma3Engine {
                     &layer.attn_output,
                     batch_size,
                     &self.prefill_scratch.attn_ctx,
+                    &mut self.prefill_scratch.acts_q8,
                     &mut self.prefill_scratch.proj,
                     isa,
                     num_threads,
@@ -4686,20 +4767,37 @@ impl NativeGemma3Engine {
                 }
             }
             if !ffn_done {
-                cpu_matvec_batch(
+                let any_ffn_q8 = uses_q8_0_activation(layer.ffn_gate.qtype)
+                    || uses_q8_0_activation(layer.ffn_up.qtype);
+                if any_ffn_q8 {
+                    quantize_batch_q8_into(
+                        &mut self.prefill_scratch.acts_q8,
+                        batch_size,
+                        n_embd,
+                        &self.prefill_scratch.normed,
+                    )?;
+                }
+                let acts_sub: &[Q8_0Activation] = if any_ffn_q8 {
+                    &self.prefill_scratch.acts_q8[..batch_size]
+                } else {
+                    &[]
+                };
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.ffn_gate,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.gate,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.ffn_up,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.up,
                     isa,
                     num_threads,
@@ -4716,6 +4814,7 @@ impl NativeGemma3Engine {
                     &layer.ffn_down,
                     batch_size,
                     &self.prefill_scratch.gate,
+                    &mut self.prefill_scratch.acts_q8,
                     &mut self.prefill_scratch.proj,
                     isa,
                     num_threads,
@@ -4744,8 +4843,8 @@ impl NativeGemma3Engine {
         Ok(())
     }
 
-    /// Prefill `token_ids` starting at `start_pos` in micro-batches (`B <= 8` on
-    /// CPU, `B <= 16` on Apple Metal), computing logits only on the final token
+    /// Prefill `token_ids` starting at `start_pos` in micro-batches (`B <= 16`
+    /// on CPU and Apple Metal), computing logits only on the final token
     /// when `compute_last_logits` is `true`.
     fn prefill_tokens(
         &mut self,
@@ -5941,10 +6040,10 @@ mod tests {
             ..NativeGenOptions::default()
         };
 
-        // Prompts spanning > CPU_PREFILL_BATCH_SIZE (8), > sliding_window (8),
+        // Prompts spanning > CPU_PREFILL_BATCH_SIZE (16), > sliding_window (8),
         // and > METAL_PREFILL_BATCH_SIZE (16) to exercise multi-chunk batching
         // and in-batch SWA wrap-around.
-        let prompts = ["abcdefghijklm", "abcdefghijklmnopqr"];
+        let prompts = ["abcdefghijklmnopq", "abcdefghijklmnopqrstu"];
 
         let mut cpu_engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
             GgufModelFile::open(tmp.path()).expect("open cpu gguf"),

@@ -1517,11 +1517,15 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
 private struct RustLoadedModelsInnerReport: Decodable {
     let models_dir: String?
     let residency_policy: String?
+    let residency: String?
     let router_loaded: Bool?
+    let router_ready: Bool?
     let router_backend: String?
     let builder_available: Bool?
     let builder_loaded: Bool?
+    let builder_ready: Bool?
     let builder_backend: String?
+    let backend: String?
     let kv_precision: KvPrecision?
     let verified_badges: [VerifiedModelEntry]?
 }
@@ -1585,8 +1589,18 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
         case backend, router_backend, builder_backend
         case kvPrecision, kv_precision
         case verifiedModels, verified_models, verified_badges
-        case memoryMode, memory_mode, residency_policy
+        case memoryMode, memory_mode, residency_policy, residency
         case error
+    }
+
+    private static func cleanedNonNull(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.lowercased() != "null"
+        else {
+            return nil
+        }
+        return trimmed
     }
 
     public init(from decoder: Decoder) throws {
@@ -1594,19 +1608,28 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
         let inner = try? c.decodeIfPresent(RustLoadedModelsInnerReport.self, forKey: .report)
 
         self.ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
-        self.modelsDir = inner?.models_dir
-            ?? c.decodeFirst(String.self, forKeys: [.models_dir, .modelsDir])
+        self.modelsDir = Self.cleanedNonNull(inner?.models_dir)
+            ?? Self.cleanedNonNull(c.decodeFirst(String.self, forKeys: [.models_dir, .modelsDir]))
             ?? ""
         self.routerReady = inner?.router_loaded
-            ?? c.decodeFirst(Bool.self, forKeys: [.router_ready, .routerReady, .router_loaded])
+            ?? inner?.router_ready
+            ?? c.decodeFirst(Bool.self, forKeys: [.router_loaded, .router_ready, .routerReady])
             ?? false
-        let innerBuilderReady: Bool? = inner.map { ($0.builder_loaded ?? false) || ($0.builder_available ?? false) }
-        self.builderReady = innerBuilderReady
-            ?? c.decodeFirst(Bool.self, forKeys: [.builder_ready, .builderReady, .builder_loaded, .builder_available])
-            ?? false
-        self.backend = inner?.router_backend
-            ?? inner?.builder_backend
-            ?? c.decodeFirst(String.self, forKeys: [.backend, .router_backend, .builder_backend])
+        let innerBuilderReady: Bool? = inner.map {
+            ($0.builder_loaded ?? false) || ($0.builder_available ?? false) || ($0.builder_ready ?? false)
+        }
+        let flatBuilderReady =
+            ((try? c.decodeIfPresent(Bool.self, forKey: .builder_loaded)) ?? false)
+            || ((try? c.decodeIfPresent(Bool.self, forKey: .builder_available)) ?? false)
+            || ((try? c.decodeIfPresent(Bool.self, forKey: .builder_ready)) ?? false)
+            || ((try? c.decodeIfPresent(Bool.self, forKey: .builderReady)) ?? false)
+        self.builderReady = (innerBuilderReady ?? false) || flatBuilderReady
+        self.backend = Self.cleanedNonNull(inner?.builder_backend)
+            ?? Self.cleanedNonNull(inner?.router_backend)
+            ?? Self.cleanedNonNull(inner?.backend)
+            ?? Self.cleanedNonNull(try? c.decodeIfPresent(String.self, forKey: .builder_backend))
+            ?? Self.cleanedNonNull(try? c.decodeIfPresent(String.self, forKey: .router_backend))
+            ?? Self.cleanedNonNull(try? c.decodeIfPresent(String.self, forKey: .backend))
             ?? "cpu"
         self.kvPrecision = inner?.kv_precision
             ?? (try? c.decode(KvPrecision.self, forKey: .kv_precision))
@@ -1633,10 +1656,11 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
         } else {
             self.verifiedModels = []
         }
-        self.memoryMode = inner?.residency_policy
-            ?? c.decodeFirst(String.self, forKeys: [.memory_mode, .memoryMode, .residency_policy])
+        self.memoryMode = Self.cleanedNonNull(inner?.residency_policy)
+            ?? Self.cleanedNonNull(inner?.residency)
+            ?? Self.cleanedNonNull(c.decodeFirst(String.self, forKeys: [.residency_policy, .residency, .memory_mode, .memoryMode]))
             ?? "offline"
-        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+        self.error = Self.cleanedNonNull(try? c.decodeIfPresent(String.self, forKey: .error))
     }
 
     public func encode(to encoder: Encoder) throws {
