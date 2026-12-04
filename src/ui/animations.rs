@@ -554,7 +554,9 @@ impl SparkleAnimation {
 
 impl Animation for SparkleAnimation {
     fn frame(&self, tick: u64) -> String {
-        let chars = ['✨', '⭐', '🌟', '💫', '*', '·', '.', ' '];
+        // Use strictly single-column Unicode sparkle glyphs so display width stays
+        // constant at `self.width` across ticks without horizontal jitter.
+        let chars = ['✦', '✧', '⋆', '∗', '*', '·', '.', ' '];
         (0..self.width)
             .map(|i| {
                 // Simple pseudo-random selection based on position and tick

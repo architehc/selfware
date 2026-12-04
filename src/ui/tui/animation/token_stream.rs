@@ -221,9 +221,12 @@ impl Widget for &TokenStream {
         let center_y = area.y + area.height / 2;
 
         for particle in &self.particles {
-            let x = area.x + (particle.position * area.width as f32) as u16;
-
-            if x >= area.x && x < area.x + area.width {
+            if !particle.position.is_finite() || particle.position < 0.0 {
+                continue;
+            }
+            let rel_x = (particle.position * area.width as f32).floor() as u32;
+            if rel_x < u32::from(area.width) {
+                let x = area.x + rel_x as u16;
                 // Calculate vertical position with wave effect
                 let wave = (self.wave_phase + particle.wave_offset).sin();
                 let y_offset = (wave * (area.height as f32 / 4.0)) as i16;
@@ -253,11 +256,23 @@ impl Widget for &TokenStream {
             }
         }
 
-        // Draw stats at bottom
+        // Draw stats at bottom using set_stringn so wide emoji sets cell skip properly
         if area.height > 2 {
+            let prefix = if crate::ui::style::is_ascii_mode() {
+                "*"
+            } else {
+                "💫"
+            };
+            let sep = if crate::ui::style::is_ascii_mode() {
+                "|"
+            } else {
+                "│"
+            };
             let stats = format!(
-                "💫 {} tok/s │ {} total",
+                "{} {} tok/s {} {} total",
+                prefix,
                 self.tokens_per_second as u64,
+                sep,
                 if self.total_tokens >= 1_000_000 {
                     format!("{:.1}M", self.total_tokens as f64 / 1_000_000.0)
                 } else if self.total_tokens >= 1_000 {
@@ -268,14 +283,13 @@ impl Widget for &TokenStream {
             );
 
             let stats_y = area.y + area.height - 1;
-            for (i, ch) in stats.chars().enumerate() {
-                let x = area.x + i as u16;
-                if x < area.x + area.width {
-                    buf[(x, stats_y)]
-                        .set_symbol(&ch.to_string())
-                        .set_style(Style::default().fg(Color::Gray));
-                }
-            }
+            buf.set_stringn(
+                area.x,
+                stats_y,
+                &stats,
+                area.width as usize,
+                Style::default().fg(Color::Gray),
+            );
         }
     }
 }

@@ -67,3 +67,13 @@ fn test_particle_system_sparkle() {
     ps.sparkle(10.0, 10.0, 10);
     assert!(ps.particle_count() > 0);
 }
+
+#[test]
+fn test_negative_particle_coords_do_not_clamp_to_origin_cell() {
+    let mut ps = ParticleSystem::new(10);
+    ps.add(Particle::new(-3.4, -1.2).with_symbol('★'));
+    let area = Rect::new(0, 0, 20, 10);
+    let mut buf = Buffer::empty(area);
+    (&ps).render(area, &mut buf);
+    assert_ne!(buf[(0, 0)].symbol(), "★");
+}

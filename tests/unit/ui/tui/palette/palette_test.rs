@@ -270,3 +270,19 @@ fn test_command_has_command() {
         );
     }
 }
+
+#[test]
+fn test_palette_contains_orchestrate_swarm_subagent_and_agents() {
+    let palette = CommandPalette::new();
+    let commands: Vec<&str> = palette
+        .commands
+        .iter()
+        .map(|c| c.command.as_str())
+        .collect();
+    for expected in ["/orchestrate ", "/swarm ", "/subagent list", "/agents"] {
+        assert!(
+            commands.contains(&expected),
+            "CommandPalette missing '{expected}'"
+        );
+    }
+}

@@ -580,16 +580,18 @@ fn input_is_editable_and_paste_works_while_running_task() {
     app.on_backspace();
     assert_eq!(app.input, "hi");
 
-    // Multi-line bracketed paste normalizes newlines and inserts at cursor.
+    // Multi-line bracketed paste normalizes CRLF -> LF, preserves tabs/newlines
+    // for short (<= 3 lines, <= 300 chars) pastes, and inserts at cursor.
+    // (AGENTS.md Rule 2: updated from old space-flattened `"hi line 1  line 2 indented"`.)
     app.on_char(' ');
     let pasted = app.on_paste("line 1\r\nline 2\tindented");
     assert!(pasted > 0);
-    assert_eq!(app.input, "hi line 1  line 2 indented");
+    assert_eq!(app.input, "hi line 1\nline 2\tindented");
 
     // Pressing Enter returns the queued prompt and clears input without
     // losing RunningTask state.
     let submitted = app.on_enter();
-    assert_eq!(submitted.as_deref(), Some("hi line 1  line 2 indented"));
+    assert_eq!(submitted.as_deref(), Some("hi line 1\nline 2\tindented"));
     assert!(app.input.is_empty());
     assert_eq!(app.cursor, 0);
 }
@@ -615,4 +617,175 @@ fn escape_confirmation_state_never_locks_out_typing_paste_or_enter() {
     assert_eq!(count, 10);
     assert_eq!(app.state, AppState::Chatting);
     assert_eq!(app.on_enter().as_deref(), Some("retry task"));
+}
+
+#[test]
+fn paste_target_matrix_inline_chips_deletion_and_palette_isolation() {
+    let mut app = App::new("qwen3.8-27b");
+
+    // 1. Trailing-newline stripping & CRLF/CR/control/tab/CJK/emoji preservation
+    assert_eq!(
+        app.on_paste_target("\r\n\n"),
+        PasteTarget::Ignored,
+        "only-newlines paste must be a no-op"
+    );
+    assert!(app.input.is_empty());
+
+    let short = "hello\r\n🦀 日本語\tindent\0\x07\r\n";
+    assert!(matches!(
+        app.on_paste_target(short),
+        PasteTarget::ChatInput(n) if n > 0
+    ));
+    assert_eq!(app.input, "hello\n🦀 日本語\tindent");
+    assert_eq!(app.on_enter().as_deref(), Some("hello\n🦀 日本語\tindent"));
+
+    // 2. >= 4 lines collapses to lossless chip #1, > 300 chars collapses to chip #2
+    app.on_char('A');
+    assert_eq!(
+        app.on_paste_target("l1\r\nl2\nl3\nl4\n"),
+        PasteTarget::ChatInput("[Pasted text #1 +3 lines]".chars().count())
+    );
+    app.on_char(' ');
+    let long_single = "x".repeat(301);
+    assert_eq!(
+        app.on_paste_target(&long_single),
+        PasteTarget::ChatInput("[Pasted text #2 +0 lines]".chars().count())
+    );
+    assert_eq!(
+        app.input,
+        "A[Pasted text #1 +3 lines] [Pasted text #2 +0 lines]"
+    );
+    assert_eq!(
+        app.on_enter().as_deref(),
+        Some(format!("A{} {}", "l1\nl2\nl3\nl4", long_single).as_str())
+    );
+    assert!(app.paste_store.is_empty());
+
+    // 3. Atomic chip deletion with Backspace and Delete
+    app.on_paste_target("1\n2\n3\n4");
+    assert_eq!(app.input, "[Pasted text #1 +3 lines]");
+    app.on_backspace();
+    assert!(app.input.is_empty());
+    assert_eq!(app.cursor, 0);
+
+    app.on_paste_target("1\n2\n3\n4");
+    app.cursor = 0;
+    app.on_delete();
+    assert!(app.input.is_empty());
+
+    // 4. clear_input resets buffer, cursor, and paste store
+    app.on_paste_target("a\nb\nc\nd");
+    app.clear_input();
+    assert!(app.input.is_empty());
+    assert!(app.paste_store.is_empty());
+
+    // 5. AppState::Palette flattens whitespace to spaces with NO chip creation
+    app.state = AppState::Palette;
+    let pal_res = app.on_paste_target("help\r\nme\tnow\r\n1\n2\n3\n4");
+    assert!(matches!(pal_res, PasteTarget::PaletteFilter(n) if n > 0));
+    assert!(app.input.is_empty());
+    assert!(app.paste_store.is_empty());
+}
+
+#[test]
+fn app_render_dynamic_multiline_unicode_cursor_and_tiny_terminal() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut app = App::new("qwen3.8-27b");
+    app.input = "a\n🚀日本".to_string();
+    app.cursor = app.input.chars().count();
+
+    let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    // inner.x = 1, prefix "  " = 2, "🚀日本" = 6 display cols -> cursor.x = 9 (vs 6 for char count)
+    let pos = term.get_cursor_position().unwrap();
+    assert_eq!(
+        pos.x, 9,
+        "unicode_width cursor x must account for 🚀 and 日本"
+    );
+
+    // Tiny (24, 8) terminal must not panic and must clamp cleanly
+    let mut tiny = Terminal::new(TestBackend::new(24, 8)).unwrap();
+    app.input = "1\n2\n3\n4\n5\n6\n7\n8".to_string();
+    app.cursor = app.input.chars().count();
+    tiny.draw(|f| app.render(f)).unwrap();
+}
+
+#[test]
+fn app_scroll_anchors_wrapped_rows_and_palette_clears_ghost_cells() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut app = App::new("m");
+    app.chat_wrap_width.set(40);
+    app.add_user_message("first question");
+    app.add_assistant_message("line 1\nline 2\nline 3\nline 4\nline 5");
+    app.on_up();
+    app.on_up();
+    let anchored_before = app.scroll;
+    assert_eq!(anchored_before, 2);
+
+    // Arriving 3-row tool message while scrolled up increments scroll by 3 wrapped rows
+    // so the user's viewport stays anchored on the exact same historical lines!
+    app.add_tool_message("cargo_test", "pass 1\npass 2\npass 3");
+    assert_eq!(app.scroll, anchored_before + 3);
+
+    // Palette overlay clears underlying characters (`Clear` before `Block`)
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    app.state = AppState::Palette;
+    term.draw(|f| {
+        let fill = vec![ratatui::text::Line::from("Z".repeat(80)); 24];
+        f.render_widget(ratatui::widgets::Paragraph::new(fill), f.area());
+        app.render_palette(f, f.area());
+    })
+    .unwrap();
+    // Inside palette area (col 30, row 8), background Z's must be wiped
+    assert_ne!(term.backend().buffer()[(30, 8)].symbol(), "Z");
+}
+
+#[test]
+fn app_scroll_no_phantom_freeze_on_short_chat_and_stable_across_sigwinch_resize() {
+    let mut app = App::new("m");
+    // Render viewport is 80x30 (30 rows > 5-row welcome banner): scrolling up must stay at 0
+    app.sync_chat_viewport(80, 30);
+    app.on_up();
+    app.on_up();
+    assert_eq!(
+        app.scroll, 0,
+        "short transcript fitting inside viewport must not accumulate phantom scroll > 0"
+    );
+
+    // Fill transcript beyond viewport (25 lines in a 10-row viewport)
+    app.sync_chat_viewport(40, 10);
+    for i in 0..25 {
+        app.add_user_message(&format!("turn {i}"));
+    }
+    assert_eq!(
+        app.scroll, 0,
+        "new messages must continue auto-scrolling when at bottom"
+    );
+
+    // Scroll up 3 rows, then stream a multi-row turn and resize wider + narrower before commit
+    app.on_up();
+    app.on_up();
+    app.on_up();
+    assert_eq!(app.scroll, 3);
+
+    let long_stream = "streaming words ".repeat(12);
+    app.append_streaming(&long_stream);
+    let rows_narrow = app.streaming_wrapped_rows;
+    assert!(rows_narrow >= 4);
+    assert_eq!(app.scroll, 3 + rows_narrow);
+
+    // SIGWINCH widen to 140 cols: streaming_wrapped_rows shrinks and scroll adjusts in lockstep
+    app.sync_chat_viewport(140, 10);
+    let rows_wide = app.streaming_wrapped_rows;
+    assert!(rows_wide < rows_narrow);
+    assert_eq!(app.scroll, 3 + rows_wide);
+
+    // SIGWINCH narrow back to 40 cols right before commit_streaming(): commit must not jump!
+    app.sync_chat_viewport(40, 10);
+    let before_commit = app.scroll;
+    app.commit_streaming();
+    // Committed text drops only the trailing 1-cell `▌` cursor, so scroll differs by at most 1 row
+    assert!(app.scroll.abs_diff(before_commit) <= 1);
 }

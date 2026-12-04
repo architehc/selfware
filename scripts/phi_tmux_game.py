@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -824,6 +825,156 @@ def inspect_citation_preview(workspace_root: Path, citation: str) -> Optional[st
     return None
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+
+
+def _char_display_width(ch: str) -> int:
+    code = ord(ch)
+    if code < 32 or (0x7F <= code < 0xA0):
+        return 0
+    if ch in ("\u200d", "\ufe0e", "\ufe0f") or unicodedata.combining(ch):
+        return 0
+    if 0x1F300 <= code <= 0x1FAFF or code == 0x2694:
+        return 2
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def visible_display_width(text: str) -> int:
+    stripped = _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
+    return sum(_char_display_width(ch) for ch in stripped)
+
+
+def clamp_ansi_line(line: str, max_cols: int) -> str:
+    """Clamp an ANSI-styled line to `max_cols` terminal display columns without splitting escapes."""
+    if max_cols <= 0:
+        return ""
+    clean = line.replace("\r", "").replace("\ufe0f", "")
+    out: List[str] = []
+    cols = 0
+    idx = 0
+    n = len(clean)
+    saw_ansi = False
+    truncated = False
+
+    while idx < n:
+        if clean[idx] == "\x1b":
+            m = _ANSI_ESCAPE_RE.match(clean, idx)
+            if m:
+                out.append(m.group(0))
+                saw_ansi = True
+                idx = m.end()
+                continue
+            idx += 1
+            continue
+
+        ch = clean[idx]
+        w = _char_display_width(ch)
+        if cols + w > max_cols:
+            truncated = True
+            break
+        out.append(ch)
+        cols += w
+        idx += 1
+
+    result = "".join(out)
+    if truncated and saw_ansi and not result.endswith("\033[0m"):
+        result += "\033[0m"
+    return result
+
+
+def detect_pane_size(default_cols: int = 76, default_rows: int = 28) -> Tuple[int, int]:
+    """Query live terminal / tmux pane dimensions with safe fallback."""
+    try:
+        sz = shutil.get_terminal_size((default_cols, default_rows))
+        return max(20, int(sz.columns)), max(10, int(sz.lines))
+    except Exception:
+        return default_cols, default_rows
+
+
+def read_terminal_key(fd: int, esc_timeout: float = 0.025) -> str:
+    """Read one logical key or complete CSI/SS3 escape sequence from raw/cbreak `fd`."""
+    try:
+        first = os.read(fd, 1)
+    except OSError:
+        return ""
+    if not first:
+        return ""
+
+    b0 = first[0]
+    if b0 == 0x1B:
+        rlist, _, _ = select.select([fd], [], [], esc_timeout)
+        if not rlist:
+            return "\x1b"
+        try:
+            second = os.read(fd, 1)
+        except OSError:
+            return "\x1b"
+        if not second:
+            return "\x1b"
+        seq = bytearray(first + second)
+        if second == b"[":
+            # CSI sequence: read parameter/intermediate bytes until final byte 0x40..0x7E
+            for _ in range(16):
+                r_more, _, _ = select.select([fd], [], [], esc_timeout)
+                if not r_more:
+                    break
+                nxt = os.read(fd, 1)
+                if not nxt:
+                    break
+                seq.extend(nxt)
+                if 0x40 <= nxt[0] <= 0x7E:
+                    break
+            final_ch = chr(seq[-1])
+            if final_ch == "A":
+                return "UP"
+            if final_ch == "B":
+                return "DOWN"
+            if final_ch == "C":
+                return "RIGHT"
+            if final_ch == "D":
+                return "LEFT"
+            return f"CSI:{seq[2:].decode('latin1', errors='ignore')}"
+        if second == b"O":
+            r_more, _, _ = select.select([fd], [], [], esc_timeout)
+            if r_more:
+                nxt = os.read(fd, 1)
+                if nxt:
+                    seq.extend(nxt)
+                    final_ch = chr(nxt[0])
+                    if final_ch == "A":
+                        return "UP"
+                    if final_ch == "B":
+                        return "DOWN"
+                    if final_ch == "C":
+                        return "RIGHT"
+                    if final_ch == "D":
+                        return "LEFT"
+            return f"SS3:{seq[2:].decode('latin1', errors='ignore')}"
+        return f"ALT:{second.decode('utf-8', errors='ignore')}"
+
+    # Reassemble multi-byte UTF-8 codepoints cleanly
+    needed = 0
+    if (b0 & 0xE0) == 0xC0:
+        needed = 1
+    elif (b0 & 0xF0) == 0xE0:
+        needed = 2
+    elif (b0 & 0xF8) == 0xF0:
+        needed = 3
+
+    buf = bytearray(first)
+    for _ in range(needed):
+        r_more, _, _ = select.select([fd], [], [], 0.01)
+        if not r_more:
+            break
+        nxt = os.read(fd, 1)
+        if not nxt:
+            break
+        buf.extend(nxt)
+    return buf.decode("utf-8", errors="ignore")
+
+
 def render_cockpit_frame(
     *,
     workspace_root: Path,
@@ -840,6 +991,7 @@ def render_cockpit_frame(
     achievements: Optional[List[str]] = None,
     code_preview: Optional[str] = None,
     width: int = 76,
+    max_rows: Optional[int] = None,
 ) -> str:
     """Render a complete, flicker-free ANSI frame for the tmux Phi Fox HUD pane."""
     bold = "\033[1m"
@@ -849,12 +1001,23 @@ def render_cockpit_frame(
     emerald = "\033[38;5;114m"
     reset = "\033[0m"
 
-    rule = "─" * max(40, width - 2)
+    effective_width = max(20, width)
+    inner_cols = effective_width - 2
+    rule = "─" * inner_cols
     lines: List[str] = []
     lines.append(f"{gold}╭{rule}╮{reset}")
-    title = " φ SELFWARE · PHI FOX TMUX COCKPIT & DEBT SLAYER "
+    full_title = " φ SELFWARE · PHI FOX TMUX COCKPIT & DEBT SLAYER"
+    short_title = " φ PHI FOX COCKPIT"
     badge = f"[TRUST: {boss.trust_state.upper()}]"
-    lines.append(f"{gold}│{reset}{bold}{title}{reset}{cyan}{badge:>24}{reset} {gold}│{reset}")
+    title = full_title if visible_display_width(full_title) + len(badge) + 1 <= inner_cols else short_title
+    avail_badge = inner_cols - visible_display_width(title) - 1
+    if avail_badge >= len(badge):
+        pad = " " * (avail_badge - len(badge))
+        lines.append(f"{gold}│{reset}{bold}{title}{reset} {pad}{cyan}{badge}{reset}{gold}│{reset}")
+    else:
+        trimmed_header = clamp_ansi_line(f"{title} {badge}", inner_cols)
+        rem = max(0, inner_cols - visible_display_width(trimmed_header))
+        lines.append(f"{gold}│{reset}{bold}{trimmed_header}{reset}{' ' * rem}{gold}│{reset}")
     lines.append(f"{gold}├{rule}┤{reset}")
 
     for sprite_line in render_fox_sprite(
@@ -866,12 +1029,13 @@ def render_cockpit_frame(
     ):
         lines.append(f"  {sprite_line}")
 
+    hp_bar_width = max(10, min(24, effective_width - 28))
     lines.append(f"{gold}├{rule}┤{reset}")
     lines.append(
         f"  {bold}⚔ BOSS:{reset} {boss.boss_name[:52]} "
         f"{emerald}Lv.{boss.level} · {boss.xp} XP ({boss.streak:.2f}x φ){reset}"
     )
-    lines.append(f"  {bold}♥ DEBT:{reset} {render_hp_bar(boss.current_hp, boss.max_hp)}")
+    lines.append(f"  {bold}♥ DEBT:{reset} {render_hp_bar(boss.current_hp, boss.max_hp, width=hp_bar_width)}")
     lines.append(f"  {dim}📡 {boss.status_label}{reset}")
     badge_str = (
         " · ".join(ACHIEVEMENT_TITLES.get(a, a) for a in (achievements or []))
@@ -919,7 +1083,11 @@ def render_cockpit_frame(
             f"{gold}[g]{reset} GodMode  {gold}[c]{reset} Chat  {gold}[o]{reset} Open  {gold}[q]{reset} Quit"
         )
     lines.append(f"{gold}╰{rule}╯{reset}")
-    return "\n".join(lines)
+
+    clamped = [clamp_ansi_line(line, effective_width) for line in lines]
+    if max_rows is not None and max_rows >= 8 and len(clamped) > max_rows:
+        clamped = clamped[: max_rows - 2] + clamped[-2:]
+    return "\n".join(clamped)
 
 
 def query_phi_bot_server(
@@ -1213,7 +1381,11 @@ class PhiTmuxArenaApp:
             "citation": landmark,
         }
 
-    def step_frame(self) -> str:
+    def step_frame(
+        self,
+        width: Optional[int] = None,
+        max_rows: Optional[int] = None,
+    ) -> str:
         now = time.time()
         if now - self.last_poll >= 1.5 or not self.activity:
             self.refresh()
@@ -1236,6 +1408,8 @@ class PhiTmuxArenaApp:
             active_drill=self.active_drill,
             achievements=self.profile.get("achievements", []),
             code_preview=self.code_preview,
+            width=width if width is not None else 76,
+            max_rows=max_rows,
         )
 
 
@@ -1307,7 +1481,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.once or not sys.stdin.isatty():
-        print(app.step_frame())
+        if sys.stdout.isatty():
+            once_cols, once_rows = detect_pane_size()
+            print(app.step_frame(width=max(20, once_cols - 1), max_rows=once_rows))
+        else:
+            print(app.step_frame())
         return 0
 
     import termios
@@ -1321,14 +1499,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.flush()
         interval = 1.0 / app.fps
         while True:
-            frame = app.step_frame()
-            sys.stdout.write("\033[H" + frame + "\033[J\n")
+            pane_cols, pane_rows = detect_pane_size()
+            # Reserve 1 column from right edge to prevent terminal auto-margin wrap bounce
+            frame = app.step_frame(width=max(20, pane_cols - 1), max_rows=pane_rows)
+            rendered = "\033[K\n".join(frame.split("\n"))
+            sys.stdout.write("\033[?2026h\033[H" + rendered + "\033[K\033[J\033[?2026l")
             sys.stdout.flush()
 
-            rlist, _, _ = select.select([sys.stdin], [], [], interval)
+            rlist, _, _ = select.select([fd], [], [], interval)
             if not rlist:
                 continue
-            ch = sys.stdin.read(1)
+            ch = read_terminal_key(fd)
+            if not ch:
+                continue
             if app.input_buffer is not None:
                 if ch in ("\n", "\r"):
                     prompt = app.input_buffer.strip()
@@ -1339,7 +1522,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     app.input_buffer = None
                 elif ch in ("\x7f", "\b"):
                     app.input_buffer = app.input_buffer[:-1]
-                elif ch.isprintable():
+                elif len(ch) == 1 and ch.isprintable():
                     app.input_buffer += ch
                 continue
 
@@ -1373,7 +1556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 app.input_buffer = ""
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        sys.stdout.write("\033[?25h\n")
+        sys.stdout.write("\033[?2026l\033[?25h\n")
         sys.stdout.flush()
     return 0
 

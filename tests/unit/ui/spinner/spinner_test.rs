@@ -164,4 +164,23 @@ fn test_fit_spinner_line_collapses_newlines_and_clamps_width() {
     // 2. Short message stays intact.
     let short = fit_spinner_line("⠙", "Sending prompt · ~5.3k tokens", 0.8, 79);
     assert_eq!(short, "  ⠙ Sending prompt · ~5.3k tokens (0.8s)");
+
+    // 3. CJK and emoji 2-column glyphs are clamped by display columns, not `.chars().count()`.
+    let wide = "🦊 正在分析大型仓库结构并检查所有模块依赖关系与编译状态配置选项";
+    let clamped = fit_spinner_line("⠋", wide, 2.3, 44);
+    let display_cols = unicode_width::UnicodeWidthStr::width(clamped.as_str());
+    assert!(
+        display_cols <= 44,
+        "wide spinner line display width {display_cols} must not exceed 44 cols: {clamped:?}"
+    );
+    assert!(clamped.ends_with(" (2.3s)"));
+
+    for tiny_cols in 0..=20 {
+        let narrow = fit_spinner_line("⠋", wide, 12.8, tiny_cols);
+        let w = unicode_width::UnicodeWidthStr::width(narrow.as_str());
+        assert!(
+            w <= tiny_cols,
+            "spinner line width {w} must never exceed max_cols={tiny_cols}: {narrow:?}"
+        );
+    }
 }

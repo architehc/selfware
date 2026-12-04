@@ -739,3 +739,87 @@ fn windows_key_release_does_not_double_editor_input() {
         Some(PaneAction::SubmitTask("fix the parser!?".into()))
     );
 }
+
+#[test]
+fn task_editor_paste_chips_numeric_filtering_and_alt_guard() {
+    let inputs = inputs();
+    let (control, _) = control_with(inputs.live.clone());
+    let mut pane = TasksPane::default();
+    pane.nav.push(Level::Task {
+        agent: "main".into(),
+        id: "01J9LIVETASK0001".into(),
+    });
+    pane.on_key(key(KeyCode::Char('e')), &inputs, &control);
+    {
+        let ed = pane.editor.as_mut().unwrap();
+        ed.fields[0].1.clear();
+        ed.fields[1].1.clear();
+    }
+
+    // Multiline paste into description collapses into chip and expands on Fork/Live save
+    assert!(pane.on_paste("step1\r\nstep2\nstep3\nstep4\n"));
+    assert_eq!(
+        pane.editor.as_ref().unwrap().fields[0].1,
+        "[Pasted text #1 +3 lines]"
+    );
+
+    // Alt+x must not leak into field
+    pane.on_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+        &inputs,
+        &control,
+    );
+    assert_eq!(
+        pane.editor.as_ref().unwrap().fields[0].1,
+        "[Pasted text #1 +3 lines]"
+    );
+
+    // Numeric field filters non-digits
+    pane.on_key(key(KeyCode::Tab), &inputs, &control);
+    assert!(pane.on_paste("42 turns\r\n"));
+    assert_eq!(pane.editor.as_ref().unwrap().fields[1].1, "42");
+
+    let edit = pane.editor.as_ref().unwrap().to_edit().unwrap();
+    assert_eq!(edit.description, "step1\nstep2\nstep3\nstep4");
+    assert_eq!(edit.max_turns, 42);
+
+    // Backspace deletes chip atomically on description
+    pane.on_key(key(KeyCode::BackTab), &inputs, &control);
+    pane.on_key(key(KeyCode::Backspace), &inputs, &control);
+    assert!(pane.editor.as_ref().unwrap().fields[0].1.is_empty());
+}
+
+#[test]
+fn tasks_pane_scroll_tracks_bottom_edge_so_up_moves_highlight_without_jumping() {
+    let mut big_inputs = inputs();
+    for idx in 0..25 {
+        big_inputs.records.push(rec(
+            &format!("01J9BULKTASK{idx:04}"),
+            "2026-09-26T10:10:00.000Z",
+            None,
+            "completed",
+            Some("complete"),
+        ));
+    }
+    let (control, _) = control_with(big_inputs.live.clone());
+    let mut pane = TasksPane::default();
+    pane.nav.push(Level::Tasks {
+        agent: "main".into(),
+    });
+    let view0 = build_view(&big_inputs, &pane.nav);
+    assert!(view0.items.len() >= 25);
+
+    // Sync a 12-row outer area -> 6-row list viewport (`chunks[3].height == 6`)
+    pane.sync_viewport(Rect::new(0, 0, 100, 12), &view0);
+    pane.on_key(key(KeyCode::End), &big_inputs, &control);
+    let bottom_scroll = pane.nav.current.scroll;
+    let bottom_sel = pane.nav.current.selected;
+    assert_eq!(bottom_sel, view0.items.len() - 1);
+    assert!(bottom_scroll > 0);
+
+    // Pressing Up once from the bottom row must keep the viewport offset steady
+    // and move only `selected` up by 1!
+    pane.on_key(key(KeyCode::Up), &big_inputs, &control);
+    assert_eq!(pane.nav.current.selected, bottom_sel - 1);
+    assert_eq!(pane.nav.current.scroll, bottom_scroll);
+}

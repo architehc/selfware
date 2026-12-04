@@ -289,6 +289,42 @@ class PhiTmuxGameTests(unittest.TestCase):
             self.assertFalse(game.save_arena_profile(ws, app.profile))
             self.assertEqual(game.load_arena_profile(ws)["xp"], 0)
 
+    def test_narrow_pane_width_clamping_and_escape_key_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            app = game.PhiTmuxArenaApp(ws)
+            app.refresh()
+            app.speak(
+                "A very long diagnostic reply with wide glyphs 🎯🦊正在验证窄窗格宽度裁剪 that would wrap at 44 cols",
+                citation="src/ui/tui/mod.rs:142",
+            )
+            narrow_frame = app.step_frame(width=44, max_rows=18)
+            lines = narrow_frame.split("\n")
+            self.assertLessEqual(len(lines), 18)
+            for line in lines:
+                self.assertLessEqual(game.visible_display_width(line), 44)
+
+            # 42%-wide tmux split of an 80-col terminal is 33 cols (`width=32`): must never overflow!
+            split_80_frame = app.step_frame(width=32, max_rows=16)
+            for line in split_80_frame.split("\n"):
+                self.assertLessEqual(game.visible_display_width(line), 32)
+            self.assertEqual(game.visible_display_width("⚔🕹"), 4)
+
+        # Verify multi-byte CSI arrow keys do not leak '[', 'A'..'D' or bare ESC
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, b"\x1b[C")
+            self.assertEqual(game.read_terminal_key(r_fd, esc_timeout=0.01), "RIGHT")
+
+            os.write(w_fd, b"\x1b[B")
+            self.assertEqual(game.read_terminal_key(r_fd, esc_timeout=0.01), "DOWN")
+
+            os.write(w_fd, b"\x1b")
+            self.assertEqual(game.read_terminal_key(r_fd, esc_timeout=0.005), "\x1b")
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
 
 if __name__ == "__main__":
     unittest.main()

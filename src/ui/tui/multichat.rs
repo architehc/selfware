@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -28,6 +30,7 @@ use ratatui::{
 };
 use tokio::sync::mpsc;
 
+use crate::input::paste::{find_chip_at_backspace, PasteStore};
 use crate::orchestration::multiagent::view::{
     agent_color_index, render_summary_table, status_label, AGENT_COLOR_COUNT,
 };
@@ -36,6 +39,7 @@ use crate::orchestration::multiagent::{
 };
 use crate::swarm::AgentRole;
 
+use super::app::{multiline_input_box_height, render_multiline_input_box};
 use super::{signal_received, TuiPalette, TuiTerminal};
 
 /// Agent colours in the TUI, indexed by [`agent_color_index`] (mirrors the
@@ -72,6 +76,8 @@ pub struct MultiChatTuiState {
     pub view: MultiChatView,
     /// Task being typed.
     pub input: String,
+    /// Lossless store backing `[Pasted text #k +N lines]` chips in `input`.
+    pub paste_store: PasteStore,
     /// Whether a fan-out is in flight (a new task is refused until it ends).
     pub running: bool,
     /// Lines scrolled up from the bottom of the selected agent tab.
@@ -87,9 +93,10 @@ impl MultiChatTuiState {
         Self {
             view: MultiChatView::from_roles(roles),
             input: String::new(),
+            paste_store: PasteStore::new(),
             running: false,
             scroll: 0,
-            status: "type a task and press Enter · 0/1..N or Tab to switch tabs · Ctrl-C quits"
+            status: "type a task and press Enter · Shift+Enter/Ctrl+J newline · 0/1..N or Tab to switch tabs · Ctrl-C quits"
                 .to_string(),
             last_results: Vec::new(),
         }
@@ -102,6 +109,50 @@ impl MultiChatTuiState {
             self.scroll = 0;
         }
     }
+
+    /// Upper bound on `self.scroll` for the active agent tab at `inner_width` / `inner_height`.
+    pub fn max_scroll_for_viewport(&self, inner_width: usize, inner_height: usize) -> usize {
+        match self.view.tab() {
+            ViewTab::All => 0,
+            ViewTab::Agent(i) => self
+                .view
+                .panels()
+                .get(i)
+                .map(|panel| {
+                    wrap_lines(&panel.lines, inner_width.max(1))
+                        .len()
+                        .saturating_sub(inner_height.max(1))
+                })
+                .unwrap_or(0),
+        }
+    }
+
+    fn clamp_scroll_conservative(&mut self) {
+        match self.view.tab() {
+            ViewTab::All => self.scroll = 0,
+            ViewTab::Agent(i) => {
+                let bound = self
+                    .view
+                    .panels()
+                    .get(i)
+                    .map(|p| wrap_lines(&p.lines, 20).len())
+                    .unwrap_or(0);
+                self.scroll = self.scroll.min(bound);
+            }
+        }
+    }
+}
+
+/// Apply a bracketed paste payload onto `MultiChatTuiState`, stripping trailing
+/// newlines and collapsing large/multiline pastes into lossless chips.
+pub fn handle_paste(state: &mut MultiChatTuiState, text: &str) -> bool {
+    let insertion = state.paste_store.ingest_paste(text);
+    if let Some(inserted) = insertion.as_insert_text() {
+        state.input.push_str(inserted);
+        true
+    } else {
+        false
+    }
 }
 
 /// Map one key press onto the state; returns what the loop must do.
@@ -113,6 +164,10 @@ pub fn handle_key(state: &mut MultiChatTuiState, key: KeyEvent) -> MultiChatKeyA
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
         KeyCode::Char('c') | KeyCode::Char('d') if ctrl => MultiChatKeyAction::Quit,
+        KeyCode::Char('j') if ctrl => {
+            state.input.push('\n');
+            MultiChatKeyAction::None
+        }
         KeyCode::Tab => {
             state.select_tab(MultiChatView::next_tab);
             MultiChatKeyAction::None
@@ -136,7 +191,13 @@ pub fn handle_key(state: &mut MultiChatTuiState, key: KeyEvent) -> MultiChatKeyA
             MultiChatKeyAction::None
         }
         KeyCode::Backspace => {
-            state.input.pop();
+            if let Some((start, end)) =
+                find_chip_at_backspace(&state.input, state.input.len(), &state.paste_store)
+            {
+                state.input.drain(start..end);
+            } else {
+                state.input.pop();
+            }
             MultiChatKeyAction::None
         }
         KeyCode::Esc => {
@@ -144,11 +205,13 @@ pub fn handle_key(state: &mut MultiChatTuiState, key: KeyEvent) -> MultiChatKeyA
                 MultiChatKeyAction::Quit
             } else {
                 state.input.clear();
+                state.paste_store.clear();
                 MultiChatKeyAction::None
             }
         }
         KeyCode::Up => {
             state.scroll = state.scroll.saturating_add(1);
+            state.clamp_scroll_conservative();
             MultiChatKeyAction::None
         }
         KeyCode::Down => {
@@ -157,22 +220,36 @@ pub fn handle_key(state: &mut MultiChatTuiState, key: KeyEvent) -> MultiChatKeyA
         }
         KeyCode::PageUp => {
             state.scroll = state.scroll.saturating_add(10);
+            state.clamp_scroll_conservative();
             MultiChatKeyAction::None
         }
         KeyCode::PageDown => {
             state.scroll = state.scroll.saturating_sub(10);
             MultiChatKeyAction::None
         }
+        KeyCode::Home => {
+            state.scroll = usize::MAX;
+            state.clamp_scroll_conservative();
+            MultiChatKeyAction::None
+        }
         KeyCode::End => {
             state.scroll = 0;
             MultiChatKeyAction::None
         }
+        KeyCode::Enter
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+        {
+            state.input.push('\n');
+            MultiChatKeyAction::None
+        }
         KeyCode::Enter => {
-            let task = state.input.trim().to_string();
-            if task.is_empty() {
+            let raw = state.input.trim();
+            if raw.is_empty() {
                 return MultiChatKeyAction::None;
             }
-            let lower = task.to_ascii_lowercase();
+            let lower = raw.to_ascii_lowercase();
             if crate::input::command_registry::is_exit_command(&lower) || lower == "q" {
                 return MultiChatKeyAction::Quit;
             }
@@ -180,6 +257,7 @@ pub fn handle_key(state: &mut MultiChatTuiState, key: KeyEvent) -> MultiChatKeyA
                 state.status = "a run is in progress — wait for it to finish".to_string();
                 return MultiChatKeyAction::None;
             }
+            let task = state.paste_store.expand_and_clear(raw);
             state.input.clear();
             MultiChatKeyAction::Submit(task)
         }
@@ -187,18 +265,29 @@ pub fn handle_key(state: &mut MultiChatTuiState, key: KeyEvent) -> MultiChatKeyA
     }
 }
 
-/// Hard-wrap lines to `width` chars (UTF-8 safe); empty lines are kept.
+/// Hard-wrap lines to `width` display columns (grapheme- and ANSI-safe); empty lines are kept.
 pub fn wrap_lines(lines: &[String], width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
-    for line in lines {
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
+    for raw_line in lines {
+        let line = crate::ui::components::tui_safe_text(raw_line);
+        if line.is_empty() {
             out.push(String::new());
             continue;
         }
-        for chunk in chars.chunks(width) {
-            out.push(chunk.iter().collect());
+        let mut rest = line.as_str();
+        while !rest.is_empty() {
+            let chunk = crate::ui::components::truncate_to_display_width(rest, width);
+            if !chunk.is_empty() {
+                let n = chunk.len();
+                out.push(chunk);
+                rest = &rest[n..];
+            } else {
+                // Single 2-column glyph in a 1-column viewport: advance 1 scalar to guarantee progress.
+                let n = rest.chars().next().map_or(rest.len(), char::len_utf8);
+                out.push(rest[..n].to_string());
+                rest = &rest[n..];
+            }
         }
     }
     out
@@ -225,15 +314,22 @@ fn status_style(status: AgentStatus) -> Style {
 
 /// Draw the whole multi-chat screen.
 pub fn render(frame: &mut Frame, state: &MultiChatTuiState, now: Instant) {
+    let area = frame.area();
+    let input_height = multiline_input_box_height(
+        &state.input,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(4),
+    )
+    .min(7);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(3),
             Constraint::Length(1),
-            Constraint::Length(3),
+            Constraint::Length(input_height),
         ])
-        .split(frame.area());
+        .split(area);
 
     render_tabs(frame, chunks[0], state);
     match state.view.tab() {
@@ -242,7 +338,7 @@ pub fn render(frame: &mut Frame, state: &MultiChatTuiState, now: Instant) {
     }
     frame.render_widget(
         Paragraph::new(Span::styled(
-            state.status.clone(),
+            crate::ui::components::tui_safe_text(&state.status),
             TuiPalette::muted_style(),
         )),
         chunks[2],
@@ -252,14 +348,18 @@ pub fn render(frame: &mut Frame, state: &MultiChatTuiState, now: Instant) {
     } else {
         " Task "
     };
-    frame.render_widget(
-        Paragraph::new(format!("❯ {}", state.input)).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(TuiPalette::border_style())
-                .title(Span::styled(input_title, TuiPalette::title_style())),
-        ),
+    let cursor_chars = state.input.chars().count();
+    render_multiline_input_box(
+        frame,
         chunks[3],
+        &state.input,
+        cursor_chars,
+        &state.paste_store,
+        input_title,
+        TuiPalette::border_style(),
+        true,
+        true,
+        false,
     );
 }
 
@@ -277,23 +377,33 @@ fn render_tabs(frame: &mut Frame, area: Rect, state: &MultiChatTuiState) {
             Line::from(Span::styled(title, style))
         })
         .collect();
+    let tabs_title = if crate::ui::style::is_ascii_mode() {
+        " [M] Multi-Agent "
+    } else {
+        " 🤖 Multi-Agent "
+    };
     let tabs = Tabs::new(titles)
         .select(state.view.tab_index())
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(TuiPalette::border_style())
-                .title(Span::styled(" 🤖 Multi-Agent ", TuiPalette::title_style())),
+                .title(Span::styled(tabs_title, TuiPalette::title_style())),
         )
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD));
     frame.render_widget(tabs, area);
 }
 
 fn render_overview(frame: &mut Frame, area: Rect, state: &MultiChatTuiState, now: Instant) {
+    let bullet = if crate::ui::style::is_ascii_mode() {
+        "* "
+    } else {
+        "● "
+    };
     let mut lines: Vec<Line> = Vec::new();
     for panel in state.view.panels() {
         lines.push(Line::from(vec![
-            Span::styled("● ", status_style(panel.status)),
+            Span::styled(bullet, status_style(panel.status)),
             Span::styled(
                 MultiChatView::status_line(panel, now),
                 agent_style(panel.agent_id),
@@ -416,34 +526,86 @@ pub async fn run_multichat_tui(
     }
 
     let loop_result: Result<()> = async {
+        let mut needs_redraw = true;
+        let mut last_running_tick = Instant::now();
         loop {
             let now = Instant::now();
             while let Ok(event) = rx.try_recv() {
                 state.view.apply(&event, now);
+                needs_redraw = true;
             }
             if run.as_ref().is_some_and(|h| h.is_finished()) {
                 if let Some(handle) = run.take() {
                     finish_run(&mut state, handle.await);
+                    needs_redraw = true;
                 }
             }
+            if state.running && last_running_tick.elapsed() >= Duration::from_millis(250) {
+                last_running_tick = Instant::now();
+                needs_redraw = true;
+            }
 
-            terminal
-                .terminal()
-                .draw(|frame| render(frame, &state, Instant::now()))?;
+            if needs_redraw {
+                if let Ok(rect) = terminal.size() {
+                    let input_h = multiline_input_box_height(
+                        &state.input,
+                        rect.width.saturating_sub(2),
+                        rect.height.saturating_sub(4),
+                    )
+                    .min(7);
+                    let content_w = rect.width.saturating_sub(2) as usize;
+                    let content_h = rect
+                        .height
+                        .saturating_sub(3 + 1 + input_h)
+                        .saturating_sub(2) as usize;
+                    let max_scroll = state.max_scroll_for_viewport(content_w, content_h);
+                    state.scroll = state.scroll.min(max_scroll);
+                }
+
+                terminal.draw_synchronized(|frame| render(frame, &state, Instant::now()))?;
+                needs_redraw = false;
+            }
 
             if signal_received() || crate::is_shutdown_requested() {
                 break;
             }
-            // Non-blocking poll; the sleep below paces the loop (~20 fps).
+            // Non-blocking poll; filters Linux ?1003h motion and handles Resize + wheel cleanly.
             while event::poll(Duration::ZERO)? {
-                if let Event::Key(key) = event::read()? {
-                    match handle_key(&mut state, key) {
-                        MultiChatKeyAction::None => {}
-                        MultiChatKeyAction::Quit => return Ok(()),
-                        MultiChatKeyAction::Submit(task) => {
-                            run = Some(start_run(&chat, &mut state, task));
+                let ev = event::read()?;
+                if super::is_ignorable_terminal_event(&ev) {
+                    continue;
+                }
+                match ev {
+                    Event::Resize(_, _) => {
+                        let _ = terminal.terminal().autoresize();
+                        needs_redraw = true;
+                    }
+                    Event::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            state.scroll = state.scroll.saturating_add(3);
+                            state.clamp_scroll_conservative();
+                            needs_redraw = true;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            state.scroll = state.scroll.saturating_sub(3);
+                            needs_redraw = true;
+                        }
+                        _ => {}
+                    },
+                    Event::Key(key) => {
+                        needs_redraw = true;
+                        match handle_key(&mut state, key) {
+                            MultiChatKeyAction::None => {}
+                            MultiChatKeyAction::Quit => return Ok(()),
+                            MultiChatKeyAction::Submit(task) => {
+                                run = Some(start_run(&chat, &mut state, task));
+                            }
                         }
                     }
+                    Event::Paste(text) => {
+                        needs_redraw |= handle_paste(&mut state, &text);
+                    }
+                    _ => {}
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

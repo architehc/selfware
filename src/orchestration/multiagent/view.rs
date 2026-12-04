@@ -195,15 +195,10 @@ pub fn format_tokens(tokens: Option<usize>) -> String {
     tokens.map_or_else(|| NOT_MEASURED.to_string(), |t| t.to_string())
 }
 
-/// Truncate to `max` chars (UTF-8 safe), appending `…` when cut.
+/// Truncate to `max` display columns (ANSI- and grapheme-safe), appending `…` when cut.
 fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+    let safe = crate::ui::components::tui_safe_text(s);
+    crate::ui::components::truncate_with_ellipsis_width(&safe, max)
 }
 
 /// Per-agent state of a multi-chat session plus the selected TUI tab.
@@ -385,18 +380,26 @@ impl MultiChatView {
     }
 
     fn record(&mut self, agent_id: usize, lines: Vec<String>) -> Vec<AgentLine> {
+        let sanitized: Vec<String> = lines
+            .into_iter()
+            .map(|l| crate::ui::components::tui_safe_text(&l))
+            .collect();
         let panel = self.ensure_panel(agent_id, None, None);
-        panel.lines.extend(lines.iter().cloned());
-        lines
+        panel.lines.extend(sanitized.iter().cloned());
+        sanitized
             .into_iter()
             .map(|text| AgentLine { agent_id, text })
             .collect()
     }
 
     fn note(&mut self, agent_id: usize, text: String) -> AgentLine {
+        let safe = crate::ui::components::tui_safe_text(&text);
         let panel = self.ensure_panel(agent_id, None, None);
-        panel.lines.push(text.clone());
-        AgentLine { agent_id, text }
+        panel.lines.push(safe.clone());
+        AgentLine {
+            agent_id,
+            text: safe,
+        }
     }
 
     /// Apply one orchestration event at time `now`; returns the new log lines
@@ -515,16 +518,16 @@ pub fn summary_table_rows(results: &[AgentResult]) -> Vec<[String; 5]> {
 /// up with the non-ASCII `·` in tags and `—` placeholders.
 pub fn render_summary_table(results: &[AgentResult]) -> Vec<String> {
     let rows = summary_table_rows(results);
-    let mut widths = SUMMARY_HEADER.map(|h| h.chars().count());
+    let mut widths = SUMMARY_HEADER.map(crate::ui::components::visible_width);
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row.iter()) {
-            *w = (*w).max(cell.chars().count());
+            *w = (*w).max(crate::ui::components::visible_width(cell));
         }
     }
     let fmt_row = |cells: [&str; 5]| -> String {
         let mut line = String::new();
         for (i, (cell, w)) in cells.iter().zip(widths.iter()).enumerate() {
-            let pad = w - cell.chars().count();
+            let pad = w.saturating_sub(crate::ui::components::visible_width(cell));
             // Numbers (duration, tokens) right-aligned; text left-aligned.
             if i >= 3 {
                 line.push_str(&" ".repeat(pad));

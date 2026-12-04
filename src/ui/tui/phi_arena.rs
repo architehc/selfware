@@ -636,7 +636,7 @@ pub fn render_phi_arena(frame: &mut Frame, area: Rect, pane: &mut PhiArenaPane, 
 
     let boss_lines = vec![
         Line::from(vec![
-            Span::styled(" ⚔ BOSS: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(" ◆ BOSS: ", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(pane.boss.boss_name.clone()),
             Span::styled(
                 format!(

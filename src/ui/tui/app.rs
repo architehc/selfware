@@ -5,13 +5,17 @@
 // Feature-gated module - dead_code lint disabled at crate level
 
 use super::{CommandPalette, StatusLine, TuiPalette};
+use crate::input::paste::{
+    find_chip_at_backspace, find_chip_at_delete, normalize_singleline_paste, PasteStore,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     Frame,
 };
+use unicode_width::UnicodeWidthChar;
 
 /// Application state
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +89,8 @@ pub struct App {
     pub input: String,
     /// Cursor position in input
     pub cursor: usize,
+    /// Lossless store backing `[Pasted text #k +N lines]` chips in `input`
+    pub paste_store: PasteStore,
     /// Command palette
     pub palette: CommandPalette,
     /// Task progress (if running)
@@ -113,6 +119,15 @@ pub struct App {
     /// newest (live) chat line while generating; committed to `messages` and
     /// cleared on completion.
     pub streaming_assistant: Option<String>,
+    /// Timestamp (`HH:MM`) captured when the current streaming turn started so
+    /// streaming and committed prefixes share identical width and timestamp.
+    pub(crate) streaming_started_at: Option<String>,
+    /// Last measured wrapped-row count of `streaming_assistant` (for scroll anchoring).
+    pub(crate) streaming_wrapped_rows: usize,
+    /// Last inner chat width used for wrapping (shared with `render_chat_pane`).
+    pub(crate) chat_wrap_width: std::cell::Cell<usize>,
+    /// Last inner chat height in rows (0 before first render; used to clamp `scroll`).
+    pub(crate) chat_viewport_height: std::cell::Cell<usize>,
 }
 
 impl App {
@@ -183,7 +198,7 @@ impl App {
                     • **Export / Import**: `/export [transcript|json|logs|garden|all] [path]` and `/import <path>`.\n\
                  \n\
                  2. 💬 **Chat & Live Steering**:\n  \
-                    • Type a prompt and press `Enter`. While a task is running, keep typing and press `Enter` to **queue/steer** follow-up instructions (`📨 /queue`).\n  \
+                    • Type a prompt and press `Enter` (use `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` for a newline). While a task is running, keep typing and press `Enter` to **queue/steer** follow-up instructions (`📨 /queue`).\n  \
                     • Press `Ctrl+P` to open the fuzzy **Command Palette**.\n\
                  \n\
                  3. 🌳 **Interactive Garden View (`Ctrl+G`, `Tab`, or `/garden`)**:\n  \
@@ -208,7 +223,7 @@ impl App {
             messages: vec![ChatMessage {
                 role: MessageRole::System,
                 content: "Welcome to your Selfware workshop! 🦊🌱\n\
-                          • Quick Start: Type any coding task and press Enter (while running, press Enter to queue follow-ups).\n\
+                          • Quick Start: Type any coding task and press Enter (Shift+Enter/Alt+Enter/Ctrl+J for newline; Enter while running queues follow-ups).\n\
                           • Data I/O:    Ctrl+O /copy (last/transcript/logs/code) · Ctrl+M Mouse Select · Ctrl+V /paste (text/image) · /export · /import\n\
                           • Power Keys:  Ctrl+P Palette · Ctrl+G Garden Explorer · Ctrl+F Phi Fox Arena · Ctrl+Y YOLO · Ctrl+K Sandbox · ? Help\n\
                           • Commands:    /tips (Playbook) · /garden (Codebase Tree) · /endpoint scout (FunctionGemma Failover) · /phi hunt · /workflow"
@@ -217,6 +232,7 @@ impl App {
             }],
             input: String::new(),
             cursor: 0,
+            paste_store: PasteStore::new(),
             palette: CommandPalette::new(),
             task_progress: None,
             status: "Ready".into(),
@@ -232,31 +248,149 @@ impl App {
             status_line: StatusLine::with_session(model),
             skill_registry: None,
             streaming_assistant: None,
+            streaming_started_at: None,
+            streaming_wrapped_rows: 0,
+            chat_wrap_width: std::cell::Cell::new(80),
+            chat_viewport_height: std::cell::Cell::new(0),
         }
+    }
+
+    /// Role prefix string (2-column assistant/system/tool glyphs in both Unicode and `--ascii`).
+    pub(crate) fn role_prefix(role: &MessageRole) -> &'static str {
+        if crate::ui::style::is_ascii_mode() {
+            match role {
+                MessageRole::User => "You",
+                MessageRole::Assistant => "AI",
+                MessageRole::System => "--",
+                MessageRole::Tool => "::",
+            }
+        } else {
+            match role {
+                MessageRole::User => "You",
+                MessageRole::Assistant => "🦊",
+                MessageRole::System => "📋",
+                MessageRole::Tool => "🔧",
+            }
+        }
+    }
+
+    fn count_wrapped_rows_for(&self, role: &MessageRole, timestamp: &str, content: &str) -> usize {
+        let w = self.chat_wrap_width.get().max(20);
+        let prefix = format!("{} {} ", timestamp, Self::role_prefix(role));
+        super::wrap_chat_message_lines(&prefix, content, w)
+            .len()
+            .max(1)
+    }
+
+    pub(crate) fn total_wrapped_chat_rows(&self) -> usize {
+        let mut total: usize = self
+            .messages
+            .iter()
+            .map(|m| self.count_wrapped_rows_for(&m.role, &m.timestamp, &m.content))
+            .sum();
+        if let Some(live) = self.streaming_assistant.as_ref().filter(|s| !s.is_empty()) {
+            let ts = self.streaming_started_at.as_deref().unwrap_or("00:00");
+            total += self.count_wrapped_rows_for(&MessageRole::Assistant, ts, &format!("{live}▌"));
+        }
+        total
+    }
+
+    /// Maximum valid `scroll` offset for the current chat wrap width and viewport height.
+    /// Before the first rendered frame (`chat_viewport_height == 0`), falls back to
+    /// `total - 1` so headless unit tests can exercise scrolling; once rendered, bounds
+    /// `scroll` to `total.saturating_sub(viewport_height)` so short transcripts never
+    /// accumulate phantom scroll offsets and long transcripts never overshoot the top.
+    pub(crate) fn max_chat_scroll(&self) -> usize {
+        let total = self.total_wrapped_chat_rows();
+        let vh = self.chat_viewport_height.get();
+        if vh > 0 {
+            total.saturating_sub(vh)
+        } else {
+            total.saturating_sub(1)
+        }
+    }
+
+    /// Synchronize inner chat dimensions (`width`, `height`) on frame render or `SIGWINCH`,
+    /// recomputing `streaming_wrapped_rows` when `width` changes and clamping `scroll`.
+    pub(crate) fn sync_chat_viewport(&mut self, width: usize, height: usize) {
+        if width > 0 && width != self.chat_wrap_width.get() {
+            self.chat_wrap_width.set(width);
+            if let Some(live) = self
+                .streaming_assistant
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+            {
+                let ts = self
+                    .streaming_started_at
+                    .clone()
+                    .unwrap_or_else(|| "00:00".to_string());
+                let new_rows =
+                    self.count_wrapped_rows_for(&MessageRole::Assistant, &ts, &format!("{live}▌"));
+                if self.scroll > 0 {
+                    self.scroll = self
+                        .scroll
+                        .saturating_add(new_rows)
+                        .saturating_sub(self.streaming_wrapped_rows);
+                }
+                self.streaming_wrapped_rows = new_rows;
+            }
+        }
+        if height > 0 {
+            self.chat_viewport_height.set(height);
+        }
+        self.scroll = self.scroll.min(self.max_chat_scroll());
+    }
+
+    fn push_message_anchored(&mut self, msg: ChatMessage) {
+        if self.scroll > 0 {
+            let added = self.count_wrapped_rows_for(&msg.role, &msg.timestamp, &msg.content);
+            self.scroll = self.scroll.saturating_add(added);
+        }
+        self.messages.push(msg);
     }
 
     /// Add a user message
     pub fn add_user_message(&mut self, content: &str) {
-        self.messages.push(ChatMessage {
+        let msg = ChatMessage {
             role: MessageRole::User,
             content: content.into(),
             timestamp: chrono::Local::now().format("%H:%M").to_string(),
-        });
+        };
+        self.push_message_anchored(msg);
     }
 
     /// Append a streamed chunk to the in-progress assistant response.
     pub fn append_streaming(&mut self, text: &str) {
         // Streamed bytes from the model prove the connection is live.
         self.connected = true;
-        self.streaming_assistant
-            .get_or_insert_with(String::new)
-            .push_str(text);
+        let ts = self
+            .streaming_started_at
+            .get_or_insert_with(|| chrono::Local::now().format("%H:%M").to_string())
+            .clone();
+        let buf = self.streaming_assistant.get_or_insert_with(String::new);
+        buf.push_str(text);
+        if !buf.is_empty() {
+            let live_display = format!("{buf}▌");
+            let new_rows = self.count_wrapped_rows_for(&MessageRole::Assistant, &ts, &live_display);
+            if self.scroll > 0 {
+                self.scroll = self
+                    .scroll
+                    .saturating_add(new_rows.saturating_sub(self.streaming_wrapped_rows));
+            }
+            self.streaming_wrapped_rows = new_rows;
+        }
     }
 
     /// Clear the in-progress streaming buffer (called once the full message is
     /// committed on completion).
     pub fn clear_streaming(&mut self) {
+        if self.scroll > 0 && self.streaming_wrapped_rows > 0 {
+            self.scroll = self.scroll.saturating_sub(self.streaming_wrapped_rows);
+        }
         self.streaming_assistant = None;
+        self.streaming_started_at = None;
+        self.streaming_wrapped_rows = 0;
     }
 
     /// Finalize the in-progress streamed turn: commit it as a static assistant
@@ -265,11 +399,35 @@ impl App {
     /// instead of one ever-growing run-on block. No-op when the buffer is
     /// empty or whitespace-only.
     pub fn commit_streaming(&mut self) {
+        let started_ts = self.streaming_started_at.take();
+        let prev_stream_rows = std::mem::take(&mut self.streaming_wrapped_rows);
         if let Some(text) = self.streaming_assistant.take() {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                self.add_assistant_message(trimmed);
+                self.connected = true;
+                let visible = crate::agent::visible_response_text(trimmed);
+                if !visible.is_empty() {
+                    let timestamp = started_ts
+                        .unwrap_or_else(|| chrono::Local::now().format("%H:%M").to_string());
+                    let committed_rows =
+                        self.count_wrapped_rows_for(&MessageRole::Assistant, &timestamp, &visible);
+                    if self.scroll > 0 {
+                        self.scroll = self
+                            .scroll
+                            .saturating_add(committed_rows)
+                            .saturating_sub(prev_stream_rows);
+                    }
+                    self.messages.push(ChatMessage {
+                        role: MessageRole::Assistant,
+                        content: visible,
+                        timestamp,
+                    });
+                    return;
+                }
             }
+        }
+        if self.scroll > 0 && prev_stream_rows > 0 {
+            self.scroll = self.scroll.saturating_sub(prev_stream_rows);
         }
     }
 
@@ -283,29 +441,32 @@ impl App {
         if visible.is_empty() {
             return;
         }
-        self.messages.push(ChatMessage {
+        let msg = ChatMessage {
             role: MessageRole::Assistant,
             content: visible,
             timestamp: chrono::Local::now().format("%H:%M").to_string(),
-        });
+        };
+        self.push_message_anchored(msg);
     }
 
     /// Add a system message
     pub fn add_system_message(&mut self, content: &str) {
-        self.messages.push(ChatMessage {
+        let msg = ChatMessage {
             role: MessageRole::System,
             content: content.into(),
             timestamp: chrono::Local::now().format("%H:%M").to_string(),
-        });
+        };
+        self.push_message_anchored(msg);
     }
 
     /// Add a tool output message
     pub fn add_tool_message(&mut self, tool_name: &str, output: &str) {
-        self.messages.push(ChatMessage {
+        let msg = ChatMessage {
             role: MessageRole::Tool,
             content: format!("[{}] {}", tool_name, output),
             timestamp: chrono::Local::now().format("%H:%M").to_string(),
-        });
+        };
+        self.push_message_anchored(msg);
     }
 
     /// Clear chat history (keeping a fresh system message).
@@ -411,14 +572,19 @@ impl App {
             return;
         }
 
-        // Create main layout
+        // Create main layout (dynamic multiline input height while keeping >= 3 message rows)
+        let input_height = multiline_input_box_height(
+            &self.input,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(4),
+        );
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Header
-                Constraint::Min(10),   // Main content
-                Constraint::Length(3), // Input area
-                Constraint::Length(1), // Status bar
+                Constraint::Length(3),            // Header
+                Constraint::Min(3),               // Main content
+                Constraint::Length(input_height), // Input area
+                Constraint::Length(1),            // Status bar
             ])
             .split(area);
 
@@ -485,34 +651,19 @@ impl App {
         let inner_area = inner.inner(area);
         frame.render_widget(inner, area);
 
-        // Chronological, newest at the bottom (same as the dashboard chat
-        // pane — see `chat_rows_chronological`).
+        // Chronological, newest at the bottom (wrapped-row scroll offset — see
+        // `chat_rows_chronological_scrolled`).
         let msg_width = inner_area.width as usize;
-        let visible = self.messages.len().saturating_sub(self.scroll);
-        let entries: Vec<(String, String, Style)> = self.messages[..visible]
-            .iter()
-            .map(|msg| {
-                let style = match msg.role {
-                    MessageRole::User => Style::default().fg(TuiPalette::AMBER),
-                    MessageRole::Assistant => Style::default().fg(TuiPalette::GARDEN_GREEN),
-                    MessageRole::System => TuiPalette::muted_style(),
-                    MessageRole::Tool => Style::default().fg(TuiPalette::COPPER),
-                };
-                let prefix = match msg.role {
-                    MessageRole::User => "You",
-                    MessageRole::Assistant => "🦊",
-                    MessageRole::System => "📋",
-                    MessageRole::Tool => "🔧",
-                };
-                (
-                    format!("{} {} ", msg.timestamp, prefix),
-                    msg.content.clone(),
-                    style,
-                )
-            })
-            .collect();
+        let msg_height = inner_area.height as usize;
+        if msg_width > 0 {
+            self.chat_wrap_width.set(msg_width);
+        }
+        if msg_height > 0 {
+            self.chat_viewport_height.set(msg_height);
+        }
+        let entries = super::chat_entries(self);
         let items: Vec<ListItem> =
-            super::chat_rows_chronological(&entries, msg_width, inner_area.height as usize)
+            super::chat_rows_chronological_scrolled(&entries, msg_width, msg_height, self.scroll)
                 .into_iter()
                 .map(|(row, style)| ListItem::new(Line::from(Span::styled(row, style))))
                 .collect();
@@ -524,6 +675,7 @@ impl App {
     /// Render input area
     fn render_input(&self, frame: &mut Frame, area: Rect) {
         let is_focused = self.state == AppState::Chatting;
+        let editable = self.is_input_editable();
         let border_style = if is_focused {
             Style::default()
                 .fg(TuiPalette::AMBER)
@@ -538,51 +690,18 @@ impl App {
             format!(" Input [{}] ", self.state_label())
         };
 
-        let input_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .title(Span::styled(title, border_style));
-
-        let inner = input_block.inner(area);
-        frame.render_widget(input_block, area);
-
-        let single_line: String = self
-            .input
-            .chars()
-            .map(|ch| if ch == '\n' || ch == '\r' { '↵' } else { ch })
-            .collect();
-        let avail_cols = inner.width.saturating_sub(2) as usize;
-        let char_vec: Vec<char> = single_line.chars().collect();
-        let clamped_cursor = self.cursor.min(char_vec.len());
-        let h_offset = if avail_cols > 0 && clamped_cursor >= avail_cols {
-            clamped_cursor + 1 - avail_cols
-        } else {
-            0
-        };
-        let visible_input: String = char_vec
-            .into_iter()
-            .skip(h_offset)
-            .take(avail_cols.max(1))
-            .collect();
-
-        let input_text = if is_focused {
-            Paragraph::new(format!("❯ {}", visible_input))
-                .style(Style::default().fg(TuiPalette::PARCHMENT))
-        } else {
-            Paragraph::new(" — ".to_string()).style(TuiPalette::muted_style())
-        };
-        frame.render_widget(input_text, inner);
-
-        // Show cursor only when focused
-        if is_focused && inner.width > 0 && inner.height > 0 {
-            let rel_cursor = clamped_cursor.saturating_sub(h_offset);
-            let cursor_x = inner
-                .x
-                .saturating_add(2)
-                .saturating_add(u16::try_from(rel_cursor).unwrap_or(u16::MAX))
-                .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
-            frame.set_cursor_position((cursor_x, inner.y));
-        }
+        render_multiline_input_box(
+            frame,
+            area,
+            &self.input,
+            self.cursor,
+            &self.paste_store,
+            &title,
+            border_style,
+            is_focused,
+            editable,
+            true,
+        );
     }
 
     /// Get a short label for the current state
@@ -619,7 +738,8 @@ impl App {
 
         let palette_area = Rect::new(x, y, palette_width, palette_height);
 
-        // Clear background
+        // Wipe underlying symbols/styles before rendering background + palette
+        frame.render_widget(Clear, palette_area);
         let clear = Block::default().style(Style::default().bg(TuiPalette::INK));
         frame.render_widget(clear, palette_area);
 
@@ -668,36 +788,33 @@ impl App {
         }
     }
 
-    /// Paste a block of text into the current input buffer (or palette filter),
-    /// normalizing embedded newlines/CRs into spaces so multi-line pastes never
-    /// prematurely submit partial lines. Returns a [`PasteTarget`] distinguishing
-    /// `App::input` insertion from `AppState::Palette` filter insertion.
+    /// Paste a block of text into the current input buffer (or palette filter).
+    /// In `AppState::Palette`, whitespace/newlines are flattened to spaces in a single pass.
+    /// In chat input modes, `\r\n`/`\r` normalize to `\n`, trailing `\n`(s) are stripped,
+    /// short pastes (`1..=3` lines and `<= 300` chars) insert inline, and larger pastes
+    /// collapse into `[Pasted text #k +N lines]` chips backed by `self.paste_store`.
     pub fn on_paste_target(&mut self, text: &str) -> PasteTarget {
         if matches!(self.state, AppState::Confirming(_)) {
             self.state = AppState::Chatting;
             self.status = "Ready".into();
         }
-        let normalized: String = text
-            .chars()
-            .map(|ch| match ch {
-                '\r' | '\n' | '\t' => ' ',
-                c if c.is_control() => ' ',
-                c => c,
-            })
-            .collect();
-        let trimmed = normalized.trim_matches('\0');
-        if trimmed.is_empty() {
-            return PasteTarget::Ignored;
-        }
         if self.state == AppState::Palette {
-            for ch in trimmed.chars() {
-                self.palette.on_char(ch);
+            let single_line = normalize_singleline_paste(text);
+            let count = single_line.chars().count();
+            if count == 0 {
+                return PasteTarget::Ignored;
             }
-            PasteTarget::PaletteFilter(trimmed.chars().count())
-        } else if self.is_input_editable() {
+            self.palette.on_paste(&single_line);
+            return PasteTarget::PaletteFilter(count);
+        }
+        if self.is_input_editable() {
+            let insertion = self.paste_store.ingest_paste(text);
+            let Some(inserted) = insertion.as_insert_text() else {
+                return PasteTarget::Ignored;
+            };
             let byte_idx = self.cursor_byte_offset();
-            self.input.insert_str(byte_idx, trimmed);
-            let count = trimmed.chars().count();
+            self.input.insert_str(byte_idx, inserted);
+            let count = inserted.chars().count();
             self.cursor += count;
             PasteTarget::ChatInput(count)
         } else {
@@ -705,9 +822,8 @@ impl App {
         }
     }
 
-    /// Paste a block of text into the current input buffer (or palette filter),
-    /// normalizing embedded newlines/CRs into spaces so multi-line pastes never
-    /// prematurely submit partial lines. Returns the number of characters inserted.
+    /// Paste a block of text into the current input buffer (or palette filter).
+    /// Returns the number of characters inserted into the active input/filter.
     pub fn on_paste(&mut self, text: &str) -> usize {
         match self.on_paste_target(text) {
             PasteTarget::ChatInput(n) | PasteTarget::PaletteFilter(n) => n,
@@ -715,18 +831,54 @@ impl App {
         }
     }
 
-    /// Handle backspace
+    /// Clear the input buffer, cursor, and per-prompt paste chip store.
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.paste_store.clear();
+    }
+
+    /// Handle backspace (atomically removing a registered paste chip when adjacent/inside).
     pub fn on_backspace(&mut self) {
         if matches!(self.state, AppState::Confirming(_)) {
             self.state = AppState::Chatting;
             self.status = "Ready".into();
         }
         if self.is_input_editable() && self.cursor > 0 {
-            self.cursor -= 1;
             let byte_idx = self.cursor_byte_offset();
-            self.input.remove(byte_idx);
+            if let Some((start, end)) =
+                find_chip_at_backspace(&self.input, byte_idx, &self.paste_store)
+            {
+                self.input.drain(start..end);
+                self.cursor = self.input[..start].chars().count();
+            } else {
+                self.cursor -= 1;
+                let remove_idx = self.cursor_byte_offset();
+                self.input.remove(remove_idx);
+            }
         } else if self.state == AppState::Palette {
             self.palette.on_backspace();
+        }
+    }
+
+    /// Handle forward Delete (atomically removing a registered paste chip when at/inside).
+    pub fn on_delete(&mut self) {
+        if matches!(self.state, AppState::Confirming(_)) {
+            self.state = AppState::Chatting;
+            self.status = "Ready".into();
+        }
+        if self.is_input_editable() {
+            let byte_idx = self.cursor_byte_offset();
+            if byte_idx < self.input.len() {
+                if let Some((start, end)) =
+                    find_chip_at_delete(&self.input, byte_idx, &self.paste_store)
+                {
+                    self.input.drain(start..end);
+                    self.cursor = self.input[..start].chars().count();
+                } else {
+                    self.input.remove(byte_idx);
+                }
+            }
         }
     }
 
@@ -749,8 +901,13 @@ impl App {
     pub fn on_up(&mut self) {
         if self.state == AppState::Palette {
             self.palette.previous();
-        } else if self.scroll + 1 < self.messages.len() {
-            self.scroll += 1;
+        } else {
+            let max_scroll = self.max_chat_scroll();
+            if self.scroll < max_scroll {
+                self.scroll += 1;
+            } else {
+                self.scroll = max_scroll;
+            }
         }
     }
 
@@ -758,8 +915,9 @@ impl App {
     pub fn on_down(&mut self) {
         if self.state == AppState::Palette {
             self.palette.next();
-        } else if self.scroll > 0 {
-            self.scroll -= 1;
+        } else {
+            let max_scroll = self.max_chat_scroll();
+            self.scroll = self.scroll.min(max_scroll).saturating_sub(1);
         }
     }
 
@@ -776,9 +934,10 @@ impl App {
             }
             None
         } else if !self.input.is_empty() {
-            let input = std::mem::take(&mut self.input);
+            let raw = std::mem::take(&mut self.input);
             self.cursor = 0;
-            Some(input)
+            self.scroll = 0;
+            Some(self.paste_store.expand_and_clear(&raw))
         } else {
             None
         }
@@ -825,8 +984,7 @@ impl App {
             AppState::Chatting => {
                 if !self.input.is_empty() {
                     // First escape clears input
-                    self.input.clear();
-                    self.cursor = 0;
+                    self.clear_input();
                     self.status = "Input cleared".into();
                 } else {
                     // Clean state - show exit confirmation
@@ -862,6 +1020,275 @@ impl App {
     /// Get animation speed as percentage string
     pub fn animation_speed_display(&self) -> String {
         format!("{:.0}%", self.animation_speed * 100.0)
+    }
+}
+
+/// Maximum inner visual rows for the dynamic multiline chat input box.
+pub(crate) const MAX_MULTILINE_INPUT_ROWS: usize = 6;
+
+/// Compute the height (including top/bottom borders) of the multiline input box,
+/// clamping between `3` (1 inner row) and `MAX_MULTILINE_INPUT_ROWS + 2` (`8`),
+/// while preserving at least `3` rows for the message pane when space permits.
+pub(crate) fn multiline_input_box_height(
+    input: &str,
+    inner_width: u16,
+    max_total_height: u16,
+) -> u16 {
+    let avail_cols = inner_width.saturating_sub(2).max(1) as usize;
+    let mut rows = 0usize;
+    for line in input.split('\n') {
+        if line.is_empty() {
+            rows += 1;
+        } else if line.is_ascii() && !line.contains('\t') {
+            rows += line.len().div_ceil(avail_cols);
+        } else {
+            let mut col = 0usize;
+            let mut line_rows = 1usize;
+            for ch in line.chars() {
+                let w = if ch == '\t' {
+                    4
+                } else {
+                    UnicodeWidthChar::width(ch).unwrap_or(0)
+                };
+                if col > 0 && col + w > avail_cols {
+                    line_rows += 1;
+                    col = w;
+                } else {
+                    col += w;
+                }
+                if rows + line_rows >= MAX_MULTILINE_INPUT_ROWS {
+                    break;
+                }
+            }
+            rows += line_rows;
+        }
+        if rows >= MAX_MULTILINE_INPUT_ROWS {
+            rows = MAX_MULTILINE_INPUT_ROWS;
+            break;
+        }
+    }
+    let desired_h = (rows.clamp(1, MAX_MULTILINE_INPUT_ROWS) as u16).saturating_add(2);
+    let max_input_h = max_total_height.saturating_sub(3).max(3);
+    desired_h.min(max_input_h)
+}
+
+fn expand_tabs_for_display(slice: &str) -> String {
+    if !slice.contains('\t') {
+        return slice.to_string();
+    }
+    let mut out = String::with_capacity(slice.len() + 8);
+    for ch in slice.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn build_input_row_line(
+    prefix: &'static str,
+    raw_slice: &str,
+    paste_store: &PasteStore,
+    base_style: Style,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    spans.push(Span::styled(prefix, base_style));
+    if !paste_store.is_empty() && raw_slice.contains("[Pasted text #") {
+        let chip_spans = paste_store.find_chip_spans(raw_slice);
+        if !chip_spans.is_empty() {
+            let chip_style = Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD);
+            let mut pos = 0;
+            for (start, end) in chip_spans {
+                if start > pos {
+                    spans.push(Span::styled(
+                        expand_tabs_for_display(&raw_slice[pos..start]),
+                        base_style,
+                    ));
+                }
+                spans.push(Span::styled(raw_slice[start..end].to_string(), chip_style));
+                pos = end;
+            }
+            if pos < raw_slice.len() {
+                spans.push(Span::styled(
+                    expand_tabs_for_display(&raw_slice[pos..]),
+                    base_style,
+                ));
+            }
+            return Line::from(spans);
+        }
+    }
+    spans.push(Span::styled(expand_tabs_for_display(raw_slice), base_style));
+    Line::from(spans)
+}
+
+/// Shared dynamic multiline input renderer used by both `App::render_input`
+/// and `render_chat_pane`. Avoids full-buffer `Vec<char>` allocation and
+/// positions `(cursor_x, cursor_y)` accurately via `unicode_width`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_multiline_input_box(
+    frame: &mut Frame,
+    area: Rect,
+    input: &str,
+    cursor_chars: usize,
+    paste_store: &PasteStore,
+    title: &str,
+    border_style: Style,
+    focused: bool,
+    editable: bool,
+    placeholder_when_uneditable: bool,
+) {
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(Span::styled(title, border_style));
+
+    let inner = input_block.inner(area);
+    frame.render_widget(input_block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if placeholder_when_uneditable && !focused && !editable {
+        let placeholder = Paragraph::new(" — ".to_string()).style(TuiPalette::muted_style());
+        frame.render_widget(placeholder, inner);
+        return;
+    }
+
+    let avail_cols = inner.width.saturating_sub(2).max(1) as usize;
+    let viewport_rows = inner.height.max(1) as usize;
+
+    // Collect only a bounded window of logical lines around the cursor so rendering
+    // huge 10,000-line buffers does zero O(N) string/Vec<char> allocations.
+    // Ring stores `(line_idx, byte_start, byte_end, start_char_idx)`.
+    let mut window: std::collections::VecDeque<(usize, usize, usize, usize)> =
+        std::collections::VecDeque::with_capacity(viewport_rows + 2);
+    let mut trailing_after_cursor = 0usize;
+    let mut found_cursor_line = false;
+    let mut char_acc = 0usize;
+    let mut line_idx = 0usize;
+    let bytes = input.as_bytes();
+    let mut line_start = 0usize;
+
+    loop {
+        let line_end = bytes[line_start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| line_start + rel)
+            .unwrap_or(input.len());
+        let line_slice = &input[line_start..line_end];
+        let line_chars = if line_slice.is_ascii() {
+            line_slice.len()
+        } else {
+            line_slice.chars().count()
+        };
+        let line_start_char = char_acc;
+        let line_end_char = line_start_char + line_chars;
+
+        if !found_cursor_line {
+            if window.len() > viewport_rows {
+                window.pop_front();
+            }
+            window.push_back((line_idx, line_start, line_end, line_start_char));
+            if cursor_chars <= line_end_char || line_end == input.len() {
+                found_cursor_line = true;
+            }
+        } else {
+            window.push_back((line_idx, line_start, line_end, line_start_char));
+            trailing_after_cursor += 1;
+            if trailing_after_cursor >= viewport_rows {
+                break;
+            }
+        }
+
+        if line_end == input.len() {
+            break;
+        }
+        char_acc = line_end_char + 1; // +1 for '\n'
+        line_start = line_end + 1;
+        line_idx += 1;
+    }
+
+    // Wrap only the bounded window of logical lines into `(is_first_global_row, byte_start, byte_end)`.
+    let mut rows: Vec<(bool, usize, usize)> = Vec::with_capacity(viewport_rows * 2);
+    let mut cursor_pos: Option<(usize, usize)> = None;
+
+    for &(l_idx, b_start, b_end, start_char) in &window {
+        let line = &input[b_start..b_end];
+        let is_first_line = l_idx == 0;
+        let mut char_idx = start_char;
+        let mut col_width = 0usize;
+        let mut seg_start = b_start;
+        let mut first_seg_of_line = true;
+
+        for (rel_b, ch) in line.char_indices() {
+            let w = if ch == '\t' {
+                4
+            } else {
+                UnicodeWidthChar::width(ch).unwrap_or(0)
+            };
+            if col_width > 0 && col_width + w > avail_cols {
+                rows.push((
+                    is_first_line && first_seg_of_line,
+                    seg_start,
+                    b_start + rel_b,
+                ));
+                first_seg_of_line = false;
+                seg_start = b_start + rel_b;
+                col_width = 0;
+            }
+            if cursor_pos.is_none() && char_idx == cursor_chars {
+                cursor_pos = Some((rows.len(), col_width));
+            }
+            col_width += w;
+            char_idx += 1;
+        }
+
+        if cursor_pos.is_none() && char_idx == cursor_chars {
+            cursor_pos = Some((rows.len(), col_width));
+        }
+        rows.push((is_first_line && first_seg_of_line, seg_start, b_end));
+    }
+
+    if rows.is_empty() {
+        rows.push((true, 0, 0));
+    }
+    let (cursor_row, cursor_col) = cursor_pos.unwrap_or((rows.len().saturating_sub(1), 0));
+    let v_offset = if cursor_row >= viewport_rows {
+        cursor_row + 1 - viewport_rows
+    } else {
+        0
+    };
+    let end_row = (v_offset + viewport_rows).min(rows.len());
+
+    let text_style = Style::default().fg(TuiPalette::PARCHMENT);
+    let visible_lines: Vec<Line<'static>> = rows[v_offset..end_row]
+        .iter()
+        .map(|&(is_first_row, s, e)| {
+            let prefix = if is_first_row { "❯ " } else { "  " };
+            build_input_row_line(prefix, &input[s..e], paste_store, text_style)
+        })
+        .collect();
+
+    let paragraph = Paragraph::new(visible_lines).style(text_style);
+    frame.render_widget(paragraph, inner);
+
+    if focused && editable {
+        let rel_row = cursor_row.saturating_sub(v_offset) as u16;
+        let cursor_x = inner
+            .x
+            .saturating_add(2)
+            .saturating_add(u16::try_from(cursor_col).unwrap_or(u16::MAX))
+            .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
+        let cursor_y = inner
+            .y
+            .saturating_add(rel_row)
+            .min(inner.y.saturating_add(inner.height.saturating_sub(1)));
+        frame.set_cursor_position((cursor_x, cursor_y));
     }
 }
 

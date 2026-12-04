@@ -269,8 +269,9 @@ impl TaskDisplay {
 
         let (files_created, files_modified) = self.file_stats.lock().map(|s| *s).unwrap_or((0, 0));
 
-        // Determine the box inner width
-        let desc_line = format!("{} {}", Glyphs::bloom(), self.task_description);
+        // Determine the box inner width using Unicode display width
+        let safe_desc = crate::ui::components::tui_safe_text(&self.task_description);
+        let desc_line = format!("{} {}", Glyphs::bloom(), safe_desc);
         let dur_line = format!("Duration: {}", time_str);
         let tok_line = format!(
             "Tokens:   {} in / {} out",
@@ -286,7 +287,7 @@ impl TaskDisplay {
         let content_lines = [&desc_line, &dur_line, &tok_line, &tool_line, &file_line];
         let inner_width = content_lines
             .iter()
-            .map(|l| l.chars().count())
+            .map(|l| crate::ui::components::visible_width(l))
             .max()
             .unwrap_or(40)
             .max(40)
@@ -295,10 +296,11 @@ impl TaskDisplay {
         let h = Glyphs::horiz();
         let v = Glyphs::vert();
 
+        // Total row width is `1 (left border) + (inner_width + 2) + 1 (right border)`.
         let top = format!(
             "{} Task Complete {}{}",
             Glyphs::corner_tl(),
-            h.repeat(inner_width.saturating_sub(15)),
+            h.repeat((inner_width + 2).saturating_sub(15)),
             Glyphs::corner_tr(),
         );
         let bottom = format!(
@@ -309,8 +311,8 @@ impl TaskDisplay {
         );
 
         let pad = |s: &str| -> String {
-            let chars = s.chars().count();
-            let remaining = inner_width.saturating_sub(chars);
+            let cols = crate::ui::components::visible_width(s);
+            let remaining = inner_width.saturating_sub(cols);
             format!("{} {}{} {}", v, s, " ".repeat(remaining), v)
         };
         let empty_line = pad("");
@@ -352,27 +354,21 @@ pub fn render_welcome_banner() -> String {
         Glyphs::corner_br(),
     );
 
+    let pad_row = |inner: &str| -> String {
+        let cols = crate::ui::components::visible_width(inner);
+        format!(
+            "{}{}{}{}",
+            v,
+            inner,
+            " ".repeat(width.saturating_sub(cols)),
+            v
+        )
+    };
+
     let title = format!("Selfware Workshop v{}", env!("CARGO_PKG_VERSION"));
-    let line1 = format!(
-        "{}  {} {}{}{}",
-        v,
-        Glyphs::sprout(),
-        title,
-        " ".repeat(width.saturating_sub(6 + title.len())),
-        v,
-    );
-    let line2 = format!(
-        "{}  Software that improves itself.{}{}",
-        v,
-        " ".repeat(width - 34),
-        v,
-    );
-    let line3 = format!(
-        "{}  Local-first. Privacy-owned.{}{}",
-        v,
-        " ".repeat(width - 31),
-        v,
-    );
+    let line1 = pad_row(&format!("  {} {}", Glyphs::sprout(), title));
+    let line2 = pad_row("  Software that improves itself.");
+    let line3 = pad_row("  Local-first. Privacy-owned.");
 
     format!(
         "{}\n{}\n{}\n{}\n{}",

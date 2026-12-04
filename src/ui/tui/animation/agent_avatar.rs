@@ -13,7 +13,6 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::Widget,
 };
-use unicode_width::UnicodeWidthChar;
 
 /// Agent roles with associated icons and colors
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -304,36 +303,40 @@ impl Widget for &AgentAvatar {
 
         let inner_x = area.x + 2;
         let inner_y = area.y + 1;
+        let right_limit = area.x + area.width - 1;
+        let use_ascii = self.ascii_mode || crate::ui::style::is_ascii_mode();
 
-        // Line 1: Icon and name
-        let icon = if self.ascii_mode {
+        // Line 1: Icon and name (written via set_stringn so wide glyphs set cell skip properly
+        // and VS-16 / multi-codepoint clusters are never split across cells)
+        let raw_icon = if use_ascii {
             self.role.ascii_icon()
         } else {
             self.role.icon()
         };
+        let icon = crate::ui::components::tui_safe_text(raw_icon);
+        let max_icon_width = right_limit.saturating_sub(inner_x) as usize;
+        let (next_x, _) = buf.set_stringn(
+            inner_x,
+            inner_y,
+            &icon,
+            max_icon_width,
+            Style::default().fg(self.role.color()),
+        );
 
-        // Write icon
-        let mut x_offset = 0u16;
-        for ch in icon.chars() {
-            let char_width = ch.width().unwrap_or(1) as u16;
-            if inner_x + x_offset + char_width < area.x + area.width {
-                buf[(inner_x + x_offset, inner_y)]
-                    .set_symbol(&ch.to_string())
-                    .set_style(Style::default().fg(self.role.color()));
-                x_offset += char_width;
-            }
-        }
-
-        // Write name (truncated)
-        let max_name_len = (area.width - 6).min(10) as usize;
-        let name_display: String = self.name.chars().take(max_name_len).collect();
-        for (i, ch) in name_display.chars().enumerate() {
-            let x = inner_x + x_offset + 1 + i as u16;
-            if x < area.x + area.width - 1 {
-                buf[(x, inner_y)]
-                    .set_symbol(&ch.to_string())
-                    .set_style(content_style);
-            }
+        // Write name (truncated by display width)
+        let name_x = next_x.saturating_add(1);
+        if name_x < right_limit {
+            let max_name_width = ((right_limit - name_x) as usize).min(10);
+            let safe_name = crate::ui::components::tui_safe_text(&self.name);
+            let name_display =
+                crate::ui::components::truncate_to_display_width(&safe_name, max_name_width);
+            buf.set_stringn(
+                name_x,
+                inner_y,
+                &name_display,
+                max_name_width,
+                content_style,
+            );
         }
 
         // Line 2: Activity dots
@@ -347,9 +350,19 @@ impl Widget for &AgentAvatar {
             };
 
             for i in 0..5 {
-                let symbol = if i < dots_filled { "●" } else { "○" };
+                let symbol = if use_ascii {
+                    if i < dots_filled {
+                        "*"
+                    } else {
+                        "."
+                    }
+                } else if i < dots_filled {
+                    "●"
+                } else {
+                    "○"
+                };
                 let x = inner_x + i as u16 * 2;
-                if x < area.x + area.width - 1 {
+                if x < right_limit {
                     buf[(x, activity_y)]
                         .set_symbol(symbol)
                         .set_style(Style::default().fg(activity_color));
@@ -359,7 +372,7 @@ impl Widget for &AgentAvatar {
             // Activity status
             let status = self.activity.symbol();
             let status_x = inner_x + 11;
-            if status_x < area.x + area.width - 1 {
+            if status_x < right_limit {
                 buf[(status_x, activity_y)].set_symbol(status).set_style(
                     Style::default()
                         .fg(activity_color)
@@ -371,23 +384,19 @@ impl Widget for &AgentAvatar {
         // Line 3: Token count
         if area.height > 4 {
             let token_y = inner_y + 2;
-            let token_text = format!("💫 {}", self.format_tokens());
-            let display_text = if self.ascii_mode {
+            let display_text = if use_ascii {
                 format!("* {}", self.format_tokens())
             } else {
-                token_text
+                format!("💫 {}", self.format_tokens())
             };
-
-            let mut token_x_offset = 0u16;
-            for ch in display_text.chars() {
-                let char_width = ch.width().unwrap_or(1) as u16;
-                if inner_x + token_x_offset + char_width < area.x + area.width {
-                    buf[(inner_x + token_x_offset, token_y)]
-                        .set_symbol(&ch.to_string())
-                        .set_style(Style::default().fg(Color::Gray));
-                    token_x_offset += char_width;
-                }
-            }
+            let max_token_width = right_limit.saturating_sub(inner_x) as usize;
+            buf.set_stringn(
+                inner_x,
+                token_y,
+                &display_text,
+                max_token_width,
+                Style::default().fg(Color::Gray),
+            );
         }
     }
 }

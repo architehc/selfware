@@ -148,3 +148,56 @@ fn render_draws_overview_and_agent_tab() {
         .collect();
     assert!(text.contains("▶ started"), "{text}");
 }
+
+#[test]
+fn multichat_paste_chips_newline_keys_and_running_preservation() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut s = state();
+    // Trailing newline stripped inline paste
+    assert!(handle_paste(&mut s, "first\r\nsecond\n"));
+    assert_eq!(s.input, "first\nsecond");
+
+    // Shift+Enter, Alt+Enter, Ctrl+J insert newlines
+    assert_eq!(
+        handle_key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+        MultiChatKeyAction::None
+    );
+    assert_eq!(
+        handle_key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        MultiChatKeyAction::None
+    );
+    assert_eq!(
+        handle_key(
+            &mut s,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)
+        ),
+        MultiChatKeyAction::None
+    );
+    assert_eq!(s.input, "first\nsecond\n\n\n");
+
+    // Large paste creates chip & renders dynamically
+    assert!(handle_paste(&mut s, "a\nb\nc\nd\n"));
+    assert!(s.input.contains("[Pasted text #1 +3 lines]"));
+    let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    term.draw(|f| render(f, &s, Instant::now())).unwrap();
+
+    // Refused submit while running preserves both input and paste_store
+    s.running = true;
+    assert_eq!(press(&mut s, KeyCode::Enter), MultiChatKeyAction::None);
+    assert!(!s.paste_store.is_empty());
+
+    // Submit once not running expands losslessly
+    s.running = false;
+    assert_eq!(
+        press(&mut s, KeyCode::Enter),
+        MultiChatKeyAction::Submit("first\nsecond\n\n\na\nb\nc\nd".into())
+    );
+    assert!(s.paste_store.is_empty());
+
+    // Backspace deletes chip atomically
+    assert!(handle_paste(&mut s, "1\n2\n3\n4"));
+    assert_eq!(s.input, "[Pasted text #1 +3 lines]");
+    press(&mut s, KeyCode::Backspace);
+    assert!(s.input.is_empty());
+}

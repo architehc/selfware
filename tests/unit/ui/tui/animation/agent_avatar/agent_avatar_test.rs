@@ -160,3 +160,25 @@ fn test_medium_dots() {
     assert_eq!(ActivityLevel::High.dots(), 3);
     assert_eq!(ActivityLevel::Error.dots(), 0);
 }
+
+#[test]
+fn test_render_architect_and_coder_preserve_cell_skip_and_borders() {
+    let area = Rect::new(0, 0, 20, 6);
+    for role in [AgentRole::Architect, AgentRole::Coder, AgentRole::Reviewer] {
+        let mut buf = Buffer::empty(area);
+        let avatar = AgentAvatar::new(role)
+            .with_name("中文Agent")
+            .with_tokens(12_345);
+        (&avatar).render(area, &mut buf);
+        assert_eq!(buf[(0, 0)].symbol(), "┌");
+        assert_eq!(buf[(19, 0)].symbol(), "┐");
+        assert_eq!(buf[(19, 1)].symbol(), "│");
+        assert_eq!(buf[(19, 3)].symbol(), "│");
+        // Verify no standalone U+FE0F cell exists in rendered buffer
+        for y in 0..area.height {
+            for x in 0..area.width {
+                assert_ne!(buf[(x, y)].symbol(), "\u{fe0f}");
+            }
+        }
+    }
+}

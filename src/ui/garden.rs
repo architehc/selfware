@@ -225,11 +225,21 @@ pub enum Season {
 
 impl Season {
     pub fn glyph(&self) -> &'static str {
+        if crate::ui::style::is_ascii_mode() {
+            return match self {
+                Season::Spring => "[o]",
+                Season::Summer => "[*]",
+                Season::Autumn => "[.]",
+                Season::Winter => "[F]",
+            };
+        }
+        // Avoid U+FE0F (VS-16) on text-default symbols ☀ and ❄ so Ratatui
+        // UnicodeWidthStr and Linux wcwidth/Alacritty/VTE/tmux agree on 1 cell.
         match self {
             Season::Spring => "🌸",
-            Season::Summer => "☀️",
+            Season::Summer => "☀",
             Season::Autumn => "🍂",
-            Season::Winter => "❄️",
+            Season::Winter => "❄",
         }
     }
 
