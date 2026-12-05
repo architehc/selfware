@@ -2426,8 +2426,7 @@ fn sum_sq_f64(x: &[f32]) -> f64 {
     let mut s1 = 0.0f64;
     let mut s2 = 0.0f64;
     let mut s3 = 0.0f64;
-    let chunks = x.chunks_exact(4);
-    let rem = chunks.remainder();
+    let (chunks, rem) = x.as_chunks::<4>();
     for c in chunks {
         let v0 = f64::from(c[0]);
         let v1 = f64::from(c[1]);

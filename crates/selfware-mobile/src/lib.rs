@@ -2503,4 +2503,17 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn router_kv_precision_uses_q8_0_for_single_head_mqa_stability() {
+        assert_eq!(neural::ROUTER_KV_PRECISION, engine::KvPrecision::Q8_0);
+        // Verify FunctionGemma-270M Q8_0 KV footprint stays tiny (~11 MiB at 4K ctx).
+        let bytes_per_head = neural::ROUTER_KV_PRECISION.bytes_per_kv_head_pair(256);
+        // 15 local SWA-512 layers + 3 global 4096-ctx layers, n_head_kv = 1.
+        let total_4k_bytes = (15 * 512 + 3 * 4_096) * bytes_per_head;
+        assert!(
+            total_4k_bytes < 12 * 1024 * 1024,
+            "FunctionGemma Q8_0 4K KV footprint should remain under 12 MiB, got {total_4k_bytes}"
+        );
+    }
 }

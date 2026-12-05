@@ -21,7 +21,9 @@
 
 use std::fmt;
 
-use anyhow::{bail, ensure, Result};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use super::gguf_preflight::GgmlType;
@@ -845,8 +847,10 @@ pub mod spirv {
             bytes.push(0);
         }
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     }
 
@@ -2884,6 +2888,12 @@ impl VulkanComputeBackend {
     }
 
     /// Initialize a specific Vulkan physical device ordinal and pre-compile all SPIR-V compute pipelines.
+    #[cfg(not(unix))]
+    pub fn new_on_device(_ordinal: usize) -> Result<Self> {
+        bail!("Vulkan compute backend is not enabled on this target")
+    }
+
+    /// Initialize a specific Vulkan physical device ordinal and pre-compile all SPIR-V compute pipelines.
     #[cfg(unix)]
     pub fn new_on_device(ordinal: usize) -> Result<Self> {
         use std::ffi::{c_void, CStr};
@@ -3330,6 +3340,12 @@ impl VulkanComputeBackend {
     }
 
     /// Execute `out[i] = silu(gate[i]) * up[i]` on the Vulkan GPU.
+    #[cfg(not(unix))]
+    pub fn silu_mul_f32(&self, _gate: &[f32], _up: &[f32], _out: &mut [f32]) -> Result<()> {
+        bail!("Vulkan compute backend is not enabled on this target")
+    }
+
+    /// Execute `out[i] = silu(gate[i]) * up[i]` on the Vulkan GPU.
     #[cfg(unix)]
     pub fn silu_mul_f32(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
         ensure!(
@@ -3349,6 +3365,18 @@ impl VulkanComputeBackend {
     }
 
     /// Execute `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]` on the Vulkan GPU.
+    #[cfg(not(unix))]
+    pub fn rmsnorm_f32(
+        &self,
+        _x: &[f32],
+        _weight: &[f32],
+        _eps: f32,
+        _out: &mut [f32],
+    ) -> Result<()> {
+        bail!("Vulkan compute backend is not enabled on this target")
+    }
+
+    /// Execute `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]` on the Vulkan GPU.
     #[cfg(unix)]
     pub fn rmsnorm_f32(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
         ensure!(
@@ -3363,6 +3391,18 @@ impl VulkanComputeBackend {
             &[x.len() as u32, eps.to_bits(), 0, 0],
             1,
         )
+    }
+
+    /// Execute a quantized matrix-vector multiply `out[r] = dot(W[r], x)` on the Vulkan GPU.
+    #[cfg(not(unix))]
+    pub fn matvec(
+        &self,
+        _qtype: GgmlType,
+        _weights_bytes: &[u8],
+        _x: &[f32],
+        _out: &mut [f32],
+    ) -> Result<()> {
+        bail!("Vulkan compute backend is not enabled on this target")
     }
 
     /// Execute a quantized matrix-vector multiply `out[r] = dot(W[r], x)` on the Vulkan GPU.
@@ -3756,26 +3796,22 @@ fn select_host_visible_memory_type(
     let ideal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
         | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
         | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    for i in 0..count {
-        if (type_bits & (1u32 << i)) != 0
-            && (mem_props.memoryTypes[i].propertyFlags & ideal) == ideal
-        {
+    for (i, mem_type) in mem_props.memoryTypes.iter().enumerate().take(count) {
+        if (type_bits & (1u32 << i)) != 0 && (mem_type.propertyFlags & ideal) == ideal {
             return Some((i as u32, true));
         }
     }
     // 2. Fallback: HOST_VISIBLE | HOST_COHERENT
     let coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    for i in 0..count {
-        if (type_bits & (1u32 << i)) != 0
-            && (mem_props.memoryTypes[i].propertyFlags & coherent) == coherent
-        {
+    for (i, mem_type) in mem_props.memoryTypes.iter().enumerate().take(count) {
+        if (type_bits & (1u32 << i)) != 0 && (mem_type.propertyFlags & coherent) == coherent {
             return Some((i as u32, true));
         }
     }
     // 3. Fallback: any HOST_VISIBLE (manual flush/invalidate)
-    for i in 0..count {
+    for (i, mem_type) in mem_props.memoryTypes.iter().enumerate().take(count) {
         if (type_bits & (1u32 << i)) != 0
-            && (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0
+            && (mem_type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0
         {
             return Some((i as u32, false));
         }

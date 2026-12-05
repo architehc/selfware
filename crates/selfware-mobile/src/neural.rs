@@ -47,6 +47,16 @@ pub const BUILDER_SLQ_GGUF_FILENAME: &str = "LFM3-1.7B-GSQ-Q6_K_SLQ.gguf";
 /// Default maximum KV context window for the FunctionGemma 270M IT router.
 const ROUTER_MAX_CONTEXT: usize = 4_096;
 
+/// KV-cache precision for the Tier 1 FunctionGemma 270M IT router (`n_head_kv = 1`).
+///
+/// FunctionGemma-270M is a single-KV-head MQA model whose entire `Q8_0` KV cache
+/// at `ROUTER_MAX_CONTEXT` is only ~11 MiB (5.2 MiB at 2K context, 3.76x smaller
+/// than F32) and maps cleanly to `F16` on Apple Metal Single-CB. Using 8-bit `Q8_0`
+/// avoids the 10-18 logit 4-bit MQA quantization drift observed with `RotatedQ4_0`
+/// on 270M single-head attention while keeping the 1.7B builder (`n_head_kv = 8`,
+/// up to 32K context) on `RotatedQ4_0`.
+pub const ROUTER_KV_PRECISION: KvPrecision = KvPrecision::Q8_0;
+
 /// Compact schema-valid JSON example appended to the builder system prompt so a
 /// 1.7B on-device model consistently matches exact `MicroAppBundle` field names.
 const COMPACT_BUILDER_EXAMPLE_JSON: &str = r##"{"id":"water_log","title":"Water Tracker","version":1,"description":"Private daily water tracker","accent_hex":"#0284C7","swl_workflow":{"name":"water_workflow","triggers":[{"type":"ButtonTap","button_id":"btn_save","action_id":"append_entry"}],"actions":[{"type":"AppendRecord","id":"append_entry","collection":"logs","fields":["date","ml","note"]},{"type":"ComputeSummary","id":"compute_summary","source_collection":"logs","target_metric":"total_ml","operation":"sum"},{"type":"SpeakText","id":"speak_ok","template":"Logged {{ml}} ml. Total {{total_ml}} ml."}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}},{"id":"gr_local","description":"Local only","check":{"type":"RequireLocalStorageOnly"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_total","label":"Today","value_key":"total_ml","unit":"ml"},{"type":"ProgressBar","id":"p_goal","label":"Daily Goal","value_key":"total_ml","goal":2000.0,"unit":"ml","accent_hex":"#0284C7"},{"type":"Form","id":"f_log","title":"Add Water","submit_action_id":"append_entry","children":[{"type":"Slider","id":"s_ml","label":"Amount","field":"ml","min":50.0,"max":1000.0,"step":50.0,"value":250.0,"unit":"ml"},{"type":"Button","id":"btn_save","label":"Save","action_id":"append_entry","style":"primary"}]}]},"created_by_model":"lfm3-1.7b-gsq-1gb","kv_precision":"RotatedQ4_0"}"##;
@@ -58,8 +68,8 @@ pub enum ResidencyPolicy {
     /// <= 4 GB RAM devices: keep verified paths on disk and swap router/builder
     /// engines cleanly with `advise_release_weight_pages()` between phases.
     SingleResidentSwap,
-    /// Devices with 6 GB or more RAM: keep FunctionGemma 270M loaded (`4096` ctx, `RotatedQ4_0`)
-    /// and lazily load/retain LFM3-1.7B GSQ-RCO (`RotatedQ4_0`).
+    /// Devices with 6 GB or more RAM: keep FunctionGemma 270M loaded (`4096` ctx, `Q8_0` KV)
+    /// and lazily load/retain LFM3-1.7B GSQ-RCO (`RotatedQ4_0` KV).
     DualResident,
 }
 
@@ -597,6 +607,17 @@ impl MobileNeuralRuntime {
                     Some(format!(
                         "FunctionGemma hallucinated pair_lan_node without LAN/URL intent (raw: {full_output})"
                     ))
+                } else if matches!(
+                    cmd.tool,
+                    MobileToolName::EditMicroApp
+                        | MobileToolName::RollbackMicroApp
+                        | MobileToolName::RunMicroAppAction
+                ) && installed_app_ids.is_empty()
+                {
+                    Some(format!(
+                        "FunctionGemma selected {} with no installed micro-apps (raw: {full_output})",
+                        cmd.tool.as_str()
+                    ))
                 } else if cmd.tool == MobileToolName::RunMicroAppAction
                     && cmd
                         .arguments
@@ -628,13 +649,14 @@ impl MobileNeuralRuntime {
                     fb.telemetry.decode_tps = stream_res.decode_tps;
                     return Ok(fb);
                 }
+                let router_kv_label = format!("{:?}", engine.kv_stats().precision);
                 // Fill contextual `app_id` if FunctionGemma omitted it on an active app command.
                 fill_contextual_app_id(&mut cmd, active_app_id, installed_app_ids);
                 let telemetry = NeuralTelemetry {
                     inference_mode: InferenceMode::NeuralLive,
                     model_id: model_label,
                     compute_backend: backend_label,
-                    kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    kv_precision: router_kv_label,
                     prompt_tokens: stream_res.prompt_tokens,
                     reused_prefix_tokens: reused_prefix,
                     generated_tokens: stream_res.token_ids.len(),
@@ -985,12 +1007,9 @@ impl MobileNeuralRuntime {
             }
             self.builder_grammar_vocab = None;
         }
-        let engine = NativeGemma3Engine::load_with_kv(
-            &path,
-            ROUTER_MAX_CONTEXT,
-            Some(KvPrecision::RotatedQ4_0),
-        )
-        .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?;
+        let engine =
+            NativeGemma3Engine::load_with_kv(&path, ROUTER_MAX_CONTEXT, Some(ROUTER_KV_PRECISION))
+                .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?;
         self.router_engine = Some(engine);
         Ok(())
     }
