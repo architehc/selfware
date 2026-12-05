@@ -717,7 +717,8 @@ fn suffix_index_excludes_hard_links_but_an_exact_citation_remains_readable() {
 
     let mut exact = CitationResolver::with_policy(&ws, &policy);
     let report = exact.verify_text("`outside_marker` (`src/hard_alias.rs:1`)", ANSWER_SOURCE);
-    assert_eq!((report.total, report.verified), (1, 1), "{report:?}");
+    assert_eq!((report.total, report.verified), (1, 0), "{report:?}");
+    assert_eq!(report.unverifiable, 1, "{report:?}");
 }
 
 #[test]

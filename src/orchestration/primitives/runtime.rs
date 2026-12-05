@@ -711,7 +711,8 @@ async fn run_worker(
                 .saturating_mul(RESPONSE_BYTES_PER_TOKEN)
                 .max(MIN_RESPONSE_BYTES),
         )
-        .thinking_off();
+        .thinking_off()
+        .degrade_on_prompt_floor_violation();
     match client.side_chat(job.messages, spec).await {
         Ok(response) => {
             // ChatResponse does not expose the ledger's field-level coverage.

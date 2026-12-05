@@ -35,6 +35,7 @@ const TOKENS_PER_LINE: usize = 10;
 enum ProjectionClass {
     Lite,
     Compact,
+    Verbatim,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -262,10 +263,8 @@ impl ContextComposer {
     /// fallback because its source file could not be read.
     pub fn estimate_tokens_with_fallback(&self) -> (usize, bool) {
         if matches!(self.mode, ContextMode::Map) {
-            return (
-                super::map::build_map(&self.graph, &self.root).map_tokens,
-                false,
-            );
+            let map = super::map::build_map(&self.graph, &self.root);
+            return (map.map_tokens, map.had_unreadable_nodes);
         }
         let mut total = 0usize;
         let mut used_fallback = false;
@@ -306,10 +305,8 @@ impl ContextComposer {
             (!nodes.is_empty()).then(|| {
                 let (tokens, used_fallback) =
                     if matches!(self.mode, ContextMode::Map) && layer == NodeLayer::Code {
-                        (
-                            super::map::build_map(&self.graph, &self.root).map_tokens,
-                            false,
-                        )
+                        let map = super::map::build_map(&self.graph, &self.root);
+                        (map.map_tokens, map.had_unreadable_nodes)
                     } else {
                         let mut total = 0usize;
                         let mut fallback = false;
@@ -372,7 +369,7 @@ impl ContextComposer {
         let (estimated_tokens, used_fallback) = self.estimate_tokens_with_fallback();
         if matches!(self.mode, ContextMode::Map) {
             production.tokens = estimated_tokens;
-            production.used_fallback = false;
+            production.used_fallback = used_fallback;
         }
 
         ContextSummary {
@@ -407,7 +404,8 @@ impl ContextComposer {
     /// consulted when a node's source file cannot be read — the same
     /// fallback-only role they play in `context_fit::TierMeasurer`.
     fn projected_tokens_with_fallback(&self, node: &Node, mode: &ContextMode) -> (usize, bool) {
-        let total = estimate_node_tokens(node.tokens, node.lines);
+        let (total, zero_tokens_fallback) =
+            estimate_node_tokens_with_fallback(node.tokens, node.lines);
         let code_tokens = total.saturating_sub(node.inline_test_tokens);
         match mode {
             // Map: a compiled component-index artifact, not a per-node projection.
@@ -418,7 +416,9 @@ impl ContextComposer {
             // Custom selections also load at skeleton detail, so they cost the
             // same. Exception: non-.rs sources have no skeleton and ship verbatim
             // in both modes (see envelope.rs), so they cost their full content
-            // here too — the estimate must match what the envelope ships.
+            // here too — measured from disk when readable, falling back to
+            // scan-time `code_tokens` with `used_fallback = true` when unreadable
+            // or when `node.tokens == 0`.
             ContextMode::Lite | ContextMode::Custom => {
                 if node
                     .path
@@ -432,7 +432,12 @@ impl ContextComposer {
                         (code_tokens as f64 * SIGNATURE_FRACTION).round() as usize,
                     )
                 } else {
-                    (code_tokens, false)
+                    self.measured_or_fallback(
+                        node,
+                        ProjectionClass::Verbatim,
+                        |_, src| estimate_content_tokens(src),
+                        code_tokens,
+                    )
                 }
             }
             // Compact: full code with comments stripped, for smaller models.
@@ -442,8 +447,8 @@ impl ContextComposer {
                 |_, src| estimate_content_tokens(&reduce_source(src)),
                 (code_tokens as f64 * COMMENT_STRIPPED_FRACTION).round() as usize,
             ),
-            ContextMode::Full => (code_tokens, false),
-            _ => (total, false),
+            ContextMode::Full => (code_tokens, zero_tokens_fallback),
+            _ => (total, zero_tokens_fallback),
         }
     }
 
@@ -489,14 +494,15 @@ impl ContextComposer {
     }
 }
 
-fn estimate_node_tokens(tokens: usize, lines: usize) -> usize {
+fn estimate_node_tokens_with_fallback(tokens: usize, lines: usize) -> (usize, bool) {
     if tokens > 0 {
-        tokens
+        (tokens, false)
     } else {
         // Per-node fallback for nodes the scan could not measure: a
         // lines-times-factor estimate, floor 1 so included content never
-        // estimates to zero.
-        (lines * TOKENS_PER_LINE).max(1)
+        // estimates to zero, with `used_fallback = true` so `fits_context_window`
+        // never treats the heuristic as a measured total.
+        ((lines * TOKENS_PER_LINE).max(1), true)
     }
 }
 

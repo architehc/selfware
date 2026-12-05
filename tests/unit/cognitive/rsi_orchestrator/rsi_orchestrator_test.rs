@@ -1458,3 +1458,82 @@ async fn test_merge_sandbox_rejects_in_sandbox_symlink_to_git_config() {
         "rejected symlinked sandbox source must not be written into project root"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_merge_sandbox_rolls_back_earlier_files_when_later_write_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    let _state = crate::test_support::CwdGuard::hold();
+    crate::safety::killswitch::reset_in_process();
+
+    let dir = create_rsi_fixture_project_with_lib("pub fn original_lib() -> usize { 10 }\n");
+    let project_root = dir.path().to_path_buf();
+    let ro_dir = project_root.join("src/readonly_sub");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("locked.rs"), "pub fn locked() -> usize { 1 }\n").unwrap();
+
+    let state_path = project_root.join(".selfware/rsi_state.json");
+    let history_path = project_root.join(".selfware/history.json");
+    let orch = RSIOrchestrator::with_paths(project_root.clone(), state_path, history_path);
+
+    let sandbox = orch.edit_orchestrator.create_sandbox().unwrap();
+    // Sandbox updates existing src/lib.rs, creates src/new_dir/added.rs, and updates src/readonly_sub/locked.rs.
+    fs::write(
+        sandbox.work_dir().join("src/lib.rs"),
+        "pub fn mutated_lib() -> usize { 99 }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(sandbox.work_dir().join("src/new_dir")).unwrap();
+    fs::write(
+        sandbox.work_dir().join("src/new_dir/added.rs"),
+        "pub fn added() -> usize { 2 }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(sandbox.work_dir().join("src/readonly_sub")).unwrap();
+    fs::write(
+        sandbox.work_dir().join("src/readonly_sub/locked.rs"),
+        "pub fn locked() -> usize { 99 }\n",
+    )
+    .unwrap();
+
+    // Make destination `src/readonly_sub` read-only (0o555) so Phase 1 inspection succeeds,
+    // files 1 and 2 write to disk, and file 3 (`locked.rs` atomic temp write) fails mid-loop!
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let applied = crate::cognitive::self_edit::AppliedMutation {
+        edited_files: vec![
+            "src/lib.rs".to_string(),
+            "src/new_dir/added.rs".to_string(),
+            "src/readonly_sub/locked.rs".to_string(),
+        ],
+        summary: "transactional merge rollback test".to_string(),
+    };
+
+    let merge_res = orch.merge_sandbox(sandbox, &applied).await;
+    // Restore permissions before assertions so tempdir cleanup always succeeds.
+    let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+
+    assert!(
+        merge_res.is_err(),
+        "merge_sandbox must fail when 3rd file destination directory is read-only"
+    );
+    assert_eq!(
+        fs::read_to_string(project_root.join("src/lib.rs")).unwrap(),
+        "pub fn original_lib() -> usize { 10 }\n",
+        "pre-existing src/lib.rs must be rolled back to its exact original bytes"
+    );
+    assert!(
+        !project_root.join("src/new_dir/added.rs").exists(),
+        "newly created src/new_dir/added.rs must be removed on rollback"
+    );
+    assert!(
+        !project_root.join("src/new_dir").exists(),
+        "newly created parent directory src/new_dir must be removed on rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(ro_dir.join("locked.rs")).unwrap(),
+        "pub fn locked() -> usize { 1 }\n"
+    );
+}

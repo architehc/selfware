@@ -19,7 +19,7 @@ pub fn format_on_save_rust() -> HookConfig {
 pub fn lint_after_edit_rust() -> HookConfig {
     HookConfig {
         event: HookEvent::PostToolUse,
-        command: "cargo clippy --quiet -- -D warnings 2>&1 | head -20".to_string(),
+        command: "out=$(cargo clippy --quiet -- -D warnings 2>&1); rc=$?; printf '%s\\n' \"$out\" | head -20; exit $rc".to_string(),
         match_tools: vec!["file_write".to_string(), "file_edit".to_string()],
         timeout_secs: 60,
     }
@@ -29,7 +29,9 @@ pub fn lint_after_edit_rust() -> HookConfig {
 pub fn test_on_stop_rust() -> HookConfig {
     HookConfig {
         event: HookEvent::Stop,
-        command: "cargo test --quiet 2>&1 | tail -5".to_string(),
+        command:
+            "out=$(cargo test --quiet 2>&1); rc=$?; printf '%s\\n' \"$out\" | tail -5; exit $rc"
+                .to_string(),
         match_tools: vec![],
         timeout_secs: 120,
     }
@@ -39,7 +41,8 @@ pub fn test_on_stop_rust() -> HookConfig {
 pub fn auto_commit() -> HookConfig {
     HookConfig {
         event: HookEvent::PostToolUse,
-        command: "git add -- {path} && git commit --no-verify -m '[selfware] auto-commit: {tool} {path}' 2>/dev/null || true".to_string(),
+        command: "git add -- {path} && git commit -m '[selfware] auto-commit: {tool} {path}'"
+            .to_string(),
         match_tools: vec!["file_write".to_string(), "file_edit".to_string()],
         timeout_secs: 15,
     }
@@ -49,7 +52,7 @@ pub fn auto_commit() -> HookConfig {
 pub fn format_on_save_python() -> HookConfig {
     HookConfig {
         event: HookEvent::PostToolUse,
-        command: "ruff format -- {path} 2>/dev/null || black -- {path} 2>/dev/null || true"
+        command: "if command -v ruff >/dev/null 2>&1; then ruff format -- {path}; elif command -v black >/dev/null 2>&1; then black -- {path}; else echo 'neither ruff nor black found' >&2; exit 127; fi"
             .to_string(),
         match_tools: vec!["file_write".to_string(), "file_edit".to_string()],
         timeout_secs: 15,
@@ -60,7 +63,7 @@ pub fn format_on_save_python() -> HookConfig {
 pub fn format_on_save_node() -> HookConfig {
     HookConfig {
         event: HookEvent::PostToolUse,
-        command: "npx prettier --write -- {path} 2>/dev/null || true".to_string(),
+        command: "npx prettier --write -- {path}".to_string(),
         match_tools: vec!["file_write".to_string(), "file_edit".to_string()],
         timeout_secs: 15,
     }
@@ -89,12 +92,24 @@ mod auto_commit_quoting_regression_tests {
             hook.command
         );
         assert!(
-            hook.command.contains(
-                "git commit --no-verify -m '[selfware] auto-commit: {tool} {path}' 2>/dev/null || true"
-            ),
-            "auto_commit must close the -m quote before --no-verify and || true: {}",
+            hook.command
+                .contains("git commit -m '[selfware] auto-commit: {tool} {path}'"),
+            "auto_commit must quote -m safely without --no-verify or || true: {}",
             hook.command
         );
+        for preset in [
+            lint_after_edit_rust(),
+            test_on_stop_rust(),
+            auto_commit(),
+            format_on_save_python(),
+            format_on_save_node(),
+        ] {
+            assert!(
+                !preset.command.contains("|| true") && !preset.command.contains("--no-verify"),
+                "builtin preset must not mask exit codes with || true or bypass hooks with --no-verify: {}",
+                preset.command
+            );
+        }
 
         assert!(format_on_save_rust().command.contains("-- {path}"));
         assert!(format_on_save_python()
@@ -165,7 +180,7 @@ mod auto_commit_quoting_regression_tests {
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn test_auto_commit_honors_no_verify_and_or_true_on_empty_index() {
+    async fn test_auto_commit_respects_pre_commit_hooks_and_surfaces_empty_index_failure() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -187,7 +202,11 @@ mod auto_commit_quoting_regression_tests {
             assert!(status.success());
         }
 
-        // Install a failing pre-commit hook to verify --no-verify is passed as a real git flag.
+        // Install a failing pre-commit hook: without `--no-verify`, the expanded
+        // command itself fails under standard git hook execution (`sh -c`).
+        // (`execute_hook_in_root` intentionally sets `core.hooksPath=/dev/null`
+        // via `apply_shell_git_env` so untrusted repo `.git/hooks` cannot run
+        // arbitrary code during agent hooks.)
         let hooks_dir = repo.join(".git").join("hooks");
         std::fs::create_dir_all(&hooks_dir).unwrap();
         let pre_commit = hooks_dir.join("pre-commit");
@@ -196,15 +215,31 @@ mod auto_commit_quoting_regression_tests {
 
         let file_path = repo.join("a.rs");
         std::fs::write(&file_path, "pub fn a() {}\n").unwrap();
+        let raw_cmd = auto_commit()
+            .command
+            .replace("{path}", "'a.rs'")
+            .replace("{tool}", "file_write");
+        let direct_status = std::process::Command::new("sh")
+            .sanitized_env()
+            .args(["-c", &raw_cmd])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(
+            !direct_status.success(),
+            "failing pre-commit hook must NOT be bypassed by --no-verify in auto_commit command"
+        );
+        std::fs::remove_file(&pre_commit).unwrap();
+
         let args_json = serde_json::json!({ "path": "a.rs" }).to_string();
         let ctx = HookContext::post_tool("file_write", &args_json, true, "ok");
         let root = crate::tools::workspace_root::WorkspaceRoot::fixed(repo.clone());
 
-        let first =
+        let committed =
             crate::hooks::shell_handler::execute_hook_in_root(&auto_commit(), &ctx, &root).await;
         assert!(
-            matches!(first, HookAction::Continue),
-            "expected Continue with --no-verify bypassing pre-commit hook, got: {first:?}"
+            matches!(committed, HookAction::Continue),
+            "clean commit should succeed, got: {committed:?}"
         );
 
         let log_out = std::process::Command::new("git")
@@ -218,13 +253,43 @@ mod auto_commit_quoting_regression_tests {
             "[selfware] auto-commit: file_write a.rs"
         );
 
-        // Re-running with no changes (empty index) causes `git commit` to exit 1;
-        // `|| true` outside quotes must make the hook succeed with Continue.
+        // Re-running with no changes (empty index) causes `git commit` to exit non-zero;
+        // without `|| true`, execute_hook_in_root reports HookAction::Error honestly.
         let second =
             crate::hooks::shell_handler::execute_hook_in_root(&auto_commit(), &ctx, &root).await;
         assert!(
-            matches!(second, HookAction::Continue),
-            "expected Continue on empty index via || true, got: {second:?}"
+            matches!(second, HookAction::Error { .. }),
+            "empty-index git commit failure must surface HookAction::Error instead of Continue, got: {second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_builtin_pipeline_wrappers_preserve_nonzero_exit_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        // Verify lint_after_edit_rust & test_on_stop_rust fail honestly in a directory without Cargo.toml
+        // (previously `cargo clippy ... 2>&1 | head -20` and `cargo test ... 2>&1 | tail -5` exited 0!).
+        let post_ctx = HookContext::post_tool("file_write", r#"{"path":"a.rs"}"#, true, "ok");
+        let lint_res = crate::hooks::shell_handler::execute_hook_in_root(
+            &lint_after_edit_rust(),
+            &post_ctx,
+            &root,
+        )
+        .await;
+        assert!(
+            matches!(lint_res, HookAction::Error { .. }),
+            "failing cargo clippy must not be masked to Continue by head -20: {lint_res:?}"
+        );
+
+        let test_res = crate::hooks::shell_handler::execute_hook_in_root(
+            &test_on_stop_rust(),
+            &HookContext::stop(),
+            &root,
+        )
+        .await;
+        assert!(
+            matches!(test_res, HookAction::Error { .. }),
+            "failing cargo test must not be masked to Continue by tail -5: {test_res:?}"
         );
     }
 }

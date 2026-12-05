@@ -1097,3 +1097,30 @@ fn write_commit_message_file_sets_0600_permissions() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(mode, 0o600, "expected 0600 permissions, got {:o}", mode);
 }
+
+#[tokio::test]
+async fn git_diff_rejects_private_discovery_single_file_and_directory_diff() {
+    let iso = isolated_git_repo();
+    let dir = iso.1.path();
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(dir.join(".claude/secret.txt"), "secret-v1\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["add", "-f", ".claude/secret.txt"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(dir.join(".claude/secret.txt"), "secret-v2\n").unwrap();
+
+    // 1. Single-file diff on `.claude/secret.txt` is refused.
+    assert!(GitDiff::new()
+        .execute(serde_json::json!({"path": dir.join(".claude/secret.txt").to_string_lossy()}))
+        .await
+        .is_err());
+
+    // 2. Directory diff on repo root is also refused when `.claude/secret.txt` is tracked.
+    assert!(GitDiff::new()
+        .execute(serde_json::json!({"path": dir.to_string_lossy()}))
+        .await
+        .is_err());
+}

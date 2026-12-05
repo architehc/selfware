@@ -1512,7 +1512,8 @@ fn metal_range_within_single_chunk(
 /// format compiled for `gpu`, and is addressable in a single GPU buffer slice.
 #[inline]
 fn gpu_matrix_eligible(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
-    if !gpu.supports_qtype(mat.qtype)
+    if gpu.has_runtime_fallback()
+        || !gpu.supports_qtype(mat.qtype)
         || mat.out_rows.saturating_mul(mat.in_cols) < GPU_MIN_MATVEC_OPS
     {
         return false;
@@ -1951,6 +1952,7 @@ pub struct NativeInkling2Engine {
     /// `true` iff `self.gpu` is `Some` AND at least one loaded projection
     /// passes GPU dispatch eligibility (ensuring honest `compute_backend()`).
     has_gpu_eligible_projection: bool,
+    gpu_runtime_fallback: AtomicBool,
     model_id: String,
     config: Inkling2Config,
     tokenizer: GgufTokenizer,
@@ -2609,6 +2611,7 @@ impl NativeInkling2Engine {
             gpu,
             gguf,
             has_gpu_eligible_projection,
+            gpu_runtime_fallback: AtomicBool::new(false),
             model_id: resolved_model_id,
             config,
             tokenizer,
@@ -2651,9 +2654,14 @@ impl NativeInkling2Engine {
     /// a GPU executor is open AND at least one loaded projection passes GPU
     /// dispatch eligibility; otherwise honestly reports [`ComputeBackendKind::CpuSimd`].
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         if self.has_gpu_eligible_projection {
             if let Some(gpu) = self.gpu.as_ref() {
-                return gpu.kind();
+                if !gpu.has_runtime_fallback() {
+                    return gpu.kind();
+                }
             }
         }
         ComputeBackendKind::CpuSimd
@@ -3247,6 +3255,9 @@ impl NativeInkling2Engine {
                 ) {
                     Ok(()) => gpu_out_done = true,
                     Err(err) => {
+                        gpu.latch_runtime_fallback();
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        self.has_gpu_eligible_projection = false;
                         tracing::warn!(
                             error = %err,
                             "Inkling-2 GPU output.weight dispatch failed; falling back to CPU"
@@ -3511,6 +3522,9 @@ impl NativeInkling2Engine {
                 ) {
                     Ok(()) => gpu_out_done = true,
                     Err(err) => {
+                        gpu.latch_runtime_fallback();
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        self.has_gpu_eligible_projection = false;
                         tracing::warn!(
                             error = %err,
                             "Inkling-2 GPU output.weight dispatch failed during batched prefill; falling back to CPU"
@@ -3941,6 +3955,11 @@ impl NativeInkling2Engine {
                         Ok(())
                     })();
                     if let Err(err) = metal_res {
+                        if let Some(gpu) = &self.gpu {
+                            gpu.latch_runtime_fallback();
+                        }
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        self.has_gpu_eligible_projection = false;
                         tracing::warn!(
                             error = %err,
                             layer = ip,
@@ -4768,6 +4787,9 @@ impl NativeInkling2Engine {
                     n_jobs += 1;
                 }
                 if let Err(err) = gpu.matvec_quant_batch(&mut jobs[..n_jobs]) {
+                    gpu.latch_runtime_fallback();
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.has_gpu_eligible_projection = false;
                     tracing::warn!(
                         error = %err,
                         layer = ip,
@@ -5044,6 +5066,9 @@ impl NativeInkling2Engine {
             ) {
                 Ok(()) => gpu_wo_done = true,
                 Err(err) => {
+                    gpu.latch_runtime_fallback();
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.has_gpu_eligible_projection = false;
                     tracing::warn!(
                         error = %err,
                         layer = ip,
@@ -5157,6 +5182,9 @@ impl NativeInkling2Engine {
             ) {
                 Ok(()) => gpu_router_done = true,
                 Err(err) => {
+                    gpu.latch_runtime_fallback();
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.has_gpu_eligible_projection = false;
                     tracing::warn!(
                         error = %err,
                         layer = ip,
@@ -5370,6 +5398,7 @@ fn execute_moe_token(
                         shared_expert_handled = shexp_fused;
                     }
                     Err(err) => {
+                        g.latch_runtime_fallback();
                         tracing::warn!(
                             error = %err,
                             layer = layer_idx,
@@ -5439,6 +5468,7 @@ fn execute_moe_token(
                     }
                 }
                 if let Err(err) = g.matvec_quant_batch(&mut jobs) {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         layer = layer_idx,
@@ -5531,6 +5561,7 @@ fn execute_moe_token(
                     }
                 }
                 if let Err(err) = g.matvec_quant_batch(&mut jobs) {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         layer = layer_idx,
@@ -5799,6 +5830,7 @@ fn dispatch_matvec_batch(
             match metal_res {
                 Ok(()) => return Ok(()),
                 Err(err) => {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         qtype = %mat.qtype.name(),
@@ -5826,6 +5858,7 @@ fn dispatch_matvec_batch(
             match g.matvec_quant_batch(&mut jobs) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         backend = %g.kind(),

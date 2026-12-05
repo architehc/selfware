@@ -254,7 +254,7 @@ pub struct SwlRuntime {
     workflow_name: Option<String>,
     /// Gates every workflow-step tool call the same way the CLI/TUI agent
     /// loop and MCP server do. See `execute_tool_call`.
-    safety: crate::safety::SafetyChecker,
+    safety: Arc<crate::safety::SafetyChecker>,
     /// Optional guardrail enforcer shared with `GuardedSwlRuntime` (or created per
     /// workflow run by `SwlRuntime::execute_workflow`) so every checkpoint runs.
     pub(crate) enforcer: Option<Arc<Mutex<crate::swl::guardrails::GuardrailEnforcer>>>,
@@ -388,7 +388,7 @@ impl SwlRuntime {
             last_workflow_duration_ms: AtomicU64::new(0),
             max_tool_iterations,
             workflow_name: None,
-            safety: crate::safety::SafetyChecker::new(&safety_config),
+            safety: Arc::new(crate::safety::SafetyChecker::new(&safety_config)),
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
@@ -402,7 +402,7 @@ impl SwlRuntime {
     /// Create a new runtime with a custom tool registry
     pub fn with_tool_registry(client: Arc<ApiClient>, tool_registry: Arc<ToolRegistry>) -> Self {
         let max_tool_iterations = resolve_swl_tool_iterations(&client.config().agent);
-        let safety_checker = crate::safety::SafetyChecker::new(&client.config().safety);
+        let safety_checker = Arc::new(crate::safety::SafetyChecker::new(&client.config().safety));
         Self {
             client,
             tool_registry,
@@ -440,7 +440,7 @@ impl SwlRuntime {
             last_workflow_duration_ms: AtomicU64::new(0),
             max_tool_iterations,
             workflow_name: None,
-            safety: crate::safety::SafetyChecker::new(&config.safety),
+            safety: Arc::new(crate::safety::SafetyChecker::new(&config.safety)),
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
@@ -473,7 +473,7 @@ impl SwlRuntime {
             last_workflow_duration_ms: AtomicU64::new(0),
             max_tool_iterations,
             workflow_name: Some(workflow_name.to_string()),
-            safety: crate::safety::SafetyChecker::new(&safety_config),
+            safety: Arc::new(crate::safety::SafetyChecker::new(&safety_config)),
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
@@ -2360,11 +2360,8 @@ Wait for tool results before proceeding. When done, respond with plain text only
                 enforcer.check(GuardrailType::PostTool, &post_ctx).await?
             };
             if summary.should_block() {
-                return Err(anyhow::Error::new(SafetyError::BlockedCommand {
-                    command: format!(
-                        "Tool '{}' output blocked by post-tool guardrails",
-                        tool_call.function.name
-                    ),
+                return Err(anyhow::Error::new(SafetyError::PostToolOutputWithheld {
+                    tool: tool_call.function.name.clone(),
                     reason: format!("{} violation(s)", summary.blocking_violations().len()),
                 }));
             }
@@ -2385,12 +2382,13 @@ Wait for tool results before proceeding. When done, respond with plain text only
             for def in &wf_post_guards {
                 let summary = self.check_single_tool_guard(def, &post_ctx).await;
                 if summary.should_block() {
-                    return Err(anyhow::Error::new(SafetyError::BlockedCommand {
-                        command: format!(
-                            "Tool '{}' output blocked by post-tool step guard '{}'",
-                            tool_call.function.name, def.name
+                    return Err(anyhow::Error::new(SafetyError::PostToolOutputWithheld {
+                        tool: tool_call.function.name.clone(),
+                        reason: format!(
+                            "step guard '{}' ({} violation(s))",
+                            def.name,
+                            summary.blocking_violations().len()
                         ),
-                        reason: format!("{} violation(s)", summary.blocking_violations().len()),
                     }));
                 }
             }
@@ -2404,12 +2402,13 @@ Wait for tool results before proceeding. When done, respond with plain text only
             }
             let summary = self.check_single_tool_guard(def, &post_ctx).await;
             if summary.should_block() {
-                return Err(anyhow::Error::new(SafetyError::BlockedCommand {
-                    command: format!(
-                        "Tool '{}' output blocked by post-tool step guard '{}'",
-                        tool_call.function.name, def.name
+                return Err(anyhow::Error::new(SafetyError::PostToolOutputWithheld {
+                    tool: tool_call.function.name.clone(),
+                    reason: format!(
+                        "step guard '{}' ({} violation(s))",
+                        def.name,
+                        summary.blocking_violations().len()
                     ),
-                    reason: format!("{} violation(s)", summary.blocking_violations().len()),
                 }));
             }
         }
@@ -2558,7 +2557,7 @@ impl Clone for SwlRuntime {
             ),
             max_tool_iterations: self.max_tool_iterations,
             workflow_name: self.workflow_name.clone(),
-            safety: crate::safety::SafetyChecker::new(&self.safety.config),
+            safety: Arc::clone(&self.safety),
             enforcer: self.enforcer.as_ref().map(Arc::clone),
             workflow_tool_guards: Arc::clone(&self.workflow_tool_guards),
             workflow_tool_tracker: Arc::clone(&self.workflow_tool_tracker),

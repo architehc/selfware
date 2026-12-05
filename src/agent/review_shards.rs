@@ -187,7 +187,7 @@ pub(crate) fn effective_shard_tokens(
         .saturating_sub(SHARD_PROMPT_RESERVE)
         .saturating_mul(9)
         / 10;
-    configured.min(room).max(MIN_SHARD_TOKENS)
+    configured.min(room)
 }
 
 /// Spread a small scope over the available parallelism: a scope that fits
@@ -735,7 +735,7 @@ pub(crate) enum QuoteVerdict {
     Verified,
     /// The quote is at another line of the slice; the citation is corrected.
     Relocated(usize),
-    Unverified(&'static str),
+    Unverified(std::borrow::Cow<'static, str>),
 }
 
 /// Check `quote` against `lines` (`(line number, text)` of the delivered
@@ -743,7 +743,7 @@ pub(crate) enum QuoteVerdict {
 pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) -> QuoteVerdict {
     let q = quote_lines(quote);
     if q.is_empty() {
-        return QuoteVerdict::Unverified("no usable evidence quote");
+        return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed("no usable evidence quote"));
     }
     let norm: Vec<(usize, String)> = lines.iter().map(|(n, t)| (*n, normalize(t))).collect();
     let matches_at = |idx: usize| -> bool {
@@ -763,7 +763,9 @@ pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) 
     };
     let candidates: Vec<usize> = (0..norm.len()).filter(|&i| matches_at(i)).collect();
     if candidates.is_empty() {
-        return QuoteVerdict::Unverified("evidence quote not found in the lines read");
+        return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(
+            "evidence quote not found in the lines read",
+        ));
     }
     let nearest = candidates
         .iter()
@@ -779,10 +781,16 @@ pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) 
     let spans_cited = at <= line && line < at + q.len() && norm.iter().any(|&(n, _)| n == line);
     if distance == 0 || spans_cited {
         QuoteVerdict::Verified
-    } else if distance <= RELOCATE_MAX_DISTANCE || candidates.len() == 1 {
+    } else if distance <= RELOCATE_MAX_DISTANCE {
         QuoteVerdict::Relocated(at)
+    } else if candidates.len() == 1 {
+        QuoteVerdict::Unverified(std::borrow::Cow::Owned(format!(
+            "evidence quote matched only at line {at} ({distance} lines from claimed line {line}, max {RELOCATE_MAX_DISTANCE})"
+        )))
     } else {
-        QuoteVerdict::Unverified("evidence quote is far from the cited line and not unique")
+        QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(
+            "evidence quote is far from the cited line and not unique",
+        ))
     }
 }
 
@@ -1286,6 +1294,20 @@ impl Agent {
             self.config.context_length,
             cfg.shard_max_tokens,
         );
+        if budget < MIN_SHARD_TOKENS {
+            let mut report = ShardRunReport {
+                files_targeted: targets.len(),
+                stopped: Some(format!(
+                    "not started: context_length={} leaves {} shard tokens (< {} minimum)",
+                    self.config.context_length, budget, MIN_SHARD_TOKENS
+                )),
+                ..Default::default()
+            };
+            report.render_line();
+            self.review_shard_progress("review_shards_done", &report.line);
+            self.with_review_session(|s| s.set_shard_report(report));
+            return;
+        }
         let gov = self.governor.stats();
         let parallelism = cfg
             .shard_parallelism

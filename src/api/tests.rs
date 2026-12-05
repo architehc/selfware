@@ -6222,7 +6222,7 @@ async fn side_chat_response_byte_limit_rejects_oversized_unterminated_sse() {
 }
 
 #[tokio::test]
-async fn side_chat_ngrok_503_is_retried_once_with_reduced_budget_then_typed() {
+async fn side_chat_ngrok_503_is_retried_once_at_exact_caller_budget_then_typed() {
     use crate::testing::mock_api::MockLlmServer;
     let server = MockLlmServer::builder()
         .with_error(503, NGROK_3004_BODY)
@@ -6251,14 +6251,16 @@ async fn side_chat_ngrok_503_is_retried_once_with_reduced_budget_then_typed() {
     assert_eq!(
         bodies.len(),
         2,
-        "one attempt plus ONE reduced-budget retry, not max_retries identical re-sends"
+        "one attempt plus ONE retry, not max_retries identical re-sends"
     );
     let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
     let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
     assert_eq!(first["max_tokens"], 8192);
+    // Rule 2 update (Slice 7 Issue 4): gateway-timeout retry must preserve the
+    // caller's configured SideCall max_tokens instead of silently halving it.
     assert_eq!(
-        second["max_tokens"], 4096,
-        "the retry must carry a reduced budget"
+        second["max_tokens"], 8192,
+        "the retry must preserve the caller's exact max_tokens budget"
     );
     server.stop().await;
 }
@@ -7704,4 +7706,226 @@ async fn layer1_guard_thinking_disabled_never_mutates_system_prompt_prefix_bytes
         &wire_sys.as_bytes()[..original_system_prompt.len()],
         original_system_prompt.as_bytes()
     );
+}
+
+#[test]
+fn canonicalize_system_messages_preserves_multimodal_image_blocks() {
+    use crate::api::types::{ContentBlock, ImageUrl, MessageContent};
+
+    let mut sys_multimodal = Message::system("");
+    sys_multimodal.content = MessageContent::Blocks(vec![
+        ContentBlock::Text {
+            text: "Reference architecture diagram:".to_string(),
+        },
+        ContentBlock::ImageUrl {
+            image_url: ImageUrl {
+                url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==".to_string(),
+                detail: Some("high".to_string()),
+            },
+        },
+    ]);
+
+    let prepared = prepare_request_messages_for(
+        vec![sys_multimodal, Message::user("explain diagram")],
+        ThinkingMode::Disabled,
+        "http://127.0.0.1:8080/v1",
+        "vision-model",
+        false,
+        false,
+    );
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[0].role, "system");
+    match &prepared[0].content {
+        MessageContent::Blocks(blocks) => {
+            assert!(
+                blocks.iter().any(|b| matches!(b, ContentBlock::ImageUrl { image_url } if image_url.url.starts_with("data:image/png;base64,"))),
+                "canonicalized system message must retain ImageUrl block: {blocks:?}"
+            );
+            assert!(
+                blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("Reference architecture diagram:"))),
+                "canonicalized system message must retain original text block: {blocks:?}"
+            );
+        }
+        other => panic!("expected MessageContent::Blocks, got {other:?}"),
+    }
+}
+
+#[test]
+fn usage_verifies_prompt_floor_rejects_subset_cached_tokens_double_count() {
+    // OpenAI-style accounting reports cached_tokens as a subset of prompt_tokens
+    // (prompt=3000, cached=2900, completion=10, total=3010). Effective prompt
+    // tokens are 3000, NOT 5900, so a 5000-token floor must fail.
+    let subset_cached = Usage {
+        prompt_tokens: 3_000,
+        completion_tokens: 10,
+        total_tokens: 3_010,
+        prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+            cached_tokens: Some(2_900),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(subset_cached.effective_prompt_tokens_for_floor(), 3_000);
+    assert!(
+        !subset_cached.verifies_prompt_floor(5_000),
+        "subset cached_tokens inside prompt_tokens must not double-count across the floor"
+    );
+
+    // Disjoint cached_tokens accounting (cached > prompt_tokens) still crosses the floor.
+    let disjoint_cached = Usage {
+        prompt_tokens: 300,
+        completion_tokens: 10,
+        total_tokens: 6_310,
+        prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+            cached_tokens: Some(6_000),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(disjoint_cached.effective_prompt_tokens_for_floor(), 6_300);
+    assert!(disjoint_cached.verifies_prompt_floor(5_000));
+}
+
+#[tokio::test]
+async fn prompt_floor_violation_fails_chat_stream_collect_and_side_chat_unless_degraded() {
+    use crate::errors::ApiError;
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("ok".to_string()))
+        .with_usage(52, 10, 62)
+        .build()
+        .await;
+    let config = crate::config::Config {
+        endpoint: format!("{}/v1", server.url()),
+        context_length: 65_536,
+        max_tokens: 4_096,
+        ..Default::default()
+    };
+    let client = ApiClient::new(&config).unwrap();
+    let large_prompt = vec![Message::user(
+        (0..1200)
+            .map(|i| format!("token_segment_{i} "))
+            .collect::<String>(),
+    )];
+
+    // 1. Non-streaming chat fails closed with PromptFloorViolation.
+    let chat_err = client
+        .chat(large_prompt.clone(), None, ThinkingMode::Disabled)
+        .await
+        .expect_err("chat must fail when reported prompt tokens collapse below floor");
+    assert!(
+        matches!(
+            chat_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 52,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation on chat, got: {chat_err:?}"
+    );
+
+    // 2. chat_with_meta_allowing_degraded_floor retains Ok with prompt_floor_verified == Some(false).
+    let (_degraded_resp, degraded_meta) = client
+        .chat_with_meta_allowing_degraded_floor(large_prompt.clone(), None, ThinkingMode::Disabled)
+        .await
+        .expect("explicit degraded-floor opt-in must retain response and metadata");
+    assert_eq!(degraded_meta.prompt_floor_verified, Some(false));
+
+    // 3. StreamingResponse::collect fails closed with PromptFloorViolation.
+    let stream = client
+        .chat_stream(large_prompt.clone(), None, ThinkingMode::Disabled)
+        .await
+        .unwrap();
+    let stream_err = stream
+        .collect()
+        .await
+        .expect_err("StreamingResponse::collect must fail on prompt-floor violation");
+    assert!(
+        matches!(
+            stream_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 52,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation on collect, got: {stream_err:?}"
+    );
+
+    // 4. Default side_chat fails closed, while degrade_on_prompt_floor_violation retains Ok.
+    let side_err = client
+        .side_chat(
+            large_prompt.clone(),
+            client::SideCall::new("done_check").single_attempt(),
+        )
+        .await
+        .expect_err("default side_chat must fail on prompt-floor violation");
+    assert!(
+        side_err.chain().any(|c| matches!(
+            c.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation { .. })
+        )),
+        "expected PromptFloorViolation on side_chat, got: {side_err:?}"
+    );
+
+    let degraded_side = client
+        .side_chat(
+            large_prompt,
+            client::SideCall::new("artifact_primitive")
+                .single_attempt()
+                .degrade_on_prompt_floor_violation(),
+        )
+        .await
+        .expect("artifact_primitive degraded opt-in must retain Ok");
+    assert_eq!(degraded_side.choices[0].message.content.text_all(), "ok");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn chat_response_surfaces_max_tokens_clamped_and_side_call_can_require_unclamped() {
+    use crate::errors::ApiError;
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("bounded".to_string()))
+        .build()
+        .await;
+    let config = crate::config::Config {
+        endpoint: format!("{}/v1", server.url()),
+        context_length: 4_096,
+        max_tokens: 4_096,
+        ..Default::default()
+    };
+    let client = ApiClient::new(&config).unwrap();
+    let resp = client
+        .chat(
+            vec![Message::user("hello clamped budget")],
+            None,
+            ThinkingMode::Disabled,
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.max_tokens_clamped,
+        "ChatResponse must surface max_tokens_clamped when context window reduced max_tokens"
+    );
+    assert!(resp.effective_max_tokens.unwrap() < 4_096);
+
+    let side_err = client
+        .side_chat(
+            vec![Message::user("hello clamped side call")],
+            client::SideCall::new("strict_side_call")
+                .max_tokens(4_096)
+                .require_unclamped_max_tokens(),
+        )
+        .await
+        .expect_err("require_unclamped_max_tokens must reject clamped side call");
+    assert!(
+        matches!(
+            side_err.downcast_ref::<ApiError>(),
+            Some(ApiError::ContextOverflow(_))
+        ),
+        "expected ContextOverflow when require_unclamped_max_tokens fails, got: {side_err:?}"
+    );
+
+    server.stop().await;
 }

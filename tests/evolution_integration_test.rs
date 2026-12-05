@@ -341,7 +341,7 @@ fn test_e2e_full_pipeline_with_mock_llm_response() {
         config_keys: vec![],
     };
 
-    let context = daemon::read_mutation_targets(&targets, &repo);
+    let context = daemon::read_mutation_targets(&targets, &repo, &LlmConfig::default());
     assert!(!context.is_empty());
     assert!(context.contains("src/small.rs"));
     assert!(context.contains("src/medium.rs"));

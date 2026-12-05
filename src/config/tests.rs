@@ -131,6 +131,7 @@ fn test_yolo_file_config_serialization() {
         allow_destructive_shell: true,
         audit_log_path: Some(PathBuf::from("/tmp/audit.log")),
         status_interval: 50,
+        ..Default::default()
     };
     let toml_str = toml::to_string(&config).unwrap();
     assert!(toml_str.contains("enabled = true"));
@@ -254,6 +255,7 @@ fn test_yolo_file_config_clone() {
         allow_destructive_shell: false,
         audit_log_path: Some(PathBuf::from("/tmp/test.log")),
         status_interval: 50,
+        ..Default::default()
     };
     let cloned = config.clone();
     assert_eq!(config.enabled, cloned.enabled);
@@ -364,6 +366,7 @@ fn test_config_full_roundtrip() {
             allow_destructive_shell: false,
             audit_log_path: Some(PathBuf::from("/tmp/audit.log")),
             status_interval: 25,
+            ..Default::default()
         },
         ui: UiConfig {
             theme: "ocean".to_string(),
@@ -2240,6 +2243,9 @@ fn test_yolo_file_config_serialize_roundtrip() {
         max_hours: 6.5,
         allow_git_push: false,
         allow_destructive_shell: true,
+        sandbox: true,
+        sandbox_image: Some("rust:1.85-slim".to_string()),
+        unattended: true,
         audit_log_path: Some(PathBuf::from("/var/log/audit.log")),
         status_interval: 75,
     };
@@ -2250,6 +2256,9 @@ fn test_yolo_file_config_serialize_roundtrip() {
     assert!((parsed.max_hours - 6.5).abs() < f64::EPSILON);
     assert!(!parsed.allow_git_push);
     assert!(parsed.allow_destructive_shell);
+    assert!(parsed.sandbox);
+    assert_eq!(parsed.sandbox_image.as_deref(), Some("rust:1.85-slim"));
+    assert!(parsed.unattended);
     assert_eq!(
         parsed.audit_log_path,
         Some(PathBuf::from("/var/log/audit.log"))

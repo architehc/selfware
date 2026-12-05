@@ -113,25 +113,11 @@ pub fn select_best_verified_card_for_environment(
 
     for &(model_id, card_name) in LOCAL_TIER_PRIORITY {
         if let Some(tier) = env.tiers.iter().find(|t| t.spec.id == model_id) {
-            let disk_ready =
-                tier.cached_on_disk || (tier.readiness.disk_measured && tier.readiness.disk_ok);
+            let disk_ready = tier.readiness.disk_measured && tier.readiness.disk_ok;
             if tier.hardware_fits && disk_ready {
                 if let Some(card) = find_card(card_name) {
                     return card;
                 }
-            }
-        }
-    }
-
-    if !env.disk_measured {
-        if let Some(tier) = env
-            .tiers
-            .iter()
-            .find(|t| t.spec.id == crate::boot::model::SHIPPED_BOOT_MODEL_ID && t.hardware_fits)
-        {
-            let _ = tier;
-            if let Some(card) = find_card("local-bundled") {
-                return card;
             }
         }
     }

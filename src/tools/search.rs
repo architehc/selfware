@@ -177,6 +177,16 @@ impl Tool for GlobFind {
             let mut walk_errors = 0usize;
             let mut first_walk_error: Option<String> = None;
 
+            if crate::safety::source_context::discovery_root_is_private(std::path::Path::new(
+                base_path,
+            )) {
+                walk_errors = 1;
+                first_walk_error = Some(
+                    "glob_find root is inside a private discovery directory and was omitted"
+                        .to_string(),
+                );
+            }
+
             // Walk directory and match against pattern
             for entry in WalkDir::new(base_path)
                 .follow_links(false)
@@ -239,11 +249,13 @@ impl Tool for GlobFind {
                 }
             }
 
-            let truncated = truncated || walk_errors > 0;
+            let incomplete_corpus = walk_errors > 0;
+            let truncated = truncated || incomplete_corpus;
             let mut response = serde_json::json!({
                 "files": files,
                 "count": files.len(),
                 "truncated": truncated,
+                "incomplete_corpus": incomplete_corpus,
                 "walk_errors": walk_errors
             });
             if let Some(error) = first_walk_error {
@@ -339,6 +351,16 @@ impl Tool for SymbolSearch {
             let mut unreadable_files = 0usize;
             let mut walk_errors = 0usize;
             let mut first_walk_error: Option<String> = None;
+
+            if crate::safety::source_context::discovery_root_is_private(std::path::Path::new(
+                base_path,
+            )) {
+                walk_errors = 1;
+                first_walk_error = Some(
+                    "symbol_search root is inside a private discovery directory and was omitted"
+                        .to_string(),
+                );
+            }
 
             // Walk Rust files
             for entry in WalkDir::new(base_path)
@@ -592,11 +614,12 @@ mod private_state_walk_tests {
             .is_some_and(|path| path.ends_with("visible.rs")));
 
         let explicit_root = temp.path().join(".claude");
-        let explicit = glob
-            .execute(json!({"pattern": "**/*.rs", "path": explicit_root}))
-            .await
-            .expect("explicit private glob root");
-        assert!(explicit["files"].as_array().expect("files").is_empty());
+        assert!(
+            glob.execute(json!({"pattern": "**/*.rs", "path": explicit_root}))
+                .await
+                .is_err(),
+            "explicit private glob root must be rejected by path policy"
+        );
 
         let symbols = SymbolSearch::with_safety_config(permissive_safety());
         let broad = symbols
@@ -609,11 +632,13 @@ mod private_state_walk_tests {
             .as_str()
             .is_some_and(|path| path.ends_with("visible.rs")));
 
-        let explicit = symbols
-            .execute(json!({"name": "shared_search_marker", "path": explicit_root}))
-            .await
-            .expect("explicit private symbol root");
-        assert!(explicit["symbols"].as_array().expect("symbols").is_empty());
+        assert!(
+            symbols
+                .execute(json!({"name": "shared_search_marker", "path": explicit_root}))
+                .await
+                .is_err(),
+            "explicit private symbol root must be rejected by path policy"
+        );
 
         let standalone = grep_search(
             "shared_search_marker",
@@ -633,6 +658,8 @@ mod private_state_walk_tests {
         );
         assert_eq!(explicit.file_count, 0);
         assert_eq!(explicit.total_matches, 0);
+        assert!(explicit.walk_errors >= 1);
+        assert!(explicit.first_walk_error.is_some());
 
         let exact_private_file = explicit_root.join("private.rs");
         let exact = grep_search(
@@ -642,8 +669,10 @@ mod private_state_walk_tests {
             20,
             0,
         );
-        assert_eq!(exact.file_count, 1);
-        assert_eq!(exact.total_matches, 1);
+        assert_eq!(exact.file_count, 0);
+        assert_eq!(exact.total_matches, 0);
+        assert!(exact.walk_errors >= 1);
+        assert!(exact.first_walk_error.is_some());
     }
 
     #[cfg(unix)]

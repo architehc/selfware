@@ -56,3 +56,22 @@ fn test_validate_micro_hypothesis_too_many_edits() {
     };
     assert!(validate_micro_hypothesis(&hyp_protected_diff).is_err());
 }
+
+#[test]
+fn test_select_micro_targets_detailed_tracks_omitted_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/a.rs"), "pub fn a() -> usize { 1 }\n").unwrap();
+    let big = "pub fn big_item(v: usize) -> usize { v.wrapping_add(123456) }\n".repeat(120);
+    std::fs::write(dir.path().join("src/big.rs"), &big).unwrap();
+
+    let targets = vec![PathBuf::from("src/a.rs"), PathBuf::from("src/big.rs")];
+    let tight = select_micro_targets_detailed(&targets, dir.path(), 80);
+    assert_eq!(tight.targets.len(), 1);
+    assert_eq!(tight.targets[0].0, PathBuf::from("src/a.rs"));
+    assert_eq!(tight.omitted_targets, vec![PathBuf::from("src/big.rs")]);
+
+    let full = select_micro_targets_detailed(&targets, dir.path(), 10_000);
+    assert_eq!(full.targets.len(), 2);
+    assert!(full.omitted_targets.is_empty());
+}

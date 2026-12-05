@@ -257,7 +257,15 @@ steps:
 
     assert_eq!(result.telemetry.total_tokens, 120);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert!(result.stop_reason.is_none(), "stopped only BETWEEN steps");
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        result.stop_reason,
+        Some(WorkflowStopReason::TokenBudget {
+            max_tokens: 100,
+            used_tokens: 120,
+            unmetered_llm_calls: 0,
+        })
+    );
 
     // With a fourth call the budget would have stopped it.
     let mut executor = metered_executor(40, Arc::new(AtomicUsize::new(0)));
@@ -523,4 +531,67 @@ steps:
         !dir.path().join("done_2").exists(),
         "iteration 2 never started"
     );
+}
+
+#[tokio::test]
+async fn parallel_wave_with_token_budget_serializes_and_stops_before_overspending() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut executor = metered_executor(60, calls.clone());
+    executor
+        .load_yaml(
+            r#"
+name: wave_budget
+max_tokens: 100
+steps:
+  - { id: b1, name: B1, type: llm, prompt: one }
+  - { id: b2, name: B2, type: llm, prompt: two }
+  - { id: b3, name: B3, type: llm, prompt: three }
+  - { id: b4, name: B4, type: llm, prompt: four }
+"#,
+        )
+        .unwrap();
+    executor.enable_parallel_waves("wave_budget");
+
+    let result = executor
+        .execute("wave_budget", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "parallel wave must not spawn all 4 calls when max_tokens is set"
+    );
+    assert_eq!(result.telemetry.total_tokens, 120);
+    assert!(!result.step_results.contains_key("b3"));
+    assert!(!result.step_results.contains_key("b4"));
+    assert_token_stop(&result);
+}
+
+#[tokio::test]
+async fn parallel_wave_crossing_budget_on_final_step_reports_failed_not_completed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut executor = metered_executor(60, calls.clone());
+    executor
+        .load_yaml(
+            r#"
+name: final_wave_budget
+max_tokens: 100
+steps:
+  - { id: b1, name: B1, type: llm, prompt: one }
+  - { id: b2, name: B2, type: llm, prompt: two }
+"#,
+        )
+        .unwrap();
+    executor.enable_parallel_waves("final_wave_budget");
+
+    let result = executor
+        .execute("final_wave_budget", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_token_stop(&result);
 }

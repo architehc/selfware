@@ -20,6 +20,7 @@ use super::tree_log::{
 };
 use super::{is_protected, EvolutionConfig, FitnessMetrics, GenerationRating, LlmConfig};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::time::Instant;
 
@@ -2169,10 +2170,10 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         let mut valid = Vec::new();
         for (h, h_parent_id, h_branch_id, h_action_type) in hypotheses_with_actions {
             let diff_sha256 = compute_sha256(h.patch.as_bytes());
-            if hypothesis_touches_protected(&h) {
+            if let Some(reason) = hypothesis_safety_rejection(&h, Some(&config.mutation_targets)) {
                 log_warning(&format!(
-                    "Hypothesis '{}' touches protected files, rejected",
-                    h.id
+                    "Hypothesis '{}' rejected by safety/target gate: {}",
+                    h.id, reason
                 ));
                 let node = AttemptNode {
                     id: format!("att-g{}-{}", generation, h.id),
@@ -2190,7 +2191,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     wall_time_ms: 0,
                     status: AttemptStatus::SafetyRejected,
                     failure_class: Some(FailureClass::SafetyViolation),
-                    failure_reason: Some("Touches protected paths".into()),
+                    failure_reason: Some(reason),
                     output_tail: None,
                     binary_sha256: None,
                     base_commit: None,
@@ -2592,8 +2593,13 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let _worktree_guard = WorktreeGuard::new(repo_root, worktree.clone());
             total_candidates_evaluated += 1;
 
-            // Apply edits (search-and-replace or unified diff)
-            if !apply_patch_to_worktree(&worktree, &hypothesis.patch) {
+            // Apply edits (search-and-replace or unified diff), enforcing both
+            // PROTECTED_PATHS and configured MutationTargets allowlist.
+            if !apply_patch_to_worktree_with_targets(
+                &worktree,
+                &hypothesis.patch,
+                Some(&config.mutation_targets),
+            ) {
                 log_frost(generation, &format!("Patch failed: {}", hypothesis.id));
                 let node = AttemptNode {
                     id: attempt_id.clone(),
@@ -3743,141 +3749,174 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 // dirty edit and untracked file (.env, scratch, credentials) into
                 // the BLOOM commit on whatever branch was checked out.
                 // Require the promoted tree to match the evaluated benchmark tree exactly.
-                if commit_winner_to_repo(
+                match commit_winner_to_repo_with_targets(
                     repo_root,
                     &winner.tested_diff,
                     Some(&winner.evaluated_tree),
                     &commit_msg,
+                    Some(&config.mutation_targets),
                 )
                 .await
                 {
-                    log_bloom(
-                        generation,
-                        &winner.hypothesis.description,
-                        current_baseline_metrics.sab_score,
-                        winner.metrics.sab_score,
-                    );
+                    PromotionCommitOutcome::Committed => {
+                        log_bloom(
+                            generation,
+                            &winner.hypothesis.description,
+                            current_baseline_metrics.sab_score,
+                            winner.metrics.sab_score,
+                        );
 
-                    active_parent_id = Some(winner.attempt_id.clone());
+                        active_parent_id = Some(winner.attempt_id.clone());
 
-                    let new_head = ast_tools::get_git_head_commit(repo_root);
-                    if let Some(ref head_sha) = new_head {
-                        expected_head_commit = Some(head_sha.clone());
-                        if let Err(e) = AttemptTree::record_committed_commit(
-                            &attempts_file,
-                            &winner.attempt_id,
-                            head_sha,
-                        ) {
-                            log_error(&format!(
+                        let new_head = ast_tools::get_git_head_commit(repo_root);
+                        if let Some(ref head_sha) = new_head {
+                            expected_head_commit = Some(head_sha.clone());
+                            if let Err(e) = AttemptTree::record_committed_commit(
+                                &attempts_file,
+                                &winner.attempt_id,
+                                head_sha,
+                            ) {
+                                log_error(&format!(
                                 "Failed to record committed_commit anchor for attempt '{}' at {}: {e}",
                                 winner.attempt_id, head_sha
                             ));
+                            }
+                        } else {
+                            log_error(&format!(
+                                "Failed to resolve git HEAD commit after committing winner '{}'",
+                                winner.attempt_id
+                            ));
                         }
-                    } else {
-                        log_error(&format!(
-                            "Failed to resolve git HEAD commit after committing winner '{}'",
-                            winner.attempt_id
-                        ));
-                    }
 
-                    let git_tag = if generation.is_multiple_of(config.checkpoint_interval) {
-                        let tag = format!("evolve-gen-{}", generation);
-                        let mut git_cmd = evolution_git_command(repo_root);
-                        let _ = git_cmd
-                            .env_remove("GIT_INDEX_FILE")
-                            .args(["tag", &tag])
-                            .current_dir(repo_root)
-                            .output();
-                        Some(tag)
-                    } else {
-                        None
-                    };
+                        let git_tag = if generation.is_multiple_of(config.checkpoint_interval) {
+                            let tag = format!("evolve-gen-{}", generation);
+                            let mut git_cmd = evolution_git_command(repo_root);
+                            let _ = git_cmd
+                                .env_remove("GIT_INDEX_FILE")
+                                .args(["tag", &tag])
+                                .current_dir(repo_root)
+                                .output();
+                            Some(tag)
+                        } else {
+                            None
+                        };
 
-                    let mut run_id = None;
-                    let mut binary_sha256 = None;
-                    let mut report_path = None;
-                    if let Some(ref sab) = winner.sab_result {
-                        sab_config.exempt_reports.push(sab.report_path.clone());
-                        if sab_config.exempt_reports.len() > 10 {
-                            let excess = sab_config.exempt_reports.len() - 10;
-                            sab_config.exempt_reports.drain(0..excess);
+                        let mut run_id = None;
+                        let mut binary_sha256 = None;
+                        let mut report_path = None;
+                        if let Some(ref sab) = winner.sab_result {
+                            sab_config.exempt_reports.push(sab.report_path.clone());
+                            if sab_config.exempt_reports.len() > 10 {
+                                let excess = sab_config.exempt_reports.len() - 10;
+                                sab_config.exempt_reports.drain(0..excess);
+                            }
+                            run_id = Some(sab.run_id.clone());
+                            binary_sha256 = Some(sab.binary_sha256.clone());
+                            report_path = Some(sab.report_path.clone());
                         }
-                        run_id = Some(sab.run_id.clone());
-                        binary_sha256 = Some(sab.binary_sha256.clone());
-                        report_path = Some(sab.report_path.clone());
-                    }
 
-                    hall_of_fame.push(GenerationWinner {
-                        generation,
-                        description: winner.hypothesis.description.clone(),
-                        composite_score: winner.composite,
-                        sab_delta: winner.metrics.sab_score - current_baseline_metrics.sab_score,
-                        token_delta: match (
-                            winner.metrics.tokens_used,
-                            current_baseline_metrics.tokens_used,
-                        ) {
-                            (Some(w), Some(b)) => Some(w as f64 - b as f64),
-                            _ => None,
-                        },
-                        // The tested diff actually committed (incl. fmt fixes),
-                        // not the raw LLM patch.
-                        patch: winner.tested_diff.clone(),
-                        git_tag,
-                        run_id: run_id.clone(),
-                        binary_sha256: binary_sha256.clone(),
-                        report_path: report_path.clone(),
-                    });
+                        hall_of_fame.push(GenerationWinner {
+                            generation,
+                            description: winner.hypothesis.description.clone(),
+                            composite_score: winner.composite,
+                            sab_delta: winner.metrics.sab_score
+                                - current_baseline_metrics.sab_score,
+                            token_delta: match (
+                                winner.metrics.tokens_used,
+                                current_baseline_metrics.tokens_used,
+                            ) {
+                                (Some(w), Some(b)) => Some(w as f64 - b as f64),
+                                _ => None,
+                            },
+                            // The tested diff actually committed (incl. fmt fixes),
+                            // not the raw LLM patch.
+                            patch: winner.tested_diff.clone(),
+                            git_tag,
+                            run_id: run_id.clone(),
+                            binary_sha256: binary_sha256.clone(),
+                            report_path: report_path.clone(),
+                        });
 
-                    log_event(
-                        repo_root,
-                        &serde_json::json!({
-                            "event": "generation_end",
-                            "timestamp": chrono_now(),
-                            "generation": generation,
-                            "outcome": "bloom",
-                            "rank": rank,
-                            "description": winner.hypothesis.description,
-                            "branch_id": winner.branch_id,
-                            "attempt_id": winner.attempt_id,
-                            "score_before": current_baseline_metrics.sab_score,
-                            "score_after": winner.metrics.sab_score,
-                            "composite": winner.composite,
-                            "duration_secs": gen_start.elapsed().as_secs_f64(),
-                            "improvements_total": hall_of_fame.len(),
-                            "run_id": run_id,
-                            "binary_sha256": binary_sha256,
-                            "report_path": report_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                            "token_arms": serde_json::json!({
-                                "count": winner.token_arm_tokens.len(),
-                                "per_arm_reduction_pct": per_arm_token_delta_pcts(
-                                    current_baseline_metrics.tokens_used,
-                                    &winner.token_arm_tokens,
-                                ),
+                        log_event(
+                            repo_root,
+                            &serde_json::json!({
+                                "event": "generation_end",
+                                "timestamp": chrono_now(),
+                                "generation": generation,
+                                "outcome": "bloom",
+                                "rank": rank,
+                                "description": winner.hypothesis.description,
+                                "branch_id": winner.branch_id,
+                                "attempt_id": winner.attempt_id,
+                                "score_before": current_baseline_metrics.sab_score,
+                                "score_after": winner.metrics.sab_score,
+                                "composite": winner.composite,
+                                "duration_secs": gen_start.elapsed().as_secs_f64(),
+                                "improvements_total": hall_of_fame.len(),
+                                "run_id": run_id,
+                                "binary_sha256": binary_sha256,
+                                "report_path": report_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                                "token_arms": serde_json::json!({
+                                    "count": winner.token_arm_tokens.len(),
+                                    "per_arm_reduction_pct": per_arm_token_delta_pcts(
+                                        current_baseline_metrics.tokens_used,
+                                        &winner.token_arm_tokens,
+                                    ),
+                                }),
                             }),
-                        }),
-                    );
+                        );
 
-                    current_baseline_metrics = winner.metrics;
-                    if winner.sab_result.is_some() {
-                        current_baseline_sab = winner.sab_result;
+                        current_baseline_metrics = winner.metrics;
+                        if winner.sab_result.is_some() {
+                            current_baseline_sab = winner.sab_result;
+                        }
+                        // A committed improvement ends the fixation streak.
+                        consecutive_barren_generations = 0;
                     }
-                    // A committed improvement ends the fixation streak.
-                    consecutive_barren_generations = 0;
-                } else {
-                    log_warning("Failed to commit winner diff to repository");
-                    log_event(
-                        repo_root,
-                        &serde_json::json!({
-                            "event": "commit_failed",
-                            "outcome": "commit_failed",
-                            "reason": "git commit or tag creation failed",
-                            "timestamp": chrono_now(),
-                            "generation": generation,
-                            "description": winner.hypothesis.description,
-                            "composite": winner.composite,
-                            "duration_secs": gen_start.elapsed().as_secs_f64(),
-                        }),
-                    );
+                    PromotionCommitOutcome::RolledBack(reason) => {
+                        log_warning(&format!(
+                            "Failed to commit winner diff to repository (rolled back cleanly): {reason}"
+                        ));
+                        log_event(
+                            repo_root,
+                            &serde_json::json!({
+                                "event": "commit_failed",
+                                "outcome": "commit_failed_rolled_back",
+                                "reason": reason,
+                                "timestamp": chrono_now(),
+                                "generation": generation,
+                                "description": winner.hypothesis.description,
+                                "composite": winner.composite,
+                                "duration_secs": gen_start.elapsed().as_secs_f64(),
+                            }),
+                        );
+                    }
+                    PromotionCommitOutcome::DirtyWorktreeRollbackFailed(err) => {
+                        log_error(&format!(
+                            "CRITICAL: Promotion commit failed AND reverse-apply rollback failed; worktree still contains applied winner diff: {err}"
+                        ));
+                        log_event(
+                            repo_root,
+                            &serde_json::json!({
+                                "event": "commit_failed",
+                                "outcome": "commit_failed_rollback_failed_dirty_worktree",
+                                "reason": err,
+                                "timestamp": chrono_now(),
+                                "generation": generation,
+                                "description": winner.hypothesis.description,
+                                "composite": winner.composite,
+                                "duration_secs": gen_start.elapsed().as_secs_f64(),
+                            }),
+                        );
+                        abort_run!(
+                            format!(
+                                "promotion commit failed and reverse-apply rollback failed (worktree left dirty): {err}"
+                            ),
+                            generation.saturating_sub(1),
+                            current_baseline_metrics.sab_score,
+                            hall_of_fame
+                        );
+                    }
                 }
             }
             None => {
@@ -4020,14 +4059,7 @@ async fn generate_single_action_hypothesis(
     let use_micro_mode = super::micro_mode::is_micro_model(&config.llm.model);
     if use_micro_mode {
         use super::micro_mode;
-        let all_paths: Vec<PathBuf> = config
-            .mutation_targets
-            .prompt_logic
-            .iter()
-            .chain(config.mutation_targets.tool_code.iter())
-            .chain(config.mutation_targets.cognitive.iter())
-            .cloned()
-            .collect();
+        let all_paths = config.mutation_targets.normalized_allowed_paths();
         let system_prompt = micro_mode::build_micro_system_prompt(1);
         let empty_user_prompt =
             build_action_user_prompt(telemetry_prompt, history_prompt, "", parent_context);
@@ -4036,30 +4068,39 @@ async fn generate_single_action_hypothesis(
                 &empty_user_prompt,
             ))
             .saturating_add(256);
-        let output_reserve = config
-            .llm
-            .max_tokens
-            .min(config.llm.context_length.max(1_024) / 2);
-        let micro_budget = config
-            .llm
-            .context_length
-            .saturating_sub(prompt_overhead.saturating_add(output_reserve))
-            .max(128);
-        let selected =
-            micro_mode::select_micro_targets_with_budget(&all_paths, source_dir, micro_budget);
-        let micro_context = if !selected.is_empty() {
-            micro_mode::build_micro_context(&selected)
-        } else {
-            let (truncated, omitted_lines) =
-                truncate_lines_to_token_budget(source_context, micro_budget);
-            if omitted_lines > 0 {
-                format!(
-                    "{truncated}\n// ... [{omitted_lines} lines omitted to fit micro_budget={micro_budget} tokens]"
-                )
-            } else {
-                truncated
-            }
-        };
+        let micro_budget = mutation_target_token_budget(
+            config.llm.context_length,
+            config.llm.max_tokens,
+            prompt_overhead,
+        )
+        .min(micro_mode::MICRO_MAX_CONTEXT_TOKENS);
+        let selection =
+            micro_mode::select_micro_targets_detailed(&all_paths, source_dir, micro_budget);
+        if selection.targets.is_empty() || !selection.omitted_targets.is_empty() {
+            let omitted: Vec<String> = selection
+                .omitted_targets
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            log_warning(&format!(
+                "Micro mode pack omitted {} configured mutation target(s) ({:?}) under micro_budget={} tokens; refusing incomplete-target mutation",
+                omitted.len(),
+                omitted,
+                micro_budget
+            ));
+            log_event(
+                source_dir,
+                &serde_json::json!({
+                    "event": "micro_mode_targets_omitted",
+                    "timestamp": chrono_now(),
+                    "selected_count": selection.targets.len(),
+                    "omitted_targets": omitted,
+                    "micro_budget_tokens": micro_budget,
+                }),
+            );
+            return None;
+        }
+        let micro_context = micro_mode::build_micro_context(&selection.targets);
 
         let user_prompt = build_action_user_prompt(
             telemetry_prompt,
@@ -4073,7 +4114,19 @@ async fn generate_single_action_hypothesis(
                 hypotheses
                     .into_iter()
                     .find(|h| match micro_mode::validate_micro_hypothesis(h) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            if let Some(reason) =
+                                hypothesis_safety_rejection(h, Some(&config.mutation_targets))
+                            {
+                                log_warning(&format!(
+                                    "Micro mode: Rejected hypothesis outside mutation targets: {}",
+                                    reason
+                                ));
+                                false
+                            } else {
+                                true
+                            }
+                        }
                         Err(e) => {
                             log_warning(&format!("Micro mode: Rejected hypothesis: {}", e));
                             false
@@ -4458,10 +4511,12 @@ fn truncate_lines_to_token_budget(numbered: &str, token_budget: usize) -> (Strin
     }
 }
 
-pub fn read_mutation_targets(targets: &super::MutationTargets, repo_root: &Path) -> String {
-    let default_llm = LlmConfig::default();
-    let budget =
-        mutation_target_token_budget(default_llm.context_length, default_llm.max_tokens, 2_048);
+pub fn read_mutation_targets(
+    targets: &super::MutationTargets,
+    repo_root: &Path,
+    llm: &LlmConfig,
+) -> String {
+    let budget = mutation_target_token_budget(llm.context_length, llm.max_tokens, 2_048);
     read_mutation_targets_with_budget(targets, repo_root, budget)
 }
 
@@ -5118,29 +5173,86 @@ pub(crate) fn patch_edited_paths(patch: &str) -> Vec<PathBuf> {
 /// The protected-path gate for a hypothesis. Enforced on the paths the
 /// patch ACTUALLY edits (see [`patch_edited_paths`]); the LLM-declared
 /// `target_files` metadata is kept only as an additional signal.
+#[allow(dead_code)]
 fn hypothesis_touches_protected(h: &Hypothesis) -> bool {
     h.target_files.iter().any(|f| is_protected(f))
         || patch_edited_paths(&h.patch).iter().any(|f| is_protected(f))
+}
+
+/// Validate a hypothesis against both `PROTECTED_PATHS` and (when supplied)
+/// the configured [`super::MutationTargets`] allowlist (`prompt_logic` +
+/// `tool_code` + `cognitive`). Returns `Some(reason)` when rejected.
+pub(crate) fn hypothesis_safety_rejection(
+    h: &Hypothesis,
+    targets: Option<&super::MutationTargets>,
+) -> Option<String> {
+    if h.target_files.iter().any(|f| is_protected(f))
+        || patch_edited_paths(&h.patch).iter().any(|f| is_protected(f))
+    {
+        return Some("Touches protected paths".into());
+    }
+    if let Some(targets) = targets {
+        for declared in &h.target_files {
+            if !targets.allows_path(declared) {
+                return Some(format!(
+                    "Declared target_file '{}' is outside configured MutationTargets",
+                    declared.display()
+                ));
+            }
+        }
+        let edited = patch_edited_paths(&h.patch);
+        if edited.is_empty() {
+            return Some("Patch edits no recognizable target paths".into());
+        }
+        for path in &edited {
+            if !targets.allows_path(path) {
+                return Some(format!(
+                    "Patch edits '{}' outside configured MutationTargets",
+                    path.display()
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Apply edits to a directory. The `patch` field may be:
 /// 1. A JSON array of {file, search, replace} edits (new format)
 /// 2. A unified diff string (legacy format)
 pub fn apply_edits(dir: &Path, patch: &str) -> bool {
+    apply_edits_with_targets(dir, patch, None)
+}
+
+/// Apply edits to a directory while enforcing an optional [`super::MutationTargets`]
+/// allowlist in addition to [`is_protected`].
+pub fn apply_edits_with_targets(
+    dir: &Path,
+    patch: &str,
+    targets: Option<&super::MutationTargets>,
+) -> bool {
     // Try search-and-replace format first
     if let Ok(edits) = serde_json::from_str::<Vec<serde_json::Value>>(patch) {
         if !edits.is_empty() && edits[0].get("search").is_some() {
-            return apply_search_replace(dir, &edits);
+            return apply_search_replace_with_targets(dir, &edits, targets);
         }
     }
 
-    // Fall back to unified diff with progressive strategies
-    apply_unified_diff(dir, patch)
+    // Fall back to strict unified diff
+    apply_unified_diff_with_targets(dir, patch, targets)
 }
 
 /// Apply search-and-replace edits: for each edit, find the `search` string
-/// in the file and replace it with `replace`. Supports fuzzy whitespace matching.
+/// in the file and replace it with `replace`. Supports unique fuzzy whitespace matching.
+#[allow(dead_code)]
 fn apply_search_replace(dir: &Path, edits: &[serde_json::Value]) -> bool {
+    apply_search_replace_with_targets(dir, edits, None)
+}
+
+fn apply_search_replace_with_targets(
+    dir: &Path,
+    edits: &[serde_json::Value],
+    targets: Option<&super::MutationTargets>,
+) -> bool {
     // Collect all edits per file, then apply them all at once
     let mut file_edits: std::collections::HashMap<String, Vec<(&str, &str)>> =
         std::collections::HashMap::new();
@@ -5153,6 +5265,15 @@ fn apply_search_replace(dir: &Path, edits: &[serde_json::Value]) -> bool {
         if is_protected(Path::new(file)) {
             log_warning(&format!("Refusing edit to protected path: {}", file));
             return false;
+        }
+        if let Some(allowed) = targets {
+            if !allowed.allows_path(Path::new(file)) {
+                log_warning(&format!(
+                    "Refusing edit to path outside configured MutationTargets: {}",
+                    file
+                ));
+                return false;
+            }
         }
         let search = match edit["search"].as_str() {
             Some(s) => s,
@@ -5172,6 +5293,15 @@ fn apply_search_replace(dir: &Path, edits: &[serde_json::Value]) -> bool {
         if is_protected(Path::new(file)) {
             log_warning(&format!("Refusing edit to protected path: {}", file));
             return false;
+        }
+        if let Some(allowed) = targets {
+            if !allowed.allows_path(Path::new(file)) {
+                log_warning(&format!(
+                    "Refusing edit to path outside configured MutationTargets: {}",
+                    file
+                ));
+                return false;
+            }
         }
         // Contain the model-produced edit path inside the working dir and
         // reject any path that traverses a symlink component.
@@ -5249,7 +5379,8 @@ fn apply_search_replace(dir: &Path, edits: &[serde_json::Value]) -> bool {
 
 /// Find `search` in `content` with fuzzy whitespace matching, then replace
 /// with `replace` (adjusted to match the file's original indentation).
-/// Returns the modified content, or None if no match found.
+/// Returns `None` if zero OR more than one trimmed-line span matches, matching
+/// the exact-match uniqueness invariant.
 fn fuzzy_find_and_replace(content: &str, search: &str, replace: &str) -> Option<String> {
     let search_lines: Vec<&str> = search.lines().collect();
     if search_lines.is_empty() {
@@ -5262,97 +5393,96 @@ fn fuzzy_find_and_replace(content: &str, search: &str, replace: &str) -> Option<
         return None;
     }
 
-    // Scan content lines for a match
+    // Scan content lines and count all trimmed-line matches across the file.
+    let mut matched_starts = Vec::new();
     for start_idx in 0..content_lines.len() {
-        let content_trimmed = content_lines[start_idx].trim();
-        if content_trimmed != first_trimmed {
+        if content_lines[start_idx].trim() != first_trimmed {
             continue;
         }
-
-        // Check if all subsequent search lines match (trimmed)
         if start_idx + search_lines.len() > content_lines.len() {
             continue;
         }
-
-        let mut all_match = true;
-        for (j, search_line) in search_lines.iter().enumerate() {
-            let cl = content_lines[start_idx + j].trim();
-            let sl = search_line.trim();
-            if cl != sl {
-                all_match = false;
-                break;
-            }
+        let all_match = search_lines
+            .iter()
+            .enumerate()
+            .all(|(j, search_line)| content_lines[start_idx + j].trim() == search_line.trim());
+        if all_match {
+            matched_starts.push(start_idx);
         }
-
-        if !all_match {
-            continue;
-        }
-
-        // Found a match! Now compute the indentation offset.
-        // The file's indentation for the first matched line vs the search's indentation.
-        let file_indent = leading_whitespace(content_lines[start_idx]);
-        let search_indent = leading_whitespace(search_lines[0]);
-
-        // Build the replacement with adjusted indentation
-        let replace_lines: Vec<&str> = replace.lines().collect();
-        let mut adjusted_replace = String::new();
-        for (k, rline) in replace_lines.iter().enumerate() {
-            let rline_trimmed_start = rline.trim_start();
-            if rline_trimmed_start.is_empty() {
-                adjusted_replace.push('\n');
-                continue;
-            }
-            let replace_indent = leading_whitespace(rline);
-            // If the replace line has the search indent as a base, rebase to file indent
-            let new_indent = if let Some(extra) = replace_indent.strip_prefix(search_indent) {
-                format!("{}{}", file_indent, extra)
-            } else {
-                // Can't rebase — use file_indent for first line, original for rest
-                if k == 0 {
-                    file_indent.to_string()
-                } else {
-                    replace_indent.to_string()
-                }
-            };
-            adjusted_replace.push_str(&new_indent);
-            adjusted_replace.push_str(rline_trimmed_start);
-            adjusted_replace.push('\n');
-        }
-
-        // Remove trailing newline if the search didn't end with one
-        if !search.ends_with('\n') && adjusted_replace.ends_with('\n') {
-            adjusted_replace.pop();
-        }
-
-        // Build the result: lines before + adjusted replace + lines after
-        let mut result = String::new();
-        for line in &content_lines[..start_idx] {
-            result.push_str(line);
-            result.push('\n');
-        }
-        result.push_str(&adjusted_replace);
-        let end_idx = start_idx + search_lines.len();
-        if end_idx < content_lines.len() {
-            if !result.ends_with('\n') {
-                result.push('\n');
-            }
-            for (k, line) in content_lines[end_idx..].iter().enumerate() {
-                result.push_str(line);
-                if end_idx + k + 1 < content_lines.len() {
-                    result.push('\n');
-                }
-            }
-        }
-
-        // Preserve trailing newline if original had one
-        if content.ends_with('\n') && !result.ends_with('\n') {
-            result.push('\n');
-        }
-
-        return Some(result);
     }
 
-    None
+    if matched_starts.is_empty() {
+        return None;
+    }
+    if matched_starts.len() > 1 {
+        log_warning(&format!(
+            "  Ambiguous fuzzy search string ({} trimmed-line matches): {:?}...",
+            matched_starts.len(),
+            truncate_char_boundary(search, 80)
+        ));
+        return None;
+    }
+
+    let start_idx = matched_starts[0];
+    // Found a unique match! Now compute the indentation offset.
+    // The file's indentation for the first matched line vs the search's indentation.
+    let file_indent = leading_whitespace(content_lines[start_idx]);
+    let search_indent = leading_whitespace(search_lines[0]);
+
+    // Build the replacement with adjusted indentation
+    let replace_lines: Vec<&str> = replace.lines().collect();
+    let mut adjusted_replace = String::new();
+    for (k, rline) in replace_lines.iter().enumerate() {
+        let rline_trimmed_start = rline.trim_start();
+        if rline_trimmed_start.is_empty() {
+            adjusted_replace.push('\n');
+            continue;
+        }
+        let replace_indent = leading_whitespace(rline);
+        // If the replace line has the search indent as a base, rebase to file indent
+        let new_indent = if let Some(extra) = replace_indent.strip_prefix(search_indent) {
+            format!("{}{}", file_indent, extra)
+        } else if k == 0 {
+            file_indent.to_string()
+        } else {
+            replace_indent.to_string()
+        };
+        adjusted_replace.push_str(&new_indent);
+        adjusted_replace.push_str(rline_trimmed_start);
+        adjusted_replace.push('\n');
+    }
+
+    // Remove trailing newline if the search didn't end with one
+    if !search.ends_with('\n') && adjusted_replace.ends_with('\n') {
+        adjusted_replace.pop();
+    }
+
+    // Build the result: lines before + adjusted replace + lines after
+    let mut result = String::new();
+    for line in &content_lines[..start_idx] {
+        result.push_str(line);
+        result.push('\n');
+    }
+    result.push_str(&adjusted_replace);
+    let end_idx = start_idx + search_lines.len();
+    if end_idx < content_lines.len() {
+        if !result.ends_with('\n') {
+            result.push('\n');
+        }
+        for (k, line) in content_lines[end_idx..].iter().enumerate() {
+            result.push_str(line);
+            if end_idx + k + 1 < content_lines.len() {
+                result.push('\n');
+            }
+        }
+    }
+
+    // Preserve trailing newline if original had one
+    if content.ends_with('\n') && !result.ends_with('\n') {
+        result.push('\n');
+    }
+
+    Some(result)
 }
 
 /// Extract the leading whitespace of a line
@@ -5361,22 +5491,42 @@ fn leading_whitespace(line: &str) -> &str {
     &line[..line.len() - trimmed.len()]
 }
 
-/// Apply a unified diff with progressive fallback strategies:
-/// 1. `git apply` (strict)
-/// 2. `git apply --ignore-whitespace -C1`
-/// 3. `patch -p1 -F3` (fuzz factor 3)
+/// Apply a unified diff strictly via `git apply` (no `-C1` context reduction or
+/// `patch -F3` fuzz fallback, so hunks can never relocate onto a wrong site).
+#[allow(dead_code)]
 fn apply_unified_diff(dir: &Path, patch: &str) -> bool {
+    apply_unified_diff_with_targets(dir, patch, None)
+}
+
+fn apply_unified_diff_with_targets(
+    dir: &Path,
+    patch: &str,
+    targets: Option<&super::MutationTargets>,
+) -> bool {
     if diff_contains_symlink_mode(patch) {
         log_warning("Refusing unified diff containing symlink mode 120000");
         return false;
     }
-    for edited in patch_edited_paths(patch) {
-        if is_protected(&edited) || contained_nonsymlink_path(dir, &edited).is_none() {
+    let edited_paths = patch_edited_paths(patch);
+    if edited_paths.is_empty() {
+        return false;
+    }
+    for edited in &edited_paths {
+        if is_protected(edited) || contained_nonsymlink_path(dir, edited).is_none() {
             log_warning(&format!(
                 "Refusing unified diff touching protected, symlink, or out-of-bounds path: {}",
                 edited.display()
             ));
             return false;
+        }
+        if let Some(allowed) = targets {
+            if !allowed.allows_path(edited) {
+                log_warning(&format!(
+                    "Refusing unified diff touching path outside configured MutationTargets: {}",
+                    edited.display()
+                ));
+                return false;
+            }
         }
     }
     let patch_file = dir.join(".evolution-patch");
@@ -5386,49 +5536,27 @@ fn apply_unified_diff(dir: &Path, patch: &str) -> bool {
         return false;
     }
 
-    // Strategy 1: strict git apply
+    // Strict git apply ONLY — never fallback to `-C1` or `patch -F3`.
     let strict = evolution_git_command(dir)
         .env_remove("GIT_INDEX_FILE")
         .args(["apply", ".evolution-patch"])
         .current_dir(dir)
         .output();
-    if strict.map(|o| o.status.success()).unwrap_or(false) {
-        let _ = std::fs::remove_file(&patch_file);
-        return true;
-    }
-
-    // Strategy 2: git apply with relaxed whitespace and reduced context
-    let relaxed = evolution_git_command(dir)
-        .env_remove("GIT_INDEX_FILE")
-        .args(["apply", "--ignore-whitespace", "-C1", ".evolution-patch"])
-        .current_dir(dir)
-        .output();
-    if relaxed.map(|o| o.status.success()).unwrap_or(false) {
-        let _ = std::fs::remove_file(&patch_file);
-        return true;
-    }
-
-    // Strategy 3: patch -p1 with fuzz factor 3 (sanitized like the git arms:
-    // patch content is model/project-controlled).
-    let mut patch_cmd = Command::new("patch");
-    crate::safety::process_env::sanitize_std_command_env_preserve(&mut patch_cmd, &[]);
-    let fuzz = patch_cmd
-        .args([
-            "-p1",
-            "-F3",
-            "--batch",
-            "--silent",
-            "-i",
-            ".evolution-patch",
-        ])
-        .current_dir(dir)
-        .output();
     let _ = std::fs::remove_file(&patch_file);
-    fuzz.map(|o| o.status.success()).unwrap_or(false)
+    strict.map(|o| o.status.success()).unwrap_or(false)
 }
 
+#[allow(dead_code)]
 fn apply_patch_to_worktree(worktree: &Path, patch: &str) -> bool {
-    apply_edits(worktree, patch)
+    apply_patch_to_worktree_with_targets(worktree, patch, None)
+}
+
+fn apply_patch_to_worktree_with_targets(
+    worktree: &Path,
+    patch: &str,
+    targets: Option<&super::MutationTargets>,
+) -> bool {
+    apply_edits_with_targets(worktree, patch, targets)
 }
 
 #[allow(dead_code)] // safety gate reserved for the direct repo-apply path
@@ -5530,47 +5658,73 @@ pub(crate) fn capture_worktree_tree_id(worktree: &Path) -> Option<String> {
     None
 }
 
+/// Structured outcome of promoting and committing a winner diff into the repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PromotionCommitOutcome {
+    Committed,
+    RolledBack(String),
+    DirtyWorktreeRollbackFailed(String),
+}
+
 /// Apply the tested diff to the repo and commit ONLY the paths it edits.
 /// On commit failure the apply is reverted so the user's worktree returns to
 /// its pre-apply state instead of being left half-winner'd. Returns true only
 /// when the winner is fully applied AND committed.
-///
-/// If `expected_tree` is supplied, the promoted tree must match the evaluated
-/// benchmark tree exactly, preventing committing unbenchmarked code combinations.
+#[cfg(test)]
 pub(crate) async fn commit_winner_to_repo(
     repo_root: &Path,
     tested_diff: &str,
     expected_tree: Option<&str>,
     commit_msg: &str,
 ) -> bool {
+    matches!(
+        commit_winner_to_repo_with_targets(repo_root, tested_diff, expected_tree, commit_msg, None)
+            .await,
+        PromotionCommitOutcome::Committed
+    )
+}
+
+/// Apply the tested diff to the repo with optional `MutationTargets` allowlist
+/// enforcement and explicit rollback verification on commit failure.
+pub(crate) async fn commit_winner_to_repo_with_targets(
+    repo_root: &Path,
+    tested_diff: &str,
+    expected_tree: Option<&str>,
+    commit_msg: &str,
+    targets: Option<&super::MutationTargets>,
+) -> PromotionCommitOutcome {
     // Re-check shutdown immediately before applying and committing:
     if crate::is_shutdown_requested() {
-        log_warning("Shutdown requested before commit — refusing to commit winner mutation");
-        return false;
+        let msg = "Shutdown requested before commit — refusing to commit winner mutation";
+        log_warning(msg);
+        return PromotionCommitOutcome::RolledBack(msg.to_string());
     }
 
     // Re-check killswitch immediately before applying and committing:
     // even if the cycle started green, a trip during in-flight evaluation must halt mutation.
     if let Err(err) = crate::safety::killswitch::check_killswitch(Some(repo_root)) {
-        log_error(&format!(
-            "Killswitch active before commit: {err} — refusing to commit mutation"
-        ));
-        return false;
+        let msg = format!("Killswitch active before commit: {err} — refusing to commit mutation");
+        log_error(&msg);
+        return PromotionCommitOutcome::RolledBack(msg);
     }
 
     // Require an expected evaluated tree digest upfront (fail-closed promotion gate).
     let Some(expected) = expected_tree else {
-        log_error("Missing evaluated tree verification digest — refusing to commit unbenchmarked code (fail-closed promotion gate)");
-        return false;
+        let msg = "Missing evaluated tree verification digest — refusing to commit unbenchmarked code (fail-closed promotion gate)";
+        log_error(msg);
+        return PromotionCommitOutcome::RolledBack(msg.to_string());
     };
     let expected = expected.trim();
     if expected.is_empty() {
-        log_error("Empty evaluated tree verification digest — refusing to commit unbenchmarked code (fail-closed promotion gate)");
-        return false;
+        let msg = "Empty evaluated tree verification digest — refusing to commit unbenchmarked code (fail-closed promotion gate)";
+        log_error(msg);
+        return PromotionCommitOutcome::RolledBack(msg.to_string());
     }
 
-    if !apply_tested_diff_to_repo(repo_root, tested_diff) {
-        return false;
+    if !apply_tested_diff_to_repo_with_targets(repo_root, tested_diff, targets) {
+        return PromotionCommitOutcome::RolledBack(
+            "Tested diff failed pre-apply safety/allowlist check or strict git apply".to_string(),
+        );
     }
     let edited = patch_edited_paths(tested_diff);
     warn_unrelated_dirty_paths(repo_root, &edited);
@@ -5579,13 +5733,21 @@ pub(crate) async fn commit_winner_to_repo(
     // 1. The verified tree and the committed tree are byte-identical (both computed from the isolated index).
     // 2. Unrelated staged changes or staged reverts in the user's main index do not distort verification or commit.
     match commit_scoped_paths_isolated(repo_root, &edited, Some(expected), commit_msg).await {
-        Ok(_) => true,
+        Ok(_) => PromotionCommitOutcome::Committed,
         Err(err) => {
             log_error(&format!(
                 "Promotion commit failed: {err} — reverting applied diff"
             ));
-            revert_applied_diff(repo_root, tested_diff);
-            false
+            match revert_applied_diff(repo_root, tested_diff) {
+                Ok(()) => PromotionCommitOutcome::RolledBack(err),
+                Err(revert_err) => {
+                    let combined = format!(
+                        "commit failed ({err}); reverse-apply rollback failed ({revert_err}): worktree still contains applied winner diff"
+                    );
+                    log_error(&format!("CRITICAL: {combined}"));
+                    PromotionCommitOutcome::DirtyWorktreeRollbackFailed(combined)
+                }
+            }
         }
     }
 }
@@ -5595,12 +5757,25 @@ pub(crate) async fn commit_winner_to_repo(
 /// different spots than the tested worktree; a strict apply either reproduces
 /// the tested byte content exactly or fails (and failure skips the commit).
 /// The protected-path gate runs on the tested diff itself.
+#[allow(dead_code)]
 fn apply_tested_diff_to_repo(repo_root: &Path, tested_diff: &str) -> bool {
+    apply_tested_diff_to_repo_with_targets(repo_root, tested_diff, None)
+}
+
+fn apply_tested_diff_to_repo_with_targets(
+    repo_root: &Path,
+    tested_diff: &str,
+    targets: Option<&super::MutationTargets>,
+) -> bool {
     if diff_contains_symlink_mode(tested_diff) {
         log_error("Refusing to apply tested diff to repo: diff contains symlink mode 120000");
         return false;
     }
     let edited = patch_edited_paths(tested_diff);
+    if edited.is_empty() {
+        log_error("Refusing to apply tested diff to repo: diff touches no recognizable paths");
+        return false;
+    }
     if let Some(p) = edited
         .iter()
         .find(|f| is_protected(f) || contained_nonsymlink_path(repo_root, f).is_none())
@@ -5610,6 +5785,15 @@ fn apply_tested_diff_to_repo(repo_root: &Path, tested_diff: &str) -> bool {
             p.display()
         ));
         return false;
+    }
+    if let Some(allowed) = targets {
+        if let Some(p) = edited.iter().find(|f| !allowed.allows_path(f)) {
+            log_error(&format!(
+                "Refusing to apply tested diff to repo: edits path outside configured MutationTargets {}",
+                p.display()
+            ));
+            return false;
+        }
     }
     let patch_file = repo_root.join(".evolution-tested.patch");
     if crate::session::checkpoint::write_bytes_atomically(
@@ -5645,23 +5829,27 @@ fn apply_tested_diff_to_repo(repo_root: &Path, tested_diff: &str) -> bool {
 
 /// Reverse-apply a previously applied tested diff — used when the scoped
 /// commit fails — so the user's worktree returns to its pre-apply state.
-fn revert_applied_diff(repo_root: &Path, tested_diff: &str) {
+/// Returns `Err` if writing the temporary patch file or `git apply -R` fails,
+/// never silently discarding a dirty-worktree failure.
+pub(crate) fn revert_applied_diff(repo_root: &Path, tested_diff: &str) -> Result<(), String> {
     let patch_file = repo_root.join(".evolution-tested.patch");
-    if crate::session::checkpoint::write_bytes_atomically(
-        &patch_file,
-        tested_diff.as_bytes(),
-        0o600,
-    )
-    .is_err()
-    {
-        return;
-    }
-    let _ = evolution_git_command(repo_root)
+    crate::session::checkpoint::write_bytes_atomically(&patch_file, tested_diff.as_bytes(), 0o600)
+        .map_err(|e| format!("failed to write temporary reverse-apply patch: {e}"))?;
+    let output = evolution_git_command(repo_root)
         .env_remove("GIT_INDEX_FILE")
         .args(["apply", "-R", ".evolution-tested.patch"])
         .current_dir(repo_root)
         .output();
     let _ = std::fs::remove_file(&patch_file);
+    match output {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "git apply -R exited {:?}: {}",
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("failed to invoke git apply -R: {e}")),
+    }
 }
 
 /// Warn loudly about dirty/untracked paths in the user's worktree that are

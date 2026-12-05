@@ -971,7 +971,7 @@ async fn session_usage_folds_every_task_while_run_summary_stays_per_task() {
     // run-summary totals, and the main-loop share must fit inside it.
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Text("Complete.".to_string()))
-        .with_usage(100, 20, 120)
+        .with_usage(25_000, 20, 25_020)
         .build()
         .await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
@@ -1196,6 +1196,7 @@ async fn test_budget_enforced_after_completing_step() {
     // usage at 15 — under the cap — and the run would legitimately
     // complete Ok before any executing step ran.
     let server = MockLlmServer::builder()
+        .with_usage(4_500, 5, 4_505)
         .with_response(
             r#"<tool>
 <name>file_read</name>
@@ -1208,7 +1209,7 @@ async fn test_budget_enforced_after_completing_step() {
         .build()
         .await;
     let mut config = mock_agent_config(format!("{}/v1", server.url()), false);
-    config.agent.max_budget_tokens = Some(20);
+    config.agent.max_budget_tokens = Some(6_000);
     let mut agent = Agent::new(config).await.unwrap();
 
     let result = agent.run_task("Describe the authentication module").await;
@@ -4404,10 +4405,11 @@ async fn budget_stop_emits_exactly_one_terminal_event() {
 </tool>"#,
         )
         .with_response("Done.")
+        .with_usage(4_500, 5, 4_505)
         .build()
         .await;
     let mut config = mock_agent_config(format!("{}/v1", server.url()), false);
-    config.agent.max_budget_tokens = Some(20);
+    config.agent.max_budget_tokens = Some(6_000);
     let recorder = Arc::new(crate::agent::progress::RecordingProgressEmitter::new());
     let mut agent = Agent::new(config)
         .await
@@ -4634,7 +4636,7 @@ fn read_snapshots(dir: &std::path::Path) -> Vec<serde_json::Value> {
 )]
 async fn completed_run_writes_one_snapshot_with_terminal_counters_and_not_run_checks() {
     let server = MockLlmServer::builder()
-        .with_usage(1200, 300, 1500)
+        .with_usage(25_000, 300, 25_300)
         .with_response("Analyzed.")
         .with_response("Complete.")
         .build()

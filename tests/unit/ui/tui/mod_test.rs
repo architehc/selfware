@@ -2615,3 +2615,17 @@ fn streaming_prefix_matches_committed_width_and_garden_wheel_clamps_at_zero() {
         "ScrollUp at index 0 must clamp at index 0 Bed instead of wrapping to bottom Plant"
     );
 }
+
+#[test]
+fn decode_clipboard_stdout_rejects_invalid_utf8_instead_of_lossy_replacement() {
+    assert_eq!(decode_clipboard_stdout(Vec::new()), Ok(None));
+    assert_eq!(
+        decode_clipboard_stdout(b"clean text".to_vec()),
+        Ok(Some("clean text".to_string()))
+    );
+    let invalid = vec![0x66, 0x6f, 0xff, 0xfe, 0x6f];
+    assert_eq!(
+        decode_clipboard_stdout(invalid),
+        Err(CLIPBOARD_INVALID_UTF8_MSG)
+    );
+}

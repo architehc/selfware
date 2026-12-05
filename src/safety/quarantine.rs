@@ -433,6 +433,10 @@ pub struct QuarantinedOutput {
     pub killed_descendants: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// True iff stdout exceeded `max_output_bytes` and its tail was discarded.
+    pub stdout_truncated: bool,
+    /// True iff stderr exceeded `max_output_bytes` and its tail was discarded.
+    pub stderr_truncated: bool,
     /// Measured wall time of the process (spawn to exit).
     pub wall: Duration,
 }
@@ -744,7 +748,14 @@ impl ArmQuarantine {
         let started = Instant::now();
         let result = run_command_bounded(cmd, timeout, max_output_bytes).await;
         let wall = started.elapsed();
-        let base = |success, exit_code, timed_out, killed, stdout, stderr| QuarantinedOutput {
+        let base = |success,
+                    exit_code,
+                    timed_out,
+                    killed,
+                    stdout,
+                    stderr,
+                    stdout_truncated,
+                    stderr_truncated| QuarantinedOutput {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
             success,
@@ -753,6 +764,8 @@ impl ArmQuarantine {
             killed_descendants: killed,
             stdout,
             stderr,
+            stdout_truncated,
+            stderr_truncated,
             wall,
         };
         match result {
@@ -763,10 +776,19 @@ impl ArmQuarantine {
                 out.killed_descendants,
                 out.stdout,
                 out.stderr,
+                out.stdout_truncated,
+                out.stderr_truncated,
             )),
-            Err(CommandRunError::Timeout(_)) => {
-                Ok(base(false, None, true, true, Vec::new(), Vec::new()))
-            }
+            Err(CommandRunError::Timeout(_)) => Ok(base(
+                false,
+                None,
+                true,
+                true,
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+            )),
             Err(e) => Err(anyhow::anyhow!(
                 "{program} in arm {}: {e}",
                 self.root.display()

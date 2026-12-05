@@ -352,3 +352,77 @@ async fn test_remove_records_sanitizes_id_matching_store() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "dream:session/2");
 }
+
+#[tokio::test]
+async fn test_colliding_sanitized_ids_do_not_overwrite_and_index_existing_indexes_all_or_errors() {
+    struct FailingEmbedder;
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for FailingEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            anyhow::bail!("simulated embedder outage")
+        }
+        async fn embed_batch(&self, _texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            anyhow::bail!("simulated embedder outage")
+        }
+        fn dimension(&self) -> usize {
+            8
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Distinct IDs ("a/b" and "a_b") that share `sanitize_record_id == "a_b"` must BOTH survive
+    //    on disk without overwriting one another, and `remove_records(&["a_b"])` must keep `"a/b"`.
+    {
+        let store = LongTermStore::new(dir.path().to_path_buf());
+        let r_slash = make_record_with("a/b", "first record slash", vec![], vec![]);
+        let r_under = make_record_with("a_b", "second record underscore", vec![], vec![]);
+        let res = store.store(&[r_slash, r_under]).await.unwrap();
+        assert_eq!(res.stored, 2);
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+    }
+
+    let reloaded = LongTermStore::new(dir.path().to_path_buf());
+    let loaded = reloaded.load_all().unwrap();
+    assert_eq!(loaded.len(), 2);
+    let ids: HashSet<String> = loaded.into_iter().map(|r| r.id).collect();
+    assert!(ids.contains("a/b") && ids.contains("a_b"));
+
+    // Removing "a_b" must NOT delete "a/b" at `a_b.json`.
+    reloaded.remove_records(&["a_b".to_string()]);
+    let after_rm = reloaded.load_all().unwrap();
+    assert_eq!(after_rm.len(), 1);
+    assert_eq!(after_rm[0].id, "a/b");
+
+    // 2. Store > 256 records (270 records) and verify `index_existing` indexes ALL 271 records.
+    let mut batch = Vec::new();
+    for idx in 0..270 {
+        let mut r = make_record_with(
+            &format!("bulk_{idx:03}"),
+            if idx == 0 {
+                "oldest needle xylophone_sentinel"
+            } else {
+                "filler memory content"
+            },
+            vec![],
+            vec![],
+        );
+        r.sequence_order = idx;
+        batch.push(r);
+    }
+    reloaded.store(&batch).await.unwrap();
+
+    let fresh = LongTermStore::new(dir.path().to_path_buf());
+    let indexed = fresh.index_existing().await.unwrap();
+    assert_eq!(
+        indexed, 271,
+        "index_existing must index all persisted records (>256)"
+    );
+    let hits = fresh.retrieve("xylophone_sentinel", 1).await.unwrap();
+    assert_eq!(hits[0].id, "bulk_000");
+
+    // 3. Embedder failure during `index_existing` / `retrieve` surfaces `Err` instead of silent `Ok`.
+    let failing = LongTermStore::with_embedder(dir.path().to_path_buf(), Arc::new(FailingEmbedder));
+    assert!(failing.index_existing().await.is_err());
+    assert!(failing.retrieve("xylophone_sentinel", 1).await.is_err());
+}

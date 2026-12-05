@@ -167,11 +167,18 @@ pub struct SideCall {
     /// gateway wrapper below may start one additional invocation unless
     /// `retry_gateway_timeout` is disabled.
     pub max_attempts: u32,
-    /// Whether the wrapper may retry one typed gateway timeout with a smaller
-    /// output budget after the transport loop returns it.
+    /// Whether the wrapper may retry one typed gateway timeout after the
+    /// transport loop returns it (at the caller's exact `max_tokens`).
     pub retry_gateway_timeout: bool,
     /// Optional cap on raw streamed response bytes, including SSE framing.
     pub response_byte_limit: Option<usize>,
+    /// When `true`, allow `side_chat` / `ChatStream::collect` to return `Ok`
+    /// on prompt-floor collapse so ledger-reading callers (`artifact-harness`)
+    /// can downgrade status to `AnalysisPartial` instead of aborting.
+    pub degrade_on_prompt_floor_violation: bool,
+    /// When `true`, reject a side call whose explicit `max_tokens` cannot fit
+    /// in `context_length - input_tokens` instead of clamping down.
+    pub require_unclamped_max_tokens: bool,
 }
 
 impl SideCall {
@@ -195,6 +202,8 @@ impl SideCall {
             max_attempts: 2,
             retry_gateway_timeout: true,
             response_byte_limit: None,
+            degrade_on_prompt_floor_violation: false,
+            require_unclamped_max_tokens: false,
         }
     }
 
@@ -238,6 +247,26 @@ impl SideCall {
     /// Bound raw response bytes before the SSE parser or collector can grow.
     pub fn response_byte_limit(mut self, bytes: usize) -> Self {
         self.response_byte_limit = Some(bytes.max(1));
+        self
+    }
+
+    /// Retain `Ok(ChatResponse)` when provider-reported prompt tokens fall below
+    /// the armed prompt floor, leaving `prompt_floor_verified == Some(false)` in
+    /// the usage ledger for callers that downgrade status (e.g. `AnalysisPartial`).
+    pub fn degrade_on_prompt_floor_violation(mut self) -> Self {
+        self.degrade_on_prompt_floor_violation = true;
+        self
+    }
+
+    /// Alias for [`Self::degrade_on_prompt_floor_violation`].
+    pub fn allow_degraded_prompt_floor(self) -> Self {
+        self.degrade_on_prompt_floor_violation()
+    }
+
+    /// Fail closed with [`ApiError::ContextOverflow`] when the side call's
+    /// requested `max_tokens` exceeds the remaining context-window budget.
+    pub fn require_unclamped_max_tokens(mut self) -> Self {
+        self.require_unclamped_max_tokens = true;
         self
     }
 
@@ -462,13 +491,15 @@ pub(crate) fn apply_side_call_bounds(body: &mut serde_json::Value, max_tokens: u
 /// Per-request knobs for the streaming send loop. The main turn uses the
 /// session retry count and `agent.max_call_secs`; a side call uses its own
 /// short cap and explicit attempt budget, and returns a gateway timeout to
-/// the wrapper, which may make one reduced-budget retry when enabled.
+/// the wrapper, which may make one retry at the caller's `max_tokens` when enabled.
 #[derive(Debug, Clone, Copy)]
 struct StreamSendOpts {
     call_cap_secs: Option<u64>,
     max_attempts: u32,
     side_call: bool,
     response_byte_limit: Option<usize>,
+    degrade_on_prompt_floor_violation: bool,
+    requested_max_tokens: Option<usize>,
 }
 
 /// Typed cap error when a per-call timeout was actually the configured
@@ -661,7 +692,14 @@ pub(crate) fn resolve_output_token_budget(
         } else {
             context_length.saturating_sub(raw_input_tokens)
         };
-    let effective_max_tokens = requested_max_tokens.min(available_for_output.max(min_output));
+    if available_for_output < min_output {
+        let msg = format!(
+            "available_for_output ({available_for_output}) < min_output ({min_output}) for context_length ({context_length}) ({context_label}). Context trimming failed to stay within limits."
+        );
+        tracing::error!("CONTEXT OVERFLOW: {}", msg);
+        return Err(ApiError::ContextOverflow(msg).into());
+    }
+    let effective_max_tokens = requested_max_tokens.min(available_for_output);
     let clamped = effective_max_tokens < requested_max_tokens;
     if clamped {
         warn!(
@@ -682,6 +720,13 @@ pub(crate) fn resolve_output_token_budget(
 }
 
 fn estimate_body_prompt_tokens(body: &serde_json::Value) -> usize {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{LazyLock, Mutex};
+
+    static BODY_TOOLS_CACHE: LazyLock<Mutex<HashMap<(u64, usize), usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
     let msg_tokens = body
         .get("messages")
         .and_then(|m| serde_json::from_value::<Vec<Message>>(m.clone()).ok())
@@ -694,8 +739,26 @@ fn estimate_body_prompt_tokens(body: &serde_json::Value) -> usize {
         .unwrap_or(0);
     let tool_tokens = body
         .get("tools")
-        .and_then(|t| serde_json::from_value::<Vec<ToolDefinition>>(t.clone()).ok())
-        .map(|tools| estimate_tool_definitions_tokens(&tools))
+        .and_then(|t| {
+            let raw = serde_json::to_string(t).ok()?;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            raw.hash(&mut hasher);
+            let key = (hasher.finish(), raw.len());
+            if let Ok(cache) = BODY_TOOLS_CACHE.lock() {
+                if let Some(&cached) = cache.get(&key) {
+                    return Some(cached);
+                }
+            }
+            let parsed: Vec<ToolDefinition> = serde_json::from_str(&raw).ok()?;
+            let measured = estimate_tool_definitions_tokens(&parsed);
+            if let Ok(mut cache) = BODY_TOOLS_CACHE.lock() {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(key, measured);
+            }
+            Some(measured)
+        })
         .unwrap_or(0);
     msg_tokens + tool_tokens
 }
@@ -987,6 +1050,12 @@ impl ApiClient {
         disable_environment_proxies: bool,
         single_physical_request: bool,
     ) -> Result<Self> {
+        // Initialize the global BPE rank tables once at client construction so
+        // the first live `chat` / workflow wave call never absorbs ~1s of
+        // one-time debug-build base64 initialization latency.
+        let _ = crate::token_count::estimate_content_tokens("warmup");
+        let _ = crate::token_count::estimate_raw_content_tokens("warmup");
+
         let force_no_proxy = disable_environment_proxies;
         let disable_environment_proxies =
             disable_environment_proxies || crate::config::is_local_endpoint(&config.endpoint);
@@ -1557,6 +1626,32 @@ impl ApiClient {
         tools: Option<Vec<ToolDefinition>>,
         thinking: ThinkingMode,
     ) -> Result<(ChatResponse, ChatMetadata)> {
+        self.chat_with_meta_inner(messages, tools, thinking, false)
+            .await
+    }
+
+    /// Like [`Self::chat_with_meta`], except a prompt-floor violation is surfaced
+    /// in `ChatMetadata::prompt_floor_verified == Some(false)` instead of
+    /// returning `Err(ApiError::PromptFloorViolation)` so callers that explicitly
+    /// downgrade trust state (`GroundedAssistant`) can inspect and report the
+    /// degraded response.
+    pub(crate) async fn chat_with_meta_allowing_degraded_floor(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        thinking: ThinkingMode,
+    ) -> Result<(ChatResponse, ChatMetadata)> {
+        self.chat_with_meta_inner(messages, tools, thinking, true)
+            .await
+    }
+
+    async fn chat_with_meta_inner(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        thinking: ThinkingMode,
+        allow_degraded_floor: bool,
+    ) -> Result<(ChatResponse, ChatMetadata)> {
         crate::safety::killswitch::check_killswitch(None)?;
         // Compute the prompt-token estimate before `messages` is moved into
         // `build_chat_body` so the progress event reports the actual outgoing
@@ -1694,24 +1789,36 @@ impl ApiClient {
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(out_budget.effective_max_tokens);
-        let prompt_floor_verified =
-            if coverage.prompt && resp.usage.effective_prompt_tokens_for_floor() > 0 {
-                crate::api::types::expected_prompt_floor_for(estimated_tokens).map(|floor| {
+        let max_tokens_clamped = final_effective_max_tokens < out_budget.requested_max_tokens;
+        resp.effective_max_tokens = Some(final_effective_max_tokens);
+        resp.max_tokens_clamped = max_tokens_clamped;
+
+        let effective_prompt_for_floor = resp.usage.effective_prompt_tokens_for_floor();
+        let expected_floor = crate::api::types::expected_prompt_floor_for(estimated_tokens);
+        let prompt_floor_verified = if coverage.prompt && effective_prompt_for_floor > 0 {
+            expected_floor.map(|floor| {
                 let ok = resp.usage.verifies_prompt_floor(floor);
                 if !ok {
                     warn!(
                         model = %resp.model,
                         reported_prompt_tokens = resp.usage.prompt_tokens,
-                        effective_prompt_tokens = resp.usage.effective_prompt_tokens_for_floor(),
+                        effective_prompt_tokens = effective_prompt_for_floor,
                         expected_prompt_floor = floor,
                         "Chat response failed prompt-floor verification"
                     );
                 }
                 ok
             })
-            } else {
-                None
-            };
+        } else {
+            None
+        };
+        if prompt_floor_verified == Some(false) && !allow_degraded_floor {
+            return Err(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: effective_prompt_for_floor,
+                expected_floor: expected_floor.unwrap_or(0),
+            }
+            .into());
+        }
         let meta = ChatMetadata {
             request_body: body,
             elapsed_ms,
@@ -1725,7 +1832,7 @@ impl ApiClient {
             logprobs,
             requested_max_tokens: Some(out_budget.requested_max_tokens),
             effective_max_tokens: Some(final_effective_max_tokens),
-            max_tokens_clamped: final_effective_max_tokens < out_budget.requested_max_tokens,
+            max_tokens_clamped,
             prompt_floor_verified,
         };
         Ok((resp, meta))
@@ -1979,10 +2086,12 @@ impl ApiClient {
             });
 
         let started = std::time::Instant::now();
+        let mut send_opts = self.main_stream_send_opts();
+        send_opts.requested_max_tokens = Some(out_budget.requested_max_tokens);
         let (stream, body_for_meta) = self
             .circuit_breaker
             .call_with_classifier(
-                || self.chat_stream_send(body.clone(), self.main_stream_send_opts()),
+                || self.chat_stream_send(body.clone(), send_opts),
                 counts_toward_circuit_breaker,
             )
             .await
@@ -2111,8 +2220,21 @@ impl ApiClient {
             true,
             suppress_disabled_thinking_msg,
         )?;
-        let mut max_tokens = spec.max_tokens;
+        let max_tokens = spec.max_tokens;
         apply_side_call_bounds(&mut body, max_tokens);
+        let effective_side_max_tokens = body
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(max_tokens);
+        let side_max_tokens_clamped = effective_side_max_tokens < max_tokens;
+        if side_max_tokens_clamped && spec.require_unclamped_max_tokens {
+            return Err(ApiError::ContextOverflow(format!(
+                "side call '{}' requested max_tokens={max_tokens} which exceeds remaining context-window budget ({effective_side_max_tokens})",
+                spec.purpose
+            ))
+            .into());
+        }
         if let Some(enable) = spec
             .thinking_workload
             .and_then(|kind| self.config.workloads.get(kind).enable_thinking)
@@ -2156,6 +2278,8 @@ impl ApiClient {
                 max_attempts: spec.max_attempts,
                 side_call: true,
                 response_byte_limit: spec.response_byte_limit,
+                degrade_on_prompt_floor_violation: spec.degrade_on_prompt_floor_violation,
+                requested_max_tokens: Some(max_tokens),
             };
             let attempt_body = body.clone();
             let call = async {
@@ -2193,7 +2317,23 @@ impl ApiClient {
             };
             let err = match attempt_res {
                 Err(_elapsed) => return Err(timeout_err(started)),
-                Ok(Ok(response)) => {
+                Ok(Ok(mut response)) => {
+                    let effective_p = response.usage.effective_prompt_tokens_for_floor();
+                    if !spec.degrade_on_prompt_floor_violation && effective_p > 0 {
+                        if let Some(floor) =
+                            crate::api::types::expected_prompt_floor_for(estimated_tokens)
+                        {
+                            if !response.usage.verifies_prompt_floor(floor) {
+                                return Err(ApiError::PromptFloorViolation {
+                                    effective_prompt_tokens: effective_p,
+                                    expected_floor: floor,
+                                }
+                                .into());
+                            }
+                        }
+                    }
+                    response.effective_max_tokens = Some(effective_side_max_tokens);
+                    response.max_tokens_clamped = side_max_tokens_clamped;
                     let finish_reason = response
                         .choices
                         .first()
@@ -2227,10 +2367,8 @@ impl ApiClient {
             });
             if is_gateway && spec.retry_gateway_timeout && !gateway_retry_used {
                 gateway_retry_used = true;
-                max_tokens = (max_tokens / 2).max(1024).min(max_tokens);
-                apply_side_call_bounds(&mut body, max_tokens);
                 warn!(
-                    "side call '{}': {err} — retrying once with max_tokens={max_tokens}",
+                    "side call '{}': {err} — retrying once with max_tokens={effective_side_max_tokens}",
                     spec.purpose
                 );
                 continue;
@@ -2249,6 +2387,8 @@ impl ApiClient {
             max_attempts: self.effective_max_retries() + 1,
             side_call: false,
             response_byte_limit: None,
+            degrade_on_prompt_floor_violation: false,
+            requested_max_tokens: Some(self.config.max_tokens),
         }
     }
 
@@ -2339,9 +2479,9 @@ impl ApiClient {
             let attempt_usage = self
                 .usage_ledger
                 .begin(body["model"].as_str().unwrap_or_default());
-            attempt_usage.set_expected_prompt_floor(crate::api::types::expected_prompt_floor_for(
-                estimate_body_prompt_tokens(&body),
-            ));
+            let expected_prompt_floor =
+                crate::api::types::expected_prompt_floor_for(estimate_body_prompt_tokens(&body));
+            attempt_usage.set_expected_prompt_floor(expected_prompt_floor);
             let prior_receipts = receipts.clone();
             receipts.push(attempt_usage.receipt());
             let attempt_started = Instant::now();
@@ -2404,6 +2544,9 @@ impl ApiClient {
                                     .and_then(|v| v.as_u64())
                                     .map(|v| v as usize)
                                     .unwrap_or(self.config.max_tokens);
+                                let max_tokens_clamped = opts
+                                    .requested_max_tokens
+                                    .is_some_and(|req| request_max_tokens < req);
                                 let adaptive_budget =
                                     (!opts.side_call).then_some(request_max_tokens);
                                 let first_chunk_wait = (!opts.side_call
@@ -2440,7 +2583,15 @@ impl ApiClient {
                                     .with_response_byte_limit(opts.response_byte_limit)
                                     .with_first_chunk_timeout(first_chunk_wait)
                                     .with_adaptive_token_budget(adaptive_budget)
-                                    .with_speed_tracker(self.speed_tracker.clone()),
+                                    .with_speed_tracker(self.speed_tracker.clone())
+                                    .with_expected_prompt_floor(expected_prompt_floor)
+                                    .with_degrade_on_prompt_floor_violation(
+                                        opts.degrade_on_prompt_floor_violation,
+                                    )
+                                    .with_output_budget(
+                                        Some(request_max_tokens),
+                                        max_tokens_clamped,
+                                    ),
                                     body,
                                 ));
                             }
@@ -3567,6 +3718,8 @@ impl ApiClient {
         );
 
         // Context budgeting: cap output tokens to what the profile can produce.
+        let estimated_tokens = estimate_messages_tokens(&messages)
+            + estimate_tool_definitions_tokens_opt(tools.as_ref());
         let (raw_input_tokens, calibrated_input_tokens) =
             estimate_raw_and_calibrated_input_tokens(&messages, tools.as_deref());
         let hard_limit = profile.context_length;
@@ -3642,6 +3795,7 @@ impl ApiClient {
         let ChatCallResult {
             mut response,
             mut body,
+            mut coverage,
             ..
         } = self
             .send_request_with_retry(
@@ -3669,15 +3823,17 @@ impl ApiClient {
             };
             let step_desc = step_down.describe();
             let discarded = response.usage.clone();
-            response = self
+            let retried = self
                 .send_request_with_retry(
                     body,
                     &profile.endpoint,
                     profile.api_key.as_ref(),
                     Some(profile),
                 )
-                .await?
-                .response;
+                .await?;
+            coverage = coverage.intersect(retried.coverage);
+            body = retried.body;
+            response = retried.response;
             if let Some(reasoning_chars) = reasoning_budget_exhausted(&response) {
                 return Err(ApiError::ReasoningBudgetExhausted {
                     reasoning_chars,
@@ -3686,6 +3842,32 @@ impl ApiClient {
                 .into());
             }
             super::usage::add_response_usage(&mut response.usage, &discarded);
+        }
+        let final_effective_max_tokens = body
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(out_budget.effective_max_tokens);
+        response.effective_max_tokens = Some(final_effective_max_tokens);
+        response.max_tokens_clamped = final_effective_max_tokens < out_budget.requested_max_tokens;
+        let effective_prompt_for_floor = response.usage.effective_prompt_tokens_for_floor();
+        if coverage.prompt && effective_prompt_for_floor > 0 {
+            if let Some(floor) = crate::api::types::expected_prompt_floor_for(estimated_tokens) {
+                if !response.usage.verifies_prompt_floor(floor) {
+                    warn!(
+                        model = %response.model,
+                        reported_prompt_tokens = response.usage.prompt_tokens,
+                        effective_prompt_tokens = effective_prompt_for_floor,
+                        expected_prompt_floor = floor,
+                        "Profile chat response failed prompt-floor verification"
+                    );
+                    return Err(ApiError::PromptFloorViolation {
+                        effective_prompt_tokens: effective_prompt_for_floor,
+                        expected_floor: floor,
+                    }
+                    .into());
+                }
+            }
         }
         let elapsed_ms = call_timing.elapsed_ms();
         self.record_call_shape(

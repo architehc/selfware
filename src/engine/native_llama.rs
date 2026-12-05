@@ -29,6 +29,7 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
 
@@ -996,6 +997,9 @@ fn can_dispatch_gpu_group(
     batch_size: usize,
     mats: &[&MatrixRef],
 ) -> bool {
+    if gpu.has_runtime_fallback() {
+        return false;
+    }
     let total_ops = mats
         .iter()
         .fold(0usize, |acc, m| acc.saturating_add(m.ops()))
@@ -1004,12 +1008,16 @@ fn can_dispatch_gpu_group(
 }
 
 fn record_gpu_fallback(
+    gpu: &GpuComputeExecutor,
+    runtime_fallback: &AtomicBool,
     warned: &mut bool,
-    backend: ComputeBackendKind,
     arch: &str,
     op: &str,
     err: &anyhow::Error,
 ) {
+    gpu.latch_runtime_fallback();
+    runtime_fallback.store(true, Ordering::Release);
+    let backend = gpu.kind();
     if !*warned {
         tracing::warn!(
             backend = %backend,
@@ -1556,6 +1564,7 @@ pub struct NativeLlamaEngine {
     num_threads: usize,
     gpu_min_batch_ops: usize,
     gpu_dispatches_any: bool,
+    gpu_runtime_fallback: AtomicBool,
     gpu_fallback_warned: bool,
     token_embd: MatrixRef,
     output_weight: MatrixRef,
@@ -1962,6 +1971,7 @@ impl NativeLlamaEngine {
             num_threads,
             gpu_min_batch_ops,
             gpu_dispatches_any,
+            gpu_runtime_fallback: AtomicBool::new(false),
             gpu_fallback_warned: false,
             token_embd,
             output_weight,
@@ -1997,9 +2007,14 @@ impl NativeLlamaEngine {
     /// otherwise honestly reports [`ComputeBackendKind::CpuSimd`]
     /// (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         if self.gpu_dispatches_any {
             if let Some(gpu) = &self.gpu {
-                return gpu.kind();
+                if !gpu.has_runtime_fallback() {
+                    return gpu.kind();
+                }
             }
         }
         ComputeBackendKind::CpuSimd
@@ -2139,12 +2154,14 @@ impl NativeLlamaEngine {
                     Ok(()) => done_on_gpu = true,
                     Err(err) => {
                         record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
                             &mut self.gpu_fallback_warned,
-                            gpu.kind(),
                             &self.config.architecture,
                             "output_weight",
                             &err,
                         );
+                        self.gpu_dispatches_any = false;
                     }
                 }
             }
@@ -2238,12 +2255,14 @@ impl NativeLlamaEngine {
                         Ok(()) => qkv_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_qkv",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2349,12 +2368,14 @@ impl NativeLlamaEngine {
                         Ok(()) => attn_out_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_output",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2403,12 +2424,14 @@ impl NativeLlamaEngine {
                         Ok(()) => ffn_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "swiglu_ffn",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2578,12 +2601,14 @@ impl NativeLlamaEngine {
                         Ok(()) => qkv_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_qkv_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2699,12 +2724,14 @@ impl NativeLlamaEngine {
                         Ok(()) => attn_out_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_output_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2763,12 +2790,14 @@ impl NativeLlamaEngine {
                         Ok(()) => ffn_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "swiglu_ffn_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }

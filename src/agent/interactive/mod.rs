@@ -386,30 +386,50 @@ impl Agent {
                 }
 
                 if input == "/yolo" || input.starts_with("/yolo ") {
-                    use crate::config::ExecutionMode;
                     let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
-                    let target = match arg.to_ascii_lowercase().as_str() {
-                        "" | "toggle" => match self.execution_mode() {
-                            ExecutionMode::Yolo => Some(ExecutionMode::Normal),
-                            _ => Some(ExecutionMode::Yolo),
-                        },
-                        "on" | "true" | "1" | "enable" => Some(ExecutionMode::Yolo),
-                        "off" | "false" | "0" | "disable" | "normal" => Some(ExecutionMode::Normal),
-                        _ => None,
-                    };
-                    match target {
-                        Some(new_mode) => {
-                            self.set_execution_mode(new_mode);
+                    match self.apply_yolo_slash_arg(arg) {
+                        Ok((new_mode, summary)) => {
                             println!(
-                                "{} Mode: {}",
+                                "{} Mode: {} ({})",
                                 "⚡".bright_yellow(),
-                                new_mode.description().bright_yellow()
+                                new_mode.description().bright_yellow(),
+                                summary.dimmed()
                             );
                         }
-                        None => println!(
-                            "{} Usage: /yolo [on|off] — toggle or set YOLO mode",
-                            "ℹ".bright_yellow()
-                        ),
+                        Err(usage) => println!("{} {}", "ℹ".bright_yellow(), usage),
+                    }
+                    continue;
+                }
+
+                if input == "/sandbox" || input.starts_with("/sandbox ") {
+                    let sub = input.strip_prefix("/sandbox").map(str::trim).unwrap_or("");
+                    match sub.to_ascii_lowercase().as_str() {
+                        "" | "status" => {
+                            let rt = crate::tools::shell_exec::detect_container_runtime()
+                                .unwrap_or("none detected");
+                            println!(
+                                "/sandbox: {} (runtime: {rt}, image: {})",
+                                if self.config().yolo.sandbox
+                                    || crate::tools::shell_exec::is_container_sandbox_enabled()
+                                {
+                                    "ON"
+                                } else {
+                                    "OFF"
+                                },
+                                crate::tools::shell_exec::container_sandbox_image()
+                            );
+                        }
+                        "on" | "true" | "1" | "enable" => {
+                            self.set_sandbox_mode(true);
+                            let rt = crate::tools::shell_exec::detect_container_runtime()
+                                .unwrap_or("none detected");
+                            println!("/sandbox: container isolation ENABLED (runtime: {rt})");
+                        }
+                        "off" | "false" | "0" | "disable" => {
+                            self.set_sandbox_mode(false);
+                            println!("/sandbox: container isolation DISABLED");
+                        }
+                        _ => println!("Usage: /sandbox [on|off|status]"),
                     }
                     continue;
                 }
@@ -2484,12 +2504,15 @@ impl Agent {
                 }
             };
 
-            let worktree_path = format!("{}/.selfware/worktrees/{}", git_root, worktree_name);
+            let worktree_base = format!(
+                "{}/{}",
+                git_root,
+                crate::tools::git_worktree::DEFAULT_WORKTREE_BASE
+            );
+            let worktree_path = format!("{}/{}", worktree_base, worktree_name);
 
             // Create parent directory
-            if let Err(e) =
-                tokio::fs::create_dir_all(format!("{}/.selfware/worktrees", git_root)).await
-            {
+            if let Err(e) = tokio::fs::create_dir_all(&worktree_base).await {
                 println!(
                     "{} Failed to create worktree directory: {}",
                     "✗".bright_red(),
@@ -2604,7 +2627,7 @@ impl Agent {
                     println!("{} Remove the worktree? (y/N)", "?".bright_cyan());
 
                     // We can't easily do interactive input here, so just suggest the tool
-                    println!("  Use the tool to remove: enter_worktree with remove=true");
+                    println!("  Use the tool to remove: exit_worktree with remove=true");
                     if let Some(prev) = &previous_worktree {
                         println!(
                             "  Or run: git worktree remove {}",
@@ -3414,13 +3437,18 @@ impl Agent {
                 if input == "/compact" {
                     let before = self.messages.len();
                     let target = self.compaction_threshold();
-                    self.compress_to_structured_summary(target);
-                    println!(
-                    "/compact: context compression pass complete — {} → {} messages (target ~{} tokens)",
-                    before,
-                    self.messages.len(),
-                    target
-                );
+                    if self.compress_to_structured_summary(target) {
+                        println!(
+                            "/compact: dropped older messages to codebase-map listing — {} → {} messages (target ~{} tokens)",
+                            before,
+                            self.messages.len(),
+                            target
+                        );
+                    } else {
+                        println!(
+                            "/compact: no messages dropped — history ({before} messages) already fits target ~{target} tokens"
+                        );
+                    }
                     continue;
                 }
                 if input == "/cost" {
@@ -3477,23 +3505,44 @@ impl Agent {
                     continue;
                 }
                 if input == "/yolo" || input.starts_with("/yolo ") {
-                    use crate::config::ExecutionMode;
                     let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
-                    let target = match arg.to_ascii_lowercase().as_str() {
-                        "" | "toggle" => match self.execution_mode() {
-                            ExecutionMode::Yolo => Some(ExecutionMode::Normal),
-                            _ => Some(ExecutionMode::Yolo),
-                        },
-                        "on" | "true" | "1" | "enable" => Some(ExecutionMode::Yolo),
-                        "off" | "false" | "0" | "disable" | "normal" => Some(ExecutionMode::Normal),
-                        _ => None,
-                    };
-                    match target {
-                        Some(new_mode) => {
-                            self.set_execution_mode(new_mode);
-                            println!("Mode: {}", new_mode.description());
+                    match self.apply_yolo_slash_arg(arg) {
+                        Ok((new_mode, summary)) => {
+                            println!("Mode: {} ({})", new_mode.description(), summary);
                         }
-                        None => println!("Usage: /yolo [on|off] — toggle or set YOLO mode"),
+                        Err(usage) => println!("{usage}"),
+                    }
+                    continue;
+                }
+                if input == "/sandbox" || input.starts_with("/sandbox ") {
+                    let sub = input.strip_prefix("/sandbox").map(str::trim).unwrap_or("");
+                    match sub.to_ascii_lowercase().as_str() {
+                        "" | "status" => {
+                            let rt = crate::tools::shell_exec::detect_container_runtime()
+                                .unwrap_or("none detected");
+                            println!(
+                                "/sandbox: {} (runtime: {rt}, image: {})",
+                                if self.config().yolo.sandbox
+                                    || crate::tools::shell_exec::is_container_sandbox_enabled()
+                                {
+                                    "ON"
+                                } else {
+                                    "OFF"
+                                },
+                                crate::tools::shell_exec::container_sandbox_image()
+                            );
+                        }
+                        "on" | "true" | "1" | "enable" => {
+                            self.set_sandbox_mode(true);
+                            let rt = crate::tools::shell_exec::detect_container_runtime()
+                                .unwrap_or("none detected");
+                            println!("/sandbox: container isolation ENABLED (runtime: {rt})");
+                        }
+                        "off" | "false" | "0" | "disable" => {
+                            self.set_sandbox_mode(false);
+                            println!("/sandbox: container isolation DISABLED");
+                        }
+                        _ => println!("Usage: /sandbox [on|off|status]"),
                     }
                     continue;
                 }
@@ -3993,16 +4042,8 @@ impl Agent {
         // The UI holds a clone of this handle; its cancel token is the
         // `cancelled` Arc carried over just above.
         resumed.task_control = self.task_control.clone();
-        resumed.tools.register_deferred(
-            crate::tools::clarify::ClarificationTool::with_interactive_controls(
-                resumed.config.ui.allow_clarification,
-                3,
-                std::sync::Arc::clone(&resumed.esc_paused),
-                std::sync::Arc::clone(&resumed.esc_pause_ack),
-                std::sync::Arc::clone(&resumed.cancelled),
-                resumed.task_control.clone(),
-            ),
-        );
+        resumed.supervised_background = self.supervised_background;
+        resumed.rebind_clarification_tool();
         resumed.event_log = self.event_log.clone();
         resumed.confirmation_timeout = self.confirmation_timeout;
         resumed.learning_data_dir = self.learning_data_dir.take();

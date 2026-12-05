@@ -139,6 +139,45 @@ fn set_api_key_rejects_empty_key() {
 }
 
 #[test]
+fn save_api_key_with_ops_verifies_immediate_read_back() {
+    save_api_key_with_ops(
+        "sk-expected-123",
+        |_| Ok(()),
+        || Ok(Some("sk-expected-123".to_string())),
+    )
+    .expect("matching read-back must succeed");
+
+    let missing = save_api_key_with_ops("sk-expected-123", |_| Ok(()), || Ok(None))
+        .expect_err("missing keychain entry after write must fail");
+    assert!(
+        missing.to_string().contains("did not persist"),
+        "unexpected error: {missing}"
+    );
+
+    let mismatch = save_api_key_with_ops(
+        "sk-expected-123",
+        |_| Ok(()),
+        || Ok(Some("sk-stale-other".to_string())),
+    )
+    .expect_err("mismatched keychain entry on read-back must fail");
+    assert!(
+        mismatch.to_string().contains("read-back mismatch"),
+        "unexpected error: {mismatch}"
+    );
+
+    let read_err = save_api_key_with_ops(
+        "sk-expected-123",
+        |_| Ok(()),
+        || Err(anyhow::anyhow!("keychain locked")),
+    )
+    .expect_err("keychain read error must fail");
+    assert!(
+        read_err.to_string().contains("read-back failed"),
+        "unexpected error: {read_err}"
+    );
+}
+
+#[test]
 #[ignore = "touches the real OS keyring; run explicitly"]
 fn keyring_roundtrip_real() {
     let endpoint = "https://openrouter.ai/api/v1";

@@ -67,12 +67,15 @@ pub struct FunctionMetrics {
     pub name: String,
     /// Line number where function starts
     pub line_number: usize,
-    /// Cyclomatic complexity score
-    pub complexity: u32,
+    /// Cyclomatic complexity score (`None` when the function body span could not be resolved)
+    pub complexity: Option<u32>,
     /// Complexity level classification
     pub level: String,
     /// Improvement suggestion
     pub suggestion: String,
+    /// True when the function body span could not be resolved and complexity was not measured
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Overall file metrics report
@@ -80,6 +83,9 @@ pub struct FunctionMetrics {
 pub struct CodeMetricsReport {
     /// Path to analyzed file
     pub file: String,
+    /// True when one or more functions had unresolved body spans and could not be measured
+    #[serde(default)]
+    pub partial: bool,
     /// Per-function metrics
     pub functions: Vec<FunctionMetrics>,
     /// Summary statistics
@@ -89,13 +95,19 @@ pub struct CodeMetricsReport {
 /// Summary statistics for the file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsSummary {
-    /// Total number of functions analyzed
+    /// Total number of measured functions analyzed
     pub total_functions: usize,
-    /// Average complexity across all functions
+    /// Number of functions whose body spans could not be resolved (excluded from averages/max)
+    #[serde(default)]
+    pub unmeasured_functions: usize,
+    /// True when one or more functions could not be measured
+    #[serde(default)]
+    pub partial: bool,
+    /// Average complexity across measured functions
     pub avg_complexity: f64,
-    /// Maximum complexity found
+    /// Maximum complexity found across measured functions
     pub max_complexity: u32,
-    /// Number of functions at each level
+    /// Number of measured functions at each level
     pub level_counts: std::collections::HashMap<String, usize>,
 }
 
@@ -156,9 +168,23 @@ impl CodeMetricsTool {
         FunctionMetrics {
             name: name.to_string(),
             line_number,
-            complexity,
+            complexity: Some(complexity),
             level: level.as_str().to_string(),
             suggestion: level.suggestion().to_string(),
+            partial: false,
+        }
+    }
+
+    /// Build a partial entry when a function's body span could not be resolved.
+    fn unmeasured_function(name: &str, line_number: usize) -> FunctionMetrics {
+        FunctionMetrics {
+            name: name.to_string(),
+            line_number,
+            complexity: None,
+            level: "unmeasured".to_string(),
+            suggestion: "Function body span could not be resolved; complexity was not measured."
+                .to_string(),
+            partial: true,
         }
     }
 }
@@ -217,44 +243,56 @@ impl Tool for CodeMetricsTool {
 
         for symbol in &parsed.symbols {
             if let crate::tools::introspect::parser::SymbolKind::Function = symbol.kind {
-                let start_idx = symbol.line_start.saturating_sub(1);
-                let end_line = symbol
-                    .line_end
-                    .unwrap_or(symbol.line_start)
-                    .max(symbol.line_start);
-                let end_idx = end_line.min(lines.len());
-                let body = if start_idx < end_idx {
-                    lines[start_idx..end_idx].join("\n")
-                } else {
-                    symbol.signature.clone()
-                };
+                let resolved_body = symbol.line_end.and_then(|end_line| {
+                    let start_idx = symbol.line_start.checked_sub(1)?;
+                    if end_line < symbol.line_start || end_line > lines.len() {
+                        return None;
+                    }
+                    let slice = lines[start_idx..end_line].join("\n");
+                    (!slice.trim().is_empty()).then_some(slice)
+                });
 
-                let metrics = Self::analyze_function(&symbol.name, &body, symbol.line_start);
+                let metrics = match resolved_body {
+                    Some(body) => Self::analyze_function(&symbol.name, &body, symbol.line_start),
+                    None => Self::unmeasured_function(&symbol.name, symbol.line_start),
+                };
                 functions.push(metrics);
             }
         }
 
-        // Calculate summary statistics
-        let total_functions = functions.len();
-        let total_complexity: u32 = functions.iter().map(|f| f.complexity).sum();
+        // Calculate summary statistics over measured functions only (never dilute
+        // averages with signature-only stand-ins).
+        let measured_functions: Vec<&FunctionMetrics> =
+            functions.iter().filter(|f| !f.partial).collect();
+        let unmeasured_functions = functions.iter().filter(|f| f.partial).count();
+        let partial = unmeasured_functions > 0;
+        let total_functions = measured_functions.len();
+        let total_complexity: u32 = measured_functions.iter().filter_map(|f| f.complexity).sum();
         let avg_complexity = if total_functions > 0 {
             total_complexity as f64 / total_functions as f64
         } else {
             0.0
         };
-        let max_complexity = functions.iter().map(|f| f.complexity).max().unwrap_or(0);
+        let max_complexity = measured_functions
+            .iter()
+            .filter_map(|f| f.complexity)
+            .max()
+            .unwrap_or(0);
 
-        // Count functions at each level
+        // Count measured functions at each level
         let mut level_counts = std::collections::HashMap::new();
-        for func in &functions {
+        for func in &measured_functions {
             *level_counts.entry(func.level.clone()).or_insert(0) += 1;
         }
 
         let report = CodeMetricsReport {
             file: file_path.to_string(),
+            partial,
             functions,
             summary: MetricsSummary {
                 total_functions,
+                unmeasured_functions,
+                partial,
                 avg_complexity,
                 max_complexity,
                 level_counts,

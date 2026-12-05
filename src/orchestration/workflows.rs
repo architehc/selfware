@@ -1553,6 +1553,12 @@ type SharedLlmHandler = Arc<
         + Sync,
 >;
 
+/// Callback invoked by [`StepType::Pause`] in live execution to obtain explicit
+/// user/operator confirmation (`Ok(true)` to continue, `Ok(false)` to abort).
+pub type PauseHandler = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
+
+type SharedPauseHandler = Arc<dyn Fn(&str) -> Result<bool> + Send + Sync>;
+
 /// Workflow executor
 pub struct WorkflowExecutor {
     /// Registered workflows
@@ -1561,10 +1567,12 @@ pub struct WorkflowExecutor {
     tool_handler: Option<SharedToolHandler>,
     /// LLM execution handler (injected)
     llm_handler: Option<SharedLlmHandler>,
+    /// Confirmation handler for interactive `pause` steps (injected)
+    pause_handler: Option<SharedPauseHandler>,
     /// Dry-run mode (log but don't execute)
     dry_run: bool,
-    /// Safety checker for validating shell commands before execution
-    safety_checker: Arc<crate::safety::SafetyChecker>,
+    /// Safety policy used to build workflow-root-scoped checkers for shell steps
+    safety_config: crate::config::SafetyConfig,
     /// Per-workflow resource budgets (by workflow name)
     budgets: HashMap<String, WorkflowBudget>,
     /// Workflows enabled for concurrent ready-wave execution (e.g. lowered SWL).
@@ -1576,34 +1584,12 @@ pub struct WorkflowExecutor {
 impl WorkflowExecutor {
     /// Create new executor in live mode
     pub fn new() -> Self {
-        Self {
-            workflows: HashMap::new(),
-            tool_handler: None,
-            llm_handler: None,
-            dry_run: false,
-            safety_checker: Arc::new(crate::safety::SafetyChecker::new(
-                &crate::config::SafetyConfig::default(),
-            )),
-            budgets: HashMap::new(),
-            parallel_waves: HashSet::new(),
-            default_step_timeout_secs: DEFAULT_STEP_TIMEOUT_SECS,
-        }
+        Self::new_with_config(&crate::config::SafetyConfig::default())
     }
 
     /// Create new executor in dry-run mode
     pub fn new_dry_run() -> Self {
-        Self {
-            workflows: HashMap::new(),
-            tool_handler: None,
-            llm_handler: None,
-            dry_run: true,
-            safety_checker: Arc::new(crate::safety::SafetyChecker::new(
-                &crate::config::SafetyConfig::default(),
-            )),
-            budgets: HashMap::new(),
-            parallel_waves: HashSet::new(),
-            default_step_timeout_secs: DEFAULT_STEP_TIMEOUT_SECS,
-        }
+        Self::new_dry_run_with_config(&crate::config::SafetyConfig::default())
     }
 
     /// Create new executor in live mode using the provided safety config.
@@ -1612,8 +1598,9 @@ impl WorkflowExecutor {
             workflows: HashMap::new(),
             tool_handler: None,
             llm_handler: None,
+            pause_handler: None,
             dry_run: false,
-            safety_checker: Arc::new(crate::safety::SafetyChecker::new(safety_config)),
+            safety_config: safety_config.clone(),
             budgets: HashMap::new(),
             parallel_waves: HashSet::new(),
             default_step_timeout_secs: DEFAULT_STEP_TIMEOUT_SECS,
@@ -1631,6 +1618,15 @@ impl WorkflowExecutor {
     /// Set the default per-step timeout (honoring `config.agent.step_timeout_secs`).
     pub fn with_step_timeout_secs(mut self, secs: u64) -> Self {
         self.default_step_timeout_secs = secs.max(1);
+        self
+    }
+
+    /// Set confirmation handler for executing interactive `pause` steps in live mode.
+    pub fn with_pause_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str) -> Result<bool> + Send + Sync + 'static,
+    {
+        self.pause_handler = Some(Arc::new(handler));
         self
     }
 
@@ -2286,7 +2282,8 @@ impl WorkflowExecutor {
                 }
 
                 // If any ready step is non-concurrent (e.g. SetVar, Guardrail, Log, Condition, Loop, Until, SubWorkflow),
-                // execute the first non-concurrent step sequentially so state/guards settle before parallel branches.
+                // or when a workflow-level token / wall-clock budget is active (so N ready wave branches
+                // cannot overspend N× the remaining budget before usage is recorded), execute one step sequentially.
                 let first_non_concurrent = runnable_indices.iter().copied().find(|&idx| {
                     !matches!(
                         workflow.steps[idx].step_type,
@@ -2294,8 +2291,63 @@ impl WorkflowExecutor {
                     )
                 });
 
+                let wave_could_exceed_token_budget = if let Some(max_tok) =
+                    context.budget.max_tokens
+                {
+                    let remaining_tok = max_tok.saturating_sub(context.telemetry.measured_tokens());
+                    let mut reserved_tok: u64 = 0;
+                    let mut unbounded_branch = false;
+                    for &idx in &runnable_indices {
+                        if let StepType::Llm {
+                            prompt,
+                            context: ctx_vars,
+                            max_tokens: step_max,
+                            system_prompt,
+                            tools,
+                            ..
+                        } = &workflow.steps[idx].step_type
+                        {
+                            // Tool-loop branches or branches without an explicit
+                            // `max_tokens` ceiling have unbounded per-branch token spend.
+                            let Some(cap) = step_max.filter(|_| tools.is_empty()) else {
+                                unbounded_branch = true;
+                                break;
+                            };
+                            let resolved_prompt = context.substitute(prompt);
+                            let prompt_tok =
+                                crate::token_count::estimate_content_tokens(&resolved_prompt)
+                                    as u64;
+                            let ctx_tok: u64 = ctx_vars
+                                .iter()
+                                .map(|c| {
+                                    crate::token_count::estimate_content_tokens(
+                                        &context.substitute(c),
+                                    ) as u64
+                                })
+                                .sum();
+                            let sys_tok = system_prompt
+                                .as_deref()
+                                .map(|s| {
+                                    crate::token_count::estimate_content_tokens(
+                                        &context.substitute(s),
+                                    ) as u64
+                                })
+                                .unwrap_or(0);
+                            reserved_tok = reserved_tok
+                                .saturating_add(prompt_tok)
+                                .saturating_add(ctx_tok)
+                                .saturating_add(sys_tok)
+                                .saturating_add(cap as u64)
+                                .saturating_add(32);
+                        }
+                    }
+                    unbounded_branch || reserved_tok > remaining_tok
+                } else {
+                    false
+                };
+
                 if let Some(seq_idx) = first_non_concurrent.or_else(|| {
-                    if runnable_indices.len() == 1 {
+                    if runnable_indices.len() == 1 || wave_could_exceed_token_budget {
                         Some(runnable_indices[0])
                     } else {
                         None
@@ -2338,6 +2390,25 @@ impl WorkflowExecutor {
                             Some(step.id.clone()),
                         );
                         break 'wave_loop;
+                    }
+                    if handled.len() >= workflow.steps.len() {
+                        if let Some(reason) = context
+                            .stop_reason
+                            .clone()
+                            .or_else(|| context.budget_exceeded())
+                        {
+                            context.status = WorkflowStatus::Failed;
+                            context.log(
+                                LogLevel::Error,
+                                format!(
+                                    "Workflow exceeded resource budget after step '{}': {}",
+                                    step.id, reason
+                                ),
+                                Some(step.id.clone()),
+                            );
+                            context.stop_reason = Some(reason);
+                            break 'wave_loop;
+                        }
                     }
                 } else {
                     // Launch all ready Llm/Tool steps concurrently via workspace_root::spawn.
@@ -2383,6 +2454,23 @@ impl WorkflowExecutor {
                                 );
                                 break 'wave_loop;
                             }
+                        }
+                    }
+
+                    if handled.len() >= workflow.steps.len() {
+                        if let Some(reason) = context
+                            .stop_reason
+                            .clone()
+                            .or_else(|| context.budget_exceeded())
+                        {
+                            context.status = WorkflowStatus::Failed;
+                            context.log(
+                                LogLevel::Error,
+                                format!("Workflow exceeded resource budget after wave: {}", reason),
+                                None,
+                            );
+                            context.stop_reason = Some(reason);
+                            break 'wave_loop;
                         }
                     }
                 }
@@ -2569,6 +2657,16 @@ impl WorkflowExecutor {
 
         // Set final status if not already failed
         if context.status == WorkflowStatus::Running {
+            if context.stop_reason.is_none() {
+                if let Some(reason) = context.budget_exceeded() {
+                    context.log(
+                        LogLevel::Error,
+                        format!("Workflow exceeded resource budget: {}", reason),
+                        None,
+                    );
+                    context.stop_reason = Some(reason);
+                }
+            }
             // Steps executed inline by control flow (condition/loop branches)
             // record failures in step_results keyed by step id (loops use
             // "id@iteration") without tripping the top-level abort check
@@ -2831,6 +2929,67 @@ impl WorkflowExecutor {
             })
     }
 
+    fn reject_private_discovery_components(
+        path: &std::path::Path,
+        kind: &str,
+        raw_display: &str,
+    ) -> Result<()> {
+        for component in path.components() {
+            if let std::path::Component::Normal(name) = component {
+                if crate::safety::source_context::is_private_discovery_dir_name(name) {
+                    anyhow::bail!(
+                        "Workflow shell {} '{}' targets forbidden private discovery directory '{}'",
+                        kind,
+                        raw_display,
+                        name.to_string_lossy()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn vet_direct_argv_tokens(
+        argv: &[String],
+        canonical_dir: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+    ) -> Result<()> {
+        for (idx, token) in argv.iter().enumerate() {
+            let kind = if idx == 0 { "executable" } else { "operand" };
+            let eq_value = (idx > 0)
+                .then(|| token.split_once('=').map(|(_, val)| val))
+                .flatten();
+            for cand in [Some(token.as_str()), eq_value].into_iter().flatten() {
+                if cand.is_empty() {
+                    continue;
+                }
+                Self::reject_private_discovery_components(std::path::Path::new(cand), kind, token)?;
+                let is_flag = cand == token.as_str() && cand.starts_with('-');
+                if is_flag {
+                    continue;
+                }
+                let cand_path = std::path::Path::new(cand);
+                let probe = if cand_path.is_absolute() {
+                    cand_path.to_path_buf()
+                } else {
+                    canonical_dir.join(cand_path)
+                };
+                Self::reject_private_discovery_components(&probe, kind, token)?;
+                if let Ok(canon_probe) = probe.canonicalize() {
+                    Self::reject_private_discovery_components(&canon_probe, kind, token)?;
+                }
+                let is_explicit_exec_path = idx == 0
+                    && (cand.contains('/') || cand.contains('\\') || cand.starts_with('.'));
+                let is_existing_or_slashed_operand =
+                    idx > 0 && (cand.contains('/') || cand.contains('\\') || probe.exists());
+                if is_explicit_exec_path || is_existing_or_slashed_operand {
+                    checker.check_path(&probe.to_string_lossy())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn has_unquoted_shell_control(cmd: &str) -> bool {
         let mut in_single = false;
         let mut in_double = false;
@@ -3060,11 +3219,18 @@ impl WorkflowExecutor {
                         context.working_dir.display()
                     );
                 }
+                Self::reject_private_discovery_components(dir_path, "working_dir", &dir)?;
+                Self::reject_private_discovery_components(
+                    &context.working_dir,
+                    "project scope",
+                    &context.working_dir.to_string_lossy(),
+                )?;
                 let resolved_dir = if dir_path.is_absolute() {
                     dir_path.to_path_buf()
                 } else {
                     context.working_dir.join(dir_path)
                 };
+                Self::reject_private_discovery_components(&resolved_dir, "working_dir", &dir)?;
                 let canonical_scope = context.working_dir.canonicalize().map_err(|e| {
                     anyhow!(
                         "Workflow project scope '{}' cannot be canonicalized (working_dir '{}' rejected as outside project scope): {}",
@@ -3088,6 +3254,12 @@ impl WorkflowExecutor {
                         context.working_dir.display()
                     );
                 }
+                Self::reject_private_discovery_components(
+                    &canonical_scope,
+                    "project scope",
+                    &context.working_dir.to_string_lossy(),
+                )?;
+                Self::reject_private_discovery_components(&canonical_dir, "working_dir", &dir)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -3119,6 +3291,12 @@ impl WorkflowExecutor {
                         );
                     }
                 }
+
+                let step_safety_checker = crate::safety::SafetyChecker::with_working_dir(
+                    &self.safety_config,
+                    canonical_scope.clone(),
+                );
+                let canonical_dir_str = canonical_dir.to_string_lossy();
 
                 const WORKFLOW_SHELL_TIMEOUT_SECS: u64 = 300;
                 let shell_timeout = context
@@ -3155,7 +3333,10 @@ impl WorkflowExecutor {
                         anyhow::bail!("Operator command variable '{}' is empty or unset", var_name);
                     }
 
-                    self.safety_checker.check_shell_command(&raw_operator_cmd)?;
+                    step_safety_checker.check_shell_command_in(
+                        &raw_operator_cmd,
+                        Some(canonical_dir_str.as_ref()),
+                    )?;
                     if Self::has_unquoted_shell_control(&raw_operator_cmd) {
                         anyhow::bail!(
                             "Operator command in '${{{}}}' contains shell control operators or command substitutions; pass a single command and arguments",
@@ -3172,6 +3353,7 @@ impl WorkflowExecutor {
                     if argv.is_empty() {
                         anyhow::bail!("Operator command in '${{{}}}' is empty", var_name);
                     }
+                    Self::vet_direct_argv_tokens(&argv, &canonical_dir, &step_safety_checker)?;
 
                     context.log(
                         LogLevel::Info,
@@ -3213,8 +3395,9 @@ impl WorkflowExecutor {
                         return Ok(VarValue::String(format!("(dry-run) {}", resolved_cmd)));
                     }
 
-                    // Safety check before execution
-                    self.safety_checker.check_shell_command(&resolved_cmd)?;
+                    // Safety check before execution against the exact directory `current_dir` uses
+                    step_safety_checker
+                        .check_shell_command_in(&resolved_cmd, Some(canonical_dir_str.as_ref()))?;
 
                     // Execute shell command for real
                     context.log(
@@ -3640,10 +3823,47 @@ impl WorkflowExecutor {
 
             StepType::Pause { message } => {
                 let resolved = context.substitute(message);
-                context.log(LogLevel::Info, format!("Paused: {}", resolved), None);
-                // Pause is informational only - execution continues
-                // Real interactive pause would require CLI integration
-                Ok(VarValue::String("paused".to_string()))
+                if self.dry_run {
+                    context.log(
+                        LogLevel::Info,
+                        format!("[DRY-RUN] Would pause for confirmation: {}", resolved),
+                        None,
+                    );
+                    return Ok(VarValue::String(format!("(dry-run) pause: {}", resolved)));
+                }
+                if let Some(ref handler) = self.pause_handler {
+                    if handler(&resolved)? {
+                        context.log(
+                            LogLevel::Info,
+                            format!("Pause confirmed: {}", resolved),
+                            None,
+                        );
+                        Ok(VarValue::String("confirmed".to_string()))
+                    } else {
+                        context.log(
+                            LogLevel::Warn,
+                            format!("Pause declined: {}", resolved),
+                            None,
+                        );
+                        Err(anyhow!(
+                            "User declined confirmation at pause step: {}",
+                            resolved
+                        ))
+                    }
+                } else {
+                    context.log(
+                        LogLevel::Error,
+                        format!(
+                            "Interactive confirmation required for pause step but not available: {}",
+                            resolved
+                        ),
+                        None,
+                    );
+                    Err(anyhow!(
+                        "Interactive confirmation required for pause step but not available: {}",
+                        resolved
+                    ))
+                }
             }
 
             StepType::SubWorkflow {
@@ -4466,12 +4686,19 @@ impl WorkflowExecutor {
 
             let step_id = step.id.clone();
             let retry = step.retry.clone();
-            let timeout_duration =
-                step.timeout_secs
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| {
-                        default_step_timeout_with(&step.step_type, self.default_step_timeout_secs)
-                    });
+            let step_timeout = step
+                .timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or_else(|| {
+                    default_step_timeout_with(&step.step_type, self.default_step_timeout_secs)
+                });
+            let timeout_duration = match (context.budget.max_wall_secs, context.started_at) {
+                (Some(max_secs), Some(started)) => {
+                    let rem = Duration::from_secs(max_secs).saturating_sub(started.elapsed());
+                    step_timeout.min(rem)
+                }
+                _ => step_timeout,
+            };
             let dry_run = self.dry_run;
             let llm_handler = self.llm_handler.as_ref().map(Arc::clone);
             let tool_handler = self.tool_handler.as_ref().map(Arc::clone);

@@ -1201,7 +1201,7 @@ def verify (delivered cands : List Nat) (qlen cited : Nat) : Verdict :=
   | none => .unverified
   | some at_ =>
     if at_ = cited ∨ (at_ ≤ cited ∧ cited < at_ + qlen ∧ cited ∈ delivered) then .verified cited
-    else if dist at_ cited ≤ 30 ∨ cands.length = 1 then .relocated at_
+    else if dist at_ cited ≤ 30 then .relocated at_
     else .unverified
 
 /-- The line a finding is recorded at, if it is recorded. -/

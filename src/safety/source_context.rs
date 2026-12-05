@@ -1002,8 +1002,6 @@ mod private_discovery_root_tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn broad_discovery_refuses_hard_links_but_exact_checked_reads_remain_available() {
-        use std::io::Read;
-
         let temp = tempfile::tempdir().expect("tempdir");
         let original = temp.path().join("original.rs");
         let alias = temp.path().join("public-looking.rs");
@@ -1014,18 +1012,16 @@ mod private_discovery_root_tests {
         assert!(!broad_discovery_file_is_safe(&original));
         assert!(!broad_discovery_file_is_safe(&alias));
 
-        // The restriction belongs to implicit corpus admission. A caller that
-        // explicitly names an allowed file still uses the ordinary checked
-        // descriptor path and can read a legitimate hard-linked file.
+        // Exact checked reads also refuse multiply-linked regular files (`nlink != 1`)
+        // so an in-workspace hard link cannot expose `.env`, `.git/config`, or private state.
         let safety = crate::config::SafetyConfig {
             allowed_paths: vec!["/**".to_string()],
             ..crate::config::SafetyConfig::default()
         };
-        let mut file = crate::tools::file::open_checked_regular(&alias.to_string_lossy(), &safety)
-            .expect("exact checked read");
-        let mut content = String::new();
-        file.read_to_string(&mut content).expect("read exact file");
-        assert!(content.contains("hard_link_fixture"));
+        assert!(
+            crate::tools::file::open_checked_regular(&alias.to_string_lossy(), &safety).is_err(),
+            "exact checked read must refuse multiply-linked files"
+        );
     }
 
     #[cfg(unix)]

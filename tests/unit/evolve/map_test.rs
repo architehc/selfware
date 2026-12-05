@@ -220,3 +220,30 @@ fn expand_works_for_auxiliary_nodes() {
     assert!(content.is_some(), "expand must reach Auxiliary nodes");
     assert!(content.unwrap().contains("render"));
 }
+
+#[test]
+fn build_map_flags_had_unreadable_nodes_when_code_source_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("present.rs"), "pub fn ok() {}\n").unwrap();
+    let complete = build_map(
+        &Graph {
+            nodes: vec![Node::code("crate::present", "present.rs")],
+            edges: vec![],
+        },
+        dir.path(),
+    );
+    assert!(!complete.had_unreadable_nodes);
+
+    let incomplete = build_map(
+        &Graph {
+            nodes: vec![
+                Node::code("crate::present", "present.rs"),
+                Node::code("crate::missing", "missing.rs"),
+            ],
+            edges: vec![],
+        },
+        dir.path(),
+    );
+    assert_eq!(incomplete.components, 1);
+    assert!(incomplete.had_unreadable_nodes);
+}

@@ -850,6 +850,17 @@ fn read_source_file(
     limits: LocalizationLimits,
     scanned_bytes: &mut u64,
 ) -> SourceRead {
+    // Bind the target to the exact lexical census entry BEFORE treating policy
+    // failures as intentional exclusions: a parent directory replaced by a
+    // symlink (e.g. pointing into `.claude`) after WalkDir yielded the path is
+    // an integrity/read failure that must withhold census completeness rather
+    // than silently shrinking the corpus.
+    let expected_real_path = canonical_repo_root.join(relative_path);
+    match std::fs::canonicalize(path) {
+        Ok(real_path) if real_path != expected_real_path => return SourceRead::ReadError,
+        Err(_) => return SourceRead::ReadError,
+        Ok(_) => {}
+    }
     // A policy-denied path is intentionally outside the corpus. Failures
     // after this lexical check are operational/integrity failures and make
     // completeness false rather than silently shrinking the corpus.
@@ -859,11 +870,6 @@ fn read_source_file(
     let Ok(validated) = crate::tools::file::open_checked_regular_with_path(path, policy) else {
         return SourceRead::ReadError;
     };
-    // Bind the opened descriptor to the exact lexical census entry. A parent
-    // directory replaced by a symlink after WalkDir yielded the path must not
-    // redirect the read elsewhere inside the repository (including private
-    // state) while retaining the old public relative name.
-    let expected_real_path = canonical_repo_root.join(relative_path);
     if validated.real_path != expected_real_path
         || crate::safety::source_context::path_contains_private_discovery_state(
             &validated.real_path,

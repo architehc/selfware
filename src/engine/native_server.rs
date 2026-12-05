@@ -36,7 +36,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
@@ -1032,12 +1032,37 @@ fn prepend_primed_prefix(
     }
 }
 
+#[inline]
+fn encode_compute_backend(kind: ComputeBackendKind) -> u8 {
+    match kind {
+        ComputeBackendKind::AppleMetal => 0,
+        ComputeBackendKind::NvidiaCuda => 1,
+        ComputeBackendKind::AmdMlirHip => 2,
+        ComputeBackendKind::CpuSimd => 3,
+    }
+}
+
+#[inline]
+fn decode_compute_backend(raw: u8) -> ComputeBackendKind {
+    match raw {
+        0 => ComputeBackendKind::AppleMetal,
+        1 => ComputeBackendKind::NvidiaCuda,
+        2 => ComputeBackendKind::AmdMlirHip,
+        _ => ComputeBackendKind::CpuSimd,
+    }
+}
+
 fn refresh_health_telemetry(
     model: &dyn NativeCausalModel,
+    live_compute_backend: &AtomicU8,
     latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     update_prefix: impl FnOnce(&mut PrefixCacheTelemetry, usize),
 ) {
+    live_compute_backend.store(
+        encode_compute_backend(model.compute_backend()),
+        Ordering::Release,
+    );
     let refreshed_kv = model.kv_stats();
     let cached_tokens = model.cached_prefix_len();
     {
@@ -1056,6 +1081,7 @@ fn refresh_health_telemetry(
 
 fn evict_idle_prefix(
     model: &mut dyn NativeCausalModel,
+    live_compute_backend: &AtomicU8,
     latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     has_retained_prefix: &mut bool,
@@ -1066,9 +1092,15 @@ fn evict_idle_prefix(
     debug!("evicting idle native KV prefix cache after inactivity timeout");
     model.reset_kv();
     *has_retained_prefix = false;
-    refresh_health_telemetry(model, latest_kv_stats, prefix_telemetry, |t, cached| {
-        t.cached_tokens = cached;
-    });
+    refresh_health_telemetry(
+        model,
+        live_compute_backend,
+        latest_kv_stats,
+        prefix_telemetry,
+        |t, cached| {
+            t.cached_tokens = cached;
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1077,6 +1109,7 @@ fn finalize_turn_kv_and_telemetry(
     prefix_cache_active: bool,
     outcome: &Result<(NativeStreamResult, usize)>,
     was_cancelled: bool,
+    live_compute_backend: &AtomicU8,
     latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     has_retained_prefix: &mut bool,
@@ -1090,16 +1123,22 @@ fn finalize_turn_kv_and_telemetry(
             *has_retained_prefix = true;
             *last_activity = Instant::now();
             let hit = *hit_tokens;
-            refresh_health_telemetry(model, latest_kv_stats, prefix_telemetry, |t, cached| {
-                t.hit_tokens = hit;
-                if hit > 0 {
-                    t.total_hits = t.total_hits.saturating_add(1);
-                    t.saved_prefill_tokens = t.saved_prefill_tokens.saturating_add(hit as u64);
-                } else {
-                    t.total_misses = t.total_misses.saturating_add(1);
-                }
-                t.cached_tokens = cached;
-            });
+            refresh_health_telemetry(
+                model,
+                live_compute_backend,
+                latest_kv_stats,
+                prefix_telemetry,
+                |t, cached| {
+                    t.hit_tokens = hit;
+                    if hit > 0 {
+                        t.total_hits = t.total_hits.saturating_add(1);
+                        t.saved_prefill_tokens = t.saved_prefill_tokens.saturating_add(hit as u64);
+                    } else {
+                        t.total_misses = t.total_misses.saturating_add(1);
+                    }
+                    t.cached_tokens = cached;
+                },
+            );
         }
         _ => {
             // Reclaim KV memory and refresh `/health` telemetry BEFORE
@@ -1108,10 +1147,16 @@ fn finalize_turn_kv_and_telemetry(
             // partial/corrupted state never poisons the next turn.
             model.reset_kv();
             *has_retained_prefix = false;
-            refresh_health_telemetry(model, latest_kv_stats, prefix_telemetry, |t, cached| {
-                t.hit_tokens = 0;
-                t.cached_tokens = cached;
-            });
+            refresh_health_telemetry(
+                model,
+                live_compute_backend,
+                latest_kv_stats,
+                prefix_telemetry,
+                |t, cached| {
+                    t.hit_tokens = 0;
+                    t.cached_tokens = cached;
+                },
+            );
         }
     }
 }
@@ -1119,6 +1164,7 @@ fn finalize_turn_kv_and_telemetry(
 fn run_inference_worker(
     mut model: Box<dyn NativeCausalModel>,
     job_rx: std_mpsc::Receiver<InferenceJob>,
+    live_compute_backend: Arc<AtomicU8>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
     global_shutdown: Arc<AtomicBool>,
@@ -1135,6 +1181,7 @@ fn run_inference_worker(
             if remaining.is_zero() {
                 evict_idle_prefix(
                     model.as_mut(),
+                    &live_compute_backend,
                     &latest_kv_stats,
                     &prefix_telemetry,
                     &mut has_retained_prefix,
@@ -1149,6 +1196,7 @@ fn run_inference_worker(
                     }
                     evict_idle_prefix(
                         model.as_mut(),
+                        &live_compute_backend,
                         &latest_kv_stats,
                         &prefix_telemetry,
                         &mut has_retained_prefix,
@@ -1224,6 +1272,7 @@ fn run_inference_worker(
                     prefix_cache_active,
                     &outcome,
                     was_cancelled,
+                    &live_compute_backend,
                     &latest_kv_stats,
                     &prefix_telemetry,
                     &mut has_retained_prefix,
@@ -1289,6 +1338,7 @@ fn run_inference_worker(
                     prefix_cache_active,
                     &outcome,
                     was_cancelled,
+                    &live_compute_backend,
                     &latest_kv_stats,
                     &prefix_telemetry,
                     &mut has_retained_prefix,
@@ -1320,7 +1370,6 @@ struct ModelMetadata {
     model_id: String,
     architecture: String,
     cpu_isa: CpuIsa,
-    compute_backend: ComputeBackendKind,
     max_context: usize,
     created_ts: u64,
     prefix_cache_enabled: bool,
@@ -1329,6 +1378,7 @@ struct ModelMetadata {
 #[derive(Clone)]
 struct ServerState {
     meta: Arc<ModelMetadata>,
+    live_compute_backend: Arc<AtomicU8>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
     job_tx: std_mpsc::SyncSender<InferenceJob>,
@@ -1792,6 +1842,8 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
 
+    let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
+
     let payload = HealthResponse {
         status: "ok",
         engine: NATIVE_ENGINE_LABEL,
@@ -1801,7 +1853,7 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         architecture: state.meta.architecture.clone(),
         model: state.meta.model_id.clone(),
         cpu_isa: state.meta.cpu_isa.label(),
-        compute_backend: state.meta.compute_backend.as_str(),
+        compute_backend: live_backend.as_str(),
         max_context: state.meta.max_context,
         kv_cache,
         prefix_cache,
@@ -2823,6 +2875,7 @@ pub struct NativeServerHandle {
     client_host: String,
     port: u16,
     meta: Arc<ModelMetadata>,
+    live_compute_backend: Arc<AtomicU8>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<TaskJoinHandle<Result<()>>>,
     worker_thread: Option<ThreadJoinHandle<()>>,
@@ -2875,9 +2928,10 @@ impl NativeServerHandle {
     }
 
     /// Active pure-Rust compute backend (`apple-metal`, `nvidia-cuda`,
-    /// `amd-mlir-hip`, or `cpu-simd`).
+    /// `amd-mlir-hip`, or `cpu-simd`), dynamically reflecting any runtime GPU
+    /// fallback to CPU SIMD (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
-        self.meta.compute_backend
+        decode_compute_backend(self.live_compute_backend.load(Ordering::Acquire))
     }
 
     /// Whether multi-turn KV prefix reuse is active on this server instance
@@ -2984,11 +3038,13 @@ pub async fn spawn_native_openai_server_with_config(
         .port();
 
     let prefix_cache_enabled = config.prefix_cache && model.supports_prefix_cache();
+    let live_compute_backend = Arc::new(AtomicU8::new(encode_compute_backend(
+        model.compute_backend(),
+    )));
     let meta = Arc::new(ModelMetadata {
         model_id: model.model_id().to_string(),
         architecture: model.architecture().to_string(),
         cpu_isa: model.cpu_isa(),
-        compute_backend: model.compute_backend(),
         max_context: model.max_context(),
         created_ts: unix_timestamp_now(),
         prefix_cache_enabled,
@@ -3005,18 +3061,28 @@ pub async fn spawn_native_openai_server_with_config(
     let worker_shutdown = Arc::new(AtomicBool::new(false));
     let (job_tx, job_rx) = std_mpsc::sync_channel::<InferenceJob>(NATIVE_QUEUE_CAPACITY);
 
+    let worker_backend = Arc::clone(&live_compute_backend);
     let worker_kv = Arc::clone(&latest_kv_stats);
     let worker_prefix = Arc::clone(&prefix_telemetry);
     let worker_flag = Arc::clone(&worker_shutdown);
     let worker_thread = thread::Builder::new()
         .name("selfware-native-infer".to_string())
         .spawn(move || {
-            run_inference_worker(model, job_rx, worker_kv, worker_prefix, worker_flag, config);
+            run_inference_worker(
+                model,
+                job_rx,
+                worker_backend,
+                worker_kv,
+                worker_prefix,
+                worker_flag,
+                config,
+            );
         })
         .context("failed to spawn selfware-native-infer worker thread")?;
 
     let state = ServerState {
         meta: Arc::clone(&meta),
+        live_compute_backend: Arc::clone(&live_compute_backend),
         latest_kv_stats,
         prefix_telemetry,
         job_tx: job_tx.clone(),
@@ -3037,6 +3103,7 @@ pub async fn spawn_native_openai_server_with_config(
         client_host: format_client_host(host),
         port: bound_port,
         meta,
+        live_compute_backend,
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
         worker_thread: Some(worker_thread),

@@ -987,10 +987,30 @@ fn validate_url(url: &str) -> Result<()> {
 }
 
 fn validate_url_with_allow_private(url: &str, allow_private: bool) -> Result<()> {
+    let _ = validate_and_resolve_url_with_allow_private(url, allow_private)?;
+    Ok(())
+}
+
+fn validate_and_resolve_url_with_allow_private(
+    url: &str,
+    allow_private: bool,
+) -> Result<Vec<IpAddr>> {
+    validate_url_with_resolver(url, allow_private, |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>())
+    })
+}
+
+fn validate_url_with_resolver<F>(url: &str, allow_private: bool, resolve: F) -> Result<Vec<IpAddr>>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>,
+{
     let parsed = url::Url::parse(url).context("Invalid URL")?;
 
     if parsed.scheme() == "file" {
-        return validate_file_url(&parsed);
+        validate_file_url(&parsed)?;
+        return Ok(Vec::new());
     }
 
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -1005,39 +1025,61 @@ fn validate_url_with_allow_private(url: &str, allow_private: bool) -> Result<()>
     // and the allow_private override.
     net_policy::validate_url_target(&parsed, allow_private)?;
 
-    // Additional DNS-rebinding check: resolve the hostname and reject if any
-    // resolved address is private. (The HTTP tool relies on PinnedDnsResolver
-    // for this at connection time; here we do it eagerly since the Playwright
-    // bridge doesn't go through our resolver.)
+    // Fail-closed DNS resolution check: resolve the hostname eagerly and refuse
+    // lookup failure, empty answer sets, or any private/internal IP. In
+    // production, `GuardedProxy` (`SELFWARE_BROWSER_PROXY`) also enforces
+    // connection-time resolution on every browser request, redirect, and WebSocket.
+    let mut allowed_ips = Vec::new();
     if !allow_private {
         if let Some(host) = parsed.host_str() {
             let resolver_host = net_policy::host_for_socket_resolution(host);
-            if resolver_host.parse::<IpAddr>().is_err()
-                && !net_policy::is_private_network_host(host)
-            {
+            if let Ok(ip) = resolver_host.parse::<IpAddr>() {
+                allowed_ips.push(ip);
+            } else if !net_policy::is_private_network_host(host) {
                 let port = parsed.port_or_known_default().unwrap_or(80);
-                if let Ok(addrs) = (resolver_host, port).to_socket_addrs() {
-                    for addr in addrs {
-                        if net_policy::is_private_or_internal_ip(&addr.ip()) {
-                            bail!(
-                                "DNS rebinding blocked: {} resolves to private address {}",
-                                host,
-                                addr.ip()
-                            );
-                        }
+                let addrs = resolve(resolver_host, port).map_err(|err| {
+                    anyhow::anyhow!(
+                        "DNS resolution failed for '{}' (failing closed): {}",
+                        host,
+                        err
+                    )
+                })?;
+                if addrs.is_empty() {
+                    bail!(
+                        "DNS resolution returned no addresses for '{}' (failing closed)",
+                        host
+                    );
+                }
+                for addr in addrs {
+                    if net_policy::is_private_or_internal_ip(&addr.ip()) {
+                        bail!(
+                            "DNS rebinding blocked: {} resolves to private address {}",
+                            host,
+                            addr.ip()
+                        );
+                    }
+                    if !allowed_ips.contains(&addr.ip()) {
+                        allowed_ips.push(addr.ip());
                     }
                 }
             }
         }
     }
 
-    Ok(())
+    Ok(allowed_ips)
 }
 
 fn validate_file_url(parsed: &url::Url) -> Result<()> {
     let path = parsed
         .to_file_path()
         .map_err(|_| anyhow::anyhow!("file:// URL must point to a local absolute path"))?;
+
+    if crate::safety::source_context::path_contains_private_discovery_state(&path) {
+        bail!(
+            "Blocked file:// URL targeting private discovery directory: {}",
+            path.display()
+        );
+    }
 
     let workspace_root = crate::tools::workspace_root::current_path()
         .canonicalize()
@@ -1051,9 +1093,15 @@ fn validate_file_url(parsed: &url::Url) -> Result<()> {
             target.display()
         );
     }
+    if crate::safety::source_context::path_contains_private_discovery_state(&target) {
+        bail!(
+            "Blocked file:// URL resolving into private discovery directory: {}",
+            target.display()
+        );
+    }
 
     let safety = crate::tools::file::resolve_safety_config(None);
-    crate::tools::file::validate_tool_path(&target.to_string_lossy(), &safety)?;
+    crate::tools::file::validate_tool_path_for_write(&target.to_string_lossy(), &safety)?;
 
     Ok(())
 }
@@ -1121,20 +1169,24 @@ impl PageController {
         // the page that was explicitly navigated there.
         if let Some(object) = command.as_object_mut() {
             object.remove("selfware_allowed_local_origin");
+            object.remove("selfware_resolved_ips");
         }
         let action = command
             .get("action")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let allow_private =
+            std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+        let mut explicit_local_origin: Option<String> = None;
         if matches!(action.as_deref(), Some("goto" | "new_tab")) {
             if let Some(object) = command.as_object_mut() {
                 object.insert("selfware_allowed_local_origin".to_string(), Value::Null);
             }
             if let Some(raw_url) = command.get("url").and_then(Value::as_str) {
+                let resolved_ips =
+                    validate_and_resolve_url_with_allow_private(raw_url, allow_private)?;
                 let parsed = url::Url::parse(raw_url).context("Invalid URL")?;
                 if matches!(parsed.scheme(), "http" | "https") {
-                    let allow_private =
-                        std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
                     let policy = net_policy::validate_url_target(&parsed, allow_private)?;
                     let origin = if policy.allow_localhost && !policy.allow_private {
                         bridge.allow_local_url(&parsed);
@@ -1142,16 +1194,48 @@ impl PageController {
                     } else {
                         None
                     };
+                    explicit_local_origin.clone_from(&origin);
                     if let Some(object) = command.as_object_mut() {
                         object.insert(
                             "selfware_allowed_local_origin".to_string(),
                             origin.map_or(Value::Null, Value::String),
                         );
+                        object.insert(
+                            "selfware_resolved_ips".to_string(),
+                            json!(resolved_ips
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()),
+                        );
                     }
                 }
             }
         }
-        bridge.send(command, timeout_ms).await
+        let response = bridge.send(command, timeout_ms).await?;
+        if !allow_private
+            && matches!(
+                action.as_deref(),
+                Some("goto" | "new_tab" | "reload" | "back" | "forward")
+            )
+        {
+            if let Some(final_url) = response.get("url").and_then(Value::as_str) {
+                if !final_url.is_empty() && !final_url.starts_with("about:") {
+                    let matches_allowed_local = url::Url::parse(final_url)
+                        .ok()
+                        .zip(explicit_local_origin.as_deref())
+                        .is_some_and(|(u, allowed)| u.origin().ascii_serialization() == allowed);
+                    if !matches_allowed_local {
+                        validate_url_with_allow_private(final_url, false).with_context(|| {
+                            format!(
+                                "Post-navigation URL '{}' violated network/file policy",
+                                final_url
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(response)
     }
 
     /// Shut down the bridge and browser.

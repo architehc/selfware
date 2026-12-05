@@ -495,7 +495,19 @@ impl Agent {
 
         // Inject context map awareness: L1 tree in the request tail, boundary before recent.
         if self.context_map.file_count() > 0 {
-            let tree = self.context_map.render_tree();
+            let used_before_tree = crate::token_count::estimate_messages_tokens(&request_messages)
+                .saturating_add(
+                    turn_hints
+                        .iter()
+                        .map(|h| crate::token_count::estimate_content_tokens(h))
+                        .sum::<usize>(),
+                )
+                .saturating_add(super::context::work_ledger_token_cap(
+                    self.max_context_tokens,
+                ))
+                .saturating_add(64);
+            let free_tree_room = self.max_context_tokens.saturating_sub(used_before_tree);
+            let tree = self.context_map.render_tree_within(free_tree_room);
             turn_hints
                 .push(self.sanitize_context_data(std::path::Path::new("<context-map>"), &tree));
         }
@@ -532,7 +544,7 @@ impl Agent {
                     ))
                     .saturating_add(64);
                 let remaining_room = self.max_context_tokens.saturating_sub(used_tokens);
-                let rag_budget = remaining_room / 2;
+                let rag_budget = remaining_room;
                 if rag_budget > 0 {
                     let engine = rag_engine.read().await;
                     match engine.retrieve_within(&query, rag_budget).await {

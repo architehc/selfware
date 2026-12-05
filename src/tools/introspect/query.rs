@@ -330,15 +330,17 @@ fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Find symbols related to a query across multiple files
-pub async fn find_related_symbols(
+/// Find symbols related to a query across multiple files, returning
+/// `(kept_symbols, total_matches, truncated)`.
+pub async fn find_related_symbols_with_meta(
     query: &str,
     files: &[PathBuf],
     max_results: usize,
-) -> Result<Vec<(PathBuf, Symbol)>> {
+) -> Result<(Vec<(PathBuf, Symbol)>, usize, bool)> {
     let mut engine = CodeQueryEngine::new();
     // Callers pass the introspection walk, not one user-named file.
     engine.set_discovered_sources(true);
+    engine.build_index(files).await?;
     let budget = TokenBudget::new(usize::MAX); // No budget limit for this search
 
     let results = engine.search(query, files, &budget).await?;
@@ -350,11 +352,24 @@ pub async fn find_related_symbols(
         }
     }
 
+    let total_matches = all_symbols.len();
+    let truncated = total_matches > max_results || results.budget_dropped_files > 0;
     // `search` returns results in relevance order, so this keeps the
     // symbols of the most relevant files.
     all_symbols.truncate(max_results);
 
-    Ok(all_symbols)
+    Ok((all_symbols, total_matches, truncated))
+}
+
+/// Find symbols related to a query across multiple files
+pub async fn find_related_symbols(
+    query: &str,
+    files: &[PathBuf],
+    max_results: usize,
+) -> Result<Vec<(PathBuf, Symbol)>> {
+    Ok(find_related_symbols_with_meta(query, files, max_results)
+        .await?
+        .0)
 }
 
 /// Extract keywords from a natural language query

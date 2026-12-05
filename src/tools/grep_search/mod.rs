@@ -86,6 +86,22 @@ fn retain_grep_entry(entry: &walkdir::DirEntry) -> bool {
     crate::evolve::graph::retain_repository_entry(entry)
 }
 
+fn retain_grep_entry_with_tool_results(
+    entry: &walkdir::DirEntry,
+    explicit_tool_results_root: bool,
+) -> bool {
+    if explicit_tool_results_root {
+        if entry.path_is_symlink() {
+            return false;
+        }
+        if entry.depth() == 0 {
+            return true;
+        }
+        return !entry.file_name().to_string_lossy().starts_with('.');
+    }
+    retain_grep_entry(entry)
+}
+
 /// Return a cached `Regex` for `pattern`, compiling and caching it on first use.
 pub(crate) fn cached_regex(pattern: &str) -> Result<Regex> {
     if pattern.len() > MAX_PATTERN_LENGTH {
@@ -138,12 +154,31 @@ fn rg_available() -> bool {
 /// terminator. Previously the pattern was a bare positional, so
 /// `{"pattern":"--pre=sh"}` made rg run `sh <file>` on every searched file —
 /// and grep_search runs without confirmation in every mode (review, 0.9.2).
+#[cfg(test)]
 fn build_rg_command(
     pattern: &str,
     path: &str,
     case_insensitive: bool,
     include_pattern: Option<&str>,
     exclude_pattern: Option<&str>,
+) -> std::process::Command {
+    build_rg_command_inner(
+        pattern,
+        path,
+        case_insensitive,
+        include_pattern,
+        exclude_pattern,
+        false,
+    )
+}
+
+fn build_rg_command_inner(
+    pattern: &str,
+    path: &str,
+    case_insensitive: bool,
+    include_pattern: Option<&str>,
+    exclude_pattern: Option<&str>,
+    allow_tool_results: bool,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new("rg");
     cmd.sanitized_env();
@@ -154,8 +189,6 @@ fn build_rg_command(
         .arg("--hidden")
         // `-g` does not case-fold unless asked, so `!.git/` must also cover `.GIT`.
         .arg("--glob-case-insensitive")
-        .arg("--max-columns")
-        .arg("500")
         .arg("--max-filesize")
         .arg("10M");
 
@@ -172,12 +205,86 @@ fn build_rg_command(
     // Keep these last: ripgrep resolves overlapping glob rules by precedence,
     // so a caller's broad include must not re-admit private state.
     for excluded_glob in REPOSITORY_EXCLUSION_GLOBS {
+        if allow_tool_results && *excluded_glob == "!.selfware/" {
+            continue;
+        }
         cmd.arg("-g").arg(excluded_glob);
     }
 
     // Pattern bound to its flag; path after the option terminator.
     cmd.arg(format!("--regexp={}", pattern)).arg("--").arg(path);
     cmd
+}
+
+fn is_workspace_tool_results_path(raw: &Path) -> bool {
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(canonical) = std::fs::canonicalize(raw) else {
+        return false;
+    };
+    let ws_root = crate::tools::workspace_root::current_path();
+    let ws_canon = std::fs::canonicalize(&ws_root).unwrap_or(ws_root);
+    if !canonical.starts_with(&ws_canon) {
+        return false;
+    }
+    let Ok(rel) = canonical.strip_prefix(&ws_canon) else {
+        return false;
+    };
+    if !rel.starts_with(Path::new(".selfware/tool_results")) {
+        return false;
+    }
+    for probe in [raw, canonical.as_path()] {
+        if crate::safety::path_validator::path_has_forbidden_private_discovery_component(
+            probe, true, false,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_exact_grep_file(path: &str, safety: Option<&SafetyConfig>) -> Result<()> {
+    let raw = Path::new(path);
+    let has_parent_dir = raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    let canonical = std::fs::canonicalize(raw)
+        .with_context(|| format!("Failed to canonicalize grep target '{}'", path))?;
+    let ws_root = crate::tools::workspace_root::current_path();
+    let ws_canon = std::fs::canonicalize(&ws_root).unwrap_or(ws_root);
+    let allow_tool_results = !has_parent_dir && canonical.starts_with(&ws_canon);
+    for probe in [raw, canonical.as_path()] {
+        if crate::safety::path_validator::path_has_forbidden_private_discovery_component(
+            probe,
+            allow_tool_results,
+            false,
+        ) {
+            anyhow::bail!("Exact grep_search refused private discovery path: {}", path);
+        }
+    }
+    match safety {
+        Some(s) => {
+            crate::tools::file::open_checked_regular_with_path(path, s)?;
+        }
+        None => {
+            crate::safety::source_context::open_broad_discovery_regular(raw)?;
+        }
+    }
+    Ok(())
+}
+
+fn private_discovery_root_result() -> GrepSearchResult {
+    GrepSearchResult {
+        walk_errors: 1,
+        first_walk_error: Some(
+            "search root is inside a private discovery directory and was omitted".to_string(),
+        ),
+        ..GrepSearchResult::empty()
+    }
 }
 
 /// Run ripgrep and parse the `--json` output into a [`GrepSearchResult`].
@@ -196,10 +303,14 @@ fn run_ripgrep(
     safety: Option<&SafetyConfig>,
 ) -> Result<GrepSearchResult> {
     let exact_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
-    let broad_discovery = !exact_file;
-    if broad_discovery && crate::safety::source_context::discovery_root_is_private(Path::new(path))
+    let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(Path::new(path));
+    let broad_discovery = !exact_file && !explicit_tool_results_root;
+    if exact_file {
+        validate_exact_grep_file(path, safety)?;
+    } else if !explicit_tool_results_root
+        && crate::safety::source_context::discovery_root_is_private(Path::new(path))
     {
-        return Ok(GrepSearchResult::empty());
+        return Ok(private_discovery_root_result());
     }
     let corpus_skips = scan_grep_corpus_skips(
         Path::new(path),
@@ -208,12 +319,13 @@ fn run_ripgrep(
         exclude_pattern,
         safety,
     );
-    let mut cmd = build_rg_command(
+    let mut cmd = build_rg_command_inner(
         pattern,
         path,
         case_insensitive,
         include_pattern,
         exclude_pattern,
+        exact_file || explicit_tool_results_root,
     );
 
     let output = cmd
@@ -278,6 +390,9 @@ fn run_ripgrep(
         // or read for context), keeping the results identical to what the
         // policy permits.
         if file.is_empty() {
+            continue;
+        }
+        if explicit_tool_results_root && !is_workspace_tool_results_path(Path::new(&file)) {
             continue;
         }
         if broad_discovery {
@@ -576,6 +691,7 @@ fn scan_grep_corpus_skips(
         return skips;
     }
 
+    let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(path);
     let include_glob = include_pattern.and_then(|p| glob::Pattern::new(p).ok());
     let exclude_glob = exclude_pattern.and_then(|p| glob::Pattern::new(p).ok());
     let walker = if recursive {
@@ -586,7 +702,7 @@ fn scan_grep_corpus_skips(
     for entry in walker
         .follow_links(false)
         .into_iter()
-        .filter_entry(retain_grep_entry)
+        .filter_entry(|e| retain_grep_entry_with_tool_results(e, explicit_tool_results_root))
     {
         let entry = match entry {
             Ok(e) => e,
@@ -603,7 +719,9 @@ fn scan_grep_corpus_skips(
         }
         let file_name = entry.file_name().to_string_lossy();
         let entry_path = entry.path();
-        if crate::safety::source_context::path_contains_private_discovery_state(entry_path) {
+        if !explicit_tool_results_root
+            && crate::safety::source_context::path_contains_private_discovery_state(entry_path)
+        {
             continue;
         }
         let path_str = entry_path.to_string_lossy();
@@ -742,6 +860,9 @@ impl Tool for GrepSearch {
                 // workspace, `..` traversal, protected system paths, symlink
                 // escapes, denied patterns).
                 validate_tool_path(path_str, &safety)?;
+                if std::fs::symlink_metadata(path_str).is_ok_and(|m| m.file_type().is_file()) {
+                    validate_exact_grep_file(path_str, Some(&safety))?;
+                }
 
                 let recursive = args
                     .get("recursive")
@@ -881,8 +1002,13 @@ fn run_builtin_grep(
 
     let path = Path::new(path_str);
     let exact_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
-    if !exact_file && crate::safety::source_context::discovery_root_is_private(path) {
-        return Ok(GrepSearchResult::empty());
+    let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(path);
+    if exact_file {
+        validate_exact_grep_file(path_str, safety)?;
+    } else if !explicit_tool_results_root
+        && crate::safety::source_context::discovery_root_is_private(path)
+    {
+        return Ok(private_discovery_root_result());
     }
     let mut matches = Vec::new();
     let mut total_matches = 0;
@@ -891,68 +1017,67 @@ fn run_builtin_grep(
     let mut walk_errors = 0usize;
     let mut first_walk_error: Option<String> = None;
 
-    let files: Vec<_> = if exact_file {
-        vec![path.to_path_buf()]
-    } else {
-        let walker = if recursive {
-            WalkDir::new(path)
+    let files: Vec<_> =
+        if exact_file {
+            vec![path.to_path_buf()]
         } else {
-            WalkDir::new(path).max_depth(1)
-        };
-
-        let mut collected = Vec::new();
-        for entry_res in walker
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(retain_grep_entry)
-        {
-            let e = match entry_res {
-                Ok(e) => e,
-                Err(err) => {
-                    walk_errors = walk_errors.saturating_add(1);
-                    if first_walk_error.is_none() {
-                        first_walk_error = Some(err.to_string());
-                    }
-                    continue;
-                }
+            let walker = if recursive {
+                WalkDir::new(path)
+            } else {
+                WalkDir::new(path).max_depth(1)
             };
-            if !e.file_type().is_file() || e.path_is_symlink() {
-                continue;
-            }
-            let file_name = e.file_name().to_string_lossy();
-            if file_name.starts_with('.') {
-                continue;
-            }
-            let path_str = e.path().to_string_lossy();
-            if path_str.contains("/target/")
-                || path_str.contains("/.git/")
-                || path_str.contains("/node_modules/")
-            {
-                continue;
-            }
-            let rel_str = e
-                .path()
-                .strip_prefix(path)
-                .ok()
-                .map(|r| r.to_string_lossy());
-            if let Some(ref glob) = include_glob {
-                let matches_name = glob.matches(&file_name);
-                let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
-                if !matches_name && !matches_rel {
+
+            let mut collected = Vec::new();
+            for entry_res in walker.follow_links(false).into_iter().filter_entry(|e| {
+                retain_grep_entry_with_tool_results(e, explicit_tool_results_root)
+            }) {
+                let e = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        walk_errors = walk_errors.saturating_add(1);
+                        if first_walk_error.is_none() {
+                            first_walk_error = Some(err.to_string());
+                        }
+                        continue;
+                    }
+                };
+                if !e.file_type().is_file() || e.path_is_symlink() {
                     continue;
                 }
-            }
-            if let Some(ref glob) = exclude_glob {
-                let matches_name = glob.matches(&file_name);
-                let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
-                if matches_name || matches_rel {
+                let file_name = e.file_name().to_string_lossy();
+                if file_name.starts_with('.') {
                     continue;
                 }
+                let path_str = e.path().to_string_lossy();
+                if path_str.contains("/target/")
+                    || path_str.contains("/.git/")
+                    || path_str.contains("/node_modules/")
+                {
+                    continue;
+                }
+                let rel_str = e
+                    .path()
+                    .strip_prefix(path)
+                    .ok()
+                    .map(|r| r.to_string_lossy());
+                if let Some(ref glob) = include_glob {
+                    let matches_name = glob.matches(&file_name);
+                    let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+                    if !matches_name && !matches_rel {
+                        continue;
+                    }
+                }
+                if let Some(ref glob) = exclude_glob {
+                    let matches_name = glob.matches(&file_name);
+                    let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+                    if matches_name || matches_rel {
+                        continue;
+                    }
+                }
+                collected.push(e.path().to_path_buf());
             }
-            collected.push(e.path().to_path_buf());
-        }
-        collected
-    };
+            collected
+        };
 
     // Enforce the per-file path policy on every discovered file: a denied
     // subdirectory inside an allowed root must not be searched or read (the
@@ -966,8 +1091,11 @@ fn run_builtin_grep(
         .collect();
 
     for file_path in files {
+        if explicit_tool_results_root && !is_workspace_tool_results_path(&file_path) {
+            continue;
+        }
         let content = match crate::maybe_block_in_place(|| -> Result<String> {
-            if exact_file {
+            if exact_file || explicit_tool_results_root {
                 match safety {
                     Some(s) => {
                         let validated = crate::tools::file::open_checked_regular_with_path(
@@ -1097,7 +1225,11 @@ pub fn grep_search(
         None,
     ) {
         Ok(r) => r,
-        Err(_) => GrepSearchResult::empty(),
+        Err(err) => GrepSearchResult {
+            walk_errors: 1,
+            first_walk_error: Some(err.to_string()),
+            ..GrepSearchResult::empty()
+        },
     }
 }
 
@@ -1145,26 +1277,28 @@ mod private_state_walk_tests {
             .is_some_and(|path| path.ends_with("public.txt")));
 
         let explicit_root = temp.path().join(".claude");
-        let explicit = tool
-            .execute(serde_json::json!({
+        assert!(
+            tool.execute(serde_json::json!({
                 "pattern": "private_state_marker",
                 "path": explicit_root,
                 "include": "*.txt"
             }))
             .await
-            .expect("explicit private grep root");
-        assert!(explicit["matches"].as_array().expect("matches").is_empty());
+            .is_err(),
+            "explicit private grep root must be rejected by path policy"
+        );
 
         let exact_private_file = temp.path().join(".claude/private.txt");
-        let exact = tool
-            .execute(serde_json::json!({
+        assert!(
+            tool.execute(serde_json::json!({
                 "pattern": "private_state_marker",
                 "path": exact_private_file,
                 "include": "*.txt"
             }))
             .await
-            .expect("exact private file grep");
-        assert_eq!(exact["matches"].as_array().expect("matches").len(), 1);
+            .is_err(),
+            "exact private file grep must be rejected by path policy"
+        );
 
         let builtin_root = temp.path().to_path_buf();
         let builtin = tokio::task::spawn_blocking(move || {
@@ -1205,6 +1339,10 @@ mod private_state_walk_tests {
         .expect("builtin task")
         .expect("builtin explicit private grep");
         assert!(builtin.matches.is_empty());
+        assert_eq!(
+            builtin.walk_errors, 1,
+            "refused private root must report incomplete_corpus / walk_errors > 0"
+        );
     }
 
     #[test]
@@ -1280,35 +1418,38 @@ mod private_state_walk_tests {
     fn exact_file_search_under_dot_claude_still_returns_the_marker() {
         let temp = tempfile::tempdir().expect("tempdir");
         let marker = "exact_dot_claude_marker";
-        let file = temp.path().join(".claude").join("notes.txt");
-        write(&file, &format!("{marker}\n"));
-        let file_str = file.to_str().expect("utf8 file");
         let safety = permissive_safety();
 
-        if rg_available() {
-            let external =
-                run_ripgrep(marker, file_str, false, 0, 20, 0, None, None, Some(&safety))
-                    .expect("external exact grep");
-            assert_eq!(external.matches.len(), 1, "{:?}", external.matches);
-            assert_eq!(external.total_matches, 1);
-            assert!(external.matches[0].content.contains(marker));
-        }
+        for dir in [".claude", ".Claude", ".git", ".GIT", ".selfware"] {
+            let file = temp.path().join(dir).join("notes.txt");
+            write(&file, &format!("{marker}\n"));
+            let file_str = file.to_str().expect("utf8 file");
 
-        let builtin = run_builtin_grep(
-            marker,
-            file_str,
-            true,
-            false,
-            0,
-            20,
-            0,
-            None,
-            None,
-            Some(&safety),
-        )
-        .expect("builtin exact grep");
-        assert_eq!(builtin.matches.len(), 1, "{:?}", builtin.matches);
-        assert!(builtin.matches[0].content.contains(marker));
+            if rg_available() {
+                assert!(
+                    run_ripgrep(marker, file_str, false, 0, 20, 0, None, None, Some(&safety))
+                        .is_err(),
+                    "external exact grep must refuse {dir}/notes.txt"
+                );
+            }
+
+            assert!(
+                run_builtin_grep(
+                    marker,
+                    file_str,
+                    true,
+                    false,
+                    0,
+                    20,
+                    0,
+                    None,
+                    None,
+                    Some(&safety),
+                )
+                .is_err(),
+                "builtin exact grep must refuse {dir}/notes.txt"
+            );
+        }
     }
 
     #[test]
@@ -1366,20 +1507,22 @@ mod private_state_walk_tests {
         assert_eq!(builtin.matches.len(), 1, "{:?}", builtin.matches);
         assert!(builtin.matches[0].file.ends_with("visible.txt"));
 
-        let exact = run_builtin_grep(
-            "hard_link_marker",
-            linked.to_str().expect("utf8 link"),
-            true,
-            false,
-            0,
-            20,
-            0,
-            None,
-            None,
-            Some(&safety),
-        )
-        .expect("builtin exact grep");
-        assert_eq!(exact.matches.len(), 1);
+        assert!(
+            run_builtin_grep(
+                "hard_link_marker",
+                linked.to_str().expect("utf8 link"),
+                true,
+                false,
+                0,
+                20,
+                0,
+                None,
+                None,
+                Some(&safety),
+            )
+            .is_err(),
+            "builtin exact grep must refuse hard links (nlink != 1)"
+        );
 
         if rg_available() {
             let external = run_ripgrep(
@@ -1397,9 +1540,47 @@ mod private_state_walk_tests {
             assert_eq!(external.matches.len(), 1, "{:?}", external.matches);
             assert!(external.matches[0].file.ends_with("visible.txt"));
 
-            let exact = run_ripgrep(
-                "hard_link_marker",
-                linked.to_str().expect("utf8 link"),
+            assert!(
+                run_ripgrep(
+                    "hard_link_marker",
+                    linked.to_str().expect("utf8 link"),
+                    false,
+                    0,
+                    20,
+                    0,
+                    None,
+                    None,
+                    Some(&safety),
+                )
+                .is_err(),
+                "external exact grep must refuse hard links (nlink != 1)"
+            );
+        }
+    }
+
+    #[test]
+    fn ripgrep_does_not_drop_matches_beyond_500_columns() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let long_line = format!("{}needle_past_col_500\n", "x".repeat(700));
+        let file = temp.path().join("long.txt");
+        write(&file, &long_line);
+        let file_str = file.to_str().expect("utf8 file");
+        let safety = permissive_safety();
+
+        let cmd = build_rg_command("needle_past_col_500", file_str, false, None, None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !args.iter().any(|a| a.starts_with("--max-columns")),
+            "build_rg_command must not cap columns at 500: {args:?}"
+        );
+
+        if rg_available() {
+            let res = run_ripgrep(
+                "needle_past_col_500",
+                file_str,
                 false,
                 0,
                 20,
@@ -1408,8 +1589,9 @@ mod private_state_walk_tests {
                 None,
                 Some(&safety),
             )
-            .expect("external exact grep");
-            assert_eq!(exact.matches.len(), 1);
+            .expect("ripgrep long line");
+            assert_eq!(res.matches.len(), 1);
+            assert_eq!(res.total_matches, 1);
         }
     }
 
@@ -1456,6 +1638,73 @@ mod private_state_walk_tests {
             .expect("external symlink grep");
             assert!(external.matches.is_empty(), "{:?}", external.matches);
         }
+    }
+
+    #[tokio::test]
+    async fn grep_search_allows_tool_results_spill_file_and_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().canonicalize().expect("canonicalize tempdir");
+        write(
+            &root.join(".selfware/tool_results/shell_exec_1.json"),
+            "{\"stdout\":\"spilled_needle_value\"}\n",
+        );
+        write(
+            &root.join(".selfware/evolve-graph.yaml"),
+            "spilled_needle_value\n",
+        );
+
+        let safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", root.display())],
+            ..SafetyConfig::default()
+        };
+        let tool = GrepSearch::with_safety_config(safety);
+
+        let exact_res = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+            tool.execute(serde_json::json!({
+                "pattern": "spilled_needle_value",
+                "path": ".selfware/tool_results/shell_exec_1.json"
+            })),
+        )
+        .await
+        .expect("exact tool_results spill grep must succeed");
+        assert_eq!(exact_res["count"], 1, "{exact_res}");
+
+        let dir_res = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+            tool.execute(serde_json::json!({
+                "pattern": "spilled_needle_value",
+                "path": ".selfware/tool_results"
+            })),
+        )
+        .await
+        .expect("directory tool_results spill grep must succeed");
+        assert_eq!(dir_res["count"], 1, "{dir_res}");
+
+        let non_recursive_res = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+            tool.execute(serde_json::json!({
+                "pattern": "spilled_needle_value",
+                "path": ".selfware/tool_results",
+                "recursive": false
+            })),
+        )
+        .await
+        .expect("builtin tool_results spill grep must succeed");
+        assert_eq!(non_recursive_res["count"], 1, "{non_recursive_res}");
+
+        assert!(
+            crate::tools::workspace_root::scope(
+                crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+                tool.execute(serde_json::json!({
+                    "pattern": "spilled_needle_value",
+                    "path": ".selfware/evolve-graph.yaml"
+                })),
+            )
+            .await
+            .is_err(),
+            "other .selfware files must remain blocked"
+        );
     }
 }
 

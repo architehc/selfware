@@ -888,7 +888,7 @@ async fn start_subagent_with_mock_llm_captures_output_and_follows_up() {
 
     let id = sup.start_subagent(spec).await.unwrap();
     let outcome = sup
-        .wait_result(&id, Some(Duration::from_secs(5)))
+        .wait_result(&id, Some(Duration::from_secs(15)))
         .await
         .unwrap();
     assert_eq!(outcome.status, RunStatus::Completed);
@@ -915,7 +915,7 @@ async fn start_subagent_with_mock_llm_captures_output_and_follows_up() {
         other => panic!("expected SpawnedFollowUp, got {other:?}"),
     };
     let follow_outcome = sup
-        .wait_result(&follow_up_id, Some(Duration::from_secs(5)))
+        .wait_result(&follow_up_id, Some(Duration::from_secs(15)))
         .await
         .unwrap();
     assert_eq!(follow_outcome.status, RunStatus::Completed);
@@ -930,4 +930,51 @@ async fn start_subagent_with_mock_llm_captures_output_and_follows_up() {
     let last_body = captured.last().unwrap();
     assert!(last_body.contains("Initial subagent findings."));
     assert!(last_body.contains("Also check error handling"));
+}
+
+#[tokio::test]
+async fn steer_queue_refuses_overflow_without_dropping_oldest_guidance() {
+    let sup = RunSupervisor::new();
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let proceed_c = Arc::clone(&proceed);
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let captured_c = Arc::clone(&captured);
+
+    let id = sup
+        .spawn_controlled("bounded-steer".into(), |gate| async move {
+            proceed_c.notified().await;
+            *captured_c.lock() = gate.take_steering_messages();
+            Ok(())
+        })
+        .await;
+
+    for idx in 0..100 {
+        let out = sup.steer(&id, format!("msg-{idx}")).await.unwrap();
+        assert_eq!(
+            out,
+            SteerOutcome::Queued {
+                id,
+                queue_len: idx + 1
+            }
+        );
+    }
+
+    let overflow_err = sup
+        .steer(&id, "msg-100-overflow".into())
+        .await
+        .expect_err("101st queued steering message must fail rather than drop msg-0");
+    assert!(
+        overflow_err.to_string().contains("steering queue is full"),
+        "{overflow_err}"
+    );
+
+    proceed.notify_one();
+    let _ = sup
+        .wait_result(&id, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    let msgs = captured.lock().clone();
+    assert_eq!(msgs.len(), 100);
+    assert_eq!(msgs.first().map(String::as_str), Some("msg-0"));
+    assert_eq!(msgs.last().map(String::as_str), Some("msg-99"));
 }

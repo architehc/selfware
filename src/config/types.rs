@@ -184,6 +184,20 @@ pub struct YoloFileConfig {
     /// Whether to allow destructive shell commands (rm -rf, etc.)
     #[serde(default)]
     pub allow_destructive_shell: bool,
+    /// Run `shell_exec` inside an isolated container sandbox (`docker`/`podman`,
+    /// `--network none`, `--cap-drop ALL`, workspace bind mount) and allow
+    /// workspace-confined destructive cleanup in YOLO/Daemon mode.
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Optional container image override when `sandbox = true`
+    /// (falls back to `SELFWARE_SANDBOX_IMAGE` or `alpine:latest`).
+    #[serde(default)]
+    pub sandbox_image: Option<String>,
+    /// Never pause on interactive terminal or TUI prompts (`ask_user` or
+    /// confirmation-gated operations); unapproved confirmation-gated operations
+    /// are skipped immediately with guidance so extra-long runs never stall.
+    #[serde(default)]
+    pub unattended: bool,
     /// Audit log file path
     #[serde(default)]
     pub audit_log_path: Option<PathBuf>,
@@ -200,6 +214,9 @@ impl Default for YoloFileConfig {
             max_hours: 0.0,
             allow_git_push: true,
             allow_destructive_shell: false,
+            sandbox: false,
+            sandbox_image: None,
+            unattended: false,
             audit_log_path: None,
             status_interval: 100,
         }

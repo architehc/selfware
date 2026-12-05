@@ -826,21 +826,38 @@ async fn test_llm_step_dryrun_substitution() {
 async fn test_pause_step_substitution() {
     let mut ctx = WorkflowContext::new("/tmp");
     ctx.set_var("stage", "deploy");
-    let executor = WorkflowExecutor::new();
     let step_type = StepType::Pause {
         message: "About to ${stage}".into(),
     };
-    let result = executor
+
+    // Live execution without an explicit confirmation callback must fail closed.
+    let unconfirmed_executor = WorkflowExecutor::new();
+    let err = unconfirmed_executor
+        .execute_step_inner(&step_type, &mut ctx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("About to deploy"));
+    assert!(ctx
+        .logs
+        .iter()
+        .any(|l| l.message.contains("About to deploy")));
+
+    // Explicit confirmation callback receives substituted prompt and controls continuation.
+    let confirmed_executor = WorkflowExecutor::new().with_pause_handler(|msg| {
+        assert_eq!(msg, "About to deploy");
+        Ok(true)
+    });
+    let confirmed = confirmed_executor
         .execute_step_inner(&step_type, &mut ctx)
         .await
         .unwrap();
-    assert_eq!(result.as_string(), Some("paused".to_string()));
-    // Check log message contains substituted value
-    let has_log = ctx
-        .logs
-        .iter()
-        .any(|l| l.message.contains("About to deploy"));
-    assert!(has_log);
+    assert_eq!(confirmed.as_string(), Some("confirmed".to_string()));
+
+    let declined_executor = WorkflowExecutor::new().with_pause_handler(|_| Ok(false));
+    assert!(declined_executor
+        .execute_step_inner(&step_type, &mut ctx)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -3215,5 +3232,137 @@ outputs:
     assert_eq!(
         res.outputs.get("out").and_then(|v| v.as_string()),
         Some("el=two".to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_pause_step_live_unconfirmed_blocks_subsequent_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("after_pause.txt");
+    let mut exec = WorkflowExecutor::new();
+    exec.load_yaml(
+        r#"
+name: unconfirmed_pause
+steps:
+  - id: gate
+    name: Gate
+    type: pause
+    message: "Approve deployment?"
+  - id: side_effect
+    name: Side effect
+    type: shell
+    depends_on: [gate]
+    command: "touch after_pause.txt"
+"#,
+    )
+    .unwrap();
+
+    let res = exec
+        .execute(
+            "unconfirmed_pause",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, WorkflowStatus::Failed);
+    assert_eq!(res.step_results["gate"].status, StepStatus::Failed);
+    assert!(
+        !marker.exists(),
+        "downstream step must not run without confirmation"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_shell_step_rejects_private_discovery_dirs_and_scopes_checker_to_workflow_root() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".CLAUDE")).unwrap();
+    std::fs::write(dir.path().join(".CLAUDE/secret.txt"), "top-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    std::fs::write(dir.path().join("pkg/secret.txt"), "pkg-secret\n").unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("git_alias")).unwrap();
+
+    // 1. working_dir = .git (sh -c) rejected
+    let mut ctx = WorkflowContext::new(dir.path());
+    let exec = WorkflowExecutor::new();
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat HEAD".into(),
+                working_dir: Some(".git".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("private discovery"), "{err}");
+
+    // 2. Case-insensitive working_dir = .CLAUDE rejected
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat secret.txt".into(),
+                working_dir: Some(".CLAUDE".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("private discovery"), "{err}");
+
+    // 3. Symlink working_dir resolving to .git rejected via canonical check
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat HEAD".into(),
+                working_dir: Some("git_alias".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("private discovery"), "{err}");
+
+    // 4. Direct-argv (${cmd}) targeting private discovery operand rejected
+    ctx.set_var("op_cmd", "cat .CLAUDE/secret.txt");
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "${op_cmd}".into(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("private discovery")
+            || err.to_string().to_ascii_lowercase().contains("blocked"),
+        "{err}"
+    );
+
+    // 5. User deny glob `**/pkg/secret.txt` is enforced when step working_dir is `pkg`
+    //    even though workflow root != process cwd.
+    let mut safety = crate::config::SafetyConfig::default();
+    safety.denied_paths.push("**/pkg/secret.txt".to_string());
+    let custom_exec = WorkflowExecutor::new_with_config(&safety);
+    let err = custom_exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat secret.txt".into(),
+                working_dir: Some("pkg".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("pkg/secret.txt") || err.to_string().contains("denied"),
+        "{err}"
     );
 }

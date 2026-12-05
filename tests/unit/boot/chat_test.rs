@@ -162,7 +162,7 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
     //    Host-only `readiness.ram_ok` is false for Inkling (10,900 MiB) and Bonsai (7,600 MiB),
     //    but `hardware_fits` is true because discrete VRAM covers weights+KV and host RAM >= floor.
     let gpu_hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":6144,"gpus":[{"vendor":"Nvidia","name":"RTX 4080","vram_total_mb":16384,"vram_free_mb":15500,"vram_free_measured":true,"unified_memory":false}]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":6144,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX 4080","vram_total_mb":16384,"vram_free_mb":15500,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
     let gpu_mem = BootMemorySnapshot {
@@ -236,7 +236,7 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
 
     // 3. Unmeasured disk: ample RAM (32 GiB), uncached models, disk mount unknown (`disk_measured = false`).
     let ample_cpu_hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":28672}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":28672,"ram_available_measured":true}"#,
     )
     .unwrap();
     let ample_mem = BootMemorySnapshot {
@@ -268,6 +268,25 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
     assert!(
         ud_brief.contains(&format!("`{SHIPPED_BOOT_MODEL_ID}`: DISK UNMEASURED")),
         "brief must render DISK UNMEASURED, got:\n{ud_brief}"
+    );
+
+    // 3b. Cached tier (`cached_on_disk == true`) with unmeasured disk (`disk_measured == false`)
+    //     MUST STILL render `DISK UNMEASURED` rather than `FITS`.
+    let mut cached_unmeasured_env = unmeasured_disk_env.clone();
+    for t in &mut cached_unmeasured_env.tiers {
+        t.cached_on_disk = true;
+    }
+    let cud_banner =
+        format_boot_chat_welcome_banner(&cached_unmeasured_env, "http://127.0.0.1:8787/v1");
+    let cud_brief = build_hardware_capability_brief(&cached_unmeasured_env);
+    assert!(
+        cud_banner.contains(&format!("{SHIPPED_BOOT_MODEL_ID}: DISK UNMEASURED"))
+            && !cud_banner.contains(": FITS"),
+        "cached tier with unmeasured disk must render DISK UNMEASURED (never FITS), got:\n{cud_banner}"
+    );
+    assert!(
+        cud_brief.contains(&format!("`{SHIPPED_BOOT_MODEL_ID}`: DISK UNMEASURED")),
+        "cached tier brief must render DISK UNMEASURED, got:\n{cud_brief}"
     );
 
     // 4. Insufficient disk: ample RAM (32 GiB), uncached models, measured 100 MiB free disk.
@@ -303,7 +322,7 @@ fn show_download_commands_guides_remote_cards_when_no_local_model_fits() {
 
     let tmp = tempfile::tempdir().unwrap();
     let tiny_hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Tiny VPS","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":256}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Tiny VPS","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":256,"ram_available_measured":true}"#,
     )
     .unwrap();
     assert_eq!(tiny_hw.recommended_cohort_model_id(), "openrouter-free");

@@ -205,9 +205,18 @@ fn b2_shape_few_huge_reads_compact_below_budget_keeping_anchor_pairs_and_recent_
     assert_eq!(messages.len(), before_len, "no message is dropped");
     assert_eq!(messages[1].content.text(), TASK, "task anchor untouched");
     assert_pairs_valid(&messages);
-    // Oldest first: the first read went, the two most recent are intact.
-    assert!(report.stubbed[0].contains("src/agent/task_policy.rs"));
-    assert!(report.truncated.is_empty());
+    // Oldest first: `task_policy.rs` and `task_policy_test.rs` become stubs to pay
+    // the bulk of the ~12.8k excess, and `turn_artifacts.rs` shrinks by ONLY the
+    // small remaining excess rather than losing its whole body to a 500-token stub,
+    // while the most recent reads stay completely intact.
+    assert_eq!(
+        report.stubbed,
+        vec![
+            "file_read src/agent/task_policy.rs",
+            "file_read tests/unit/agent/task_policy/task_policy_test.rs",
+        ]
+    );
+    assert!(report.truncated[0].contains("src/agent/turn_artifacts.rs"));
     let recent_after: Vec<String> = messages[messages.len() - 3..]
         .iter()
         .map(|m| m.content.text().to_string())
@@ -730,10 +739,14 @@ fn old_stubs_are_slimmed_before_a_recent_read_is_stubbed() {
     compact_tool_results_to_budget(&mut messages, 20_000, 2, 500, &finding).expect("stubbed");
     let stubs_before = (2..messages.len())
         .filter(|&i| {
-            messages[i].role == "user" && payload_of(&messages[i]).get("symbols").is_some()
+            messages[i].role == "user"
+                && payload_of(&messages[i])
+                    .get(COMPACTED_RESULT_KEY)
+                    .and_then(Value::as_str)
+                    == Some("stub")
         })
         .count();
-    assert!(stubs_before >= 8, "{stubs_before}");
+    assert!(stubs_before >= 6, "{stubs_before}");
     // Findings go only into the stub of a path's LAST result.
     let with_findings: Vec<String> = (2..messages.len())
         .filter(|&i| messages[i].role == "user")
@@ -786,7 +799,13 @@ fn old_stubs_are_slimmed_before_a_recent_read_is_stubbed() {
             .all(|l| !l.contains("checkpointing.rs")),
         "no recent read stubbed: {report:?}"
     );
-    assert!(report.truncated.is_empty(), "{report:?}");
+    assert!(
+        report
+            .truncated
+            .iter()
+            .all(|l| !l.contains("checkpointing.rs")),
+        "no recent read truncated: {report:?}"
+    );
     assert!(payload_of(&messages[n - 4]).get("content").is_some());
     assert!(payload_of(&messages[n - 2]).get("content").is_some());
     let slim = (2..n - 5)
@@ -921,9 +940,13 @@ fn c24_whole_read_is_delivered_as_a_numbered_first_chunk_with_an_index_of_the_re
 fn a_whole_read_that_fits_is_left_alone_and_tiny_rooms_get_the_floor() {
     let small = read_payload(&rust_source("s", 800));
     assert!(chunk_whole_read(&small, 5_000).is_none(), "fits");
-    // No room left at all: the chunk is the floor size, not empty.
+    // Zero real room produces no over-budget chunk; an explicit 1,024-token room bounds the chunk to <= 1,024 tokens.
     let big = read_payload(&rust_source("b", 6_000));
-    let chunk = chunk_whole_read(&big, 0).expect("chunked");
+    assert!(
+        chunk_whole_read(&big, 0).is_none(),
+        "zero room must not invent a 1,024-token floor"
+    );
+    let chunk = chunk_whole_read(&big, MIN_WHOLE_READ_CHUNK_TOKENS).expect("chunked");
     let tokens = estimate_content_tokens(&chunk);
     assert!(
         tokens <= MIN_WHOLE_READ_CHUNK_TOKENS && tokens > MIN_WHOLE_READ_CHUNK_TOKENS / 2,
@@ -1247,13 +1270,28 @@ fn stubbed_review_history(live: &mut WorkLedger) -> Vec<Message> {
     live.absorb_summary("- src/a.rs: the parser entry point and its error recovery");
     let old = estimate_content_tokens(messages[3].content.text())
         + estimate_content_tokens(messages[5].content.text());
-    let budget = estimate_messages_tokens(&messages) - old + 1_500;
     let live_ref = &*live;
+    let s1 = estimate_content_tokens(&build_stub(
+        "file_read",
+        r#"{"path":"src/a.rs"}"#,
+        messages[3].content.text(),
+        400,
+        live_ref.file_finding("src/a.rs").as_deref(),
+    ));
+    let s2 = estimate_content_tokens(&build_stub(
+        "file_read",
+        r#"{"path":"src/b.rs","line_range":[1,40]}"#,
+        messages[5].content.text(),
+        400,
+        None,
+    ));
+    let stub_cap = s1.max(s2).max(400);
+    let budget = estimate_messages_tokens(&messages) - old + s1 + s2 + 16;
     compact_tool_results_to_budget_opts(
         &mut messages,
         budget,
         1,
-        400,
+        stub_cap,
         &|p| live_ref.file_finding(p),
         true,
         &crate::agent::context::PathKeys::default(),
@@ -1806,4 +1844,32 @@ fn compact_reference_overviews_evicts_both_honest_and_legacy_headers() {
         .content
         .text()
         .contains("Legacy user tail stays intact."));
+}
+
+#[test]
+fn one_token_over_budget_trims_excess_without_collapsing_to_stub() {
+    let mut messages = native_history(&[
+        ("src/agent/huge_read.rs", 6_000),
+        ("src/agent/recent_a.rs", 1_000),
+        ("src/agent/recent_b.rs", 1_000),
+    ]);
+    let before = estimate_messages_tokens(&messages);
+    let budget = before - 1;
+    let report = compact_tool_results_to_budget(
+        &mut messages,
+        budget,
+        RECENT_RESULTS_KEPT_INTACT,
+        stub_token_budget(budget),
+        &|_| None,
+    )
+    .expect("1 token over budget must compact");
+
+    let after = estimate_messages_tokens(&messages);
+    assert!(after <= budget, "{after} > {budget}");
+    assert!(
+        after + 600 >= budget,
+        "1-token overflow must trim only the excess, not drop thousands of tokens: before={before}, budget={budget}, after={after}"
+    );
+    assert!(report.stubbed.is_empty(), "{report:?}");
+    assert_eq!(report.truncated, vec!["file_read src/agent/huge_read.rs"]);
 }

@@ -292,8 +292,12 @@ async fn layer2_e2e_large_window_file_read_over_50k_preserved_and_spill_no_loop(
                 }
             }
 
-            let body_json: serde_json::Value =
-                serde_json::from_slice(&buf[body_start..expected.unwrap()]).unwrap();
+            let body_bytes = &buf[body_start..expected.unwrap()];
+            let measured_prompt = selfware::token_count::estimate_raw_content_tokens(
+                &String::from_utf8_lossy(body_bytes),
+            )
+            .max(10);
+            let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
             captured_tree_bg.lock().unwrap().push(body_json.clone());
 
             let resp_json = match round {
@@ -318,7 +322,7 @@ async fn layer2_e2e_large_window_file_read_over_50k_preserved_and_spill_no_loop(
                         },
                         "finish_reason": "tool_calls"
                     }],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                    "usage": {"prompt_tokens": measured_prompt, "completion_tokens": 5, "total_tokens": measured_prompt + 5}
                 }),
                 1 => {
                     // Extract the spilled file path emitted by directory_tree summary.
@@ -365,7 +369,7 @@ async fn layer2_e2e_large_window_file_read_over_50k_preserved_and_spill_no_loop(
                             },
                             "finish_reason": "tool_calls"
                         }],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                        "usage": {"prompt_tokens": measured_prompt, "completion_tokens": 5, "total_tokens": measured_prompt + 5}
                     })
                 }
                 _ => serde_json::json!({
@@ -378,7 +382,7 @@ async fn layer2_e2e_large_window_file_read_over_50k_preserved_and_spill_no_loop(
                         "message": {"role": "assistant", "content": "TREE_AND_SPILL_OK"},
                         "finish_reason": "stop"
                     }],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                    "usage": {"prompt_tokens": measured_prompt, "completion_tokens": 5, "total_tokens": measured_prompt + 5}
                 }),
             };
 
@@ -470,22 +474,30 @@ async fn layer2_micro_compact_and_context_compressor_preserve_json_and_budget() 
     })
     .to_string();
     assert!(big_json.chars().count() > 500);
-    messages.push(Message::tool(big_json, call_id));
+    messages.push(Message::tool(big_json.clone(), call_id));
     for i in 0..5 {
         messages.push(Message::user(format!("Recent user {i}")));
     }
 
+    // Within context window: kept tool JSON stays 100% intact (including tail).
     micro_compact(&mut messages);
+    let intact_tool = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+        .expect("compacted tool message must remain present");
+    assert_eq!(intact_tool.content.text_all(), big_json);
 
+    // Over context window: `micro_compact_with_budget` trims via `truncate_result`
+    // while keeping valid JSON structure.
+    selfware::agent::compression::micro_compact_with_budget(&mut messages, Some(220));
     let compacted_tool = messages
         .iter()
         .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
         .expect("compacted tool message must remain present");
     let parsed: serde_json::Value = serde_json::from_str(&compacted_tool.content.text_all())
         .expect("micro_compact must never corrupt role==tool JSON into invalid JSON");
-    let preview = parsed["preview"].as_str().unwrap();
-    assert!(preview.contains("HEAD_GUARD_OK"));
-    assert!(preview.contains("TAIL_LINKER_ERROR_999"));
+    assert_eq!(parsed["compacted_tool_result"], "truncated");
+    assert!(parsed["head"].as_str().unwrap().contains("HEAD_GUARD_OK"));
 
     // 2. `ContextCompressor::compress_with_task` sends >500-char messages untruncated when within budget.
     let server = MockLlmServer::builder()

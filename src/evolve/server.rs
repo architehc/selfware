@@ -166,7 +166,7 @@ impl EvolveServer {
         let review_max_tokens = config
             .max_tokens
             .max(super::assistant::REVIEW_MIN_COMPLETION_TOKENS)
-            .min(config.context_length / 2);
+            .min((config.context_length / 2).max(256));
         let evidence_token_budget = config
             .context_length
             .saturating_sub(review_max_tokens)
@@ -1234,7 +1234,7 @@ async fn context_sizes_handler(State(server): State<Arc<EvolveServer>>) -> ApiRe
             mode: "map".to_string(),
             nodes: map.components,
             tokens: map.map_tokens,
-            used_fallback: false,
+            used_fallback: map.had_unreadable_nodes,
         },
     );
     let used_fallback = sizes.iter().any(|size| size.used_fallback);

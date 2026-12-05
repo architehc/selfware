@@ -16,6 +16,64 @@ pub(crate) fn resolve_workflow_tool_rounds(agent: &crate::config::AgentConfig) -
     agent.max_iterations.max(MIN_WORKFLOW_AGENT_TOOL_ROUNDS)
 }
 
+/// Wire the live `StepType::Pause` handler onto a CLI `WorkflowExecutor`:
+/// - In autonomous modes (`ExecutionMode::Yolo` / `ExecutionMode::Daemon`), pause
+///   steps auto-confirm without blocking so extra-long unattended workflows run
+///   end-to-end without human interruption.
+/// - In interactive `Normal` / `AutoEdit` sessions with a live terminal on stdin,
+///   prompt `[y/N]` on stderr and read one confirmation line.
+/// - In non-interactive `Normal` / `AutoEdit` runs (`!stdin_is_tty`), leave
+///   `pause_handler = None` so `StepType::Pause` fails closed honestly instead of
+///   fabricating human approval.
+pub(crate) fn attach_cli_workflow_pause_handler_with_tty(
+    executor: WorkflowExecutor,
+    exec_mode: crate::config::ExecutionMode,
+    stdin_is_tty: bool,
+    quiet: bool,
+) -> WorkflowExecutor {
+    if matches!(
+        exec_mode,
+        crate::config::ExecutionMode::Yolo | crate::config::ExecutionMode::Daemon
+    ) {
+        executor.with_pause_handler(move |msg| {
+            if !quiet {
+                println!(
+                    "   {} Auto-confirmed workflow pause ({:?}): {}",
+                    Glyphs::sprout(),
+                    exec_mode,
+                    msg
+                );
+            }
+            Ok(true)
+        })
+    } else if stdin_is_tty {
+        executor.with_pause_handler(|msg| {
+            use std::io::Write;
+            eprint!("\n   ⏸ Workflow pause: {msg}\n   Continue workflow? [y/N]: ");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let ans = line.trim();
+            Ok(matches!(ans, "y" | "Y") || ans.eq_ignore_ascii_case("yes"))
+        })
+    } else {
+        executor
+    }
+}
+
+fn attach_cli_workflow_pause_handler(
+    executor: WorkflowExecutor,
+    exec_mode: crate::config::ExecutionMode,
+    quiet: bool,
+) -> WorkflowExecutor {
+    attach_cli_workflow_pause_handler_with_tty(
+        executor,
+        exec_mode,
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        quiet,
+    )
+}
+
 fn json_value_to_var_value(value: serde_json::Value) -> VarValue {
     match value {
         serde_json::Value::Null => VarValue::Null,
@@ -1377,8 +1435,12 @@ pub(crate) async fn handle_workflow_command(
 
                         let tool_guardrails = lowered.tool_guardrails.clone();
                         let step_tool_guardrails = lowered.step_tool_guardrails.clone();
-                        let mut executor = WorkflowExecutor::new_with_config(&config.safety)
-                            .with_step_timeout_secs(config.agent.step_timeout_secs);
+                        let mut executor = attach_cli_workflow_pause_handler(
+                            WorkflowExecutor::new_with_config(&config.safety)
+                                .with_step_timeout_secs(config.agent.step_timeout_secs),
+                            config.execution_mode,
+                            quiet,
+                        );
                         lowered.register_into(&mut executor);
 
                         let client = std::sync::Arc::new(crate::api::ApiClient::new(config)?);
@@ -1515,8 +1577,12 @@ pub(crate) async fn handle_workflow_command(
                             Glyphs::gear(),
                             "YAML Workflow".workshop_title()
                         );
-                        WorkflowExecutor::new_with_config(&config.safety)
-                            .with_step_timeout_secs(config.agent.step_timeout_secs)
+                        attach_cli_workflow_pause_handler(
+                            WorkflowExecutor::new_with_config(&config.safety)
+                                .with_step_timeout_secs(config.agent.step_timeout_secs),
+                            config.execution_mode,
+                            quiet,
+                        )
                     };
 
                     load_related_yaml_workflows(&mut executor, path)?;
@@ -1730,4 +1796,79 @@ pub(crate) async fn handle_workflow_command(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod autonomous_pause_tests {
+    use super::*;
+    use crate::config::ExecutionMode;
+    use crate::workflows::{Workflow, WorkflowStatus};
+    use std::collections::HashMap;
+
+    fn sample_pause_workflow() -> Workflow {
+        serde_yaml::from_str(
+            r#"
+name: pause_gate
+description: Pause gate test
+steps:
+  - id: gate
+    name: Approval gate
+    type: pause
+    message: Proceed with autonomous deployment?
+"#,
+        )
+        .expect("parse pause_gate workflow")
+    }
+
+    #[tokio::test]
+    async fn yolo_and_daemon_auto_confirm_workflow_pause_steps_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [ExecutionMode::Yolo, ExecutionMode::Daemon] {
+            let mut exec = attach_cli_workflow_pause_handler_with_tty(
+                WorkflowExecutor::new_with_config(&SafetyConfig::default()),
+                mode,
+                true, // even when stdin IS a TTY, autonomous mode must not block on stdin!
+                true,
+            );
+            exec.register(sample_pause_workflow());
+            let res = exec
+                .execute("pause_gate", HashMap::new(), dir.path().to_path_buf())
+                .await
+                .expect("execute workflow");
+            assert_eq!(
+                res.status,
+                WorkflowStatus::Completed,
+                "{mode:?} must auto-confirm workflow pause steps without blocking"
+            );
+            assert!(
+                matches!(
+                    res.step_results.get("gate").and_then(|s| s.output.as_ref()),
+                    Some(VarValue::String(v)) if v == "confirmed"
+                ),
+                "expected confirmed pause output, got: {:?}",
+                res.step_results.get("gate")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_normal_mode_keeps_workflow_pause_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut exec = attach_cli_workflow_pause_handler_with_tty(
+            WorkflowExecutor::new_with_config(&SafetyConfig::default()),
+            ExecutionMode::Normal,
+            false, // non-TTY headless normal mode
+            true,
+        );
+        exec.register(sample_pause_workflow());
+        let res = exec
+            .execute("pause_gate", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .expect("execute workflow");
+        assert_eq!(
+            res.status,
+            WorkflowStatus::Failed,
+            "headless Normal mode must fail closed on StepType::Pause"
+        );
+    }
 }

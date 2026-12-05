@@ -508,13 +508,11 @@ fn classify_cohort_tier_fit(
     if !t.hardware_fits && !t.readiness.ram_ok {
         return CohortFitVerdict::InsufficientMemory;
     }
-    if !t.cached_on_disk {
-        if !t.readiness.disk_measured {
-            return CohortFitVerdict::DiskUnmeasured;
-        }
-        if !t.readiness.disk_ok {
-            return CohortFitVerdict::InsufficientDisk;
-        }
+    if !t.readiness.disk_measured {
+        return CohortFitVerdict::DiskUnmeasured;
+    }
+    if !t.readiness.disk_ok {
+        return CohortFitVerdict::InsufficientDisk;
     }
     if t.hardware_fits {
         CohortFitVerdict::Fits
@@ -684,14 +682,18 @@ pub fn build_hardware_capability_brief(env: &BootChatEnvironment) -> String {
 
     for t in &env.tiers {
         let fit_str = classify_cohort_tier_fit(&env.hw, t).brief_label();
-        let disk_str = if t.cached_on_disk {
-            "cached on disk"
-        } else if !t.readiness.disk_measured {
-            "disk unmeasured"
-        } else if t.readiness.disk_ok {
-            "disk ok"
-        } else {
+        let disk_str = if !t.readiness.disk_measured {
+            if t.cached_on_disk {
+                "cached on disk, disk unmeasured"
+            } else {
+                "disk unmeasured"
+            }
+        } else if !t.readiness.disk_ok {
             "LOW DISK"
+        } else if t.cached_on_disk {
+            "cached on disk"
+        } else {
+            "disk ok"
         };
         let profile_note = match t.spec.id {
             "boot-assistant" => "~150-240 tok/s, 32k ctx (pure-Rust in-process) — setup Q&A, PC discovery, endpoint scouting, routing (not multi-file coding)",
@@ -997,14 +999,18 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                     t.spec.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     t.readiness.required_ram_mb,
                     t.context_length,
-                    if t.cached_on_disk {
-                        "already cached"
-                    } else if !t.readiness.disk_measured {
-                        "disk unmeasured"
-                    } else if t.readiness.disk_ok {
-                        "disk ready"
-                    } else {
+                    if !t.readiness.disk_measured {
+                        if t.cached_on_disk {
+                            "cached, disk unmeasured"
+                        } else {
+                            "disk unmeasured"
+                        }
+                    } else if !t.readiness.disk_ok {
                         "insufficient free disk"
+                    } else if t.cached_on_disk {
+                        "already cached"
+                    } else {
+                        "disk ready"
                     }
                 ));
             }

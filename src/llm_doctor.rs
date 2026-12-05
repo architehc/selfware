@@ -2037,11 +2037,7 @@ async fn fetch_llama_props_n_ctx(
         return None;
     }
     let json = resp.json::<Value>().await.ok()?;
-    json.get("default_generation_settings")
-        .and_then(|s| s.get("n_ctx"))
-        .or_else(|| json.get("n_ctx"))
-        .and_then(|v| v.as_u64())
-        .filter(|&v| v > 0)
+    crate::boot::model::extract_llama_props_n_ctx(&json).map(|v| v as u64)
 }
 
 /// Try to identify the backend purely from response headers / body contents,

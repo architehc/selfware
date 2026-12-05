@@ -1472,15 +1472,23 @@ impl RunSupervisor {
             let status = *handle.status.read();
             match status {
                 RunStatus::Running | RunStatus::Paused => {
-                    let mut queue_len = {
-                        let mut sq = handle.steering_queue.lock();
-                        while sq.len() >= 100 {
-                            sq.pop_front();
-                        }
-                        sq.push_back(trimmed.clone());
-                        sq.len()
-                    };
-                    if let Some(tc) = handle.task_control.lock().clone() {
+                    const MAX_STEERING_QUEUE_LEN: usize = 100;
+                    let tc_opt = handle.task_control.lock().clone();
+                    let mut sq = handle.steering_queue.lock();
+                    if sq.len() >= MAX_STEERING_QUEUE_LEN
+                        || tc_opt
+                            .as_ref()
+                            .is_some_and(|tc| tc.queued_message_count() >= MAX_STEERING_QUEUE_LEN)
+                    {
+                        anyhow::bail!(
+                            "steering queue is full (max {} pending messages)",
+                            MAX_STEERING_QUEUE_LEN
+                        );
+                    }
+                    sq.push_back(trimmed.clone());
+                    let mut queue_len = sq.len();
+                    drop(sq);
+                    if let Some(tc) = tc_opt {
                         let tc_len = tc.enqueue_user_message(trimmed.clone());
                         queue_len = queue_len.max(tc_len);
                     }

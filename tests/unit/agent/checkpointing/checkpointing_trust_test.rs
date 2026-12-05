@@ -284,17 +284,21 @@ async fn restored_exact_private_file_grep_is_preserved_but_ambiguous_targets_are
 
     agent.sanitize_restored_tool_messages(&mut messages, &[]);
 
-    assert!(messages[1]
+    assert!(!messages[1]
         .content
         .text_all()
         .contains("EXACT_PRIVATE_SENTINEL"));
-    for index in [3, 5] {
-        assert!(messages[index]
-            .content
-            .text_all()
-            .contains("broad scans no longer read"));
+    for index in [1, 3, 5] {
+        assert!(
+            messages[index]
+                .content
+                .text_all()
+                .contains("withheld because"),
+            "{}",
+            messages[index].content.text_all()
+        );
     }
-    assert_eq!(agent.trust_gate_findings, 2);
+    assert_eq!(agent.trust_gate_findings, 3);
 }
 
 #[tokio::test]

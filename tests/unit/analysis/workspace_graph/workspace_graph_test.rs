@@ -214,3 +214,46 @@ fn single_segment_external_crate_import_does_not_link_unrelated_local_symbol() {
         "single-segment external crate `use serde;` must not link local symbol `serde`, got: {import_edges:?}"
     );
 }
+
+#[test]
+fn focused_graph_reports_truncation_and_omitted_nodes_for_max_nodes_and_depth_caps() {
+    let dir = sample_workspace();
+
+    // 1. Cap via `max_nodes = 2`
+    let mut node_capped = WorkspaceGraphOptions::new(dir.path());
+    node_capped.focus = Some("Widget".to_string());
+    node_capped.max_nodes = 2;
+    let g_capped = build_workspace_graph(&node_capped).expect("graph");
+    assert!(g_capped.focus_matched);
+    assert!(g_capped.truncated);
+    assert!(g_capped.omitted_nodes > 0);
+    let summary_capped = summarize_graph(&g_capped);
+    assert!(summary_capped.truncated);
+    assert_eq!(summary_capped.omitted_nodes, g_capped.omitted_nodes);
+
+    // 2. Cap via `neighborhood_depth = 0`
+    let mut depth_capped = WorkspaceGraphOptions::new(dir.path());
+    depth_capped.focus = Some("Widget".to_string());
+    depth_capped.neighborhood_depth = 0;
+    depth_capped.max_nodes = 100;
+    let g_depth = build_workspace_graph(&depth_capped).expect("graph");
+    assert!(g_depth.truncated);
+    assert!(g_depth.omitted_nodes > 0);
+
+    let ascii = render_workspace_graph(&node_capped, OutputFormat::Ascii).expect("ascii");
+    assert!(
+        ascii.starts_with("Note: partial focused subgraph:")
+            && ascii.contains("omitted")
+            && ascii.contains("max_nodes=2"),
+        "{ascii}"
+    );
+    let mermaid = render_workspace_graph(&node_capped, OutputFormat::Mermaid).expect("mermaid");
+    assert!(
+        mermaid.starts_with("%% Note: partial focused subgraph:"),
+        "{mermaid}"
+    );
+    let json_str = render_workspace_graph(&node_capped, OutputFormat::Json).expect("json");
+    let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+    assert_eq!(json_val["truncated"], true);
+    assert_eq!(json_val["omitted_nodes"], g_capped.omitted_nodes);
+}

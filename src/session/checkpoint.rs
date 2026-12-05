@@ -63,11 +63,7 @@ impl CheckpointEnvelope {
 
         match fs::symlink_metadata(path) {
             Ok(_) => {
-                let file = open_regular_checkpoint_file(path, "checkpoint HMAC key")?;
-                let mut key = Vec::with_capacity(33);
-                file.take(33)
-                    .read_to_end(&mut key)
-                    .with_context(|| format!("Failed to read checkpoint HMAC key at {:?}", path))?;
+                let key = Self::read_regular_hmac_key_bytes(path)?;
                 let arr: [u8; 32] = key.as_slice().try_into().map_err(|_| {
                     anyhow::anyhow!(
                         "Corrupt checkpoint HMAC key at {:?} (expected 32 bytes, found {}); refusing to overwrite",
@@ -91,6 +87,31 @@ impl CheckpointEnvelope {
         Ok(key)
     }
 
+    fn read_regular_hmac_key_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
+        let file = open_regular_checkpoint_file(path, "checkpoint HMAC key")?;
+        let mut key = Vec::with_capacity(33);
+        file.take(33)
+            .read_to_end(&mut key)
+            .with_context(|| format!("Failed to read checkpoint HMAC key at {:?}", path))?;
+        Ok(key)
+    }
+
+    pub(crate) fn verify_persisted_hmac_key(
+        path: &std::path::Path,
+        expected_key: &[u8],
+    ) -> Result<()> {
+        let read_back = Self::read_regular_hmac_key_bytes(path)?;
+        if read_back.as_slice() != expected_key {
+            bail!(
+                "Durable checkpoint HMAC key read-back verification failed at {:?} (expected {} bytes matching generated key, found {} bytes)",
+                path,
+                expected_key.len(),
+                read_back.len()
+            );
+        }
+        Ok(())
+    }
+
     /// Get or create the durable 32-byte HMAC key for checkpoint integrity
     /// verification. Caches the key in `OnceLock` ONLY after it has been
     /// durably read from or persisted to disk.
@@ -104,7 +125,7 @@ impl CheckpointEnvelope {
         Ok(*CACHED_KEY.get().unwrap_or(&key))
     }
 
-    /// Persist the HMAC key to disk with appropriate permissions.
+    /// Persist the HMAC key to disk with appropriate permissions and verify durable read-back.
     fn persist_hmac_key(path: &std::path::Path, key: &[u8]) -> Result<()> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_checkpoint_dir(parent)
@@ -112,6 +133,7 @@ impl CheckpointEnvelope {
         }
         write_bytes_atomically(path, key, 0o600)
             .with_context(|| format!("Failed to atomically persist HMAC key to {:?}", path))?;
+        Self::verify_persisted_hmac_key(path, key)?;
         Ok(())
     }
 

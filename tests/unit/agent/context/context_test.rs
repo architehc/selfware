@@ -2092,11 +2092,27 @@ async fn compress_with_task_preserves_long_messages_within_budget_and_scales_hea
         "HEAD_SENTINEL\n{}\nTAIL_ERROR_SENTINEL",
         "🦀 padding ".repeat(4_000)
     ))];
-    let formatted = crate::agent::context::format_messages_for_summarizer(&huge, 600);
+    let (formatted, was_truncated) =
+        crate::agent::context::format_messages_for_summarizer_with_meta(&huge, 600);
+    assert!(was_truncated);
     assert!(formatted.contains("HEAD_SENTINEL"));
     assert!(formatted.contains("TAIL_ERROR_SENTINEL"));
     assert!(
         crate::token_count::estimate_content_tokens(&formatted) <= 700,
         "formatted output should obey proportional token budget"
+    );
+
+    // Many messages under a tight budget must still stay inside `summarizer_input_budget`
+    // (no `min_per_msg * n > budget` overflow).
+    let many: Vec<Message> = (0..80)
+        .map(|i| Message::user(format!("msg {i}: {}", "word ".repeat(200))))
+        .collect();
+    let (many_rendered, many_truncated) =
+        crate::agent::context::format_messages_for_summarizer_with_meta(&many, 2_048);
+    assert!(many_truncated);
+    let measured_many = crate::token_count::estimate_content_tokens(&many_rendered);
+    assert!(
+        measured_many <= 2_250,
+        "80-message summarizer prompt must obey 2048-token budget (got {measured_many})"
     );
 }

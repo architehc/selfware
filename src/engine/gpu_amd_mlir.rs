@@ -3871,7 +3871,7 @@ impl HipDriverApi {
                 unsafe { (self.hip_device_total_mem)(&mut total_mem, dev) },
                 "hipDeviceTotalMem",
             )?;
-            free_mem = total_mem;
+            free_mem = 0;
         }
 
         let get_attr = |attr_id: c_int| -> Option<i32> {
@@ -3947,6 +3947,7 @@ impl HipDriverApi {
             arch,
             total_mem_bytes: total_mem as u64,
             free_mem_bytes: free_mem as u64,
+            free_mem_measured: mem_info_ok,
             compute_units,
             wavefront_size,
             max_threads_per_block,
@@ -4703,9 +4704,12 @@ pub struct AmdDeviceInfo {
     pub arch: AmdGpuArch,
     /// Total global VRAM (or UMA carveout) in bytes from `hipMemGetInfo` / `hipDeviceTotalMem`.
     pub total_mem_bytes: u64,
-    /// Free global VRAM in bytes reported by `hipMemGetInfo` (defaults to `total_mem_bytes` when unavailable).
+    /// Free global VRAM in bytes reported by `hipMemGetInfo` (`0` when unmeasured).
     #[serde(default)]
     pub free_mem_bytes: u64,
+    /// `true` iff `free_mem_bytes` was genuinely measured via `hipMemGetInfo`.
+    #[serde(default)]
+    pub free_mem_measured: bool,
     /// Compute Unit (CU / WGP) count from `hipDeviceGetAttribute`.
     pub compute_units: u32,
     /// Hardware wavefront size derived from validated [`AmdGpuArch`] (`32` on RDNA, `64` on CDNA).
@@ -4716,6 +4720,19 @@ pub struct AmdDeviceInfo {
     pub max_grid_dim_x: u32,
     /// Whether host-pinned memory can be mapped zero-copy into GPU address space.
     pub can_map_host_memory: bool,
+}
+
+impl AmdDeviceInfo {
+    /// Honest usable VRAM in bytes: returns `min(free_mem_bytes, total_mem_bytes)`
+    /// when free VRAM was measured via `hipMemGetInfo`, else `0` (`AGENTS.md`
+    /// Rule 4: never claim total VRAM is free when occupancy was not measured).
+    pub fn usable_vram_bytes(&self) -> u64 {
+        if self.free_mem_measured {
+            self.free_mem_bytes.min(self.total_mem_bytes)
+        } else {
+            0
+        }
+    }
 }
 
 /// Honest probe outcome for AMD MLIR / ROCm HIP acceleration (`AGENTS.md` Rule 3).
@@ -6158,20 +6175,25 @@ mod tests {
         );
 
         // Probe status with empty active_compile_paths is never reported available.
+        let mut dev = AmdDeviceInfo {
+            ordinal: 0,
+            name: "Test GPU".into(),
+            gcn_arch_name: "gfx1100".into(),
+            arch: AmdGpuArch::Gfx1100,
+            total_mem_bytes: 16 * 1024 * 1024 * 1024,
+            free_mem_bytes: 12 * 1024 * 1024 * 1024,
+            free_mem_measured: true,
+            compute_units: 60,
+            wavefront_size: 32,
+            max_threads_per_block: 1024,
+            max_grid_dim_x: 65535,
+            can_map_host_memory: false,
+        };
+        assert_eq!(dev.usable_vram_bytes(), 12 * 1024 * 1024 * 1024);
+        dev.free_mem_measured = false;
+        assert_eq!(dev.usable_vram_bytes(), 0);
         let bogus_status = AmdMlirProbeStatus::Available {
-            devices: vec![AmdDeviceInfo {
-                ordinal: 0,
-                name: "Test GPU".into(),
-                gcn_arch_name: "gfx1100".into(),
-                arch: AmdGpuArch::Gfx1100,
-                total_mem_bytes: 16 * 1024 * 1024 * 1024,
-                free_mem_bytes: 16 * 1024 * 1024 * 1024,
-                compute_units: 60,
-                wavefront_size: 32,
-                max_threads_per_block: 1024,
-                max_grid_dim_x: 65535,
-                can_map_host_memory: false,
-            }],
+            devices: vec![dev],
             active_compile_paths: vec![],
         };
         assert!(!bogus_status.is_gpu_available());

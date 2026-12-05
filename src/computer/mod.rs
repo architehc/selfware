@@ -121,50 +121,102 @@ pub struct TypingProfile {
     pub variation_ms: u64,
 }
 
-/// Blocked key combinations (dangerous system keys, with modifiers sorted alphabetically).
-const BLOCKED_COMBOS: &[&str] = &[
-    "alt+ctrl+delete",
-    "cmd+q",       // Force quit on macOS
-    "alt+f4",      // Close window on Windows/Linux
-    "alt+ctrl+f1", // Switch to TTY on Linux
-    "alt+ctrl+f2",
-    "alt+ctrl+f3",
-    "alt+ctrl+f4",
-    "alt+ctrl+f5",
-    "alt+ctrl+f6",
-    "alt+ctrl+f7",
-    "alt+ctrl+f8",
-    "alt+ctrl+f9",
-    "alt+ctrl+f10",
-    "alt+ctrl+f11",
-    "alt+ctrl+f12",
+/// Blocked key chords: `(required_modifiers_subset, primary_key)`.
+/// Any chord whose normalized modifier set is a superset of `required_modifiers_subset`
+/// and whose normalized non-modifier keys include `primary_key` is blocked, regardless
+/// of token order or extra modifiers (e.g. `f4+alt`, `delete+ctrl+alt`, `alt+shift+f4`,
+/// `Alt_L+F4`, `Control_L+Mod1+KP_Delete`).
+const BLOCKED_CHORDS: &[(&[&str], &str)] = &[
+    (&["alt", "ctrl"], "delete"),
+    (&["cmd"], "q"),          // Force quit on macOS
+    (&["alt"], "f4"),         // Close window on Windows/Linux
+    (&["alt", "ctrl"], "f1"), // Switch to TTY on Linux
+    (&["alt", "ctrl"], "f2"),
+    (&["alt", "ctrl"], "f3"),
+    (&["alt", "ctrl"], "f4"),
+    (&["alt", "ctrl"], "f5"),
+    (&["alt", "ctrl"], "f6"),
+    (&["alt", "ctrl"], "f7"),
+    (&["alt", "ctrl"], "f8"),
+    (&["alt", "ctrl"], "f9"),
+    (&["alt", "ctrl"], "f10"),
+    (&["alt", "ctrl"], "f11"),
+    (&["alt", "ctrl"], "f12"),
 ];
 
-fn normalize_key_token(token: &str) -> String {
-    match token.trim().to_lowercase().as_str() {
-        "control" | "ctl" => "ctrl".to_string(),
-        "del" => "delete".to_string(),
-        "command" | "super" | "meta" | "win" => "cmd".to_string(),
-        "option" | "opt" => "alt".to_string(),
-        "return" => "enter".to_string(),
-        other => other.to_string(),
+pub(crate) fn normalize_key_token(token: &str) -> String {
+    let lowered = token.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "control" | "ctl" | "ctrl" | "control_l" | "control_r" | "lctrl" | "rctrl" => {
+            "ctrl".to_string()
+        }
+        "option" | "opt" | "alt" | "alt_l" | "alt_r" | "meta_l" | "meta_r" | "mod1" | "lalt"
+        | "ralt" | "iso_level3_shift" => "alt".to_string(),
+        "command" | "super" | "meta" | "win" | "cmd" | "super_l" | "super_r" | "hyper_l"
+        | "hyper_r" | "mod4" | "lwin" | "rwin" => "cmd".to_string(),
+        "shift" | "shift_l" | "shift_r" | "lshift" | "rshift" => "shift".to_string(),
+        "del" | "delete" | "kp_delete" => "delete".to_string(),
+        "return" | "enter" | "kp_enter" => "enter".to_string(),
+        "esc" | "escape" => "escape".to_string(),
+        "backspace" => "backspace".to_string(),
+        other => {
+            if let Some(vt) = other.strip_prefix("xf86switch_vt_") {
+                if !vt.is_empty() && vt.chars().all(|c| c.is_ascii_digit()) {
+                    return format!("f{vt}");
+                }
+            }
+            if let Some(kp_f) = other.strip_prefix("kp_f") {
+                if !kp_f.is_empty() && kp_f.chars().all(|c| c.is_ascii_digit()) {
+                    return format!("f{kp_f}");
+                }
+            }
+            other.to_string()
+        }
     }
+}
+
+pub(crate) fn is_modifier_token(normalized: &str) -> bool {
+    matches!(normalized, "ctrl" | "alt" | "cmd" | "shift")
+}
+
+pub(crate) fn is_blocked_normalized_tokens(tokens: &[String]) -> bool {
+    let mut modifiers = std::collections::HashSet::new();
+    let mut keys = std::collections::HashSet::new();
+    for tok in tokens {
+        if tok.is_empty() {
+            continue;
+        }
+        if is_modifier_token(tok) {
+            modifiers.insert(tok.as_str());
+        } else {
+            keys.insert(tok.as_str());
+        }
+    }
+    if keys.is_empty() {
+        return false;
+    }
+    BLOCKED_CHORDS.iter().any(|(req_mods, trigger)| {
+        keys.contains(trigger) && req_mods.iter().all(|m| modifiers.contains(m))
+    })
 }
 
 /// Check if a key combination is blocked for safety.
 pub fn is_blocked_combo(combo: &str) -> bool {
-    let mut parts: Vec<String> = combo
+    let parts: Vec<String> = combo
         .split('+')
         .map(normalize_key_token)
         .filter(|t| !t.is_empty())
         .collect();
     if parts.len() < 2 {
-        return false;
+        // Note: `XF86Switch_VT_1..12` single keysyms switch Linux VTs directly even
+        // without explicit modifier tokens; refuse them too.
+        return combo.split('+').any(|raw| {
+            raw.trim()
+                .to_ascii_lowercase()
+                .starts_with("xf86switch_vt_")
+        });
     }
-    let last_idx = parts.len() - 1;
-    parts[..last_idx].sort();
-    let normalized = parts.join("+");
-    BLOCKED_COMBOS.contains(&normalized.as_str())
+    is_blocked_normalized_tokens(&parts)
 }
 
 #[cfg(test)]

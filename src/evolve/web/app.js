@@ -706,7 +706,16 @@ function contextLabel(mode) {
 
 function normalizeContext(payload) {
     if (typeof payload === 'string') {
-        return { mode: normalizeContextMode(payload), requestedMode: null, autoFit: null, files: null, tokens: null };
+        return {
+            mode: normalizeContextMode(payload),
+            requestedMode: null,
+            autoFit: null,
+            fits_context_window: null,
+            overflow_tokens: 0,
+            used_fallback: false,
+            files: null,
+            tokens: null,
+        };
     }
     const data = payload?.context && typeof payload.context === 'object' ? payload.context : payload || {};
     const included = Array.isArray(data.included) ? data.included : null;
@@ -718,6 +727,9 @@ function normalizeContext(payload) {
         mode: normalizeContextMode(data.mode || payload?.mode),
         requestedMode: normalizeContextMode(data.requested_mode),
         autoFit: data.auto_fit && typeof data.auto_fit === 'object' ? data.auto_fit : null,
+        fits_context_window: typeof data.fits_context_window === 'boolean' ? data.fits_context_window : null,
+        overflow_tokens: Number.isFinite(Number(data.overflow_tokens)) ? Number(data.overflow_tokens) : 0,
+        used_fallback: Boolean(data.used_fallback),
         files: data.file_count ?? filesValue ?? data.stats?.files ?? (summarizedFiles || null) ?? included?.length ?? null,
         tokens: data.estimated_tokens ?? data.tokens ?? data.token_count ?? data.stats?.tokens ?? null,
         mixedFiles: Number(data.production_files_with_inline_tests || 0),
@@ -810,10 +822,10 @@ function renderContextBudget() {
     let total = null;
     let over = false;
 
-    if (state.context.requestedMode === 'auto' && autoFit) {
+    const isAuto = state.context.requestedMode === 'auto' && Boolean(autoFit);
+    if (isAuto) {
         used = Number(autoFit.measured_tokens);
         total = Number(autoFit.budget_tokens);
-        over = autoFit.fits === false;
     } else if (state.context.tokens !== null && Number.isFinite(contextLimit) && contextLimit > 0) {
         used = Number(state.context.tokens);
         total = contextLimit;
@@ -824,11 +836,19 @@ function renderContextBudget() {
         return;
     }
 
+    over = (autoFit ? autoFit.fits === false : false)
+        || used > total
+        || state.context?.fits_context_window === false
+        || Number(state.context?.overflow_tokens) > 0;
+
     const ratio = used / total;
     fill.style.backgroundSize = `${Math.min(ratio, 1) * 100}% 100%`;
     fill.classList.toggle('warn', !over && ratio >= 0.9);
     fill.classList.toggle('over', over);
-    label.textContent = `${formatTokensShort(used)} / ${formatTokensShort(total)}${over ? ' — over budget, using smallest tier' : ''}`;
+    const overSuffix = over
+        ? (isAuto ? ' — over budget, using smallest tier' : ' — over budget')
+        : '';
+    label.textContent = `${formatTokensShort(used)} / ${formatTokensShort(total)}${overSuffix}`;
     bar.setAttribute('aria-hidden', 'false');
 }
 
@@ -1889,7 +1909,15 @@ function makeTreeGroup(label, title, icon, expanded) {
     const head = document.createElement('button');
     head.type = 'button';
     head.className = 'tree-group-head';
-    head.innerHTML = `<i data-lucide="chevron-right" class="tree-chevron"></i><i data-lucide="${icon}" class="tree-kind"></i><span>${title}</span>`;
+    const chevronEl = document.createElement('i');
+    chevronEl.setAttribute('data-lucide', 'chevron-right');
+    chevronEl.className = 'tree-chevron';
+    const kindEl = document.createElement('i');
+    kindEl.setAttribute('data-lucide', icon);
+    kindEl.className = 'tree-kind';
+    const titleEl = document.createElement('span');
+    titleEl.textContent = String(title ?? '');
+    head.append(chevronEl, kindEl, titleEl);
     const body = document.createElement('div');
     body.className = 'tree-group-body';
     if (expanded) { el.classList.add('open'); }
@@ -1902,9 +1930,16 @@ function methodRow(path, method, kindLabel = 'method') {
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'tree-leaf';
-    row.innerHTML = `<i data-lucide="${kindLabel === 'fn' ? 'square-function' : 'chevron-right'}" class="tree-kind"></i>`
-        + `<span class="leaf-name">${method.name}()</span>`
-        + `<span class="leaf-meta">${method.is_pub ? 'pub · ' : ''}L${method.line}</span>`;
+    const kindEl = document.createElement('i');
+    kindEl.setAttribute('data-lucide', kindLabel === 'fn' ? 'square-function' : 'chevron-right');
+    kindEl.className = 'tree-kind';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'leaf-name';
+    nameEl.textContent = `${method?.name ?? ''}()`;
+    const metaEl = document.createElement('span');
+    metaEl.className = 'leaf-meta';
+    metaEl.textContent = `${method?.is_pub ? 'pub · ' : ''}L${Number(method?.line) || 0}`;
+    row.append(kindEl, nameEl, metaEl);
     row.addEventListener('click', () => openFile(path, { line: method.line, column: 1 }));
     return row;
 }

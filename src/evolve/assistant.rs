@@ -113,6 +113,13 @@ pub enum ReviewProtocolError {
     /// finding in non-trusted content. Happens before any model call, so
     /// there is no model telemetry to retain (no request was made).
     TrustBlocked { findings: Vec<TrustGateFinding> },
+    /// Measured prompt tokens plus effective completion `max_tokens` exceed
+    /// `config.context_length`. Refused before sending the request.
+    ContextOverflow {
+        prompt_tokens: usize,
+        max_tokens: usize,
+        context_length: usize,
+    },
 }
 
 /// One blocking trust-gate finding (subset of context_trust::InjectionFinding
@@ -177,6 +184,16 @@ impl ReviewProtocolError {
                 "error": "context_trust_blocked",
                 "findings": findings,
             }),
+            Self::ContextOverflow {
+                prompt_tokens,
+                max_tokens,
+                context_length,
+            } => serde_json::json!({
+                "error": "review_context_overflow",
+                "prompt_tokens": prompt_tokens,
+                "max_tokens": max_tokens,
+                "context_length": context_length,
+            }),
         }
     }
 }
@@ -196,6 +213,14 @@ impl std::fmt::Display for ReviewProtocolError {
                 f,
                 "evidence trust gate blocked the send: {} high-severity finding(s) in non-trusted content",
                 findings.len()
+            ),
+            Self::ContextOverflow {
+                prompt_tokens,
+                max_tokens,
+                context_length,
+            } => write!(
+                f,
+                "grounded review prompt ({prompt_tokens} tokens) + completion reserve ({max_tokens} tokens) exceeds context_length ({context_length} tokens)"
             ),
         }
     }
@@ -359,6 +384,8 @@ fn default_prompt_floor_verified() -> bool {
 pub struct GroundedAssistant {
     client: ApiClient,
     configured_model: String,
+    context_length: usize,
+    effective_max_tokens: usize,
 }
 
 /// Minimum completion budget for grounded review calls.
@@ -374,13 +401,17 @@ pub const REVIEW_MIN_COMPLETION_TOKENS: usize = 8192;
 
 /// Config for the grounded assistant's API client: the caller's config with
 /// the completion budget raised to at least [`REVIEW_MIN_COMPLETION_TOKENS`]
-/// so reasoning models are not starved mid-answer, and template-level
-/// `chat_template_kwargs.enable_thinking` switched off when present so
-/// [`ThinkingMode::Disabled`] is honored on `deepseek-v4` / `qwen3` profiles.
-/// Public for contract tests.
+/// and clamped to `(context_length / 2).max(256)` (matching `evolve::server`'s
+/// evidence reserve) so completion requests never exceed smaller model windows,
+/// and template-level `chat_template_kwargs.enable_thinking` switched off when
+/// present so [`ThinkingMode::Disabled`] is honored on `deepseek-v4` / `qwen3`
+/// profiles. Public for contract tests.
 pub fn review_client_config(config: &Config) -> Config {
     let mut review_config = config.clone();
-    review_config.max_tokens = review_config.max_tokens.max(REVIEW_MIN_COMPLETION_TOKENS);
+    review_config.max_tokens = review_config
+        .max_tokens
+        .max(REVIEW_MIN_COMPLETION_TOKENS)
+        .min((config.context_length / 2).max(256));
     if let Some(kwargs) = review_config
         .extra_body
         .as_mut()
@@ -407,10 +438,26 @@ pub fn redact_secrets(text: &str) -> String {
 impl GroundedAssistant {
     pub fn new(config: &Config) -> Result<Self> {
         let review_config = review_client_config(config);
+        let effective_max_tokens = review_config.max_tokens;
         Ok(Self {
             client: ApiClient::new(&review_config)?,
             configured_model: config.model.clone(),
+            context_length: config.context_length,
+            effective_max_tokens,
         })
+    }
+
+    fn verify_prompt_fits_window(&self, messages: &[Message]) -> Result<(), ReviewProtocolError> {
+        let prompt_tokens =
+            crate::api::estimate_request_message_tokens(messages, ThinkingMode::Disabled);
+        if prompt_tokens.saturating_add(self.effective_max_tokens) > self.context_length {
+            return Err(ReviewProtocolError::ContextOverflow {
+                prompt_tokens,
+                max_tokens: self.effective_max_tokens,
+                context_length: self.context_length,
+            });
+        }
+        Ok(())
     }
 
     pub fn configured_model(&self) -> &str {
@@ -439,13 +486,11 @@ impl GroundedAssistant {
             source: "workspace_snapshot".to_string(),
         }])?;
         let redacted_user = redact_secrets(user);
+        let freeform_messages = vec![Message::system(system), Message::user(&redacted_user)];
+        self.verify_prompt_fits_window(&freeform_messages)?;
         let response = self
             .client
-            .chat(
-                vec![Message::system(system), Message::user(&redacted_user)],
-                None,
-                ThinkingMode::Disabled,
-            )
+            .chat(freeform_messages, None, ThinkingMode::Disabled)
             .await
             .context("model suggestion call failed")?;
         let text = response
@@ -557,13 +602,21 @@ impl GroundedAssistant {
         };
         let mut prompt_floor_verified = true;
         let (payload, response) = loop {
+            self.verify_prompt_fits_window(&messages)?;
             let sent_prompt_tokens =
                 crate::api::estimate_request_message_tokens(&messages, ThinkingMode::Disabled);
-            let response = self
+            let (response, chat_meta) = self
                 .client
-                .chat(messages.clone(), None, ThinkingMode::Disabled)
+                .chat_with_meta_allowing_degraded_floor(
+                    messages.clone(),
+                    None,
+                    ThinkingMode::Disabled,
+                )
                 .await
                 .context("grounded model review failed")?;
+            if chat_meta.prompt_floor_verified == Some(false) {
+                prompt_floor_verified = false;
+            }
             if response.usage.effective_prompt_tokens_for_floor() > 0 {
                 if let Some(floor) =
                     crate::api::types::expected_prompt_floor_for(sent_prompt_tokens)

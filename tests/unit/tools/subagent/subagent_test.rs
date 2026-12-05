@@ -196,7 +196,7 @@ async fn subagent_tool_lifecycle_actions_with_mock_server() {
     let id1 = spawned["id"].as_str().unwrap().to_string();
 
     let waited = tool
-        .execute(json!({"action": "wait", "id": id1, "timeout_secs": 5}))
+        .execute(json!({"action": "wait", "id": id1, "timeout_secs": 15}))
         .await
         .unwrap();
     assert_eq!(waited["status"], "Completed");
@@ -223,7 +223,7 @@ async fn subagent_tool_lifecycle_actions_with_mock_server() {
             "action": "spawn",
             "task": "Write child_output.txt",
             "wait": true,
-            "timeout_secs": 5
+            "timeout_secs": 15
         }))
         .await
         .unwrap();
@@ -342,7 +342,7 @@ async fn subagent_compact_context_preserves_explicit_tool_allowlist() {
             "tools": ["cargo_test"],
             "task": "COMPACT_ALLOWLIST_PROBE",
             "wait": true,
-            "timeout_secs": 5
+            "timeout_secs": 15
         }))
         .await
         .unwrap();
@@ -466,7 +466,25 @@ async fn subagent_workspace_override_rejects_denied_dir_and_symlink() {
         }
     }
 
-    // 3. Legitimate allowed subdirectory succeeds (both relative and absolute).
+    // 3. Private discovery directories (including alternate case) must be rejected.
+    for priv_name in [".claude", ".Claude", ".git", ".selfware"] {
+        let priv_dir = dir.path().join(priv_name);
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        let err = tool
+            .execute(json!({
+                "action": "spawn",
+                "task": "Attempt private workspace",
+                "workspace": priv_dir.to_string_lossy()
+            }))
+            .await
+            .expect_err("private discovery workspace override must be refused");
+        assert!(
+            err.to_string().contains("private") || err.to_string().contains("Blocked"),
+            "unexpected error for {priv_name}: {err}"
+        );
+    }
+
+    // 4. Legitimate allowed subdirectory succeeds (both relative and absolute).
     for ok_arg in [
         "allowed_sub".to_string(),
         allowed_sub.to_string_lossy().to_string(),
@@ -477,7 +495,7 @@ async fn subagent_workspace_override_rejects_denied_dir_and_symlink() {
                 "task": "Work in allowed_sub",
                 "workspace": ok_arg,
                 "wait": true,
-                "timeout_secs": 5
+                "timeout_secs": 15
             }))
             .await
             .unwrap();

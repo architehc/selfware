@@ -317,11 +317,26 @@ struct IndexingState {
     active_tokens: HashSet<String>,
     /// `experimental/serverStatus` said the server is not quiescent.
     server_busy: bool,
+    /// Number of `$/progress` streams that have completed (`end` received).
+    completed_progress_streams: usize,
+    /// `experimental/serverStatus` reported `quiescent: true` at least once.
+    quiescent_reported: bool,
+    /// Server processes `didOpen` synchronously in-band (e.g. `selfware` LSP).
+    synchronous_open_ack: bool,
 }
+
+type WorkspaceSymbolsParsed = (Vec<(SymbolInfo, Option<Location>)>, bool, Option<usize>);
 
 impl IndexingState {
     fn is_indexing(&self) -> bool {
         !self.active_tokens.is_empty() || self.server_busy
+    }
+
+    fn has_settled_signal(&self) -> bool {
+        !self.is_indexing()
+            && (self.synchronous_open_ack
+                || self.quiescent_reported
+                || self.completed_progress_streams > 0)
     }
 
     /// Apply a `$/progress` notification's params.
@@ -341,19 +356,36 @@ impl IndexingState {
             }
             Some("end") => {
                 self.active_tokens.remove(&token);
+                self.completed_progress_streams = self.completed_progress_streams.saturating_add(1);
             }
             _ => {}
         }
     }
 }
 
-/// Result of an LSP query plus whether the server was still indexing when it
-/// was produced. An EMPTY value with `still_indexing` is NOT a confirmed
-/// "nothing found" (Rule 3): the index may simply not cover it yet.
+/// Result of an LSP query plus indexing, open-verification, and truncation metadata.
+///
+/// An EMPTY value with `still_indexing` or `unverified_open` is NOT a confirmed
+/// "nothing found" (Rule 3): the server may not have indexed the document yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LspQueryOutcome<T> {
     pub value: T,
     pub still_indexing: bool,
+    pub truncated: bool,
+    pub total_matches: Option<usize>,
+    pub unverified_open: bool,
+}
+
+impl<T> LspQueryOutcome<T> {
+    pub fn new(value: T, still_indexing: bool) -> Self {
+        Self {
+            value,
+            still_indexing,
+            truncated: false,
+            total_matches: None,
+            unverified_open: false,
+        }
+    }
 }
 
 /// Run `query`; if it comes back empty while the server is indexing, wait (at
@@ -371,10 +403,7 @@ where
 {
     let first = query().await?;
     if !is_empty(&first) || !is_indexing() {
-        return Ok(LspQueryOutcome {
-            still_indexing: is_indexing(),
-            value: first,
-        });
+        return Ok(LspQueryOutcome::new(first, is_indexing()));
     }
     debug!("LSP query empty while the server is indexing; waiting up to {max_wait:?}");
     let deadline = tokio::time::Instant::now() + max_wait;
@@ -386,10 +415,7 @@ where
         tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
     }
     let second = query().await?;
-    Ok(LspQueryOutcome {
-        still_indexing: is_indexing(),
-        value: second,
-    })
+    Ok(LspQueryOutcome::new(second, is_indexing()))
 }
 
 // ---------------------------------------------------------------------------
@@ -701,10 +727,11 @@ impl LspServerConnection {
             } else if method == "experimental/serverStatus" {
                 if let Some(params) = msg.get("params") {
                     if let Some(quiescent) = params.get("quiescent").and_then(|q| q.as_bool()) {
-                        indexing
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .server_busy = !quiescent;
+                        let mut st = indexing.lock().unwrap_or_else(|p| p.into_inner());
+                        st.server_busy = !quiescent;
+                        if quiescent {
+                            st.quiescent_reported = true;
+                        }
                     }
                 }
             }
@@ -718,6 +745,23 @@ impl LspServerConnection {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_indexing()
+    }
+
+    /// Check whether the server has acknowledged opening/analyzing `uri` or
+    /// settled workspace indexing after opening.
+    async fn has_settled_open(&self, uri: &str) -> bool {
+        if self.is_indexing() {
+            return false;
+        }
+        let settled_signal = self
+            .indexing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_settled_signal();
+        if settled_signal {
+            return true;
+        }
+        self.diagnostics.lock().await.contains_key(uri)
     }
 
     /// The recorded fatal cause, if the connection is dead.
@@ -956,6 +1000,17 @@ impl LspServerConnection {
         });
 
         let result = self.request("initialize", params).await?;
+        if result
+            .get("serverInfo")
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str)
+            == Some("selfware")
+        {
+            self.indexing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .synchronous_open_ack = true;
+        }
 
         // Send initialized notification
         self.notify("initialized", serde_json::json!({})).await?;
@@ -1690,10 +1745,54 @@ impl LspClient {
         outcome
     }
 
+    /// Settle an empty post-`didOpen` outcome against server open/indexing signals.
+    async fn verify_open_outcome<T, Q, Fut>(
+        &self,
+        conn: &Arc<LspServerConnection>,
+        uri: &str,
+        mut outcome: LspQueryOutcome<Vec<T>>,
+        mut retry_query: Q,
+    ) -> Result<LspQueryOutcome<Vec<T>>>
+    where
+        Q: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<T>>>,
+    {
+        if !outcome.value.is_empty() || outcome.still_indexing || conn.has_settled_open(uri).await {
+            return Ok(outcome);
+        }
+
+        let grace = self.indexing_wait.min(Duration::from_millis(250));
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut saw_activity = false;
+        while tokio::time::Instant::now() < deadline {
+            if conn.is_indexing() || conn.has_settled_open(uri).await {
+                saw_activity = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        if saw_activity {
+            let retried = self.settled(conn, Vec::is_empty, &mut retry_query).await?;
+            outcome = retried;
+        }
+
+        if outcome.value.is_empty() && !outcome.still_indexing && !conn.has_settled_open(uri).await
+        {
+            if conn.is_indexing() {
+                outcome.still_indexing = true;
+            } else {
+                outcome.unverified_open = true;
+            }
+        }
+
+        Ok(outcome)
+    }
+
     /// Find all references to the symbol at the given position.
     ///
-    /// `still_indexing` on an empty outcome means "0 references found SO
-    /// FAR", not a confirmed zero.
+    /// `still_indexing` / `unverified_open` on an empty outcome means "0
+    /// references found SO FAR", not a confirmed zero.
     pub async fn find_references(
         &self,
         file: &str,
@@ -1704,17 +1803,30 @@ impl LspClient {
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
+        let uri = Self::file_uri(&local_path);
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri.clone() },
+            "position": { "line": line, "character": col },
+            "context": { "includeDeclaration": true }
+        });
 
-        self.location_query(
-            &conn,
-            "textDocument/references",
-            serde_json::json!({
-                "textDocument": { "uri": Self::file_uri(&local_path) },
-                "position": { "line": line, "character": col },
-                "context": { "includeDeclaration": true }
-            }),
-        )
-        .await
+        let initial = self
+            .location_query(&conn, "textDocument/references", params.clone())
+            .await?;
+        let verified = self
+            .verify_open_outcome(&conn, &uri, initial, || {
+                let conn = Arc::clone(&conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request("textDocument/references", params).await?;
+                    Self::parse_locations(&result)
+                }
+            })
+            .await?;
+        Ok(LspQueryOutcome {
+            value: self.filter_trusted_locations(verified.value),
+            ..verified
+        })
     }
 
     /// List all symbols in a document.
@@ -1723,8 +1835,9 @@ impl LspClient {
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
+        let uri = Self::file_uri(&local_path);
         let params = serde_json::json!({
-            "textDocument": { "uri": Self::file_uri(&local_path) }
+            "textDocument": { "uri": uri.clone() }
         });
 
         let outcome = self
@@ -1737,9 +1850,22 @@ impl LspClient {
                 }
             })
             .await?;
+        let verified = self
+            .verify_open_outcome(&conn, &uri, outcome, || {
+                let conn = Arc::clone(&conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request("textDocument/documentSymbol", params).await?;
+                    Self::parse_symbols_with_locations(&result)
+                }
+            })
+            .await?;
         Ok(LspQueryOutcome {
-            value: self.filter_trusted_symbols(outcome.value, false),
-            still_indexing: outcome.still_indexing,
+            value: self.filter_trusted_symbols(verified.value, false),
+            still_indexing: verified.still_indexing,
+            truncated: verified.truncated,
+            total_matches: verified.total_matches,
+            unverified_open: verified.unverified_open,
         })
     }
 
@@ -1814,6 +1940,56 @@ impl LspClient {
         Ok(diag_store.get(&uri).cloned().unwrap_or_default())
     }
 
+    /// Parse `workspace/symbol` results along with any server truncation metadata.
+    fn parse_workspace_symbols(value: &Value) -> Result<WorkspaceSymbolsParsed> {
+        if value.is_null() {
+            return Ok((vec![], false, None));
+        }
+
+        if let Some(obj) = value.as_object() {
+            let items_val = obj
+                .get("items")
+                .or_else(|| obj.get("symbols"))
+                .unwrap_or(&Value::Null);
+            let items = Self::parse_symbols_with_locations(items_val)?;
+            let truncated = obj
+                .get("truncated")
+                .or_else(|| obj.get("isIncomplete"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let total_matches = obj
+                .get("total_matches")
+                .or_else(|| obj.get("totalMatches"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            return Ok((items, truncated, total_matches));
+        }
+
+        let items = Self::parse_symbols_with_locations(value)?;
+        let mut truncated = false;
+        let mut total_matches = None;
+        if let Some(arr) = value.as_array() {
+            for entry in arr {
+                if let Some(data) = entry.get("data") {
+                    if data
+                        .get("truncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        truncated = true;
+                    }
+                    if total_matches.is_none() {
+                        total_matches = data
+                            .get("total_matches")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize);
+                    }
+                }
+            }
+        }
+        Ok((items, truncated, total_matches))
+    }
+
     /// `workspace/symbol` against one connection, with indexing settling.
     async fn workspace_symbol_on(
         &self,
@@ -1822,18 +1998,26 @@ impl LspClient {
     ) -> Result<LspQueryOutcome<Vec<SymbolInfo>>> {
         let params = serde_json::json!({ "query": query });
         let outcome = self
-            .settled(conn, Vec::is_empty, || {
-                let conn = Arc::clone(conn);
-                let params = params.clone();
-                async move {
-                    let result = conn.request("workspace/symbol", params).await?;
-                    Self::parse_symbols_with_locations(&result)
-                }
-            })
+            .settled(
+                conn,
+                |(items, truncated, _): &WorkspaceSymbolsParsed| items.is_empty() && !*truncated,
+                || {
+                    let conn = Arc::clone(conn);
+                    let params = params.clone();
+                    async move {
+                        let result = conn.request("workspace/symbol", params).await?;
+                        Self::parse_workspace_symbols(&result)
+                    }
+                },
+            )
             .await?;
+        let (items, truncated, total_matches) = outcome.value;
         Ok(LspQueryOutcome {
-            value: self.filter_trusted_symbols(outcome.value, true),
+            value: self.filter_trusted_symbols(items, true),
             still_indexing: outcome.still_indexing,
+            truncated,
+            total_matches,
+            unverified_open: false,
         })
     }
 
@@ -1851,7 +2035,7 @@ impl LspClient {
             if let Ok(conn) = self.connection_for(lang).await {
                 queried.insert(lang);
                 let outcome = self.workspace_symbol_on(&conn, query).await?;
-                if !outcome.value.is_empty() {
+                if !outcome.value.is_empty() || outcome.truncated {
                     return Ok(outcome);
                 }
                 any_indexing |= outcome.still_indexing;
@@ -1870,10 +2054,7 @@ impl LspClient {
             }
         }
 
-        Ok(LspQueryOutcome {
-            value: vec![],
-            still_indexing: any_indexing,
-        })
+        Ok(LspQueryOutcome::new(vec![], any_indexing))
     }
 
     /// Go to the implementation of a symbol at a given position.

@@ -1409,6 +1409,7 @@ async fn large_task_over_4096_tokens_runs_when_it_fits_in_context_window() {
     // Over-cap localization query (> 64 KiB & > 4,096 localize tokens) AND/OR upstream prompt-floor
     // collapse (prompt_tokens=10 on ~18,500-token prompt) must honestly report AnalysisPartial.
     let collapse_server = MockLlmServer::builder()
+        .with_usage(10, 5, 15)
         .with_response(response)
         .build()
         .await;

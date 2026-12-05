@@ -514,7 +514,7 @@ async fn streamed_reasoning_only_length_never_becomes_the_final_answer() {
                 }
             }
             let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Let me think about this carefully before the answer gets cut off...\"},\"finish_reason\":null}]}\n\n\
-                   data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":320,\"total_tokens\":332}}\n\n";
+                   data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":4000,\"completion_tokens\":320,\"total_tokens\":4320}}\n\n";
             // Chunked framing exactly like the passing mock streams: the API
             // client's body decoder requires it.
             let chunk = format!("{:X}\r\n{}\r\n", sse.len(), sse);

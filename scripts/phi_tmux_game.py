@@ -370,7 +370,9 @@ def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
         unreviewed_lines=unreviewed,
         untested_lines=untested,
         outstanding=outstanding,
-        unknown_obligations=unknown_obl,
+        unknown_obligations=unknown_obl
+        + (evidence_summary.get("unattributed_mutations", 0) if evidence_summary else 0)
+        + (evidence_summary.get("possible_unrecorded_mutations", 0) if evidence_summary else 0),
         latest_run=evidence_summary.get("latest_run") if evidence_summary else None,
     )
     debt_lines = max(unreviewed, untested)
@@ -432,6 +434,7 @@ def compute_debt_boss_state(
 
     if status == "unavailable" or not agents:
         reason = activity.get("reason") or "no_capture"
+        prefix = "OBSERVATION INCOMPLETE" if status == "incomplete" else "OBSERVATION ABSENT"
         return DebtBossState(
             boss_name="Dormant Fog (No Live Agent Captures)",
             current_hp=0,
@@ -440,7 +443,7 @@ def compute_debt_boss_state(
             level=max(1, 1 + xp // 100),
             xp=xp,
             streak=streak,
-            status_label=f"OBSERVATION ABSENT ({reason}) — NOT VERIFIED",
+            status_label=f"{prefix} ({reason}) — NOT VERIFIED",
             trust_state="observed_signals",
             quests=[
                 "Press [r] to probe workspace gates & status",
@@ -449,6 +452,7 @@ def compute_debt_boss_state(
             ],
         )
 
+    obs_complete = status == "available"
     unreviewed = 0
     untested = 0
     outstanding = 0
@@ -460,16 +464,34 @@ def compute_debt_boss_state(
     for agent in agents:
         if agent.get("phase") == "running":
             running += 1
+        agent_status = agent.get("status", "available")
+        if agent_status != "available":
+            obs_complete = False
         ev = agent.get("evidence")
         if isinstance(ev, dict):
             unreviewed += int(ev.get("unreviewed_lines", 0))
             untested += int(ev.get("untested_lines", 0))
             outstanding += int(ev.get("outstanding", 0))
             failed_runs += int(ev.get("failed_runs", 0))
-            unknown_runs += int(ev.get("unknown_runs", 0))
-            unknown_obl += int(ev.get("unknown_size_obligations", 0)) + int(ev.get("unattributed_mutations", 0))
+            agent_unknown_runs = int(ev.get("unknown_runs", 0))
+            unrecorded = int(ev.get("possible_unrecorded_mutations", 0))
+            if unrecorded > 0:
+                obs_complete = False
+            agent_unknown_obl = (
+                int(ev.get("unknown_size_obligations", 0))
+                + int(ev.get("unattributed_mutations", 0))
+                + unrecorded
+            )
+            if agent_status != "available" and agent_unknown_obl == 0 and agent_unknown_runs == 0:
+                agent_unknown_obl = 1
+            unknown_runs += agent_unknown_runs
+            unknown_obl += agent_unknown_obl
         else:
+            obs_complete = False
             unknown_obl += 1
+
+    if not obs_complete and unknown_obl == 0 and unknown_runs == 0:
+        unknown_obl += 1
 
     raw_hp = (
         unreviewed * 1
@@ -480,17 +502,21 @@ def compute_debt_boss_state(
         + unknown_obl * 40
     )
     max_hp = max(100, peak_hp, raw_hp)
-    cleared = max(0, max_hp - raw_hp)
+    cleared = max(0, max_hp - raw_hp) if obs_complete else 0
     new_xp = xp + cleared
-    new_streak = round(min(3.0, 1.0 + (cleared / 100.0) * 0.25), 2) if raw_hp < max_hp else streak
+    new_streak = (
+        round(min(3.0, 1.0 + (cleared / 100.0) * 0.25), 2)
+        if (obs_complete and raw_hp < max_hp)
+        else streak
+    )
 
     quests: List[str] = []
     if failed_runs > 0:
         boss_name = "Regression Hydra (Failing Command Runs)"
         quests.append(f"Slay {failed_runs} failing command run(s) (+{failed_runs * 50} XP)")
-    elif unknown_obl > 0 or unknown_runs > 0:
+    elif unknown_obl > 0 or unknown_runs > 0 or not obs_complete:
         boss_name = "Phantom Specter (Unbounded / Uncertain Mutations)"
-        quests.append(f"Audit {unknown_obl + unknown_runs} uncertain mutation(s) (+40 XP)")
+        quests.append(f"Audit {max(1, unknown_obl + unknown_runs)} uncertain mutation(s) (+40 XP)")
     elif unreviewed > 0 or untested > 0:
         boss_name = "Boilerplate Golem (Unreviewed & Untested Diff)"
         if unreviewed > 0:
@@ -504,9 +530,10 @@ def compute_debt_boss_state(
         boss_name = "Arena Clear (0 Observed Debt Obligations)"
         quests.append("All observed agent obligations cleared — ready for next mission")
 
+    status_suffix = "" if obs_complete else " · INCOMPLETE"
     status_label = (
         f"{len(agents)} agent(s) observed ({running} running) · "
-        f"failed={failed_runs} · unreviewed={unreviewed} · untested={untested}"
+        f"failed={failed_runs} · unreviewed={unreviewed} · untested={untested}{status_suffix}"
     )
 
     return DebtBossState(
@@ -1258,7 +1285,14 @@ class PhiTmuxArenaApp:
         self.boss.level = max(1, 1 + self.xp // 100)
         self.boss.streak = self.streak
 
-        if prev_hp > self.boss.current_hp:
+        if (
+            self.activity.get("status") == "available"
+            and all(
+                isinstance(a, dict) and a.get("status") in ("available", "stale")
+                for a in self.activity.get("agents", [])
+            )
+            and prev_hp > self.boss.current_hp
+        ):
             drained = prev_hp - self.boss.current_hp
             self.profile["xp"] = self.xp
             if self.boss.current_hp == 0:

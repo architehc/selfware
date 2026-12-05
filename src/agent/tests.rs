@@ -1190,10 +1190,18 @@ async fn test_history_trim_compacts_huge_results_in_place_and_reports_it() {
     let after = crate::token_count::estimate_messages_tokens(&agent.messages);
     assert!(after <= agent.max_context_tokens, "{after}");
     assert!(agent.messages[1].content.text().contains(task));
-    assert!(agent.messages[3]
-        .content
-        .text()
-        .contains("NO LONGER in your context"));
+    assert!(
+        agent.messages[3]
+            .content
+            .text()
+            .contains("NO LONGER in your context")
+            || agent.messages[3]
+                .content
+                .text()
+                .contains("were cut to fit the context budget and are NOT in your context"),
+        "{}",
+        agent.messages[3].content.text()
+    );
     let detail = recorder
         .snapshot()
         .into_iter()

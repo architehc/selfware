@@ -855,7 +855,7 @@ impl ReviewSession {
             lines.insert(
                 0,
                 format!(
-                    "- (+{elided} earlier findings not shown here for space — they are recorded)"
+                    "- (+{elided} earlier findings omitted from this {budget}-token status note — stored in review session record)"
                 ),
             );
         }
@@ -1531,7 +1531,14 @@ impl Agent {
     pub(super) fn review_turn_note(&self) -> Option<String> {
         let phase = self.review_phase()?;
         let limit = self.review_limit_reached();
-        let budget = (self.max_context_tokens / 12).clamp(400, 3_000);
+        let history_tokens = crate::token_count::estimate_messages_tokens(&self.messages);
+        let ledger_reserve = super::context::work_ledger_token_cap(self.max_context_tokens);
+        let free_room = self.max_context_tokens.saturating_sub(
+            history_tokens
+                .saturating_add(ledger_reserve)
+                .saturating_add(256),
+        );
+        let budget = free_room.max(400);
         let (note, changed) = self.with_review(|session| {
             let changed = session.announced_phase != Some(phase);
             session.announced_phase = Some(phase);
@@ -1977,7 +1984,11 @@ mod tests {
             "{}",
             estimate_content_tokens(&tight)
         );
-        assert!(tight.contains("earlier findings not shown"), "{tight}");
+        assert!(
+            tight.contains("earlier findings omitted from this")
+                && tight.contains("stored in review session record"),
+            "{tight}"
+        );
     }
 
     #[test]

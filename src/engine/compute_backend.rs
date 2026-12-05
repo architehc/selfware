@@ -19,6 +19,7 @@
 //! falls back cleanly to CPU SIMD when a requested GPU is absent.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -350,6 +351,26 @@ fn metal_supports_32_wide_kernels(info: &MetalDeviceInfo) -> bool {
     info.simd_width() == 32 && info.max_threads_per_threadgroup >= METAL_MIN_THREADS_PER_THREADGROUP
 }
 
+/// Compute the measured Apple Metal single-command-buffer state budget (KV cache +
+/// recurrent state) in bytes from `MTLDevice.recommendedMaxWorkingSetSize` and
+/// the registered weight-region byte length.
+///
+/// Returns `None` when `recommended_max_working_set_bytes == 0` (unmeasured) or
+/// when `recommended_max_working_set_bytes <= weight_bytes` (zero remainder),
+/// refusing to invent a fallback working set or floor (`AGENTS.md` Rules 3–4).
+#[inline]
+pub fn metal_single_cb_state_budget_bytes(
+    recommended_max_working_set_bytes: u64,
+    weight_bytes: u64,
+) -> Option<u64> {
+    if recommended_max_working_set_bytes == 0 || recommended_max_working_set_bytes <= weight_bytes {
+        return None;
+    }
+    let remaining = recommended_max_working_set_bytes - weight_bytes;
+    let budget = remaining.saturating_mul(7) / 10;
+    (budget > 0).then_some(budget)
+}
+
 /// Probe every compiled-in pure-Rust compute accelerator backend on this host
 /// (`AppleMetal`, `NvidiaCuda`, `AmdMlirHip`, and `CpuSimd`) honestly
 /// (`AGENTS.md` Rule 3).
@@ -505,6 +526,13 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 } else {
                     d.name.clone()
                 };
+                let total_gib = d.total_mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let vram_desc = if d.free_mem_measured {
+                    let free_gib = d.usable_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+                    format!("{free_gib:.1}/{total_gib:.1} GiB free/total")
+                } else {
+                    format!("{total_gib:.1} GiB total (free unmeasured)")
+                };
                 reports.push(ComputeBackendReport {
                     kind: ComputeBackendKind::AmdMlirHip,
                     available: true,
@@ -515,15 +543,11 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                         active_compile_paths.len()
                     ),
                     unified_memory: d.arch.is_unified_memory_apu() || d.can_map_host_memory,
-                    memory_bytes: d.total_mem_bytes,
+                    memory_bytes: d.usable_vram_bytes(),
                     simd_width: d.wavefront_size,
                     detail: format!(
-                        "amd-mlir:{idx} {} ({}, {} CUs, wave{}, {:.1} GiB)",
-                        d.name,
-                        d.gcn_arch_name,
-                        d.compute_units,
-                        d.wavefront_size,
-                        d.total_mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        "amd-mlir:{idx} {} ({}, {} CUs, wave{}, {vram_desc})",
+                        d.name, d.gcn_arch_name, d.compute_units, d.wavefront_size,
                     ),
                 });
             }
@@ -732,6 +756,8 @@ pub enum GpuComputeExecutor {
         weights: MetalWeightRegion,
         /// Live Metal device, command queue, and compiled MSL pipelines (dropped last).
         backend: Box<MetalComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
     },
     /// NVIDIA CUDA GPU (`libcuda` + optional NVRTC / built-in PTX 7.8 emitter).
     Cuda {
@@ -739,6 +765,8 @@ pub enum GpuComputeExecutor {
         weights: CudaDeviceBuffer,
         /// Live CUDA context, stream, and compiled module (dropped last).
         backend: Box<CudaComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
     },
     /// AMD MLIR / AMDGCN / ROCm HIP GPU (`libamdhip64` + MLIR/LLVM/HIPRTC).
     AmdMlir {
@@ -746,6 +774,8 @@ pub enum GpuComputeExecutor {
         weights: AmdWeightBacking,
         /// Live HIP stream and HSACO module (dropped last).
         backend: Box<AmdMlirComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
     },
 }
 
@@ -756,6 +786,7 @@ impl fmt::Debug for GpuComputeExecutor {
             .field("device_name", &self.device_name())
             .field("is_zero_copy", &self.is_zero_copy())
             .field("weight_bytes", &self.weight_bytes())
+            .field("runtime_fallback", &self.has_runtime_fallback())
             .finish()
     }
 }
@@ -771,6 +802,14 @@ impl GpuComputeExecutor {
             info.family_label(),
             info.max_threads_per_threadgroup
         );
+        ensure!(
+            info.recommended_max_working_set_bytes > 0
+                && info.recommended_max_working_set_bytes >= raw_bytes.len() as u64,
+            "Metal device {} working-set budget ({} bytes) is unmeasured or smaller than weight slab ({} bytes)",
+            info.name,
+            info.recommended_max_working_set_bytes,
+            raw_bytes.len()
+        );
         let weights = if is_mmap && raw_bytes.len() >= METAL_ZERO_COPY_MIN_BYTES {
             // SAFETY: Caller upholds that `raw_bytes` remains valid, pinned, and
             // immutable for the lifetime of the returned `GpuComputeExecutor`.
@@ -781,6 +820,7 @@ impl GpuComputeExecutor {
         Ok(Self::Metal {
             weights,
             backend: Box::new(backend),
+            runtime_fallback: AtomicBool::new(false),
         })
     }
 
@@ -811,6 +851,7 @@ impl GpuComputeExecutor {
                     return Ok(Self::Cuda {
                         weights,
                         backend: Box::new(backend),
+                        runtime_fallback: AtomicBool::new(false),
                     });
                 }
                 Err(err) => {
@@ -854,6 +895,7 @@ impl GpuComputeExecutor {
         Ok(Self::AmdMlir {
             weights,
             backend: Box::new(backend),
+            runtime_fallback: AtomicBool::new(false),
         })
     }
 
@@ -924,6 +966,36 @@ impl GpuComputeExecutor {
             Self::Cuda { .. } => ComputeBackendKind::NvidiaCuda,
             Self::AmdMlir { .. } => ComputeBackendKind::AmdMlirHip,
         }
+    }
+
+    #[inline]
+    fn fallback_flag(&self) -> &AtomicBool {
+        match self {
+            Self::Metal {
+                runtime_fallback, ..
+            }
+            | Self::Cuda {
+                runtime_fallback, ..
+            }
+            | Self::AmdMlir {
+                runtime_fallback, ..
+            } => runtime_fallback,
+        }
+    }
+
+    /// Latch runtime GPU fallback so `compute_backend()` and subsequent GPU
+    /// dispatch gates honestly switch to [`ComputeBackendKind::CpuSimd`]
+    /// (`AGENTS.md` Rule 3).
+    #[inline]
+    pub fn latch_runtime_fallback(&self) {
+        self.fallback_flag().store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once any runtime GPU dispatch on this executor has failed
+    /// and fallen back to CPU SIMD.
+    #[inline]
+    pub fn has_runtime_fallback(&self) -> bool {
+        self.fallback_flag().load(Ordering::Acquire)
     }
 
     /// Human-readable active GPU device name.
@@ -1016,7 +1088,9 @@ impl GpuComputeExecutor {
             return false;
         }
         match self {
-            Self::Metal { weights, backend } => {
+            Self::Metal {
+                weights, backend, ..
+            } => {
                 if weights.chunk_count() <= 1 {
                     return true;
                 }
@@ -1027,7 +1101,9 @@ impl GpuComputeExecutor {
                     .max(page_size);
                 (byte_offset / chunk_cap) == ((end_offset - 1) / chunk_cap)
             }
-            Self::Cuda { weights, backend } => {
+            Self::Cuda {
+                weights, backend, ..
+            } => {
                 let req_align = backend.required_weight_alignment(qtype);
                 let Ok(off_u64) = u64::try_from(byte_offset) else {
                     return false;
@@ -1069,53 +1145,63 @@ impl GpuComputeExecutor {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<()> {
-        match self {
-            Self::Metal { weights, backend } => {
-                backend.matvec_quant(qtype, weights, byte_offset, out_rows, in_cols, x, out)
+        let res = (|| -> Result<()> {
+            match self {
+                Self::Metal {
+                    weights, backend, ..
+                } => backend.matvec_quant(qtype, weights, byte_offset, out_rows, in_cols, x, out),
+                Self::Cuda {
+                    weights, backend, ..
+                } => backend.matvec_quant_at_offset(
+                    qtype,
+                    weights,
+                    byte_offset,
+                    x,
+                    out_rows,
+                    in_cols,
+                    out,
+                ),
+                Self::AmdMlir {
+                    weights, backend, ..
+                } => {
+                    ensure!(
+                        out.len() == out_rows,
+                        "AMD matvec output length {} != out_rows {out_rows}",
+                        out.len()
+                    );
+                    let result = match weights {
+                        AmdWeightBacking::Device(buf) => backend.matvec_quant_at_offset(
+                            qtype,
+                            buf,
+                            byte_offset,
+                            x,
+                            out_rows,
+                            in_cols,
+                        )?,
+                        AmdWeightBacking::Uma(uma) => backend.matvec_quant_uma_at_offset(
+                            qtype,
+                            uma,
+                            byte_offset,
+                            x,
+                            out_rows,
+                            in_cols,
+                        )?,
+                    };
+                    ensure!(
+                        result.len() == out.len(),
+                        "AMD matvec returned {} elements, expected {}",
+                        result.len(),
+                        out.len()
+                    );
+                    out.copy_from_slice(&result);
+                    Ok(())
+                }
             }
-            Self::Cuda { weights, backend } => backend.matvec_quant_at_offset(
-                qtype,
-                weights,
-                byte_offset,
-                x,
-                out_rows,
-                in_cols,
-                out,
-            ),
-            Self::AmdMlir { weights, backend } => {
-                ensure!(
-                    out.len() == out_rows,
-                    "AMD matvec output length {} != out_rows {out_rows}",
-                    out.len()
-                );
-                let result = match weights {
-                    AmdWeightBacking::Device(buf) => backend.matvec_quant_at_offset(
-                        qtype,
-                        buf,
-                        byte_offset,
-                        x,
-                        out_rows,
-                        in_cols,
-                    )?,
-                    AmdWeightBacking::Uma(uma) => backend.matvec_quant_uma_at_offset(
-                        qtype,
-                        uma,
-                        byte_offset,
-                        x,
-                        out_rows,
-                        in_cols,
-                    )?,
-                };
-                ensure!(
-                    result.len() == out.len(),
-                    "AMD matvec returned {} elements, expected {}",
-                    result.len(),
-                    out.len()
-                );
-                out.copy_from_slice(&result);
-                Ok(())
-            }
+        })();
+        if res.is_err() {
+            self.latch_runtime_fallback();
         }
+        res
     }
 
     /// Execute a batch of independent quantized matrix-vector jobs (`Q/K/V`,
@@ -1128,8 +1214,10 @@ impl GpuComputeExecutor {
         if jobs.is_empty() {
             return Ok(());
         }
-        match self {
-            Self::Metal { weights, backend } => {
+        let res = match self {
+            Self::Metal {
+                weights, backend, ..
+            } => {
                 let mut metal_jobs: Vec<MetalMatvecJob<'_>> = jobs
                     .iter_mut()
                     .map(|job| MetalMatvecJob {
@@ -1157,7 +1245,11 @@ impl GpuComputeExecutor {
                 }
                 Ok(())
             }
+        };
+        if res.is_err() {
+            self.latch_runtime_fallback();
         }
+        res
     }
 
     /// Borrow the underlying Apple Metal backend and registered weight region
@@ -1166,7 +1258,9 @@ impl GpuComputeExecutor {
     #[inline]
     pub fn as_metal(&self) -> Option<(&MetalComputeBackend, &MetalWeightRegion)> {
         match self {
-            Self::Metal { weights, backend } => Some((backend.as_ref(), weights)),
+            Self::Metal {
+                weights, backend, ..
+            } => Some((backend.as_ref(), weights)),
             Self::Cuda { .. } | Self::AmdMlir { .. } => None,
         }
     }

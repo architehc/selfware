@@ -205,6 +205,59 @@ class PhiTmuxGameTests(unittest.TestCase):
         self.assertGreater(boss2.streak, 1.0)
         self.assertIn("Arena Clear", boss2.boss_name)
 
+        # Incomplete activity / possible_unrecorded_mutations must NEVER claim Arena Clear
+        unrecorded_activity = {
+            "status": "available",
+            "reason": None,
+            "agents": [
+                {
+                    "status": "incomplete",
+                    "phase": "completed",
+                    "evidence": {
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "outstanding": 0,
+                        "failed_runs": 0,
+                        "unknown_runs": 0,
+                        "unknown_size_obligations": 0,
+                        "unattributed_mutations": 0,
+                        "possible_unrecorded_mutations": 2,
+                    },
+                }
+            ],
+        }
+        boss_unrec = game.compute_debt_boss_state(unrecorded_activity, peak_hp=100, xp=0, streak=1.0)
+        self.assertEqual(boss_unrec.current_hp, 80)
+        self.assertIn("Phantom Specter", boss_unrec.boss_name)
+        self.assertNotIn("Arena Clear", boss_unrec.boss_name)
+        self.assertEqual(boss_unrec.xp, 0)
+
+        incomplete_scan_activity = {
+            "status": "incomplete",
+            "reason": "capture_limit",
+            "agents": [
+                {
+                    "status": "available",
+                    "phase": "completed",
+                    "evidence": {
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "outstanding": 0,
+                        "failed_runs": 0,
+                        "unknown_runs": 0,
+                        "unknown_size_obligations": 0,
+                        "unattributed_mutations": 0,
+                        "possible_unrecorded_mutations": 0,
+                    },
+                }
+            ],
+        }
+        boss_inc = game.compute_debt_boss_state(incomplete_scan_activity, peak_hp=250, xp=0, streak=1.0)
+        self.assertGreaterEqual(boss_inc.current_hp, 40)
+        self.assertIn("Phantom Specter", boss_inc.boss_name)
+        self.assertNotIn("Arena Clear", boss_inc.boss_name)
+        self.assertEqual(boss_inc.xp, 0)
+
     def test_render_cockpit_frame_and_cli_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp).resolve()

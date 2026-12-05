@@ -177,3 +177,40 @@ Note: see `WorkloadQuota { max_tokens: None }` in `src/api/client.rs`."#;
     assert!(recs.is_empty());
     assert_eq!(rejected, 0);
 }
+
+#[tokio::test]
+async fn review_client_config_clamps_to_half_window_and_refuses_prompt_overflow() {
+    let small_window = Config {
+        context_length: 10_000,
+        max_tokens: 4_096,
+        ..Config::default()
+    };
+    let clamped = review_client_config(&small_window);
+    assert_eq!(
+        clamped.max_tokens, 5_000,
+        "review_client_config must clamp max_tokens to (context_length / 2).max(256)"
+    );
+
+    let tiny_window = Config {
+        context_length: 300,
+        max_tokens: 256,
+        endpoint: "http://127.0.0.1:9/v1".to_string(),
+        ..Config::default()
+    };
+    let assistant = GroundedAssistant::new(&tiny_window).unwrap();
+    let big_excerpt = "pub fn compute(x: usize) -> usize { x + 1 }\n".repeat(40);
+    let err = assistant
+        .review(
+            "Review this module thoroughly",
+            vec![evidence("src/lib.rs", &big_excerpt)],
+            true,
+        )
+        .await
+        .expect_err(
+            "prompt + completion reserve exceeding context_length must fail before HTTP call",
+        );
+    let proto = err
+        .downcast_ref::<ReviewProtocolError>()
+        .expect("must return typed ReviewProtocolError::ContextOverflow");
+    assert_eq!(proto.body()["error"], "review_context_overflow");
+}

@@ -2508,3 +2508,75 @@ async fn test_directory_tree_reports_truncated_and_omitted_subdirs_at_max_depth(
     assert_eq!(deep["truncated"], false, "{deep}");
     assert_eq!(deep["omitted_subdirs"], 0, "{deep}");
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_file_read_rejects_private_discovery_and_hard_links_while_allowing_tool_results_spill()
+{
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path().canonicalize().unwrap();
+
+    for priv_dir in [".claude", ".Claude", ".codex", ".git", ".selfware"] {
+        let dir = root.join(priv_dir);
+        fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, "do-not-expose\n").unwrap();
+        let read_tool = FileRead::with_safety_config(restricted_safety_config(&root));
+        let res = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+            read_tool.execute(serde_json::json!({"path": secret.to_string_lossy()})),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "file_read must refuse exact read inside {priv_dir}"
+        );
+    }
+
+    // Spilled tool outputs under `<workspace>/.selfware/tool_results/**` stay readable,
+    // while `file_write` to `.selfware/tool_results/**` is refused.
+    let spill_dir = root.join(".selfware/tool_results");
+    fs::create_dir_all(&spill_dir).unwrap();
+    let spill_file = spill_dir.join("call_1.json");
+    fs::write(&spill_file, "{\"spilled\":true}\n").unwrap();
+    let cfg = restricted_safety_config(&root);
+    let spill_read = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+        FileRead::with_safety_config(cfg.clone())
+            .execute(serde_json::json!({"path": ".selfware/tool_results/call_1.json"})),
+    )
+    .await
+    .expect("spilled tool output read must remain allowed");
+    assert!(spill_read["content"].as_str().unwrap().contains("spilled"));
+
+    let spill_write = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+        FileWrite::with_safety_config(cfg.clone()).execute(serde_json::json!({
+            "path": ".selfware/tool_results/call_1.json",
+            "content": "forged"
+        })),
+    )
+    .await;
+    assert!(
+        spill_write.is_err(),
+        "file_write must refuse mutating .selfware/tool_results/**"
+    );
+
+    // Hard link (`nlink != 1`) inside workspace is refused on exact `file_read`.
+    let outside = TempDir::new().unwrap();
+    let target = outside.path().join("outside_secret.txt");
+    fs::write(&target, "OUTSIDE_SECRET\n").unwrap();
+    let hard_linked = root.join("innocuous.txt");
+    fs::hard_link(&target, &hard_linked).unwrap();
+    let hl_read = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+        FileRead::with_safety_config(cfg).execute(serde_json::json!({
+            "path": hard_linked.to_string_lossy()
+        })),
+    )
+    .await;
+    assert!(
+        hl_read.is_err(),
+        "file_read must refuse regular files with nlink != 1"
+    );
+}

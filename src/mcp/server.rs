@@ -773,13 +773,13 @@ impl McpServer {
             serde_json::json!({
                 "uri": "selfware://project/files",
                 "name": "Project Files",
-                "description": "List all project files in the working directory",
+                "description": "List project files in the working directory (bounded to depth 8 and 10,000 files; check truncated/stop_reason in payload)",
                 "mimeType": "application/json"
             }),
             serde_json::json!({
                 "uri": "selfware://project/structure",
                 "name": "Project Structure",
-                "description": "Directory tree of the project",
+                "description": "Directory tree of the project (bounded to depth 4 and 2,000 entries)",
                 "mimeType": "text/plain"
             }),
             serde_json::json!({
@@ -828,8 +828,16 @@ impl McpServer {
 
         match uri {
             "selfware://project/files" => {
-                let files = self.list_project_files();
-                let content = serde_json::to_string_pretty(&files).unwrap_or_default();
+                let listing = self.list_project_files_with_limits(8, 10_000);
+                let payload = serde_json::json!({
+                    "files": listing.files,
+                    "total_returned": listing.total_returned,
+                    "truncated": listing.truncated,
+                    "max_depth": listing.max_depth,
+                    "max_files": listing.max_files,
+                    "stop_reason": listing.stop_reason,
+                });
+                let content = serde_json::to_string_pretty(&payload).unwrap_or_default();
                 (
                     Some(serde_json::json!({
                         "contents": [{
@@ -901,12 +909,23 @@ impl McpServer {
     // -- Resource helpers ----------------------------------------------------
 
     /// List project files (up to a bounded limit).
+    #[cfg(test)]
     fn list_project_files(&self) -> Vec<String> {
-        const MAX_FILES: usize = 10_000;
+        self.list_project_files_with_limits(8, 10_000).files
+    }
+
+    fn list_project_files_with_limits(
+        &self,
+        max_depth: usize,
+        max_files: usize,
+    ) -> ProjectFilesListing {
         let mut files = Vec::new();
+        let mut hit_max_files = false;
+        let mut hit_max_depth = false;
+        let mut hit_walk_error = false;
 
         let walker = walkdir::WalkDir::new(&self.project_root)
-            .max_depth(8)
+            .max_depth(max_depth.saturating_add(1))
             .into_iter()
             .filter_entry(|e| {
                 if e.depth() == 0 {
@@ -934,33 +953,147 @@ impl McpServer {
             });
 
         for entry in walker {
-            if files.len() >= MAX_FILES {
-                break;
-            }
-            if let Ok(entry) = entry {
-                if entry.file_type().is_file()
-                    && crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
-                {
-                    if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
-                        let rel_str = relative.to_string_lossy();
-                        if !self.safety.is_path_denied(relative)
-                            && self.safety.check_path(&rel_str).is_ok()
-                        {
-                            files.push(rel_str.to_string());
+            match entry {
+                Ok(entry) => {
+                    if entry.depth() > max_depth {
+                        let visible_beyond_cap = entry.file_type().is_dir()
+                            || (entry.file_type().is_file()
+                                && crate::safety::source_context::broad_discovery_file_is_safe(
+                                    entry.path(),
+                                ));
+                        if visible_beyond_cap {
+                            hit_max_depth = true;
+                        }
+                        continue;
+                    }
+                    if entry.file_type().is_file()
+                        && crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
+                    {
+                        if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
+                            let rel_str = relative.to_string_lossy();
+                            if !self.safety.is_path_denied(relative)
+                                && self.safety.check_path(&rel_str).is_ok()
+                            {
+                                if files.len() >= max_files {
+                                    hit_max_files = true;
+                                    break;
+                                }
+                                files.push(rel_str.to_string());
+                            }
                         }
                     }
+                }
+                Err(_) => {
+                    hit_walk_error = true;
                 }
             }
         }
 
-        files
+        let mut reasons = Vec::new();
+        if hit_max_files {
+            reasons.push("max_files");
+        }
+        if hit_max_depth {
+            reasons.push("max_depth");
+        }
+        if hit_walk_error {
+            reasons.push("walk_error");
+        }
+        let truncated = !reasons.is_empty();
+        let stop_reason = if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join(","))
+        };
+        let total_returned = files.len();
+
+        ProjectFilesListing {
+            files,
+            total_returned,
+            truncated,
+            max_depth,
+            max_files,
+            stop_reason,
+        }
     }
 
     /// Build a simple directory tree string, bounded in both depth and total entries.
     fn build_directory_tree(&self, path: &Path, depth: usize, max_depth: usize) -> String {
         const MAX_TREE_ENTRIES: usize = 2_000;
-        let mut remaining = MAX_TREE_ENTRIES;
-        self.build_directory_tree_bounded(path, depth, max_depth, &mut remaining)
+        self.build_directory_tree_with_limits(path, depth, max_depth, MAX_TREE_ENTRIES)
+    }
+
+    fn build_directory_tree_with_limits(
+        &self,
+        path: &Path,
+        depth: usize,
+        max_depth: usize,
+        max_entries: usize,
+    ) -> String {
+        let mut remaining = max_entries;
+        let mut omitted = 0usize;
+        let mut tree =
+            self.build_directory_tree_bounded(path, depth, max_depth, &mut remaining, &mut omitted);
+        if omitted > 0 {
+            tree.push_str(&format!(
+                "... [truncated: omitted {} entries (max_depth={}, max_entries={})]\n",
+                omitted, max_depth, max_entries
+            ));
+        }
+        tree
+    }
+
+    fn is_visible_tree_entry(&self, entry: &std::fs::DirEntry) -> Option<bool> {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            return None;
+        }
+        if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
+            let rel_str = relative.to_string_lossy();
+            if self.safety.is_path_denied(relative) || self.safety.check_path(&rel_str).is_err() {
+                return None;
+            }
+        }
+        let ft = entry.file_type().ok()?;
+        if ft.is_dir() {
+            Some(true)
+        } else if ft.is_file()
+            && crate::safety::source_context::broad_discovery_file_is_safe(&entry.path())
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn count_omitted_tree_entries(&self, path: &Path, omitted: &mut usize) {
+        const MAX_OMITTED_SCAN: usize = 10_000;
+        if *omitted >= MAX_OMITTED_SCAN {
+            return;
+        }
+        *omitted = omitted.saturating_add(1);
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if *omitted >= MAX_OMITTED_SCAN {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                if *omitted >= MAX_OMITTED_SCAN {
+                    break;
+                }
+                if let Some(is_dir) = self.is_visible_tree_entry(&entry) {
+                    *omitted = omitted.saturating_add(1);
+                    if is_dir {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
     }
 
     fn build_directory_tree_bounded(
@@ -969,11 +1102,13 @@ impl McpServer {
         depth: usize,
         max_depth: usize,
         remaining: &mut usize,
+        omitted: &mut usize,
     ) -> String {
-        if depth >= max_depth
-            || *remaining == 0
-            || (depth == 0 && crate::safety::source_context::discovery_root_is_private(path))
-        {
+        if depth == 0 && crate::safety::source_context::discovery_root_is_private(path) {
+            return String::new();
+        }
+        if depth >= max_depth || *remaining == 0 {
+            self.count_omitted_tree_entries(path, omitted);
             return String::new();
         }
 
@@ -987,45 +1122,34 @@ impl McpServer {
         result.push_str(&format!("{}{}/\n", indent, dir_name));
         *remaining = remaining.saturating_sub(1);
 
-        if let Ok(entries) = std::fs::read_dir(path) {
-            let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| e.file_name());
+        match std::fs::read_dir(path) {
+            Ok(entries) => {
+                let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+                entries.sort_by_key(|e| e.file_name());
 
-            for entry in entries {
-                if *remaining == 0 {
-                    break;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                // Skip hidden, target, node_modules
-                if name.starts_with('.') || name == "target" || name == "node_modules" {
-                    continue;
-                }
-
-                if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
-                    let rel_str = relative.to_string_lossy();
-                    if self.safety.is_path_denied(relative)
-                        || self.safety.check_path(&rel_str).is_err()
-                    {
+                for entry in entries {
+                    let Some(is_dir) = self.is_visible_tree_entry(&entry) else {
                         continue;
+                    };
+                    if is_dir {
+                        result.push_str(&self.build_directory_tree_bounded(
+                            &entry.path(),
+                            depth + 1,
+                            max_depth,
+                            remaining,
+                            omitted,
+                        ));
+                    } else if *remaining == 0 {
+                        *omitted = omitted.saturating_add(1);
+                    } else {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        result.push_str(&format!("{}  {}\n", indent, name));
+                        *remaining = remaining.saturating_sub(1);
                     }
                 }
-
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    result.push_str(&self.build_directory_tree_bounded(
-                        &entry.path(),
-                        depth + 1,
-                        max_depth,
-                        remaining,
-                    ));
-                } else if ft.is_file()
-                    && crate::safety::source_context::broad_discovery_file_is_safe(&entry.path())
-                {
-                    result.push_str(&format!("{}  {}\n", indent, name));
-                    *remaining = remaining.saturating_sub(1);
-                }
+            }
+            Err(_) => {
+                *omitted = omitted.saturating_add(1);
             }
         }
 
@@ -1429,6 +1553,16 @@ where
     let _ = writer_task.await;
 
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ProjectFilesListing {
+    files: Vec<String>,
+    total_returned: usize,
+    truncated: bool,
+    max_depth: usize,
+    max_files: usize,
+    stop_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

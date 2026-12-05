@@ -176,13 +176,13 @@ impl<'a> TierMeasurer<'a> {
     /// `COMMENT_STRIPPED_FRACTION`.
     pub fn measure_with_fallback(&self, mode: &ContextMode) -> (usize, bool) {
         match mode {
-            ContextMode::FullExtended => (self.measured_full_extended(), false),
-            ContextMode::Full => (self.measured_full(), false),
+            ContextMode::FullExtended => self.measured_full_extended(),
+            ContextMode::Full => self.measured_full(),
             ContextMode::Compact => self.cached("compact", Self::measure_compact),
             ContextMode::Lite => self.cached("lite", Self::measure_lite),
             ContextMode::Custom => self.cached("custom", Self::measure_custom),
             ContextMode::Map => self.cached("map", Self::measure_map),
-            ContextMode::Preset(_) => (self.measured_full(), false),
+            ContextMode::Preset(_) => self.measured_full(),
         }
     }
 
@@ -195,22 +195,38 @@ impl<'a> TierMeasurer<'a> {
         value
     }
 
-    fn measured_full_extended(&self) -> usize {
-        self.graph
+    fn measured_full_extended(&self) -> (usize, bool) {
+        let mut total = 0usize;
+        let mut used_fallback = false;
+        for n in self
+            .graph
             .nodes
             .iter()
             .filter(|n| matches!(n.layer, NodeLayer::Code | NodeLayer::Test))
-            .map(|n| n.tokens)
-            .sum()
+        {
+            if n.tokens == 0 {
+                used_fallback = true;
+            }
+            total += n.tokens;
+        }
+        (total, used_fallback)
     }
 
-    fn measured_full(&self) -> usize {
-        self.graph
+    fn measured_full(&self) -> (usize, bool) {
+        let mut total = 0usize;
+        let mut used_fallback = false;
+        for n in self
+            .graph
             .nodes
             .iter()
             .filter(|n| n.layer == NodeLayer::Code)
-            .map(|n| n.tokens.saturating_sub(n.inline_test_tokens))
-            .sum()
+        {
+            if n.tokens == 0 {
+                used_fallback = true;
+            }
+            total += n.tokens.saturating_sub(n.inline_test_tokens);
+        }
+        (total, used_fallback)
     }
 
     fn read_node_source(&self, node: &super::Node) -> Option<(String, String)> {
@@ -269,7 +285,15 @@ impl<'a> TierMeasurer<'a> {
             // understated them and let auto-fit pick a Lite tier whose
             // shipped bytes then overflowed the budget.
             if !is_rust {
-                total += code_tokens;
+                match self.read_node_source(node) {
+                    Some((_, src)) => {
+                        total += crate::token_count::estimate_content_tokens(&src);
+                    }
+                    None => {
+                        used_fallback = true;
+                        total += code_tokens;
+                    }
+                }
                 continue;
             }
             total += match self.read_node_source(node) {
@@ -284,22 +308,30 @@ impl<'a> TierMeasurer<'a> {
     }
 
     fn measure_custom(&self) -> (usize, bool) {
-        let aux_tokens: usize = self
+        let mut aux_tokens = 0usize;
+        let mut aux_fallback = false;
+        for n in self
             .graph
             .nodes
             .iter()
             .filter(|n| n.layer == NodeLayer::Auxiliary)
-            .map(|n| match self.read_node_source(n) {
-                Some((_, src)) => crate::token_count::estimate_content_tokens(&src),
-                None => n.tokens,
-            })
-            .sum();
-        let (lite_tokens, used_fallback) = self.cached("lite", Self::measure_lite);
-        (lite_tokens + aux_tokens, used_fallback)
+        {
+            match self.read_node_source(n) {
+                Some((_, src)) => {
+                    aux_tokens += crate::token_count::estimate_content_tokens(&src);
+                }
+                None => {
+                    aux_fallback = true;
+                }
+            }
+        }
+        let (lite_tokens, lite_fallback) = self.cached("lite", Self::measure_lite);
+        (lite_tokens + aux_tokens, lite_fallback || aux_fallback)
     }
 
     fn measure_map(&self) -> (usize, bool) {
-        (build_map(self.graph, self.root).map_tokens, false)
+        let map = build_map(self.graph, self.root);
+        (map.map_tokens, map.had_unreadable_nodes)
     }
 }
 

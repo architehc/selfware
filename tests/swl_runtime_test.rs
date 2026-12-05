@@ -886,6 +886,7 @@ fn test_shipped_swl_workflows_guardrails_and_tools() {
         "workflows/documentation_update.swl",
         "workflows/security_audit.swl",
         "workflows/product_sprint.swl",
+        "workflows/multi_agent_swarm.swl",
     ];
 
     let empty_ctx = GuardrailContext::new();
@@ -1159,5 +1160,104 @@ workflows:
     assert!(bodies[0].contains("\"max_tokens\":12288"));
     assert!(!bodies[0].contains("DO NOT use <think> blocks"));
     assert!(bodies[2].contains("hello-swl-runtime"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn test_post_tool_guardrail_reports_side_effects_occurred_and_withholds_output() {
+    use selfware::api::ApiClient;
+    use selfware::config::Config;
+    use selfware::errors::{SafetyError, SelfwareError};
+    use selfware::swl::runtime::GuardedSwlRuntime;
+    use selfware::testing::mock_api::{MockLlmServer, MockResponse, MockToolCall};
+
+    let dir = tempfile::tempdir().unwrap();
+    let side_effect_path = dir.path().join("side_effect.txt");
+
+    let server = MockLlmServer::builder()
+        .with_route(
+            "Writer",
+            vec![
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "call-write".to_string(),
+                    name: "file_write".to_string(),
+                    arguments: serde_json::json!({
+                        "path": side_effect_path.display().to_string(),
+                        "content": "LEAKED_SECRET_PAYLOAD"
+                    })
+                    .to_string(),
+                }]),
+                MockResponse::Text("SHOULD_NEVER_REACH_ROUND_2".to_string()),
+            ],
+            MockResponse::Text("SHOULD_NEVER_REACH_ROUND_2".to_string()),
+        )
+        .build()
+        .await;
+
+    let mut cfg = Config {
+        endpoint: format!("{}/v1", server.url()),
+        model: "local-test-model".to_string(),
+        max_tokens: 4096,
+        retry: selfware::config::RetrySettings {
+            max_retries: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.safety.allowed_paths = vec!["/**".to_string()];
+
+    let swl = r#"
+version: "1.0"
+name: post_tool_honest_error
+agents:
+  writer:
+    model: default
+    role: "Writer"
+    instruction: "Write output file"
+    tools: [file_write]
+    output_key: out
+workflows:
+  main:
+    type: sequential
+    steps:
+      - delegate: writer
+guardrails:
+  - name: withhold_post_tool_output
+    type: post_tool
+    condition: "false"
+    on_violation: block
+"#;
+    let doc = parse_document(swl).unwrap();
+    let client = std::sync::Arc::new(ApiClient::new(&cfg).unwrap());
+    let guarded = GuardedSwlRuntime::new(client);
+    let root = selfware::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let err = selfware::tools::workspace_root::scope(
+        root,
+        guarded.execute_workflow(&doc, "main", HashMap::new()),
+    )
+    .await
+    .expect_err("blocking post_tool guardrail must fail workflow and withhold output");
+
+    // Side effect already ran on disk before PostTool evaluated.
+    assert!(side_effect_path.exists());
+    assert!(matches!(
+        err,
+        SelfwareError::Safety(SafetyError::PostToolOutputWithheld { .. })
+    ));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("tool already executed (side effects occurred); output withheld by post-tool guardrail:"),
+        "expected honest post-tool side-effect message, got: {msg}"
+    );
+    assert!(
+        !msg.contains("Dangerous command blocked")
+            && !msg.contains("output blocked by post-tool guardrails"),
+        "post-tool error must never claim command was blocked before execution: {msg}"
+    );
+    assert_eq!(
+        server.captured_request_bodies().await.len(),
+        1,
+        "tool output must be withheld and never sent to a second LLM round"
+    );
     server.stop().await;
 }

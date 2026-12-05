@@ -6681,10 +6681,27 @@ fn incomplete_tool_output_earns_no_masked_success_credit() {
         "exit_code": 0,
     })
     .to_string();
+    let capture_capped_no_has_more = serde_json::json!({
+        "exit_code": 0,
+        "stdout": head,
+        "stderr": "",
+        "truncated": true,
+        "capture_truncated": true,
+        "stdout_pagination": {
+            "offset": 0,
+            "limit": 20_000_000,
+            "total_chars": 36,
+            "has_more": false,
+            "capture_truncated": true
+        },
+        "stderr_pagination": {"offset": 0, "limit": 20_000_000, "total_chars": 0, "has_more": false},
+    })
+    .to_string();
     let head_truncated_log: String = complete_shell_result(head).chars().take(40).collect();
     for result in [
         paginated,
         pty_truncated,
+        capture_capped_no_has_more,
         head_truncated_log,
         head.to_string(),
     ] {
@@ -8041,7 +8058,7 @@ async fn c24_whole_read_too_large_for_the_window_arrives_as_a_first_chunk() {
     .to_string();
     let args = r#"{"path":"src/agent/context.rs"}"#;
     let history = crate::token_count::estimate_messages_tokens(&agent.messages);
-    let room = (11_008 - history) / 2;
+    let room = 11_008 - history;
     assert!(
         crate::token_count::estimate_content_tokens(&result) > room,
         "precondition"
@@ -8930,7 +8947,7 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
     let result = c24_read_result(&source);
     let args = r#"{"path":"src/agent/context.rs"}"#;
 
-    // First whole read: content (its first chunk).
+    // First whole read: content (its first chunk), fitting within `max_context_tokens`.
     agent.messages.push(native_read_call("r1", args));
     agent
         .push_tool_result_message(true, "r1", "file_read", args, true, &result)
@@ -8938,6 +8955,12 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
     let first = last_text(&agent);
     assert!(first.contains(C24_FIXTURE_MARKER), "{first}");
     assert!(first.contains("whole_file_chunked"), "{first}");
+    let history_after_r1 = crate::token_count::estimate_messages_tokens(&agent.messages);
+    assert!(
+        history_after_r1 <= agent.max_context_tokens,
+        "{history_after_r1} > {}",
+        agent.max_context_tokens
+    );
 
     // Unchanged whole re-read: the outline, and it says no content came back.
     agent.messages.push(native_read_call("r2", args));
@@ -8962,8 +8985,11 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
     assert_eq!(v["total_lines"], source.lines().count());
     assert!(v.get("symbols_omitted").is_none(), "complete: {v}");
     assert_text_outlines_every_pub_fn(&text, &source);
-    let history = crate::token_count::estimate_messages_tokens(&agent.messages);
-    assert!(history <= agent.max_context_tokens, "{history}");
+    assert!(
+        crate::token_count::estimate_content_tokens(&text)
+            <= super::super::result_compaction::OUTLINE_STUB_MAX_TOKENS,
+        "{text}"
+    );
 
     // The ledger does not take the note for a (partial) read.
     agent.compressor.observe_work(&agent.messages);
@@ -9166,6 +9192,7 @@ async fn c24_mock_run_repeated_whole_reads_deliver_content_at_most_twice() {
     };
     let mut content_deliveries = 0;
     let mut outlines = 0;
+    let mut unchanged_notes = 0;
     for id in &read_ids {
         let Some(text) = first_seen(id) else {
             continue;
@@ -9175,18 +9202,24 @@ async fn c24_mock_run_repeated_whole_reads_deliver_content_at_most_twice() {
         } else if text.contains(super::super::result_compaction::OUTLINE_REREAD_KEY) {
             outlines += 1;
             assert_text_outlines_every_pub_fn(&text, &source);
+        } else if text.contains(crate::agent::context::UNCHANGED_REREAD_NOTE_KEY) {
+            unchanged_notes += 1;
         }
     }
     eprintln!(
         "c24 mock run: {content_deliveries} whole reads delivered content, {outlines} got \
-         the outline, of {} reads",
+         the outline, {unchanged_notes} got unchanged note, of {} reads",
         read_ids.len()
     );
     assert!(
         content_deliveries <= 2,
         "whole-file content deliveries: {content_deliveries}"
     );
-    assert!(outlines >= 2, "outlines: {outlines}");
+    assert!(outlines >= 1, "outlines: {outlines}");
+    assert!(
+        outlines + unchanged_notes >= 2,
+        "non-content re-read notes: outlines={outlines}, unchanged_notes={unchanged_notes}"
+    );
     server.stop().await;
 }
 

@@ -133,11 +133,11 @@ async fn test_recovery_executor_restore_with_state_manager() {
 }
 
 #[tokio::test]
-async fn test_recovery_executor_clear_cache_clears_checkpoints() {
+async fn test_recovery_executor_clear_cache_preserves_checkpoints_and_requires_handler() {
     let config = SelfHealingConfig::default();
     let executor = RecoveryExecutor::new(config.clone());
     let state = StateManager::new(config);
-    state.checkpoint("to_clear", serde_json::json!({"x": 1}));
+    state.checkpoint("must_survive_cache_clear", serde_json::json!({"x": 1}));
 
     let strategy = RecoveryStrategy {
         name: "clear_cache".to_string(),
@@ -149,9 +149,29 @@ async fn test_recovery_executor_clear_cache_clears_checkpoints() {
         estimated_duration_ms: 1,
     };
 
+    // Without a registered cache-clear handler, ClearCache fails closed and keeps checkpoints.
+    let unapplied = executor.execute_with_state(&strategy, &state).await;
+    assert!(!unapplied.success);
+    assert!(
+        state.peek(None).is_some(),
+        "ClearCache must NEVER delete recovery checkpoints from StateManager"
+    );
+
+    let cleared_scopes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let scopes_clone = std::sync::Arc::clone(&cleared_scopes);
+    executor.set_cache_clear_handler(move |scope| {
+        scopes_clone.lock().push(scope.to_string());
+        Ok(3)
+    });
+
     let result = executor.execute_with_state(&strategy, &state).await;
     assert!(result.success);
-    assert!(state.restore(None).is_none());
+    assert!(!result.deferred_to_caller);
+    assert_eq!(cleared_scopes.lock().as_slice(), &["all".to_string()]);
+    assert!(
+        state.peek(None).is_some(),
+        "ClearCache with handler must still preserve recovery checkpoints"
+    );
 }
 
 #[tokio::test]
@@ -866,7 +886,7 @@ async fn test_engine_reset_retry_after_success() {
 #[tokio::test]
 async fn test_resource_exhaustion_strategy_clears_then_retries() {
     let config = SelfHealingConfig::default();
-    let executor = RecoveryExecutor::new(config.clone());
+    let executor = RecoveryExecutor::new(config.clone()).with_cache_clear_handler(|_| Ok(4));
     let state = StateManager::new(config);
     state.checkpoint("data", serde_json::json!({"big": "object"}));
 
@@ -878,8 +898,8 @@ async fn test_resource_exhaustion_strategy_clears_then_retries() {
     assert_eq!(result.actions_executed[0], "clear_cache");
     assert_eq!(result.actions_executed[1], "retry");
 
-    // Cache should have been cleared
-    assert!(state.restore(None).is_none());
+    // Recovery checkpoints MUST survive ClearCache!
+    assert!(state.peek(None).is_some());
 }
 
 #[tokio::test]
@@ -1071,18 +1091,42 @@ async fn test_restore_checkpoint_surfaces_payload_and_skips_discarded_restore_co
     assert!(failed_exec.restored_checkpoint.is_none());
     assert_eq!(state.summary().restores_performed, 0);
 
-    // Real RestoreCheckpoint succeeds and attaches restored_checkpoint with 1 restore count.
-    let ok_exec = executor
-        .execute_with_state(&RecoveryStrategy::restore(), &state)
-        .await;
-    assert!(ok_exec.success);
-    assert_eq!(
-        ok_exec
-            .restored_checkpoint
-            .as_ref()
-            .and_then(|c| c.state.get("step"))
-            .and_then(|v| v.as_u64()),
-        Some(9)
+    // Peeked RestoreCheckpoint attaches restored_checkpoint with deferred_to_caller=true
+    // and keeps restores_performed == 0 until caller confirms application.
+    let engine = SelfHealingEngine::new(SelfHealingConfig {
+        pattern_threshold: 2,
+        ..Default::default()
+    });
+    engine.checkpoint("saved_loop", serde_json::json!({"step": 9}));
+
+    let mut last_exec = None;
+    for _ in 0..3 {
+        let err = ErrorOccurrence::new("json", "invalid json", "parser");
+        let exec = engine.handle_error(err).await.unwrap();
+        assert!(exec.success);
+        assert!(exec.deferred_to_caller);
+        assert_eq!(engine.state_manager().summary().restores_performed, 0);
+        last_exec = Some(exec);
+    }
+    // Before confirm_recovery_outcome, learner and predictor must NOT have recorded success!
+    assert!(
+        engine
+            .learner()
+            .recommend_recovery("json", "parser")
+            .is_none(),
+        "deferred recovery must not be learned before caller confirms application"
     );
-    assert_eq!(state.summary().restores_performed, 1);
+
+    // Caller confirms first two restores succeeded -> now restores_performed increments and learner recommends it.
+    let exec = last_exec.unwrap();
+    engine.confirm_recovery_outcome(&exec, true);
+    engine.confirm_recovery_outcome(&exec, true);
+    assert_eq!(engine.state_manager().summary().restores_performed, 2);
+    assert_eq!(
+        engine
+            .learner()
+            .recommend_recovery("json", "parser")
+            .map(|s| s.name),
+        Some("parse_restart".to_string())
+    );
 }

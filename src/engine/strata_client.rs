@@ -88,6 +88,30 @@ pub(crate) fn parse_strata_ready_max_context(ready_line: &str) -> Option<usize> 
     rest.split_whitespace().next()?.parse::<usize>().ok()
 }
 
+/// Extract `--max-context <N>` or `--max-context=<N>` from worker CLI arguments, if present.
+fn parse_requested_max_context_from_args(args: &[String]) -> Option<usize> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        if trimmed == "--max-context" {
+            if let Some(val) = iter.next() {
+                if let Ok(parsed) = val.trim().parse::<usize>() {
+                    if parsed > 0 {
+                        return Some(parsed);
+                    }
+                }
+            }
+        } else if let Some(val) = trimmed.strip_prefix("--max-context=") {
+            if let Ok(parsed) = val.trim().parse::<usize>() {
+                if parsed > 0 {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Read one newline-delimited IPC line capped at `max_bytes` to bound memory.
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
@@ -155,9 +179,10 @@ where
         }
     }
 
-    /// True once the `READY` handshake succeeded and `QUIT` has not been sent.
+    /// True once a `READY <max_context> ...` handshake with a positive
+    /// `max_context` succeeded and `QUIT` has not been sent.
     pub fn is_ready(&self) -> bool {
-        self.ready && !self.closed
+        self.ready && !self.closed && self.banner.max_context.is_some_and(|ctx| ctx > 0)
     }
 
     /// Handshake banner recorded during [`Self::wait_ready`].
@@ -168,9 +193,20 @@ where
     /// Wait for the `strata-inkling --serve` `READY` handshake up to `timeout`.
     ///
     /// Records any preceding `INFO engine=...` line into [`StrataReadyBanner`],
-    /// and fails immediately if the worker emits `ERR ...` or closes stdout
-    /// before announcing `READY`.
+    /// requires a positive integer `max_context` on the `READY` line, and fails
+    /// immediately if the worker omits `max_context`, emits `ERR ...`, or
+    /// closes stdout before announcing `READY`.
     pub async fn wait_ready(&mut self, timeout: Duration) -> Result<StrataReadyBanner> {
+        self.wait_ready_with_min_context(timeout, None).await
+    }
+
+    /// Wait for `READY <max_context> ...` up to `timeout` and verify both that
+    /// `max_context > 0` and (when `min_context` is `Some(req)`) `max_context >= req`.
+    pub async fn wait_ready_with_min_context(
+        &mut self,
+        timeout: Duration,
+        min_context: Option<usize>,
+    ) -> Result<StrataReadyBanner> {
         let mut info_line: Option<String> = None;
 
         let fut = async {
@@ -189,12 +225,27 @@ where
                         info_line = Some(info);
                     }
                     StrataIpcEvent::Ready => {
+                        let max_context = parse_strata_ready_max_context(trimmed);
                         let banner = StrataReadyBanner {
                             info_line,
                             ready_line: trimmed.to_string(),
-                            max_context: parse_strata_ready_max_context(trimmed),
+                            max_context,
                         };
                         self.banner = banner.clone();
+                        let Some(actual_ctx) = max_context.filter(|&c| c > 0) else {
+                            self.ready = false;
+                            bail!(
+                                "strata-inkling READY banner `{trimmed}` omitted a positive max_context window"
+                            );
+                        };
+                        if let Some(required_ctx) = min_context {
+                            if actual_ctx < required_ctx {
+                                self.ready = false;
+                                bail!(
+                                    "strata-inkling READY max_context ({actual_ctx}) is smaller than requested context_length ({required_ctx})"
+                                );
+                            }
+                        }
                         self.ready = true;
                         return Ok(banner);
                     }
@@ -639,6 +690,7 @@ where
 pub struct StrataServeClient {
     transport: StrataIpcTransport<ChildStdin, ChildStdout>,
     banner: StrataReadyBanner,
+    required_context: Option<usize>,
     stderr_drain: Option<tokio::task::JoinHandle<Vec<u8>>>,
     reaped_status: Option<ExitStatus>,
     pg_guard: ProcessGroupGuard,
@@ -657,6 +709,17 @@ impl StrataServeClient {
         args: &[String],
         extra_env: &[(String, String)],
         ready_timeout: Duration,
+    ) -> Result<Self> {
+        let min_ctx = parse_requested_max_context_from_args(args);
+        Self::spawn_with_min_context(binary, args, extra_env, ready_timeout, min_ctx).await
+    }
+
+    async fn spawn_with_min_context(
+        binary: impl AsRef<Path>,
+        args: &[String],
+        extra_env: &[(String, String)],
+        ready_timeout: Duration,
+        required_context: Option<usize>,
     ) -> Result<Self> {
         let binary = binary.as_ref();
 
@@ -716,13 +779,18 @@ impl StrataServeClient {
         let mut client = Self {
             transport,
             banner: StrataReadyBanner::default(),
+            required_context,
             stderr_drain,
             reaped_status: None,
             pg_guard,
             child,
         };
 
-        match client.transport.wait_ready(ready_timeout).await {
+        match client
+            .transport
+            .wait_ready_with_min_context(ready_timeout, required_context)
+            .await
+        {
             Ok(banner) => {
                 client.banner = banner;
                 Ok(client)
@@ -747,8 +815,9 @@ impl StrataServeClient {
     }
 
     /// Spawn a `strata-inkling --serve` worker directly from a cohort
-    /// [`EngineExecutionPlan`], verifying that `plan.family` is
-    /// [`RuntimeFamily::StrataInkling`].
+    /// [`EngineExecutionPlan`], verifying both that `plan.family` is
+    /// [`RuntimeFamily::StrataInkling`] and that the worker's `READY` banner
+    /// reports `max_context >= plan.context_length`.
     pub async fn spawn_from_plan(
         binary: impl AsRef<Path>,
         plan: &EngineExecutionPlan,
@@ -759,7 +828,16 @@ impl StrataServeClient {
             "cannot spawn StrataServeClient from `{}` execution plan (expected `strata-inkling`)",
             plan.family.as_str()
         );
-        Self::spawn(binary, &plan.server_args, &plan.extra_env, ready_timeout).await
+        let arg_ctx = parse_requested_max_context_from_args(&plan.server_args).unwrap_or(0);
+        let required_ctx = plan.context_length.max(arg_ctx);
+        Self::spawn_with_min_context(
+            binary,
+            &plan.server_args,
+            &plan.extra_env,
+            ready_timeout,
+            (required_ctx > 0).then_some(required_ctx),
+        )
+        .await
     }
 
     /// Startup metadata and `READY` handshake banner emitted by the worker.
@@ -767,9 +845,22 @@ impl StrataServeClient {
         &self.banner
     }
 
-    /// True while the IPC session is synchronized and ready for commands.
+    /// Verified live `max_context` window reported on the worker's `READY` banner.
+    pub fn max_context(&self) -> Option<usize> {
+        self.banner.max_context
+    }
+
+    /// True while the IPC session is synchronized, ready for commands, and its
+    /// `READY` banner reported a positive `max_context` meeting any requested
+    /// plan/CLI context window (`AGENTS.md` Rule 3).
     pub fn is_ready(&self) -> bool {
         self.transport.is_ready()
+            && self.banner.max_context.is_some_and(|actual| {
+                actual > 0
+                    && self
+                        .required_context
+                        .is_none_or(|required| actual >= required)
+            })
     }
 
     /// OS process ID of the live worker, if not yet reaped.

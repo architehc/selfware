@@ -161,3 +161,43 @@ class RealProcessor:
         "docstring/comment fakes must not be parsed as symbols: {symbol_names:?}"
     );
 }
+
+#[test]
+fn test_parse_rust_matches_all_function_qualifiers() {
+    let code = r#"
+unsafe fn raw_unsafe() {}
+pub unsafe fn pub_unsafe() {}
+pub(crate) const unsafe fn const_unsafe() -> usize { 1 }
+async unsafe fn async_then_unsafe() {}
+unsafe async fn unsafe_then_async() {}
+extern "C" fn c_abi() {}
+pub unsafe extern "C-unwind" fn pub_unsafe_c_unwind() {}
+extern fn default_abi() {}
+default fn spec_default() {}
+pub default async fn pub_default_async() {}
+"#;
+    let parsed = parse_rust(code);
+    let names: Vec<&str> = parsed
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Function)
+        .map(|s| s.name.as_str())
+        .collect();
+    for expected in [
+        "raw_unsafe",
+        "pub_unsafe",
+        "const_unsafe",
+        "async_then_unsafe",
+        "unsafe_then_async",
+        "c_abi",
+        "pub_unsafe_c_unwind",
+        "default_abi",
+        "spec_default",
+        "pub_default_async",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "expected {expected} to be parsed as Function, got {names:?}"
+        );
+    }
+}

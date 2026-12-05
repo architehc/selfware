@@ -13,14 +13,16 @@ use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 // Pre-compiled regexes for Rust symbol indexing (compiled once, reused across calls)
 static FN_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?(async\s+)?fn\s+(\w+)")
-        .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
+    Regex::new(
+        r##"^\s*(pub(\(.*?\))?\s+)?((?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#?"[^"]*"#?)?)\s+)*)fn\s+(\w+)"##,
+    )
+    .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static STRUCT_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^\s*(pub(\(.*?\))?\s+)?struct\s+(\w+)")
@@ -254,6 +256,8 @@ pub struct SymbolIndex {
     by_name: HashMap<String, Vec<Symbol>>,
     /// Symbols by file
     by_file: HashMap<PathBuf, Vec<Symbol>>,
+    /// Files that were successfully scanned for symbols (including 0-symbol files)
+    indexed_files: HashSet<PathBuf>,
     /// Symbols by kind
     by_kind: HashMap<SymbolKind, Vec<Symbol>>,
     /// Total count
@@ -268,6 +272,16 @@ impl SymbolIndex {
         Self::default()
     }
 
+    /// Record that `file` was scanned by the symbol indexer, even if it yielded 0 symbols.
+    pub fn mark_file_indexed(&mut self, file: PathBuf) {
+        self.indexed_files.insert(file);
+    }
+
+    /// Check whether `file` was scanned by the symbol indexer.
+    pub fn is_file_indexed(&self, file: &Path) -> bool {
+        self.indexed_files.contains(file) || self.by_file.contains_key(file)
+    }
+
     /// Add a symbol to the index
     pub fn add(&mut self, symbol: Symbol) {
         // Build searchable text for BM25: name + signature + doc
@@ -280,6 +294,7 @@ impl SymbolIndex {
         let doc_id = Self::make_doc_id(&symbol.file, symbol.line, &symbol.name);
         self.bm25.add(&doc_id, searchable);
 
+        self.indexed_files.insert(symbol.file.clone());
         self.by_name
             .entry(symbol.name.clone())
             .or_default()
@@ -295,21 +310,21 @@ impl SymbolIndex {
         self.count += 1;
     }
 
-    /// Search symbols using BM25 ranking
-    ///
-    /// Returns symbols ranked by relevance to the query.
-    /// Uses BM25 for ranking with CamelCase and snake_case tokenization.
+    /// Search symbols using BM25 ranking (capped at 100 for legacy callers).
     pub fn search(&mut self, query: &str) -> Vec<&Symbol> {
-        // Use BM25 for ranked search
-        let bm25_results = self.bm25.search(query, 100);
+        self.search_with_limit(query, 100).0
+    }
 
-        // Map BM25 results back to symbols
+    /// Search symbols using BM25 ranking with an explicit `limit`, returning
+    /// `(kept_symbols, total_matches, truncated)`.
+    pub fn search_with_limit(&mut self, query: &str, limit: usize) -> (Vec<&Symbol>, usize, bool) {
+        let bm25_results = self.bm25.search(query, usize::MAX);
+
         let mut results = Vec::new();
         for result in bm25_results {
             // Parse doc_id using null-byte separator (handles paths with colons)
             if let Some((file_str, line, name)) = Self::parse_doc_id(&result.id) {
                 if let Some(symbols) = self.by_name.get(name) {
-                    // Find the specific symbol by file and line
                     for symbol in symbols {
                         if symbol.file.to_string_lossy() == file_str && symbol.line == line {
                             results.push(symbol);
@@ -319,7 +334,10 @@ impl SymbolIndex {
                 }
             }
         }
-        results
+        let total_matches = results.len();
+        let truncated = total_matches > limit;
+        results.truncate(limit);
+        (results, total_matches, truncated)
     }
 
     /// Get symbols by exact name
@@ -367,6 +385,7 @@ impl SymbolIndex {
     pub fn clear(&mut self) {
         self.by_name.clear();
         self.by_file.clear();
+        self.indexed_files.clear();
         self.by_kind.clear();
         self.bm25.clear();
         self.count = 0;
@@ -374,6 +393,7 @@ impl SymbolIndex {
 
     /// Remove symbols from a file
     pub fn remove_file(&mut self, file: &Path) {
+        self.indexed_files.remove(file);
         if let Some(symbols) = self.by_file.remove(file) {
             let removed_count = symbols.len();
             for symbol in &symbols {
@@ -1272,6 +1292,10 @@ impl ProjectIntelligence {
                         file,
                         crate::tools::file::MAX_SOURCE_READ_SIZE,
                     ) {
+                        symbol_index.mark_file_indexed(path.clone());
+                        if let Ok(canon) = path.canonicalize() {
+                            symbol_index.mark_file_indexed(canon);
+                        }
                         self.index_rust_symbols(&mut symbol_index, &path, &content);
                         pattern_detector.analyze(&path, &content);
                     }
@@ -1282,8 +1306,10 @@ impl ProjectIntelligence {
         Ok(())
     }
 
-    /// Index symbols from Rust source
-    fn index_rust_symbols(&self, index: &mut SymbolIndex, file: &Path, content: &str) {
+    /// Extract Rust symbols from in-memory source text (used by both disk
+    /// indexing and `textDocument/didOpen` buffers in `SelfwareLspServer`).
+    pub fn extract_rust_symbols(file: &Path, content: &str) -> Vec<Symbol> {
+        let mut extracted = Vec::new();
         for (line_num, line) in content.lines().enumerate() {
             let line_num = line_num + 1;
 
@@ -1291,144 +1317,184 @@ impl ProjectIntelligence {
             if let Some(caps) = FN_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(4) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Function,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_visibility(vis)
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Function,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Structs
             else if let Some(caps) = STRUCT_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Struct,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_visibility(vis)
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Struct,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Enums
             else if let Some(caps) = ENUM_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Enum,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_visibility(vis)
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Enum,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Traits
             else if let Some(caps) = TRAIT_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Trait,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_visibility(vis)
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Trait,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Impls
             else if let Some(caps) = IMPL_REGEX.captures(line) {
                 if let Some(name_match) = caps.get(2) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Impl,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Impl,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Constants
             else if let Some(caps) = CONST_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Const,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_visibility(vis)
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Const,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Type aliases
             else if let Some(caps) = TYPE_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Type,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_visibility(vis)
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Type,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Macros
             else if let Some(caps) = MACRO_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    let symbol = Symbol::new(
-                        name_match.as_str().to_string(),
-                        SymbolKind::Macro,
-                        file.to_path_buf(),
-                        line_num,
-                    )
-                    .with_visibility(vis)
-                    .with_signature(line.trim().to_string());
-                    index.add(symbol);
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Macro,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(line.trim().to_string()),
+                    );
                 }
             }
             // Modules
             else if let Some(caps) = MOD_REGEX.captures(line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    // Skip module declarations that just reference other files
                     if !line.contains(';') || line.contains('{') {
-                        let symbol = Symbol::new(
-                            name_match.as_str().to_string(),
-                            SymbolKind::Module,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(line.trim().to_string());
-                        index.add(symbol);
+                        extracted.push(
+                            Symbol::new(
+                                name_match.as_str().to_string(),
+                                SymbolKind::Module,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(line.trim().to_string()),
+                        );
                     }
                 }
             }
+        }
+        extracted
+    }
+
+    /// Index symbols from Rust source
+    fn index_rust_symbols(&self, index: &mut SymbolIndex, file: &Path, content: &str) {
+        for symbol in Self::extract_rust_symbols(file, content) {
+            index.add(symbol);
         }
     }
 
     /// Get last update time
     pub fn last_update(&self) -> DateTime<Utc> {
         self.last_update
+    }
+
+    /// Search workspace symbols with an explicit post-filter limit, returning
+    /// `(kept_symbols, total_matching_symbols, truncated)` so callers never
+    /// mistake a 100-item BM25 slice for the complete match set.
+    pub fn search_symbols_with_limit(
+        &self,
+        query: &str,
+        limit: usize,
+        mut accept: impl FnMut(&Symbol) -> bool,
+    ) -> (Vec<Symbol>, usize, bool) {
+        let Ok(mut symbols) = self.symbols.write() else {
+            return (Vec::new(), 0, false);
+        };
+        let (all_hits, _, _) = symbols.search_with_limit(query, usize::MAX);
+        let mut accepted: Vec<Symbol> = all_hits
+            .into_iter()
+            .filter(|sym| accept(sym))
+            .cloned()
+            .collect();
+        let total_matches = accepted.len();
+        let truncated = total_matches > limit;
+        accepted.truncate(limit);
+        (accepted, total_matches, truncated)
     }
 
     /// Quick search across all indexes using BM25 ranking

@@ -4260,20 +4260,24 @@ fn git_hooks_shell_write_is_blocked() {
             "tee into hooks",
             r#"{"command": "echo hook | tee .git/hooks/post-commit"}"#,
         ),
+        (
+            "hook path as git-config value",
+            r#"{"command": "git config core.fsmonitorHook .git/hooks/custom-watchman"}"#,
+        ),
+        (
+            "listing private .git hooks",
+            r#"{"command": "ls .git/hooks"}"#,
+        ),
     ] {
         let call = create_test_call("shell_exec", cmd);
         let r = checker.check_tool_call(&call);
         eprintln!("{label}: err={:?}", r.as_ref().err());
         assert!(r.is_err(), "{label} must be refused: {cmd}");
     }
-    // Benign controls: a hook PATH as a plain (non-write-target) operand and
-    // scratch redirects stay allowed.
+    // Benign controls: non-private workspace paths and scratch redirects stay
+    // allowed.
     for (label, cmd) in [
-        (
-            "hook path as git-config value",
-            r#"{"command": "git config core.fsmonitorHook .git/hooks/custom-watchman"}"#,
-        ),
-        ("listing hooks", r#"{"command": "ls .git/hooks"}"#),
+        ("listing public scripts", r#"{"command": "ls scripts"}"#),
         (
             "scratch redirect",
             r#"{"command": "echo hook > /tmp/pre-commit"}"#,

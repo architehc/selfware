@@ -1,4 +1,4 @@
-use super::file::{resolve_safety_config, validate_tool_path};
+use super::file::{resolve_safety_config, validate_tool_path_for_write};
 use super::workspace_root::CommandRootExt;
 use super::Tool;
 use crate::config::SafetyConfig;
@@ -241,10 +241,11 @@ fn write_commit_message_file(message: &str) -> Option<PathBuf> {
     None
 }
 
-/// Validate that a repo/working-directory path is within the allowed paths.
+/// Validate that a repo/working-directory or file path is within the allowed paths
+/// and does not target private discovery directories.
 fn validate_git_path(path: &str, safety_config: Option<&SafetyConfig>) -> Result<()> {
     let safety = resolve_safety_config(safety_config);
-    validate_tool_path(path, &safety)
+    validate_tool_path_for_write(path, &safety)
 }
 
 /// Cap on captured `git push` output.
@@ -824,6 +825,52 @@ impl Tool for GitDiff {
                 &safety.denied_paths,
             ) {
                 anyhow::bail!("Safety error: {why}");
+            }
+            // Also vet the actual changed paths this `git diff` invocation will
+            // print so tracked files under private discovery directories
+            // (`.claude`, `.codex`, `.agents`, `.qwen`, `.superpowers`,
+            // `.selfware`, `.git`) cannot leak via directory `git_diff`,
+            // without breaking clean diffs when another branch/stash in
+            // `.git/refs` once tracked a private directory.
+            let mut names_cmd = crate::safety::git_exec::git_command_async(
+                git_config_dir(repo_path),
+                crate::safety::git_exec::GitScope::Internal,
+            );
+            names_cmd.in_workspace_root();
+            names_cmd
+                .arg("-C")
+                .arg(repo_path)
+                .arg("diff")
+                .arg("-z")
+                .arg("--name-only");
+            if staged {
+                names_cmd.arg("--cached");
+            }
+            if let Some(base) = base {
+                names_cmd.arg(base);
+            }
+            let names_out =
+                run_local_git_bounded(names_cmd, "Failed to vet git diff paths").await?;
+            if names_out.status.success() {
+                if names_out.stdout_truncated {
+                    anyhow::bail!("Safety error: git diff changed-file list exceeded vetting cap");
+                }
+                for raw_entry in names_out.stdout.split(|&b| b == 0) {
+                    if raw_entry.is_empty() {
+                        continue;
+                    }
+                    let rel = String::from_utf8_lossy(raw_entry);
+                    if crate::safety::path_validator::path_has_forbidden_private_discovery_component(
+                        std::path::Path::new(rel.as_ref()),
+                        false,
+                        false,
+                    ) {
+                        anyhow::bail!(
+                            "Safety error: git diff would print private discovery path '{}'",
+                            rel
+                        );
+                    }
+                }
             }
             cmd.arg("-C").arg(repo_path).arg("diff");
             if staged {

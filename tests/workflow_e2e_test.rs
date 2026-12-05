@@ -569,9 +569,13 @@ async fn e2e_product_sprint_with_deferred_tool_and_guardrails() {
                     name: "npm_run".to_string(),
                     arguments: serde_json::json!({"script": "test"}).to_string(),
                 }]),
-                MockResponse::Text("Implemented feature with unit test coverage".to_string()),
+                MockResponse::Text(
+                    "Implemented feature with unit test coverage\nTESTS_VERIFIED: PASS".to_string(),
+                ),
             ],
-            MockResponse::Text("Implemented feature with unit test coverage".to_string()),
+            MockResponse::Text(
+                "Implemented feature with unit test coverage\nTESTS_VERIFIED: PASS".to_string(),
+            ),
         )
         .with_default_response(MockResponse::Text("Sprint stage complete".to_string()))
         .with_usage(10, 5, 15)
@@ -641,7 +645,8 @@ async fn e2e_remaining_swl_repo_workflows() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Text(
-            "APPROVED: All checks passed cleanly".to_string(),
+            "No critical issues found.\nTEST_REVIEW_VERDICT: PASS\nSECURITY_SIGNOFF: APPROVED"
+                .to_string(),
         ))
         .with_usage(12, 8, 20)
         .build()
@@ -665,7 +670,14 @@ async fn e2e_remaining_swl_repo_workflows() {
 
     // 2. bug_investigation.swl (`full_investigation` default + `war_room` wave ordering)
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
-        .args(["workflow", "run", "-i", "bug_report=panic in worker"])
+        .args([
+            "workflow",
+            "run",
+            "-i",
+            "bug_report=panic in worker",
+            "-i",
+            "fix_verified=true",
+        ])
         .arg(workflow_file("bug_investigation.swl"))
         .assert()
         .success()
@@ -675,7 +687,14 @@ async fn e2e_remaining_swl_repo_workflows() {
 
     let before_war = server.captured_request_bodies().await.len();
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
-        .args(["workflow", "run", "-w", "war_room"])
+        .args([
+            "workflow",
+            "run",
+            "-w",
+            "war_room",
+            "-i",
+            "fix_verified=true",
+        ])
         .arg(workflow_file("bug_investigation.swl"))
         .assert()
         .success();
@@ -1343,9 +1362,9 @@ async fn e2e_swl_runtime_and_guarded_runtime_parity_deferred_tools_and_workspace
                         arguments: serde_json::json!({"script": "test"}).to_string(),
                     },
                 ]),
-                MockResponse::Text("Implemented with test coverage".into()),
+                MockResponse::Text("Implemented with test coverage\nTESTS_VERIFIED: PASS".into()),
             ],
-            MockResponse::Text("Implemented with test coverage".into()),
+            MockResponse::Text("Implemented with test coverage\nTESTS_VERIFIED: PASS".into()),
         )
         .with_default_response(MockResponse::Text("Stage ok".into()))
         .build()
@@ -1842,8 +1861,10 @@ async fn layer4_guard_wire_all_previous_merge_no_dup_keeps_tools_and_exceeds_5_r
         )
         .with_route(
             "SWL agent: test_reviewer",
-            vec![MockResponse::Text("TEST_REVIEW_UNIQUE_44".to_string())],
-            MockResponse::Text("TEST_REVIEW_UNIQUE_44".to_string()),
+            vec![MockResponse::Text(
+                "TEST_REVIEW_UNIQUE_44\nTEST_REVIEW_VERDICT: PASS".to_string(),
+            )],
+            MockResponse::Text("TEST_REVIEW_UNIQUE_44\nTEST_REVIEW_VERDICT: PASS".to_string()),
         )
         .build()
         .await;
@@ -2069,4 +2090,170 @@ workflows:
             "unneutralized chat-template delimiter '{forbidden}' reached LLM wire: {content}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_slice10_workflow_guardrails_fail_closed_and_block_violations() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. code_review.swl (Issues 6 & 7):
+    //    - Mixed `[CRITICAL]` + `No [CRITICAL]` must STILL block (no substring exemption).
+    //    - `full_review` without measured diff_stats and without `TEST_REVIEW_VERDICT: PASS` blocks.
+    let mixed_crit_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            "Summary: No [CRITICAL] in auth, but [CRITICAL] RCE in parser.\nTEST_REVIEW_VERDICT: PASS".into(),
+        ))
+        .build()
+        .await;
+    let mixed_ep = format!("{}/v1", mixed_crit_server.url());
+    let mixed_cfg = write_mock_toml(dir.path(), &mixed_ep);
+    cli_cmd(&mixed_cfg, dir.path(), &mixed_ep)
+        .args(["workflow", "run", "-w", "security_review_only"])
+        .arg(workflow_file("code_review.swl"))
+        .assert()
+        .failure();
+    cli_cmd(&mixed_cfg, dir.path(), &mixed_ep)
+        .args(["workflow", "run"])
+        .arg(workflow_file("code_review.swl"))
+        .assert()
+        .failure();
+    mixed_crit_server.stop().await;
+
+    let unverified_review_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("No critical issues found.".into()))
+        .build()
+        .await;
+    let unv_ep = format!("{}/v1", unverified_review_server.url());
+    let unv_cfg = write_mock_toml(dir.path(), &unv_ep);
+    cli_cmd(&unv_cfg, dir.path(), &unv_ep)
+        .args(["workflow", "run"])
+        .arg(workflow_file("code_review.swl"))
+        .assert()
+        .failure();
+    unverified_review_server.stop().await;
+
+    // 2. bug_investigation.swl (Issue 8):
+    //    - `full_investigation` without `fix_verified=true` blocks even when `verification_report` exists.
+    //    - `severity=P0` without `REGRESSION_TEST: ADDED` blocks.
+    let bug_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("Investigation step finished.".into()))
+        .build()
+        .await;
+    let bug_ep = format!("{}/v1", bug_server.url());
+    let bug_cfg = write_mock_toml(dir.path(), &bug_ep);
+    cli_cmd(&bug_cfg, dir.path(), &bug_ep)
+        .args(["workflow", "run", "-i", "bug_report=crash"])
+        .arg(workflow_file("bug_investigation.swl"))
+        .assert()
+        .failure();
+    cli_cmd(&bug_cfg, dir.path(), &bug_ep)
+        .args([
+            "workflow",
+            "run",
+            "-i",
+            "bug_report=crash",
+            "-i",
+            "severity=P0",
+            "-i",
+            "fix_verified=true",
+        ])
+        .arg(workflow_file("bug_investigation.swl"))
+        .assert()
+        .failure();
+    bug_server.stop().await;
+
+    // 3. multi_agent_swarm.swl (Issue 9):
+    //    - `task_priority=critical` blocks when `consensus_reached` is false (even with `consensus_spec` present).
+    let swarm_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("Consensus not reached.".into()))
+        .build()
+        .await;
+    let swarm_ep = format!("{}/v1", swarm_server.url());
+    let swarm_cfg = write_mock_toml(dir.path(), &swarm_ep);
+    cli_cmd(&swarm_cfg, dir.path(), &swarm_ep)
+        .args(["workflow", "run", "-i", "task_priority=critical"])
+        .arg(workflow_file("multi_agent_swarm.swl"))
+        .assert()
+        .failure();
+    cli_cmd(&swarm_cfg, dir.path(), &swarm_ep)
+        .args([
+            "workflow",
+            "run",
+            "-i",
+            "task_priority=critical",
+            "-i",
+            "consensus_reached=true",
+        ])
+        .arg(workflow_file("multi_agent_swarm.swl"))
+        .assert()
+        .success();
+    swarm_server.stop().await;
+
+    // 4. product_sprint.swl (Issue 10):
+    //    - `implementer` output containing substring `"test"` (`"I will not add tests"`) without `TESTS_VERIFIED: PASS` blocks.
+    let sprint_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("I will not add tests right now.".into()))
+        .build()
+        .await;
+    let sprint_ep = format!("{}/v1", sprint_server.url());
+    let sprint_cfg = write_mock_toml(dir.path(), &sprint_ep);
+    cli_cmd(&sprint_cfg, dir.path(), &sprint_ep)
+        .args(["workflow", "run", "-w", "hotfix"])
+        .arg(workflow_file("product_sprint.swl"))
+        .assert()
+        .failure();
+    sprint_server.stop().await;
+
+    // 5. security_audit.swl (Issue 11):
+    //    - `"NOT APPROVED"` and `"UNAPPROVED"` must NEVER satisfy `require_security_signoff`.
+    let not_approved_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            "Verdict: NOT APPROVED (UNAPPROVED)".into(),
+        ))
+        .build()
+        .await;
+    let na_ep = format!("{}/v1", not_approved_server.url());
+    let na_cfg = write_mock_toml(dir.path(), &na_ep);
+    cli_cmd(&na_cfg, dir.path(), &na_ep)
+        .args(["workflow", "run", "-w", "deployment_gate"])
+        .arg(workflow_file("security_audit.swl"))
+        .assert()
+        .failure();
+    not_approved_server.stop().await;
+
+    // 6. documentation_update.swl (Issue 12):
+    //    - Code fence without `CODE_EXAMPLES_VERIFIED: PASS` blocks even if `"tested"` appears casually.
+    //    - `release_docs` with empty changelog blocks.
+    let untested_docs_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            "Example:\n```rust\nfn demo() {}\n```\nNote: not tested yet.".into(),
+        ))
+        .build()
+        .await;
+    let docs_ep = format!("{}/v1", untested_docs_server.url());
+    let docs_cfg = write_mock_toml(dir.path(), &docs_ep);
+    cli_cmd(&docs_cfg, dir.path(), &docs_ep)
+        .args(["workflow", "run", "-w", "quick_fix", "-i", "issues=typo"])
+        .arg(workflow_file("documentation_update.swl"))
+        .assert()
+        .failure();
+    untested_docs_server.stop().await;
+
+    let empty_changelog_server = MockLlmServer::builder()
+        .with_route(
+            "SWL agent: changelog_curator",
+            vec![MockResponse::Text(String::new())],
+            MockResponse::Text(String::new()),
+        )
+        .with_default_response(MockResponse::Text("Docs updated cleanly.".into()))
+        .build()
+        .await;
+    let empty_cl_ep = format!("{}/v1", empty_changelog_server.url());
+    let empty_cl_cfg = write_mock_toml(dir.path(), &empty_cl_ep);
+    cli_cmd(&empty_cl_cfg, dir.path(), &empty_cl_ep)
+        .args(["workflow", "run", "-w", "release_docs"])
+        .arg(workflow_file("documentation_update.swl"))
+        .assert()
+        .failure();
+    empty_changelog_server.stop().await;
 }

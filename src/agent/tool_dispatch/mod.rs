@@ -350,6 +350,85 @@ impl Agent {
         })
     }
 
+    /// Resume-time check matching [`Self::note_verification_outcome`] and
+    /// [`Self::note_masked_verification_outcome`] so checkpoint recovery never
+    /// promotes a compile-only flag (`go test -c`), skipped-test flag, zero-test
+    /// run, out-of-scope check, or truncated/ambiguous masked command into
+    /// verification credit for the current mutation sequence.
+    pub(super) fn logged_call_proves_in_scope_verification_pass(
+        &self,
+        name: &str,
+        args_str: &str,
+        success: bool,
+        result_opt: Option<&str>,
+    ) -> bool {
+        if !success {
+            return false;
+        }
+        let args_value =
+            serde_json::from_str::<serde_json::Value>(args_str).unwrap_or(serde_json::Value::Null);
+        let command = if let Some(cmd) = args_value.get("command").and_then(|c| c.as_str()) {
+            cmd.to_string()
+        } else if name == "cargo_test" {
+            let mut parts = vec!["cargo", "test"];
+            if let Some(pkg) = args_value.get("package").and_then(|p| p.as_str()) {
+                parts.push("-p");
+                parts.push(pkg);
+            }
+            if args_value.get("release").and_then(|r| r.as_bool()) == Some(true) {
+                parts.push("--release");
+            }
+            if let Some(test) = args_value.get("test_name").and_then(|t| t.as_str()) {
+                parts.push(test);
+            }
+            parts.join(" ")
+        } else if name == "cargo_check" {
+            "cargo check".to_string()
+        } else if name == "cargo_clippy" {
+            "cargo clippy".to_string()
+        } else {
+            String::new()
+        };
+
+        let is_masked = matches!(name, "shell_exec" | "pty_shell")
+            && !command.is_empty()
+            && shell_command_is_masked_verification(&command);
+
+        if is_masked {
+            let Some(result_str) = result_opt else {
+                return false;
+            };
+            if crate::agent::runner_invocation::detect(&command, result_str).is_some() {
+                return false;
+            }
+            if !masked_run_output_proves_success(&command, result_str) {
+                return false;
+            }
+            if verification_call_ran_no_tests(name, &args_value, result_str) {
+                return false;
+            }
+        } else {
+            if !tool_call_is_verification(name, args_str) {
+                return false;
+            }
+            if let Some(result_str) = result_opt {
+                if Self::shell_exit_code(result_str).is_some_and(shell_exit_ran_nothing)
+                    || runner_output_proves_failure(result_str)
+                    || verification_call_ran_no_tests(name, &args_value, result_str)
+                {
+                    return false;
+                }
+            }
+        }
+
+        let working_dir = self.resolve_verification_working_dir(args_str, &command);
+        let scope = super::verification_scope::scope_for_command(name, &command, &working_dir);
+        let is_in_scope = scope.relevance_to(&self.verification_task_root())
+            == super::verification_scope::Relevance::InScope;
+        let check_id = super::verification_scope::check_id_for(name, &command);
+        is_in_scope && !super::verification_scope::check_id_skips_requested_tests(&check_id)
+    }
+
     fn resolve_verification_working_dir(
         &self,
         args_str: &str,
@@ -732,14 +811,33 @@ impl Agent {
             .last_read_file
             .as_deref()
             .unwrap_or("PATH_YOU_ALREADY_READ");
+        let target_whole = self
+            .last_read_file
+            .as_deref()
+            .is_some_and(|p| self.compressor.is_file_whole_in_context(p, &self.messages));
         let target_json =
             serde_json::to_string(target).unwrap_or_else(|_| "\"PATH_YOU_ALREADY_READ\"".into());
+        let write_option_fc = if target_whole {
+            format!(" - `file_write` with `{{\"path\":{target_json},\"content\":\"FULL NEW FILE CONTENT\"}}`\n")
+        } else {
+            String::new()
+        };
+        let write_option_xml = if target_whole {
+            format!(
+                "<tool>\n\
+                 <name>file_write</name>\n\
+                 <arguments>{{\"path\":{target_json},\"content\":\"FULL NEW FILE CONTENT\"}}</arguments>\n\
+                 </tool>\n\n"
+            )
+        } else {
+            String::new()
+        };
         let examples = if self.config.agent.native_function_calling {
             format!(
                 "Invoke ONE of these mutating tools via native function calling on the most relevant existing file you already inspected:\n\n\
                  - `file_edit` with `{{\"path\":{target_json},\"old_str\":\"EXACT ORIGINAL TEXT FROM THE FILE\",\"new_str\":\"REPLACEMENT TEXT\"}}`\n\
                  - `file_multi_edit` with `{{\"path\":{target_json},\"edits\":[{{\"old_str\":\"...\",\"new_str\":\"...\"}}]}}`\n\
-                 - `file_write` with `{{\"path\":{target_json},\"content\":\"FULL NEW FILE CONTENT\"}}`\n\
+                 {write_option_fc}\
                  - `patch_apply` with `{{\"patch\":\"--- a/file\\n+++ b/file\\n@@ -1 +1 @@\\n-old\\n+new\\n\"}}`\n\n"
             )
         } else {
@@ -753,33 +851,37 @@ impl Agent {
                  <name>file_multi_edit</name>\n\
                  <arguments>{{\"path\":{target_json},\"edits\":[{{\"old_str\":\"...\",\"new_str\":\"...\"}}]}}</arguments>\n\
                  </tool>\n\n\
-                 <tool>\n\
-                 <name>file_write</name>\n\
-                 <arguments>{{\"path\":{target_json},\"content\":\"FULL NEW FILE CONTENT\"}}</arguments>\n\
-                 </tool>\n\n\
+                 {write_option_xml}\
                  <tool>\n\
                  <name>patch_apply</name>\n\
                  <arguments>{{\"patch\":\"--- a/file\\n+++ b/file\\n@@ -1 +1 @@\\n-old\\n+new\\n\"}}</arguments>\n\
                  </tool>\n\n"
             )
         };
+        let partial_read_warning = if target_whole {
+            "If you already know the exact change, you may also output the replacement code as plain text with the target path; Selfware will write it automatically.\n\n\
+             Rules:\n\
+             - Do NOT call file_read, directory_tree, glob_find, grep_search, git_diff, cargo_check, cargo_test, pytest, npm test, or go test BEFORE making an edit.\n"
+        } else {
+            "Note: only a partial or chunked view of the target file is in context — do NOT overwrite the whole file with `file_write` (that would clobber unread lines); apply a targeted `file_edit` on lines already in context, or if the target lines were not in the shown chunk, call `file_read` with an explicit `line_range` around the edit site first.\n\n\
+             Rules:\n\
+             - Do NOT call broad discovery or un-ranged file_read, directory_tree, glob_find, grep_search, git_diff, cargo_check, cargo_test, pytest, npm test, or go test BEFORE making an edit.\n"
+        };
         policy_envelope(
             PolicyKind::ForceMutation,
             true,
             "read-loop force-mutation mode",
             &format!(
-            "<selfware_system_directive>\n\
-             READ-LOOP FORCE-MUTATION MODE is active.\n\
-             Your previous read-only or verification tool calls were suppressed. \
-             The next accepted action must mutate code or project state.\n\n\
-             {examples}\
-             If you already know the exact change, you may also output the replacement code as plain text with the target path; Selfware will write it automatically.\n\n\
-             Rules:\n\
-             - Do NOT call file_read, directory_tree, glob_find, grep_search, git_diff, cargo_check, cargo_test, pytest, npm test, or go test BEFORE making an edit.\n\
-             - After you edit, you MAY run one targeted test command to verify the change.\n\
-             - Do NOT create src/lib.rs unless this repository already has Cargo.toml and src/lib.rs is the real target.\n\
-             - You MUST make an edit now. If uncertain, edit the highest-ranked source file with the smallest plausible fix; do not stop without editing.\n\
-             </selfware_system_directive>"
+                "<selfware_system_directive>\n\
+                 READ-LOOP FORCE-MUTATION MODE is active.\n\
+                 Your previous read-only or verification tool calls were suppressed. \
+                 The next accepted action must mutate code or project state.\n\n\
+                 {examples}\
+                 {partial_read_warning}\
+                 - After you edit, you MAY run one targeted test command to verify the change.\n\
+                 - Do NOT create src/lib.rs unless this repository already has Cargo.toml and src/lib.rs is the real target.\n\
+                 - You MUST make an edit now. If uncertain, edit the highest-ranked source file with the smallest plausible fix; do not stop without editing.\n\
+                 </selfware_system_directive>"
             ),
         )
     }
@@ -1515,11 +1617,10 @@ impl Agent {
         if super::recovery::hash_text_signature(&content) != record.content_hash {
             return None;
         }
-        // The same room a whole read is chunked to: a file that fits it
-        // arrives whole, as usual.
+        // Use actual measured free history room (no /2 halving and no 1,024 floor
+        // above real free room) so fitting files arrive whole and reported room is exact.
         let history = estimate_messages_tokens(&self.messages);
-        let room = (self.max_context_tokens.saturating_sub(history) / 2)
-            .max(rc::MIN_WHOLE_READ_CHUNK_TOKENS);
+        let room = self.max_context_tokens.saturating_sub(history);
         let full_tokens = estimate_content_tokens(raw_result);
         if full_tokens <= room {
             return None;
@@ -1536,6 +1637,24 @@ impl Agent {
             .trim();
         let path = shown_path.strip_prefix("./").unwrap_or(shown_path);
         let total_lines = content.lines().count();
+        let build_note_text = |symbols_omitted: usize| -> String {
+            let outline_desc = if symbols_omitted > 0 {
+                format!(
+                    "`symbols` shows the prefix of its outline that fit ({symbols_omitted} symbol(s) omitted to fit {room} tokens; [doc]: has a doc comment directly above; definitions, not code)"
+                )
+            } else {
+                "`symbols` is its outline: every item with its line number ([doc]: has a doc comment directly above; definitions, not code)".to_string()
+            };
+            format!(
+                "NO file content is returned by this read. `{path}` is unchanged since your \
+                 whole-file read at turn {turn}, and its full content ({full_tokens} tokens) \
+                 does not fit the room left in your context ({room} tokens). {outline_desc}. Read the \
+                 bodies you need with file_read line_range [start, end] — do not re-read the \
+                 whole file. After you edit this file, a whole-file read returns its content \
+                 again.",
+                turn = record.turn
+            )
+        };
         let mut note = serde_json::json!({
             "path": path,
             rc::OUTLINE_REREAD_KEY: record.turn,
@@ -1543,28 +1662,35 @@ impl Agent {
             "content_in_context": false,
             "total_lines": total_lines,
             "content_hash": format!("{:016x}", super::context::content_fingerprint(&content)),
-            "note": format!(
-                "NO file content is returned by this read. `{path}` is unchanged since your \
-                 whole-file read at turn {turn}, and its full content ({full_tokens} tokens) \
-                 does not fit the room left in your context ({room} tokens). `symbols` is its \
-                 outline: every item with its line number ([doc]: has a doc comment \
-                 directly above; definitions, not code). Read the \
-                 bodies you need with file_read line_range [start, end] — do not re-read the \
-                 whole file. After you edit this file, a whole-file read returns its content \
-                 again.",
-                turn = record.turn
-            ),
+            "note": build_note_text(0),
         });
-        let outline = rc::fit_outline(&symbols, rc::OutlineBudgets::uniform(room), &mut |o| {
+        let complete_budget =
+            room.max(rc::OUTLINE_STUB_MAX_TOKENS.min(full_tokens.saturating_sub(64)));
+        let budgets = rc::OutlineBudgets {
+            full: room,
+            complete: complete_budget,
+            partial: room.max(256),
+        };
+        let outline = rc::fit_outline(&symbols, budgets, &mut |o| {
+            note["note"] = Value::String(build_note_text(o.omitted));
             o.write_into(&mut note);
             estimate_content_tokens(&note.to_string())
         });
+        note["note"] = Value::String(build_note_text(outline.omitted));
         outline.write_into(&mut note);
-        Some(note.to_string())
+        let note_str = note.to_string();
+        let note_tokens = estimate_content_tokens(&note_str);
+        // Never replace a file with an outline note that is at least as large
+        // as the file itself, or when the entire context window cannot hold
+        // the outline note (meaning turn-0's read will be trimmed at send time).
+        if note_tokens >= full_tokens || self.max_context_tokens < note_tokens {
+            return None;
+        }
+        Some(note_str)
     }
 
-    /// The first chunk of a whole-file `file_read` result that fits HALF the
-    /// history budget still free — room for the next result too (see
+    /// The first chunk of a whole-file `file_read` result that fits the
+    /// measured history budget still free (see
     /// [`super::result_compaction::chunk_whole_read`]), or `None` when the
     /// result is a ranged read or fits as it is.
     fn chunk_whole_read_for_context(&self, args_str: &str, result: &str) -> Option<String> {
@@ -1573,7 +1699,16 @@ impl Agent {
             return None;
         }
         let history = crate::token_count::estimate_messages_tokens(&self.messages);
-        let room = self.max_context_tokens.saturating_sub(history) / 2;
+        let room = if history < self.max_context_tokens {
+            self.max_context_tokens
+                .saturating_sub(history.saturating_add(8))
+        } else {
+            // History already exceeds `max_context_tokens` (compaction will run
+            // before the next request); deliver a bounded first chunk rather than
+            // letting an oversized whole-file read spill to disk or record as a
+            // whole-file delivery.
+            super::result_compaction::OUTLINE_STUB_MAX_TOKENS
+        };
         super::result_compaction::chunk_whole_read(result, room)
     }
 
@@ -4082,7 +4217,7 @@ impl Agent {
         }
     }
 
-    async fn confirm_tool_execution(
+    pub(super) async fn confirm_tool_execution(
         &mut self,
         name: &str,
         args_str: &str,
@@ -4130,9 +4265,13 @@ impl Agent {
                     return Ok(false);
                 }
                 YoloDecision::RequireConfirmation(reason) => {
-                    // No operator to ask in a headless/daemon run -- fail
-                    // closed rather than silently allowing or hanging.
-                    if !self.is_interactive() && !self.has_tui_renderer() {
+                    // No operator to ask in a headless, `--daemon`, `--unattended`,
+                    // or supervised background run -- fail closed on this call with
+                    // an actionable skip message rather than hanging on stdin/TUI
+                    // or aborting an extra-long autonomous run.
+                    if (!self.is_interactive() && !self.has_tui_renderer())
+                        || self.is_unattended_autonomous()
+                    {
                         self.yolo_manager.record_operation(
                             name,
                             &args_value,
@@ -4145,7 +4284,7 @@ impl Agent {
                             call_id,
                             use_native_fc,
                             &format!(
-                                "Denied (unattended session, no operator to confirm): {}",
+                                "Denied (unattended session, no operator to confirm): {}. Choose a non-destructive workspace-scoped alternative to continue.",
                                 reason
                             ),
                         );
@@ -4332,6 +4471,30 @@ impl Agent {
         } else {
             None
         };
+
+        // Unattended autonomous runs (`--unattended`, `--daemon`) and supervised
+        // background/subagent tasks have no direct terminal/TUI operator to
+        // answer confirmation prompts.
+        if self.is_unattended_autonomous() {
+            if self.supervised_background || self.subagent_depth > 0 {
+                let denial = match reason {
+                    Some(why) => format!(
+                        "Denied (supervised background subagent has no operator prompt): {why}"
+                    ),
+                    None => format!(
+                        "Denied (supervised background subagent in {} mode cannot prompt for '{name}')",
+                        self.config.execution_mode
+                    ),
+                };
+                self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
+                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                return Ok(false);
+            }
+            return Err(crate::errors::AgentError::ConfirmationRequired {
+                tool_name: name.to_string(),
+            }
+            .into());
+        }
 
         // When TUI is active, route the confirmation through the TUI's own
         // permission modal instead of writing to stdout/stdin (which the TUI

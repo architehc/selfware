@@ -182,18 +182,21 @@ impl Tool for GraphSummaryTool {
 }
 
 fn build_summary(index: &GraphIndex, root: &Path, budget: usize) -> Value {
-    let render = |outline: &str, hotspots: &[Value], clusters: &[Value]| {
-        json!({
-            "outline": outline,
-            "hotspots": hotspots,
-            "clusters": clusters,
-        })
-        .to_string()
-    };
+    let render =
+        |outline: &str, hotspots: &[Value], clusters: &[Value], total_code_nodes: usize| {
+            json!({
+                "outline": outline,
+                "hotspots": hotspots,
+                "total_code_nodes": total_code_nodes,
+                "clusters": clusters,
+            })
+            .to_string()
+        };
     let packed = pack_summary_sections(index, budget, render);
     let mut payload = Map::new();
     payload.insert("outline".into(), json!(packed.outline));
     payload.insert("hotspots".into(), Value::Array(packed.hotspots));
+    payload.insert("total_code_nodes".into(), json!(packed.total_code_nodes));
     payload.insert("clusters".into(), Value::Array(packed.clusters));
     respond(
         index,
@@ -210,6 +213,7 @@ fn build_summary(index: &GraphIndex, root: &Path, budget: usize) -> Value {
 struct PackedSummary {
     outline: String,
     hotspots: Vec<Value>,
+    total_code_nodes: usize,
     clusters: Vec<Value>,
     truncated: bool,
     dropped: Map<String, Value>,
@@ -218,22 +222,22 @@ struct PackedSummary {
 /// Greedy packer behind both summary renderings: outline always ships, then
 /// hotspot rows, then cluster rollups. The first row that would push the
 /// *measured* rendered size over `budget` stops its section and everything
-/// after it is reported as dropped. `render` decides the output shape (JSON
-/// for the tool, compact text for the injection note) so both callers pack
-/// against the same measured cost they actually ship.
+/// after it is reported as dropped. Even when all `SUMMARY_HOTSPOTS` rows fit
+/// in `budget`, any code nodes past `SUMMARY_HOTSPOTS` are reported in
+/// `dropped.hotspots` with `truncated = true`.
 fn pack_summary_sections(
     index: &GraphIndex,
     budget: usize,
-    render: impl Fn(&str, &[Value], &[Value]) -> String,
+    render: impl Fn(&str, &[Value], &[Value], usize) -> String,
 ) -> PackedSummary {
     let outline = taxonomy_outline(&index.graph);
-    let hotspot_rows: Vec<Value> = index
-        .hotspots(
-            Metric::Tokens,
-            Some(NodeLayer::Code),
-            None,
-            SUMMARY_HOTSPOTS,
-        )
+    let (hotspot_nodes, code_hotspots_total) = index.hotspots_with_total(
+        Metric::Tokens,
+        Some(NodeLayer::Code),
+        None,
+        SUMMARY_HOTSPOTS,
+    );
+    let hotspot_rows: Vec<Value> = hotspot_nodes
         .iter()
         .map(|node| {
             json!({
@@ -257,41 +261,43 @@ fn pack_summary_sections(
         })
         .collect();
 
-    let hotspot_rows_total = hotspot_rows.len();
     let cluster_rows_total = cluster_rows.len();
     let mut kept_hotspots: Vec<Value> = Vec::new();
     let mut kept_clusters: Vec<Value> = Vec::new();
-    let mut truncated = false;
+    let mut budget_exhausted = false;
     for row in hotspot_rows {
         kept_hotspots.push(row);
         if crate::token_count::estimate_content_tokens(&render(
             &outline,
             &kept_hotspots,
             &kept_clusters,
+            code_hotspots_total,
         )) > budget
         {
             kept_hotspots.pop();
-            truncated = true;
+            budget_exhausted = true;
             break;
         }
     }
-    if !truncated {
+    if !budget_exhausted {
         for row in cluster_rows {
             kept_clusters.push(row);
             if crate::token_count::estimate_content_tokens(&render(
                 &outline,
                 &kept_hotspots,
                 &kept_clusters,
+                code_hotspots_total,
             )) > budget
             {
                 kept_clusters.pop();
-                truncated = true;
+                budget_exhausted = true;
                 break;
             }
         }
     }
-    let dropped_hotspots = hotspot_rows_total.saturating_sub(kept_hotspots.len());
+    let dropped_hotspots = code_hotspots_total.saturating_sub(kept_hotspots.len());
     let dropped_clusters = cluster_rows_total.saturating_sub(kept_clusters.len());
+    let truncated = budget_exhausted || dropped_hotspots > 0 || dropped_clusters > 0;
     let mut dropped = Map::new();
     if dropped_hotspots > 0 {
         dropped.insert("hotspots".into(), json!(dropped_hotspots));
@@ -302,6 +308,7 @@ fn pack_summary_sections(
     PackedSummary {
         outline,
         hotspots: kept_hotspots,
+        total_code_nodes: code_hotspots_total,
         clusters: kept_clusters,
         truncated,
         dropped,
@@ -318,46 +325,52 @@ const L0_NOTE_BUDGET: usize = 1500;
 /// here (only `selfware self-evolve` builds it).
 pub fn graph_summary_note(root: &Path) -> Option<String> {
     let index = shared_graph_index(root).ok()?;
-    let text_render = |outline: &str, hotspots: &[Value], clusters: &[Value]| {
-        let mut out = outline.to_string();
-        if !hotspots.is_empty() {
-            out.push_str("\n\nHotspots (tokens): ");
-            out.push_str(
-                &hotspots
-                    .iter()
-                    .map(|row| {
-                        format!(
-                            "{} ({})",
-                            crate::safety::source_context::quote_untrusted_label(
-                                row["id"].as_str().unwrap_or("?")
-                            ),
-                            row["tokens"]
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-        }
-        if !clusters.is_empty() {
-            out.push_str("\nClusters: ");
-            out.push_str(
-                &clusters
-                    .iter()
-                    .map(|row| {
-                        format!(
-                            "{} {} tok",
-                            row["cluster"].as_str().unwrap_or("?"),
-                            row["tokens"]
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-        }
-        out
-    };
+    let text_render =
+        |outline: &str, hotspots: &[Value], clusters: &[Value], _total_code_nodes: usize| {
+            let mut out = outline.to_string();
+            if !hotspots.is_empty() {
+                out.push_str("\n\nHotspots (tokens): ");
+                out.push_str(
+                    &hotspots
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} ({})",
+                                crate::safety::source_context::quote_untrusted_label(
+                                    row["id"].as_str().unwrap_or("?")
+                                ),
+                                row["tokens"]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
+            if !clusters.is_empty() {
+                out.push_str("\nClusters: ");
+                out.push_str(
+                    &clusters
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} {} tok",
+                                row["cluster"].as_str().unwrap_or("?"),
+                                row["tokens"]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
+            out
+        };
     let packed = pack_summary_sections(&index, L0_NOTE_BUDGET, text_render);
-    let summary_text = text_render(&packed.outline, &packed.hotspots, &packed.clusters);
+    let summary_text = text_render(
+        &packed.outline,
+        &packed.hotspots,
+        &packed.clusters,
+        packed.total_code_nodes,
+    );
     let mut note = format!(
         "<selfware_context_note kind=graph_summary content_revision={} built_at={}>\n{}\n",
         index.revision,
@@ -366,8 +379,9 @@ pub fn graph_summary_note(root: &Path) -> Option<String> {
     );
     if packed.truncated {
         note.push_str(&format!(
-            "(packed to the {}-token budget; dropped: {})\n",
+            "(packed to the {}-token budget / top-{} hotspot cap; dropped: {})\n",
             L0_NOTE_BUDGET,
+            SUMMARY_HOTSPOTS,
             Value::Object(packed.dropped)
         ));
     }
@@ -708,9 +722,18 @@ fn build_pack(
             .then_with(|| left.0.id.cmp(&right.0.id))
     });
 
+    let total_positive_seed_matches = scored
+        .iter()
+        .filter(|(node, _)| lexical_hits(node, &terms) > 0)
+        .count();
+
     let mut selections: Vec<Selection> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seeds_selected = 0usize;
     for (node, _) in scored.iter().take(SEED_COUNT) {
+        if lexical_hits(node, &terms) > 0 {
+            seeds_selected += 1;
+        }
         seen.insert(node.id.clone());
         selections.push(Selection {
             id: node.id.clone(),
@@ -719,6 +742,18 @@ fn build_pack(
             edge_type: None,
             direction: None,
         });
+    }
+    let mut seed_cap_drops: Vec<Value> = Vec::new();
+    for (node, _) in scored.iter().skip(SEED_COUNT) {
+        if lexical_hits(node, &terms) > 0 {
+            seed_cap_drops.push(json!({
+                "id": node.id,
+                "role": "seed",
+                "reason": format!(
+                    "seed cap ({SEED_COUNT}) reached; positive lexical match omitted from seed expansion"
+                ),
+            }));
+        }
     }
     let seed_ids: Vec<String> = selections.iter().map(|s| s.id.clone()).collect();
     for seed in &seed_ids {
@@ -875,6 +910,22 @@ fn build_pack(
         included.push(selection.id.clone());
     }
 
+    let dropped_seeds_by_cap = total_positive_seed_matches.saturating_sub(seeds_selected);
+    dropped_detail.extend(seed_cap_drops);
+
+    let positive_seeds_packed = documents
+        .iter()
+        .filter(|doc| {
+            doc.get("role").and_then(|r| r.as_str()) == Some("seed")
+                && doc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| index.node(id))
+                    .is_some_and(|node| lexical_hits(node, &terms) > 0)
+        })
+        .count();
+    let dropped_seeds = total_positive_seed_matches.saturating_sub(positive_seeds_packed);
+
     let total_tokens: usize = documents
         .iter()
         .filter_map(|d| d.get("tokens").and_then(|t| t.as_u64()))
@@ -895,10 +946,14 @@ fn build_pack(
             + 1;
         dropped_counts.insert(role.to_string(), json!(count));
     }
+    if dropped_seeds > 0 {
+        dropped_counts.insert("seeds".into(), json!(dropped_seeds));
+    }
 
     let mut payload = Map::new();
     let fits = !documents.is_empty();
-    let effective_truncated = truncated || dropped_unreadable_or_error;
+    let effective_truncated =
+        truncated || dropped_unreadable_or_error || dropped_seeds_by_cap > 0 || dropped_seeds > 0;
     payload.insert("fits".into(), json!(fits));
     if !fits {
         // Nothing fit the budget (or no selected file could be read/projected) —
@@ -912,6 +967,11 @@ fn build_pack(
         payload.insert("note".into(), json!(note));
     }
     payload.insert("detail".into(), json!(detail));
+    payload.insert(
+        "total_positive_seed_matches".into(),
+        json!(total_positive_seed_matches),
+    );
+    payload.insert("seeds_selected".into(), json!(seeds_selected));
     payload.insert("included".into(), json!(included));
     payload.insert("documents".into(), Value::Array(documents));
     payload.insert("total_tokens".into(), json!(total_tokens));

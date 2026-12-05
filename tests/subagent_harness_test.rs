@@ -643,8 +643,9 @@ workflows:
       - delegate: fast_fail
 "#;
     let fail_doc = parse_document(fail_swl).unwrap();
+    let abort_runtime = GuardedSwlRuntime::new(abort_client);
     let t0 = Instant::now();
-    let err = GuardedSwlRuntime::new(abort_client)
+    let err = abort_runtime
         .execute_workflow(&fail_doc, "race", HashMap::new())
         .await
         .expect_err("fast_fail must fail the parallel wave");

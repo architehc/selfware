@@ -983,7 +983,7 @@ impl Tool for KnowledgeAutoExtract {
     }
 
     fn description(&self) -> &str {
-        "Automatically extract all entities (functions, structs, enums, traits) from a Rust source file and add them to the knowledge graph. Uses LSP to parse the file and detect all symbols."
+        "Extract Rust item declarations (functions, structs, enums, unions, traits, modules, impls, constants, statics, type aliases, and macro_rules!) from a Rust source file into the knowledge graph via a lexical line scan (partial: macro-generated items, procedural macros, and multi-line split headers are not resolved by AST/LSP)."
     }
 
     fn schema(&self) -> Value {
@@ -1033,12 +1033,12 @@ impl Tool for KnowledgeAutoExtract {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        // Use LSP to get all symbols in the file
-        let lsp_symbols = match lsp_document_symbols(file_path, &safety).await {
+        // Extract Rust item declarations via masked lexical line scan.
+        let lsp_symbols = match lexical_scan_rust_symbols(file_path, &safety).await {
             Ok(symbols) => symbols,
             Err(e) => {
                 return Err(anyhow::anyhow!(
-                    "Failed to get document symbols from '{}': {}",
+                    "Failed to scan document symbols from '{}': {}",
                     file_path,
                     e
                 ));
@@ -1172,6 +1172,15 @@ impl Tool for KnowledgeAutoExtract {
 
         Ok(json!({
             "success": success,
+            "partial": true,
+            "extraction_method": "lexical_line_scan",
+            "uncovered_constructs": [
+                "macro_generated_items",
+                "proc_macro_invocations",
+                "multiline_split_declarations",
+                "reexports_use"
+            ],
+            "note": "Extracted via masked lexical line scan (not full AST/LSP); macro-generated items and split multi-line headers are not covered.",
             "file_path": file_path,
             "entities_extracted": count,
             "inserted": inserted_count,
@@ -1199,12 +1208,42 @@ fn parse_symbol_kind(kind: &str) -> NodeType {
         "test" => NodeType::Test,
         "type" | "type_alias" => NodeType::Custom("type".into()),
         "constant" | "const" => NodeType::Custom("const".into()),
+        "static" => NodeType::Custom("static".into()),
+        "union" => NodeType::Custom("union".into()),
+        "macro" | "macro_rules" => NodeType::Custom("macro".into()),
         _ => NodeType::Custom(kind.to_lowercase()),
     }
 }
 
-/// LSP document symbols wrapper
-async fn lsp_document_symbols(file_path: &str, safety: &SafetyConfig) -> Result<Vec<LSymbol>> {
+/// Extract leading `///` outer doc comments immediately above 0-based line `idx`
+/// (skipping contiguous `#[...]` attribute lines).
+fn extract_preceding_doc_comment(raw_lines: &[&str], idx: usize) -> Option<String> {
+    let mut doc_lines = Vec::new();
+    let mut cursor = idx;
+    while cursor > 0 {
+        cursor -= 1;
+        let trimmed = raw_lines[cursor].trim();
+        if let Some(rest) = trimmed.strip_prefix("///") {
+            if !rest.starts_with('/') {
+                doc_lines.push(rest.trim().to_string());
+                continue;
+            }
+        }
+        if trimmed.starts_with("#[") {
+            continue;
+        }
+        break;
+    }
+    if doc_lines.is_empty() {
+        None
+    } else {
+        doc_lines.reverse();
+        Some(doc_lines.join("\n"))
+    }
+}
+
+/// Lexical line-scanner for Rust item declarations in `file_path`.
+async fn lexical_scan_rust_symbols(file_path: &str, safety: &SafetyConfig) -> Result<Vec<LSymbol>> {
     // Read via the descriptor-checked file helper so symlinks/FIFOs cannot be
     // swapped in after path validation.
     let (content, _) = crate::tools::file::read_file_checked(
@@ -1216,10 +1255,35 @@ async fn lsp_document_symbols(file_path: &str, safety: &SafetyConfig) -> Result<
     .context(format!("Cannot read file: {}", file_path))?;
 
     let mut symbols = Vec::new();
+    let raw_lines: Vec<&str> = content.lines().collect();
     let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
         &content,
         crate::tools::introspect::parser::Language::Rust,
     );
+
+    const ITEM_PREFIXES: &[(&str, &str)] = &[
+        ("pub fn", "function"),
+        ("fn", "function"),
+        ("pub struct", "struct"),
+        ("struct", "struct"),
+        ("pub enum", "enum"),
+        ("enum", "enum"),
+        ("pub union", "union"),
+        ("union", "union"),
+        ("pub trait", "trait"),
+        ("trait", "trait"),
+        ("pub mod", "module"),
+        ("mod", "module"),
+        ("impl", "impl"),
+        ("pub const", "const"),
+        ("const", "const"),
+        ("pub static", "static"),
+        ("static", "static"),
+        ("pub type", "type"),
+        ("type", "type"),
+        ("pub macro_rules!", "macro"),
+        ("macro_rules!", "macro"),
+    ];
 
     for (idx, line) in masked.lines().enumerate() {
         let line_num = (idx + 1) as u32;
@@ -1230,95 +1294,17 @@ async fn lsp_document_symbols(file_path: &str, safety: &SafetyConfig) -> Result<
             continue;
         }
 
-        // Detect various Rust definitions
-        if let Some(name) = extract_symbol_name(line, "pub fn") {
-            symbols.push(LSymbol {
-                name,
-                kind: "function".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "fn") {
-            symbols.push(LSymbol {
-                name,
-                kind: "function".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "pub struct") {
-            symbols.push(LSymbol {
-                name,
-                kind: "struct".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "struct") {
-            symbols.push(LSymbol {
-                name,
-                kind: "struct".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "pub enum") {
-            symbols.push(LSymbol {
-                name,
-                kind: "enum".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "enum") {
-            symbols.push(LSymbol {
-                name,
-                kind: "enum".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "pub trait") {
-            symbols.push(LSymbol {
-                name,
-                kind: "trait".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "trait") {
-            symbols.push(LSymbol {
-                name,
-                kind: "trait".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "pub mod") {
-            symbols.push(LSymbol {
-                name,
-                kind: "module".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "mod") {
-            symbols.push(LSymbol {
-                name,
-                kind: "module".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
-        } else if let Some(name) = extract_symbol_name(line, "impl") {
-            symbols.push(LSymbol {
-                name,
-                kind: "impl".to_string(),
-                line_number: line_num,
-                indentation: line.len() - line.trim_start().len(),
-                documentation: None,
-            });
+        for &(prefix, kind) in ITEM_PREFIXES {
+            if let Some(name) = extract_symbol_name(line, prefix) {
+                symbols.push(LSymbol {
+                    name,
+                    kind: kind.to_string(),
+                    line_number: line_num,
+                    indentation: line.len() - line.trim_start().len(),
+                    documentation: extract_preceding_doc_comment(&raw_lines, idx),
+                });
+                break;
+            }
         }
     }
 
@@ -1328,9 +1314,9 @@ async fn lsp_document_symbols(file_path: &str, safety: &SafetyConfig) -> Result<
 /// Extract symbol name from a Rust item definition line.
 ///
 /// Only matches leading item declarations (with optional `pub(...)`/`pub`
-/// visibility and `async`/`const`/`unsafe` qualifiers) so substrings inside
-/// identifiers (`let defn_count = 1;`) or string literals (`"fn fake()"`)
-/// are never misidentified as definitions.
+/// visibility and `default`/`async`/`const`/`unsafe`/`extern` qualifiers) so
+/// substrings inside identifiers (`let defn_count = 1;`) or string literals
+/// (`"fn fake()"`) are never misidentified as definitions.
 fn extract_symbol_name(line: &str, prefix: &str) -> Option<String> {
     let mut rest = line.trim_start();
     if rest.is_empty()
@@ -1361,19 +1347,40 @@ fn extract_symbol_name(line: &str, prefix: &str) -> Option<String> {
         return None;
     }
 
-    loop {
-        let mut stripped_qualifier = false;
-        for qualifier in ["async", "const", "unsafe"] {
-            if let Some(after_q) = rest.strip_prefix(qualifier) {
-                if after_q.starts_with(char::is_whitespace) {
-                    rest = after_q.trim_start();
-                    stripped_qualifier = true;
-                    break;
+    if matches!(keyword, "fn" | "trait" | "impl") {
+        loop {
+            let mut stripped_qualifier = false;
+            for qualifier in ["default", "async", "const", "unsafe", "safe"] {
+                if let Some(after_q) = rest.strip_prefix(qualifier) {
+                    if after_q.starts_with(char::is_whitespace) {
+                        rest = after_q.trim_start();
+                        stripped_qualifier = true;
+                        break;
+                    }
                 }
             }
-        }
-        if !stripped_qualifier {
-            break;
+            if !stripped_qualifier && keyword == "fn" {
+                if let Some(after_ext) = rest.strip_prefix("extern") {
+                    if after_ext.starts_with(char::is_whitespace) || after_ext.starts_with('"') {
+                        let mut ext_rest = after_ext.trim_start();
+                        if let Some(after_quote) = ext_rest.strip_prefix('"') {
+                            let close = after_quote.find('"')?;
+                            ext_rest = after_quote[close + 1..].trim_start();
+                        } else if let Some(after_raw) = ext_rest.strip_prefix("r#\"") {
+                            let close = after_raw.find("\"#")?;
+                            ext_rest = after_raw[close + 2..].trim_start();
+                        } else if let Some(after_raw) = ext_rest.strip_prefix("r\"") {
+                            let close = after_raw.find('"')?;
+                            ext_rest = after_raw[close + 1..].trim_start();
+                        }
+                        rest = ext_rest;
+                        stripped_qualifier = true;
+                    }
+                }
+            }
+            if !stripped_qualifier {
+                break;
+            }
         }
     }
 
@@ -1409,10 +1416,26 @@ fn extract_symbol_name(line: &str, prefix: &str) -> Option<String> {
         return take_rust_ident(target_part);
     }
 
+    if keyword == "macro_rules!" {
+        return take_rust_ident(after_kw.trim_start());
+    }
+
     if !after_kw.starts_with(char::is_whitespace) {
         return None;
     }
-    take_rust_ident(after_kw.trim_start())
+    let mut ident_src = after_kw.trim_start();
+    if keyword == "static" {
+        if let Some(after_mut) = ident_src.strip_prefix("mut") {
+            if after_mut.starts_with(char::is_whitespace) {
+                ident_src = after_mut.trim_start();
+            }
+        }
+    }
+    let ident = take_rust_ident(ident_src)?;
+    if keyword == "const" && ident == "fn" {
+        return None;
+    }
+    Some(ident)
 }
 
 fn take_rust_ident(s: &str) -> Option<String> {

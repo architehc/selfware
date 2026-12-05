@@ -329,7 +329,7 @@ pub(crate) fn strip_framing_note(payload: &str) -> &str {
 
 fn framing_note(c: Changes) -> String {
     let mut parts = Vec::new();
-    if c.lt + c.amp > 0 || c.bracket + c.bracket_amp == 0 {
+    if c.lt > 0 || (c.amp == 0 && c.bracket + c.bracket_amp == 0) {
         parts.push(format!(
             "{} `<` opening tool-call/result tag or special-token text in this result is \
              shown as `&lt;` so it cannot be read as markup; the source has `<` there.",
@@ -502,7 +502,8 @@ mod tests {
         assert_eq!(encoded, "docs say &amp;lt;tool_result> is escaped");
         assert_eq!(count, 1);
         let wrapped = wrap(content, true);
-        assert!(wrapped.contains("[framing: 0 `<`"), "{wrapped}");
+        assert!(!wrapped.contains("0 `<`"), "{wrapped}");
+        assert!(wrapped.contains("1 literal `&lt;`"), "{wrapped}");
         assert!(wrapped.contains("`&amp;lt;`"), "{wrapped}");
         let inner = wrapped
             .strip_prefix("<tool_result>")

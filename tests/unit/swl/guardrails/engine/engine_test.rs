@@ -325,6 +325,7 @@ fn test_shipped_swl_workflows_guardrails_and_tools() {
         "workflows/documentation_update.swl",
         "workflows/security_audit.swl",
         "workflows/product_sprint.swl",
+        "workflows/multi_agent_swarm.swl",
     ];
 
     let empty_ctx = GuardrailContext::new();
@@ -650,4 +651,85 @@ fn test_unwrap_or_and_test_execution_workflow_fail_closed_when_unset() {
     assert!(engine
         .evaluate_condition(&to_cond(timeout_guard), &over_timeout_ctx)
         .is_fail());
+}
+
+#[test]
+fn test_map_or_is_none_is_some_and_let_only_blocks_fail_closed_when_unset() {
+    let engine = GuardrailEngine::new();
+    let empty_ctx = GuardrailContext::new();
+
+    // Slice 7 Issue 8: unset receiver on .map_or, .is_none(), .is_some() must fail closed.
+    for expr in [
+        "state.approval.map_or(true, |x| x)",
+        "!state.approval.map_or(false, |x| x)",
+        "state.approval.is_none()",
+        "!state.approval.is_none()",
+        "state.approval.is_some()",
+        "!state.approval.is_some()",
+    ] {
+        let res = engine.evaluate_inline_expression(expr, &empty_ctx);
+        assert!(
+            res.is_fail(),
+            "expression '{expr}' must fail closed on unset receiver, got: {res:?}"
+        );
+    }
+
+    // Rust code blocks with only `let` bindings must fail closed instead of returning Pass.
+    assert!(
+        engine
+            .evaluate_rust_code("let token = state.approval_token;", &empty_ctx)
+            .is_fail(),
+        "let-only block binding unset variable must fail closed"
+    );
+    let set_ctx = GuardrailContext::new().with_state("approval_token", "tok_123");
+    assert!(
+        engine
+            .evaluate_rust_code("let token = state.approval_token;", &set_ctx)
+            .is_fail(),
+        "let-only block with no boolean expression must fail closed"
+    );
+
+    // Populated non-null receiver works normally.
+    let approved_ctx = GuardrailContext::new().with_state("approval", true);
+    assert!(engine
+        .evaluate_inline_expression("state.approval.map_or(false, |x| x)", &approved_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("state.approval.is_some()", &approved_ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("state.approval.is_none()", &approved_ctx)
+        .is_fail());
+}
+
+#[test]
+fn test_args_args_field_resolves_only_from_tool_input_never_workflow_state() {
+    let engine = GuardrailEngine::new();
+
+    // Slice 7 Issue 10: unrelated workflow state `confirm = true` must NOT satisfy
+    // `args.args.confirm == true` when tool_input omitted `confirm` or set it null.
+    let state_polluted_missing = GuardrailContext::new()
+        .with_state("confirm", true)
+        .with_tool_input(r#"{"path":"src/lib.rs"}"#);
+    assert!(
+        engine
+            .evaluate_inline_expression("args.args.confirm == true", &state_polluted_missing)
+            .is_fail(),
+        "missing tool argument must not fall back to workflow state"
+    );
+
+    let state_polluted_null = GuardrailContext::new()
+        .with_state("confirm", true)
+        .with_tool_input(r#"{"confirm":null}"#);
+    assert!(
+        engine
+            .evaluate_inline_expression("args.args.confirm == true", &state_polluted_null)
+            .is_fail(),
+        "null tool argument must not fall back to workflow state"
+    );
+
+    let valid_tool_arg = GuardrailContext::new().with_tool_input(r#"{"confirm":true}"#);
+    assert!(engine
+        .evaluate_inline_expression("args.args.confirm == true", &valid_tool_arg)
+        .is_pass());
 }

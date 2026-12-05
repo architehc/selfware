@@ -3297,17 +3297,19 @@ mod requirements_audit_tests {
         // Advisory on infra failure: completion is not blocked.
         assert!(agent.maybe_requirements_audit(false).await.is_none());
 
-        // One attempt + one reduced-budget retry, both streamed and bounded
-        // — not 1 + max_retries identical 64k non-streaming re-sends.
+        // One attempt + one retry preserving the caller's configured max_tokens,
+        // both streamed and bounded — never silently lowering max_tokens behind
+        // the caller's back.
         let bodies = server.captured_request_bodies().await;
         assert_eq!(bodies.len(), 2, "{bodies:?}");
         let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
         let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(first["stream"], true);
         assert!(first["max_tokens"].as_u64().unwrap() <= 8192, "{first}");
-        assert!(
-            second["max_tokens"].as_u64().unwrap() < first["max_tokens"].as_u64().unwrap(),
-            "the retry must carry a reduced budget"
+        assert_eq!(
+            second["max_tokens"].as_u64().unwrap(),
+            first["max_tokens"].as_u64().unwrap(),
+            "the retry must preserve the caller's configured max_tokens"
         );
 
         // Honest status: recorded, and carried into the run summary.

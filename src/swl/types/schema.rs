@@ -38,19 +38,36 @@ impl StateSchema {
         self.fields.iter().map(|f| f.name.as_str()).collect()
     }
 
-    /// Validate that all required fields are present in a value
+    /// Validate that all required fields are present and non-null (and type-valid) in a value.
     pub fn validate_required(&self, value: &serde_yaml::Value) -> crate::errors::Result<()> {
-        if let serde_yaml::Value::Mapping(map) = value {
-            for field in &self.fields {
-                if field.default.is_none() {
-                    let key = serde_yaml::Value::String(field.name.clone());
-                    if !map.contains_key(&key) {
-                        return Err(crate::errors::SelfwareError::Internal(format!(
-                            "Required field '{}' is missing",
-                            field.name
-                        )));
-                    }
-                }
+        let serde_yaml::Value::Mapping(map) = value else {
+            if let Some(missing) = self.fields.iter().find(|f| f.default.is_none()) {
+                return Err(crate::errors::SelfwareError::Internal(format!(
+                    "Required field '{}' is missing (state value is not a mapping)",
+                    missing.name
+                )));
+            }
+            return Ok(());
+        };
+
+        let mut json_map = HashMap::with_capacity(map.len());
+        for (k, v) in map {
+            let Some(key_str) = k.as_str() else {
+                return Err(crate::errors::SelfwareError::Internal(
+                    "State mapping keys must be strings".to_string(),
+                ));
+            };
+            let json_val = serde_json::to_value(v).map_err(|e| {
+                crate::errors::SelfwareError::Internal(format!(
+                    "Invalid YAML value for field '{key_str}': {e}"
+                ))
+            })?;
+            json_map.insert(key_str.to_string(), json_val);
+        }
+
+        for field in &self.fields {
+            if let Err(err) = crate::swl::state::validation::validate_field(&json_map, field) {
+                return Err(crate::errors::SelfwareError::Internal(err.to_string()));
             }
         }
         Ok(())

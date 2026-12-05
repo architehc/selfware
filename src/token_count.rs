@@ -105,8 +105,6 @@ pub fn set_configured_model(model: &str) {
     if changed {
         if let Some(active) = Lazy::get(&TOKENIZER) {
             active.refresh_if_needed();
-        } else if let Ok(mut cache) = TOKEN_CACHE.write() {
-            cache.clear();
         }
     }
 }
@@ -117,6 +115,12 @@ fn configured_model_name() -> Option<String> {
     std::env::var("SELFWARE_MODEL")
         .ok()
         .or_else(|| CONFIGURED_MODEL.read().ok().and_then(|slot| slot.clone()))
+}
+
+fn current_desired_repo() -> Option<&'static str> {
+    configured_model_name()
+        .as_deref()
+        .and_then(hf_tokenizer_repo)
 }
 
 struct ActiveTokenizer {
@@ -133,12 +137,12 @@ impl ActiveTokenizer {
         }
     }
 
-    fn current(&self) -> std::sync::Arc<TokenizerState> {
+    fn current(&self) -> (Option<&'static str>, std::sync::Arc<TokenizerState>) {
         let model = configured_model_name();
         let desired_repo = model.as_deref().and_then(hf_tokenizer_repo);
         if let Ok(guard) = self.state.read() {
             if guard.0 == desired_repo {
-                return std::sync::Arc::clone(&guard.1);
+                return (guard.0, std::sync::Arc::clone(&guard.1));
             }
         }
         let rebuilt = std::sync::Arc::new(TokenizerState::for_model(model.as_deref()));
@@ -146,24 +150,26 @@ impl ActiveTokenizer {
             guard.0 = desired_repo;
             guard.1 = std::sync::Arc::clone(&rebuilt);
         }
-        if let Ok(mut cache) = TOKEN_CACHE.write() {
-            cache.clear();
-        }
-        rebuilt
+        (desired_repo, rebuilt)
     }
 
     fn refresh_if_needed(&self) {
         let _ = self.current();
     }
 
+    fn count_with_repo(&self, content: &str) -> (Option<&'static str>, usize) {
+        let (repo, state) = self.current();
+        (repo, state.count(content))
+    }
+
+    #[cfg(test)]
     fn count(&self, content: &str) -> usize {
-        self.current().count(content)
+        self.count_with_repo(content).1
     }
 
     #[cfg(test)]
     fn active_repo(&self) -> Option<&'static str> {
-        let _ = self.current();
-        self.state.read().ok().and_then(|guard| guard.0)
+        self.current().0
     }
 }
 
@@ -173,9 +179,22 @@ impl ActiveTokenizer {
 // `SELFWARE_MODEL` switches the target HF tokenizer repo after first use.
 static TOKENIZER: Lazy<ActiveTokenizer> = Lazy::new(ActiveTokenizer::new);
 
-/// Thread-safe cache mapping (content hash, content byte length) -> token count.
-static TOKEN_CACHE: Lazy<RwLock<HashMap<(u64, usize), usize>>> =
-    Lazy::new(|| RwLock::new(HashMap::with_capacity(256)));
+type TokenCacheKey = (Option<&'static str>, u64, usize);
+/// Thread-safe cache mapping `(tokenizer_repo, content_hash, byte_len)` -> `(raw_tokens, calibrated_tokens)`.
+static TOKEN_CACHE: Lazy<RwLock<HashMap<TokenCacheKey, (usize, usize)>>> =
+    Lazy::new(|| RwLock::new(HashMap::with_capacity(MAX_CACHE_ENTRIES)));
+
+static CL100K_FALLBACK: Lazy<Option<std::sync::Arc<CoreBPE>>> = Lazy::new(|| match cl100k_base() {
+    Ok(bpe) => Some(std::sync::Arc::new(bpe)),
+    Err(e) => {
+        warn!(
+            "Failed to initialize tiktoken cl100k_base: {}. \
+             Using heuristic token estimate.",
+            e
+        );
+        None
+    }
+});
 
 /// Fetch (once, then from the HF cache) and load `repo`'s `tokenizer.json`.
 ///
@@ -215,7 +234,7 @@ enum TokenizerState {
     /// HuggingFace tokenizer matched to the configured model family.
     Hf(Box<Tokenizer>),
     /// tiktoken cl100k_base — a reasonable generic approximation.
-    Tiktoken(CoreBPE),
+    Tiktoken(std::sync::Arc<CoreBPE>),
     /// Last-resort heuristic when no tokenizer can be loaded.
     Heuristic,
 }
@@ -256,20 +275,13 @@ impl TokenizerState {
             }
         }
 
-        // Generic fallback: tiktoken cl100k_base
-        match cl100k_base() {
-            Ok(bpe) => {
+        // Generic fallback: shared tiktoken cl100k_base singleton
+        match CL100K_FALLBACK.as_ref() {
+            Some(bpe) => {
                 debug!("Using tiktoken cl100k_base tokenizer as fallback");
-                TokenizerState::Tiktoken(bpe)
+                TokenizerState::Tiktoken(std::sync::Arc::clone(bpe))
             }
-            Err(e) => {
-                warn!(
-                    "Failed to initialize tiktoken cl100k_base: {}. \
-                     Using heuristic token estimate.",
-                    e
-                );
-                TokenizerState::Heuristic
-            }
+            None => TokenizerState::Heuristic,
         }
     }
 
@@ -369,24 +381,87 @@ pub fn estimate_messages_tokens(messages: &[crate::api::types::Message]) -> usiz
 /// Estimate the token count of tool definitions sent via native function calling.
 /// vLLM/OpenAI count these as input tokens, so they must be included in budget calculations.
 pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
+    use std::sync::{LazyLock, Mutex};
+
+    type ToolTokenCacheEntry = (String, String, String, usize);
+    static TOOL_TOKEN_CACHE: LazyLock<
+        Mutex<HashMap<(Option<&'static str>, u64), ToolTokenCacheEntry>>,
+    > = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let repo = current_desired_repo();
     let mut total = 0;
     for tool in tools {
-        // Each tool definition has overhead + name + description + parameter schema
-        total += 10; // structural overhead (type, function wrapper)
-        total += estimate_tokens(&tool.function.name);
-        total += estimate_tokens(&tool.function.description);
-        // Parameter schema JSON — serialize and estimate
         let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
-        total += estimate_tokens(&schema_str);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tool.function.name.hash(&mut hasher);
+        tool.function.description.hash(&mut hasher);
+        schema_str.hash(&mut hasher);
+        let key = (repo, hasher.finish());
+
+        if let Ok(cache) = TOOL_TOKEN_CACHE.lock() {
+            if let Some((n, d, s, cached)) = cache.get(&key) {
+                if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
+                    total += *cached;
+                    continue;
+                }
+            }
+        }
+
+        // Each tool definition has overhead + name + description + parameter schema
+        let one = 10
+            + estimate_tokens(&tool.function.name)
+            + estimate_tokens(&tool.function.description)
+            + estimate_tokens(&schema_str);
+        if let Ok(mut cache) = TOOL_TOKEN_CACHE.lock() {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                (
+                    tool.function.name.clone(),
+                    tool.function.description.clone(),
+                    schema_str,
+                    one,
+                ),
+            );
+        }
+        total += one;
     }
     total
+}
+
+#[inline]
+fn cached_raw_and_calibrated_tokens(content: &str) -> (usize, usize) {
+    let repo = current_desired_repo();
+    let hash = hash_content(content);
+    let len = content.len();
+    let key = (repo, hash, len);
+
+    if let Ok(cache) = TOKEN_CACHE.read() {
+        if let Some(&pair) = cache.get(&key) {
+            return pair;
+        }
+    }
+
+    let (actual_repo, raw) = TOKENIZER.count_with_repo(content);
+    let calibrated = apply_code_calibration(raw, content);
+    let pair = (raw, calibrated);
+
+    if let Ok(mut cache) = TOKEN_CACHE.write() {
+        if cache.len() >= MAX_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert((actual_repo, hash, len), pair);
+    }
+    pair
 }
 
 /// Estimate uncalibrated raw BPE tokens for a string without the `1.10x`
 /// code-calibration safety multiplier (used before `ContextOverflow` checks).
 #[inline]
 pub fn estimate_raw_content_tokens(content: &str) -> usize {
-    TOKENIZER.count(content)
+    cached_raw_and_calibrated_tokens(content).0
 }
 
 /// Estimate uncalibrated raw BPE tokens for a single message.
@@ -421,13 +496,51 @@ pub fn estimate_raw_messages_tokens(messages: &[crate::api::types::Message]) -> 
 
 /// Estimate uncalibrated raw BPE tokens across tool definitions.
 pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
+    use std::sync::Mutex;
+
+    type RawToolTokenCacheEntry = (String, String, String, usize);
+    static RAW_TOOL_TOKEN_CACHE: Lazy<
+        Mutex<HashMap<(Option<&'static str>, u64), RawToolTokenCacheEntry>>,
+    > = Lazy::new(|| Mutex::new(HashMap::new()));
+
+    let repo = current_desired_repo();
     let mut total = 0;
     for tool in tools {
-        total += 10;
-        total += estimate_raw_content_tokens(&tool.function.name).max(1);
-        total += estimate_raw_content_tokens(&tool.function.description).max(1);
         let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
-        total += estimate_raw_content_tokens(&schema_str).max(1);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tool.function.name.hash(&mut hasher);
+        tool.function.description.hash(&mut hasher);
+        schema_str.hash(&mut hasher);
+        let key = (repo, hasher.finish());
+
+        if let Ok(cache) = RAW_TOOL_TOKEN_CACHE.lock() {
+            if let Some((n, d, s, cached)) = cache.get(&key) {
+                if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
+                    total += *cached;
+                    continue;
+                }
+            }
+        }
+
+        let one = 10
+            + estimate_raw_content_tokens(&tool.function.name).max(1)
+            + estimate_raw_content_tokens(&tool.function.description).max(1)
+            + estimate_raw_content_tokens(&schema_str).max(1);
+        if let Ok(mut cache) = RAW_TOOL_TOKEN_CACHE.lock() {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                (
+                    tool.function.name.clone(),
+                    tool.function.description.clone(),
+                    schema_str,
+                    one,
+                ),
+            );
+        }
+        total += one;
     }
     total
 }
@@ -440,29 +553,7 @@ pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefi
 /// 350k context cap admitted ~385k actual server tokens).
 #[inline]
 pub fn estimate_content_tokens(content: &str) -> usize {
-    let key = (hash_content(content), content.len());
-
-    // Fast path: check the read-locked cache first.
-    if let Ok(cache) = TOKEN_CACHE.read() {
-        if let Some(&count) = cache.get(&key) {
-            return count;
-        }
-    }
-
-    // Cache miss — compute the token count (calibrated before caching, so
-    // the calibrated value — the only one callers ever see — is cached).
-    let count = apply_code_calibration(TOKENIZER.count(content), content);
-
-    // Store in cache (acquire write lock).
-    if let Ok(mut cache) = TOKEN_CACHE.write() {
-        // Simple eviction: clear when full rather than tracking LRU order.
-        if cache.len() >= MAX_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, count);
-    }
-
-    count
+    cached_raw_and_calibrated_tokens(content).1
 }
 
 /// Compute a fast 64-bit hash of the content string for cache keying.

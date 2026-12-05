@@ -261,3 +261,31 @@ fn mode_sizes_layer_summaries_and_source_buckets_propagate_used_fallback() {
     assert!(!real_summary.production.used_fallback);
     assert!(real_summary.layers.iter().all(|l| !l.used_fallback));
 }
+
+#[test]
+fn zero_token_scan_nodes_and_incomplete_maps_set_used_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut unmeasured = Node::code("crate::unmeasured", "src/unmeasured.rs");
+    unmeasured.tokens = 0;
+    unmeasured.lines = 25;
+    let graph = Graph {
+        nodes: vec![unmeasured],
+        edges: vec![],
+    };
+
+    let mut composer = ContextComposer::with_root(graph, dir.path());
+    composer.set_mode(ContextMode::Full);
+    let full_summary = composer.summary();
+    assert_eq!(full_summary.estimated_tokens, 250);
+    assert!(
+        full_summary.used_fallback && full_summary.production.used_fallback,
+        "lines * 10 fallback when node.tokens == 0 must set used_fallback=true"
+    );
+
+    composer.set_mode(ContextMode::Map);
+    let map_summary = composer.summary();
+    assert!(
+        map_summary.used_fallback && map_summary.production.used_fallback,
+        "incomplete Map (unreadable Code node) must set used_fallback=true"
+    );
+}

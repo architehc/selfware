@@ -38,7 +38,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::compute_backend::{
-    ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
+    metal_single_cb_state_budget_bytes, ComputeBackendKind, ComputeDevicePreference,
+    GpuComputeExecutor, GpuMatvecJob,
 };
 use super::gguf_loader::{
     sample_logits_with_scratch, GgufArray, GgufModelFile, GgufTokenizer, GgufValue,
@@ -1680,7 +1681,9 @@ fn matrix_resolvable_on_gpu(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
         return false;
     }
     match gpu {
-        GpuComputeExecutor::Metal { weights, backend } => {
+        GpuComputeExecutor::Metal {
+            weights, backend, ..
+        } => {
             let page_size = weights.page_size().max(1);
             let max_buf = (backend.device_info().max_buffer_length as usize).max(page_size);
             let chunk_cap = (max_buf / page_size)
@@ -1707,6 +1710,9 @@ fn group_eligible_on_gpu(
     mats: &[&MatrixRef],
     batch_size: usize,
 ) -> bool {
+    if gpu.has_runtime_fallback() {
+        return false;
+    }
     let total_ops = mats
         .iter()
         .fold(0usize, |acc, m| acc.saturating_add(m.ops()))
@@ -2556,13 +2562,18 @@ impl Lfm3MetalDecodeState {
         }
 
         let total_state_bytes = total_shortconv_bytes.saturating_add(total_kv_bytes);
-        let max_state_budget = if info.recommended_max_working_set_bytes > 0 {
-            let remaining = info
-                .recommended_max_working_set_bytes
-                .saturating_sub(weight_region.byte_len() as u64);
-            (remaining.saturating_mul(7) / 10).max(64 * 1024 * 1024)
-        } else {
-            4u64 * 1024 * 1024 * 1024
+        let Some(max_state_budget) = metal_single_cb_state_budget_bytes(
+            info.recommended_max_working_set_bytes,
+            weight_region.byte_len() as u64,
+        ) else {
+            tracing::debug!(
+                recommended_max_working_set_bytes = info.recommended_max_working_set_bytes,
+                weight_bytes = weight_region.byte_len(),
+                max_context = config.max_context,
+                kv_precision = %kv_precision.as_kv_precision(),
+                "LFM3 Metal single-CB disabled: working-set size unmeasured or exhausted by weights"
+            );
+            return Ok(None);
         };
         if total_state_bytes > max_state_budget {
             tracing::debug!(
@@ -3024,6 +3035,7 @@ pub struct NativeLfm3Engine {
     gguf: GgufModelFile,
     gpu_min_batch_ops: usize,
     gpu_dispatches_any: bool,
+    gpu_runtime_fallback: AtomicBool,
     model_id: String,
     config: Lfm3Config,
     tokenizer: GgufTokenizer,
@@ -3605,6 +3617,7 @@ impl NativeLfm3Engine {
             gguf,
             gpu_min_batch_ops: metal_min_batch_ops,
             gpu_dispatches_any,
+            gpu_runtime_fallback: AtomicBool::new(false),
             model_id: resolved_model_id,
             config,
             tokenizer,
@@ -3650,9 +3663,15 @@ impl NativeLfm3Engine {
     /// dispatch gate (`gpu_dispatches_any`), otherwise honestly reports
     /// [`ComputeBackendKind::CpuSimd`] (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         self.gpu
             .as_ref()
-            .filter(|_| self.gpu_dispatches_any)
+            .filter(|exec| {
+                (self.metal_single_cb.is_some() || self.gpu_dispatches_any)
+                    && !exec.has_runtime_fallback()
+            })
             .map_or(ComputeBackendKind::CpuSimd, GpuComputeExecutor::kind)
     }
 
@@ -3662,7 +3681,12 @@ impl NativeLfm3Engine {
     /// `RotatedQ4_0` GPU KV caches.
     #[inline]
     pub fn uses_metal_single_cb(&self) -> bool {
-        self.metal_single_cb.is_some()
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.metal_single_cb.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|exec| !exec.has_runtime_fallback())
     }
 
     /// Engine execution kind ([`EngineKind::InProcessRust`]).
@@ -3733,11 +3757,12 @@ impl NativeLfm3Engine {
 
     #[inline]
     fn uses_metal_gpu(&self) -> bool {
-        self.gpu_dispatches_any
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.gpu_dispatches_any
             && self
                 .gpu
                 .as_ref()
-                .is_some_and(|exec| exec.as_metal().is_some())
+                .is_some_and(|exec| !exec.has_runtime_fallback() && exec.as_metal().is_some())
     }
 
     fn forward_step(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<()> {
@@ -3753,8 +3778,26 @@ impl NativeLfm3Engine {
             self.config.max_context
         );
 
-        if self.metal_single_cb.is_some() {
-            return self.forward_step_metal_single_cb(token_id, pos, compute_logits);
+        if self.uses_metal_single_cb() {
+            match self.forward_step_metal_single_cb(token_id, pos, compute_logits) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.latch_runtime_fallback();
+                    }
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.gpu_dispatches_any = false;
+                    self.metal_single_cb = None;
+                    tracing::warn!(
+                        pos,
+                        error = %err,
+                        "LFM3 Metal single-CB decode failed; latching CPU SIMD fallback"
+                    );
+                    if pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         let raw_file = self.gguf.raw_bytes();
@@ -3767,7 +3810,7 @@ impl NativeLfm3Engine {
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let isa = self.cpu_isa;
-        let gpu = if self.gpu_dispatches_any {
+        let gpu = if self.gpu_dispatches_any && !self.gpu_runtime_fallback.load(Ordering::Acquire) {
             self.gpu.as_ref()
         } else {
             None
@@ -3824,6 +3867,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => in_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -3911,6 +3956,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => out_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -3967,6 +4014,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => qkvg_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -4120,6 +4169,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => attn_out_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -4175,6 +4226,8 @@ impl NativeLfm3Engine {
                     ) {
                         Ok(()) => ffn_ran_gpu = true,
                         Err(err) => {
+                            exec.latch_runtime_fallback();
+                            self.gpu_runtime_fallback.store(true, Ordering::Release);
                             tracing::warn!(
                                 layer = l,
                                 error = %err,
@@ -4254,7 +4307,7 @@ impl NativeLfm3Engine {
         let raw_file = self.gguf.raw_bytes();
         let rms_eps = self.config.rms_eps;
         let isa = self.cpu_isa;
-        let gpu = if self.gpu_dispatches_any {
+        let gpu = if self.gpu_dispatches_any && !self.gpu_runtime_fallback.load(Ordering::Acquire) {
             self.gpu.as_ref()
         } else {
             None
@@ -4275,6 +4328,8 @@ impl NativeLfm3Engine {
                 ) {
                     Ok(()) => logits_ran_gpu = true,
                     Err(err) => {
+                        exec.latch_runtime_fallback();
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
                         tracing::warn!(
                             error = %err,
                             "GPU dispatch failed for LFM3 output logits; falling back cleanly to CPU"
@@ -5341,12 +5396,27 @@ impl NativeLfm3Engine {
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
-        if self.metal_single_cb.is_some() {
-            return self.forward_prefill_chunk_metal_single_cb(
-                tokens,
-                start_pos,
-                compute_last_logits,
-            );
+        if self.uses_metal_single_cb() {
+            match self.forward_prefill_chunk_metal_single_cb(tokens, start_pos, compute_last_logits)
+            {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.latch_runtime_fallback();
+                    }
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.gpu_dispatches_any = false;
+                    self.metal_single_cb = None;
+                    tracing::warn!(
+                        start_pos,
+                        error = %err,
+                        "LFM3 Metal single-CB prefill failed; latching CPU SIMD fallback"
+                    );
+                    if start_pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
         }
         let batch_size = tokens.len();
         ensure!(
@@ -5389,7 +5459,7 @@ impl NativeLfm3Engine {
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let isa = self.cpu_isa;
         let num_threads = self.pool.num_threads;
-        let gpu = if self.gpu_dispatches_any {
+        let gpu = if self.gpu_dispatches_any && !self.gpu_runtime_fallback.load(Ordering::Acquire) {
             self.gpu.as_ref()
         } else {
             None
@@ -5471,6 +5541,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => in_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -5563,6 +5635,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => out_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -5615,6 +5689,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => qkvg_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -5768,6 +5844,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => attn_out_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -5836,6 +5914,8 @@ impl NativeLfm3Engine {
                     ) {
                         Ok(()) => ffn_ran_gpu = true,
                         Err(err) => {
+                            exec.latch_runtime_fallback();
+                            self.gpu_runtime_fallback.store(true, Ordering::Release);
                             tracing::warn!(
                                 layer = l,
                                 batch_size,

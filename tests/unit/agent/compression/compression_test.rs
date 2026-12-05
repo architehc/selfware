@@ -1081,7 +1081,7 @@ fn test_micro_compact_keeps_long_json_tool_payloads_valid_json() {
     })
     .to_string();
     assert!(big_json.chars().count() > 500);
-    messages.push(Message::tool(big_json, call_id));
+    messages.push(Message::tool(big_json.clone(), call_id));
 
     // Push 5 more messages so the tool message sits outside the last 4 recent slots
     // while remaining inside `recent` (last 22 messages).
@@ -1089,24 +1089,42 @@ fn test_micro_compact_keeps_long_json_tool_payloads_valid_json() {
         messages.push(Message::user(format!("Recent user {i}")));
     }
 
-    micro_compact(&mut messages);
+    // 1. When within the context window, kept tool bodies are left intact
+    // (no arbitrary 500-char truncation).
+    micro_compact_with_budget(&mut messages, Some(65_536));
+    let intact_tool = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+        .expect("tool message should remain in recent window");
+    assert_eq!(
+        intact_tool.content.text(),
+        big_json,
+        "kept tool payload must stay intact when post-drop history fits max_context_tokens"
+    );
+
+    // 2. When the post-drop history still exceeds `max_context_tokens`,
+    // `micro_compact_with_budget` trims by excess via `truncate_result`,
+    // keeping valid JSON and preserving the head + re-run note.
+    micro_compact_with_budget(&mut messages, Some(220));
 
     let tool_msg = messages
         .iter()
         .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
         .expect("tool message should remain in recent window");
     let parsed: serde_json::Value = serde_json::from_str(tool_msg.content.text())
-        .expect("micro_compact must keep JSON tool payload valid JSON");
+        .expect("micro_compact_with_budget must keep JSON tool payload valid JSON");
     assert_eq!(
         parsed[crate::agent::result_compaction::COMPACTED_RESULT_KEY],
         "truncated"
     );
-    assert_eq!(parsed["note"], "truncated by micro_compact");
-    let preview = parsed["preview"].as_str().unwrap();
-    assert!(preview.contains("START_OK"), "head missing: {preview}");
+    let head = parsed["head"].as_str().unwrap();
+    assert!(head.contains("START_OK"), "head missing: {head}");
     assert!(
-        preview.contains("TAIL_ASSERTION_FAILED"),
-        "tail missing: {preview}"
+        parsed["note"]
+            .as_str()
+            .unwrap()
+            .contains("cut to fit the context budget"),
+        "note must name the budget cut: {parsed}"
     );
 }
 

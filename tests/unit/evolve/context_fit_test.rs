@@ -359,3 +359,43 @@ fn fit_budget_from_measured_overhead_honors_unpinned_vs_explicit_ratio() {
         .expect("server with Default provenance");
     assert!(!server.session_token().is_empty());
 }
+
+#[test]
+fn tier_measurer_flags_fallback_on_incomplete_map_unreadable_non_rust_and_unreadable_aux() {
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut non_rust = Node::code("crate::cfg", "config.toml");
+    non_rust.tokens = 300;
+    let mut aux = Node::code("crate::aux", "docs/missing.md");
+    aux.layer = selfware::evolve::NodeLayer::Auxiliary;
+    aux.tokens = 900;
+    let graph = Graph {
+        nodes: vec![non_rust, aux],
+        edges: vec![],
+    };
+    let measurer = TierMeasurer::new(&graph, empty_dir.path());
+
+    let (_, lite_fb) = measurer.measure_with_fallback(&ContextMode::Lite);
+    assert!(
+        lite_fb,
+        "unreadable non-.rs node in Lite must set used_fallback"
+    );
+
+    let (custom_tokens, custom_fb) = measurer.measure_with_fallback(&ContextMode::Custom);
+    assert!(
+        custom_fb,
+        "unreadable Auxiliary node in Custom must set used_fallback"
+    );
+    assert_eq!(
+        custom_tokens, 300,
+        "unreadable Auxiliary node must not add unmeasured n.tokens (900) to Custom total"
+    );
+
+    let (_, map_fb) = measurer.measure_with_fallback(&ContextMode::Map);
+    assert!(
+        map_fb,
+        "incomplete Map with unreadable Code node must set used_fallback"
+    );
+    let map_fit = fit_tier(&measurer, &budget_for(200));
+    assert_eq!(map_fit.mode, ContextMode::Map);
+    assert!(!map_fit.fits, "incomplete Map must never report fits=true");
+}

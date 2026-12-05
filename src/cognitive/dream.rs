@@ -672,7 +672,7 @@ pub enum MemorySection {
 }
 
 impl MemorySection {
-    fn from_header(header: &str) -> Self {
+    pub(crate) fn from_header(header: &str) -> Self {
         match header.trim() {
             "Facts" | "Facts (consolidated)" => MemorySection::Facts,
             "Preferences" | "Preferences (user-defined)" => MemorySection::Preferences,
@@ -870,7 +870,13 @@ impl MemoryStore {
         removed
     }
 
-    /// Cap memory size by removing oldest entries
+    /// Cap memory size by removing oldest entries so `format()` fits within both
+    /// `max_lines` and `max_bytes` whenever possible.
+    ///
+    /// Non-`Facts` entries (`Preferences`, `ArchitectureDecisions`, custom sections)
+    /// are prioritized ahead of `Facts`, but if non-`Facts` entries alone exceed
+    /// `max_lines` or `max_bytes`, the oldest non-`Facts` entries are also evicted
+    /// until `format()` satisfies both caps (or no entries remain).
     pub fn cap_size(&mut self, max_lines: usize, max_bytes: usize) -> usize {
         let content = self.format();
 
@@ -878,12 +884,22 @@ impl MemoryStore {
             return 0;
         }
 
-        let mut removed = 0;
-        let mut new_entries = Vec::new();
-        let mut old_to_new: HashMap<usize, usize> = HashMap::new();
+        let original_len = self.entries.len();
+        let fits_caps = |entries: &[MemoryEntry]| -> bool {
+            let mut sections: HashMap<MemorySection, Vec<usize>> = HashMap::new();
+            for (idx, entry) in entries.iter().enumerate() {
+                sections.entry(entry.section.clone()).or_default().push(idx);
+            }
+            let candidate = MemoryStore {
+                entries: entries.to_vec(),
+                sections,
+            }
+            .format();
+            candidate.lines().count() <= max_lines && candidate.len() <= max_bytes
+        };
 
-        // Keep entries that are not Facts (Preferences and Architecture are more important)
-        let important_indices: Vec<usize> = self
+        // Keep non-Facts entries first (in original oldest->newest order).
+        let mut kept_indices: Vec<usize> = self
             .entries
             .iter()
             .enumerate()
@@ -891,51 +907,50 @@ impl MemoryStore {
             .map(|(i, _)| i)
             .collect();
 
-        for &idx in &important_indices {
-            let new_idx = new_entries.len();
-            old_to_new.insert(idx, new_idx);
-            new_entries.push(self.entries[idx].clone());
-        }
+        let build_entries = |indices: &[usize]| -> Vec<MemoryEntry> {
+            let mut sorted = indices.to_vec();
+            sorted.sort_unstable();
+            sorted
+                .into_iter()
+                .map(|i| self.entries[i].clone())
+                .collect()
+        };
 
-        // Add Facts entries until we hit the limit
-        let fact_indices = self
-            .sections
-            .get(&MemorySection::Facts)
-            .cloned()
-            .unwrap_or_default();
-        for idx in fact_indices {
-            if !important_indices.contains(&idx) {
-                let test_entries: Vec<MemoryEntry> = new_entries
-                    .iter()
-                    .chain(std::iter::once(&self.entries[idx]))
-                    .cloned()
-                    .collect();
-
-                let mut test_sections: HashMap<MemorySection, Vec<usize>> = HashMap::new();
-                for (entry_idx, entry) in test_entries.iter().enumerate() {
-                    test_sections
-                        .entry(entry.section.clone())
-                        .or_default()
-                        .push(entry_idx);
+        if !fits_caps(&build_entries(&kept_indices)) {
+            // Non-Facts alone exceed caps: drop oldest non-Facts entries first until within caps.
+            while !kept_indices.is_empty() && !fits_caps(&build_entries(&kept_indices)) {
+                kept_indices.remove(0);
+            }
+        } else {
+            // Non-Facts fit: include Facts entries (preferring newest Facts first so recent
+            // consolidated facts survive over older ones when capped).
+            let fact_indices = self
+                .sections
+                .get(&MemorySection::Facts)
+                .cloned()
+                .unwrap_or_default();
+            for idx in fact_indices.into_iter().rev() {
+                if kept_indices.contains(&idx) {
+                    continue;
                 }
-
-                let test_store = MemoryStore {
-                    entries: test_entries,
-                    sections: test_sections,
-                };
-                let test_content = test_store.format();
-
-                if test_content.lines().count() > max_lines || test_content.len() > max_bytes {
-                    removed += 1;
-                } else {
-                    let new_idx = new_entries.len();
-                    old_to_new.insert(idx, new_idx);
-                    new_entries.push(self.entries[idx].clone());
+                let mut candidate_indices = kept_indices.clone();
+                candidate_indices.push(idx);
+                if fits_caps(&build_entries(&candidate_indices)) {
+                    kept_indices.push(idx);
                 }
             }
         }
 
-        // Update section indices
+        kept_indices.sort_unstable();
+        let new_entries: Vec<MemoryEntry> = kept_indices
+            .iter()
+            .map(|&idx| self.entries[idx].clone())
+            .collect();
+        let mut old_to_new: HashMap<usize, usize> = HashMap::new();
+        for (new_idx, &old_idx) in kept_indices.iter().enumerate() {
+            old_to_new.insert(old_idx, new_idx);
+        }
+
         for indices in self.sections.values_mut() {
             let new_indices: Vec<usize> = indices
                 .iter()
@@ -943,7 +958,9 @@ impl MemoryStore {
                 .collect();
             *indices = new_indices;
         }
+        self.sections.retain(|_, v| !v.is_empty());
 
+        let removed = original_len.saturating_sub(new_entries.len());
         self.entries = new_entries;
         removed
     }
@@ -1002,6 +1019,9 @@ pub struct DreamConfig {
     pub stale_memory_days: u64,
     /// Base directory for dream state
     pub base_dir: PathBuf,
+    /// Optional global/custom session logs directory (e.g. `data_local_dir/selfware/session_logs`)
+    #[serde(default)]
+    pub session_logs_dir: Option<PathBuf>,
     /// Trigger configuration
     pub trigger: DreamTrigger,
 }
@@ -1013,6 +1033,7 @@ impl Default for DreamConfig {
             max_memory_size: MAX_MEMORY_SIZE,
             stale_memory_days: STALE_MEMORY_DAYS,
             base_dir: Self::default_base_dir(),
+            session_logs_dir: Self::default_session_logs_dir(),
             trigger: DreamTrigger::default(),
         }
     }
@@ -1026,14 +1047,27 @@ impl DreamConfig {
             .unwrap_or_else(|| PathBuf::from(".selfware").join("memory"))
     }
 
+    /// Get the default `SessionLogger` directory (`data_local_dir/selfware/session_logs`)
+    fn default_session_logs_dir() -> Option<PathBuf> {
+        dirs::data_local_dir().map(|d| d.join("selfware").join("session_logs"))
+    }
+
     /// Create a new dream config
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set custom base directory
+    /// Set custom base directory (clears global `session_logs_dir` unless also set via
+    /// [`Self::with_session_logs_dir`] so custom/isolated state roots stay hermetic).
     pub fn with_base_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.base_dir = path.into();
+        self.session_logs_dir = None;
+        self
+    }
+
+    /// Set an explicit session logs directory to scan during `orient_phase`.
+    pub fn with_session_logs_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.session_logs_dir = Some(path.into());
         self
     }
 

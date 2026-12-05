@@ -15,9 +15,39 @@ pub mod prompt;
 static CONTAINER_SANDBOX_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static CONTAINER_SANDBOX_IMAGE: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+    std::sync::OnceLock::new();
+
 /// Enable or disable isolated container execution for `shell_exec`.
 pub fn set_container_sandbox_enabled(enabled: bool) {
     CONTAINER_SANDBOX_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Set or clear the container image override used when container sandbox execution is enabled.
+pub fn set_container_sandbox_image(image: Option<String>) {
+    let lock = CONTAINER_SANDBOX_IMAGE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = image
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+}
+
+/// Resolve the active container image for sandboxed `shell_exec` execution.
+pub fn container_sandbox_image() -> String {
+    if let Some(lock) = CONTAINER_SANDBOX_IMAGE.get() {
+        if let Ok(guard) = lock.read() {
+            if let Some(ref configured) = *guard {
+                if !configured.trim().is_empty() {
+                    return configured.clone();
+                }
+            }
+        }
+    }
+    std::env::var("SELFWARE_SANDBOX_IMAGE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "alpine:latest".to_string())
 }
 
 /// Check whether `shell_exec` should run inside an isolated container (`docker`/`podman`).
@@ -702,14 +732,11 @@ impl Tool for ShellExec {
             let mount_dir = validate_sandbox_mount_dir(raw_cwd.as_deref(), &workspace_root)?;
             let runtime = detect_container_runtime().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Container sandbox mode is enabled (/sandbox on or SELFWARE_SANDBOX=1), \
+                    "Container sandbox mode is enabled (--sandbox, /sandbox on, or SELFWARE_SANDBOX=1), \
                      but neither docker nor podman was found on PATH"
                 )
             })?;
-            let image = std::env::var("SELFWARE_SANDBOX_IMAGE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "alpine:latest".to_string());
+            let image = container_sandbox_image();
             let mut c = tokio::process::Command::new(runtime);
             crate::safety::process_env::sanitize_command_env_preserve(
                 &mut c,

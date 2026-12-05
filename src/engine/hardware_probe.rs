@@ -24,10 +24,6 @@ use crate::boot::model::{
     BONSAI_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID,
 };
 
-fn default_true() -> bool {
-    true
-}
-
 /// Hardware accelerator backend targeted by local inference engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AcceleratorBackend {
@@ -82,8 +78,10 @@ pub struct GpuDevice {
     pub vram_free_mb: u64,
     /// True when `vram_free_mb` was measured from the driver/sysfs rather than
     /// unknown (`AGENTS.md` Rule 4: never claim 100% of total FB heap is free
-    /// when free VRAM could not be measured).
-    #[serde(default = "default_true")]
+    /// when free VRAM could not be measured). Defaults to `false` when omitted
+    /// in simulated JSON profiles so unmeasured fields cannot masquerade as
+    /// live occupancy measurements.
+    #[serde(default)]
     pub vram_free_measured: bool,
     pub unified_memory: bool,
     /// Optional target ISA tag (e.g. `"sm_89"`, `"gfx1201"`, `"apple-m2-max"`).
@@ -114,8 +112,9 @@ pub struct HardwareProfile {
     pub ram_total_mb: u64,
     pub ram_available_mb: u64,
     /// True when `ram_available_mb` comes from a live available/used measurement;
-    /// false when the OS reported neither `available_memory` nor `used_memory`.
-    #[serde(default = "default_true")]
+    /// false when the OS reported neither `available_memory` nor `used_memory`
+    /// (or when omitted in simulated JSON).
+    #[serde(default)]
     pub ram_available_measured: bool,
     #[serde(default)]
     pub gpus: Vec<GpuDevice>,
@@ -253,7 +252,11 @@ impl HardwareProfile {
     /// - CPU-only or `0`-FB / `< 2 GiB` non-GPU-accelerated nodes: `ram_available_mb`.
     pub fn effective_accelerator_memory_mb(&self) -> u64 {
         let Some(gpu) = self.primary_gpu() else {
-            return self.ram_available_mb;
+            return if self.ram_available_measured {
+                self.ram_available_mb
+            } else {
+                0
+            };
         };
 
         if gpu.unified_memory {
@@ -265,16 +268,24 @@ impl HardwareProfile {
             } else {
                 gpu.vram_total_mb.max(self.ram_total_mb)
             };
-            let avail_cap = if gpu.vram_free_measured {
+            let avail_cap = if gpu.vram_free_measured && self.ram_available_measured {
                 self.ram_available_mb.min(gpu.vram_free_mb)
-            } else {
+            } else if gpu.vram_free_measured {
+                gpu.vram_free_mb
+            } else if self.ram_available_measured {
                 self.ram_available_mb
+            } else {
+                0
             };
             return working_set_cap.min(avail_cap);
         }
 
         if gpu.vram_total_mb == 0 || !self.preferred_backend().is_gpu() {
-            return self.ram_available_mb;
+            return if self.ram_available_measured {
+                self.ram_available_mb
+            } else {
+                0
+            };
         }
 
         self.usable_discrete_vram_mb()
@@ -877,7 +888,11 @@ pub fn synthetic_compute_backends_for_profile(hw: &HardwareProfile) -> Vec<Compu
             device_name: hw.cpu_brand.clone(),
             compiler_pipeline: hw.cpu_isa.label().to_string(),
             unified_memory: true,
-            memory_bytes: hw.ram_available_mb.saturating_mul(1024 * 1024),
+            memory_bytes: if hw.ram_available_measured {
+                hw.ram_available_mb.saturating_mul(1024 * 1024)
+            } else {
+                0
+            },
             simd_width,
             detail: format!(
                 "[SIMULATED] CPU SIMD ({}, {} cores)",
@@ -1109,13 +1124,13 @@ fn probe_nvidia_nvml(gpus: &mut Vec<GpuDevice>, cuda_driver_version: &mut Option
         {
             for d in devs {
                 let arch_tag = Some(d.sm_arch());
-                let free_mb = d.free_mem_bytes / (1024 * 1024);
+                let free_mb = d.usable_vram_bytes() / (1024 * 1024);
                 gpus.push(GpuDevice {
                     vendor: GpuVendor::Nvidia,
                     name: d.name,
                     vram_total_mb: d.total_mem_bytes / (1024 * 1024),
                     vram_free_mb: free_mb,
-                    vram_free_measured: d.free_mem_bytes > 0,
+                    vram_free_measured: d.free_mem_measured,
                     unified_memory: false,
                     arch_tag,
                 });
@@ -1809,5 +1824,18 @@ mod tests {
         assert_eq!(parsed, gpu32_rep);
         assert!(parsed.summary_line().contains("nvidia-cuda"));
         assert!(parsed.summary_line().contains("local-inkling-2-mini"));
+
+        // 10. Omitted `ram_available_measured` / `vram_free_measured` in simulated JSON
+        //     deserialize as `false` and never claim usable free VRAM or cohort fit.
+        let omitted_flags = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"unified_memory":false,"arch_tag":"sm_89"}]}"#,
+        )
+        .unwrap();
+        assert!(!omitted_flags.ram_available_measured);
+        assert!(!omitted_flags.gpus[0].vram_free_measured);
+        assert_eq!(omitted_flags.usable_discrete_vram_mb(), 0);
+        assert_eq!(omitted_flags.effective_accelerator_memory_mb(), 0);
+        assert!(!omitted_flags.can_offload_gpu_memory(3_072));
+        assert!(!omitted_flags.can_fit_cohort_model(INKLING_2_MINI_MODEL_ID, 32_768));
     }
 }

@@ -102,7 +102,7 @@ async fn test_structured_compression_compacts_and_keeps_system_and_recent() {
     let recent_marker = "reply 9 acknowledging the work is progressing";
 
     // target far below current usage → compression must fire.
-    agent.compress_to_structured_summary(1);
+    assert!(agent.compress_to_structured_summary(1));
 
     let after = agent.messages.len();
     let joined: String = agent
@@ -121,8 +121,9 @@ async fn test_structured_compression_compacts_and_keeps_system_and_recent() {
         "the real system prompt must survive even when it wasn't first"
     );
     assert!(
-        joined.contains("STRUCTURED SUMMARY"),
-        "compacted history is replaced by a structured summary block"
+        joined.contains("CODEBASE MAP LISTING")
+            && joined.contains("earlier messages dropped (not summarized)"),
+        "compacted history must be honestly labeled as a codebase-map listing with dropped messages: {joined}"
     );
     assert!(
         joined.contains(recent_marker),
@@ -144,11 +145,28 @@ async fn test_structured_compression_noop_when_under_target() {
     agent.messages.push(Message::user("short"));
     let before = agent.messages.len();
     // huge target → nothing to compress.
-    agent.compress_to_structured_summary(1_000_000);
+    assert!(!agent.compress_to_structured_summary(1_000_000));
     assert_eq!(
         agent.messages.len(),
         before,
         "no compaction below the target"
+    );
+    // <= 5 messages over target → nothing to drop, returns false without
+    // downgrading L3 context-map entries.
+    agent.context_map.load_full(
+        std::path::Path::new("src/keep.rs"),
+        "pub fn keep() {}".to_string(),
+    );
+    assert!(
+        !agent.compress_to_structured_summary(1),
+        "history with <= 5 messages must report false when nothing was dropped"
+    );
+    assert_eq!(
+        agent
+            .context_map
+            .level_of(std::path::Path::new("src/keep.rs")),
+        Some(crate::evolve::ContextMode::Full),
+        "L3 context-map entries must not be downgraded when no messages were dropped"
     );
     server.stop().await;
 }
@@ -301,8 +319,8 @@ async fn test_structured_compression_boundary_alternates_strict_roles() {
         "original task must survive: {joined}"
     );
     assert!(
-        joined.contains("STRUCTURED SUMMARY"),
-        "summary marker must survive (coalesced, not dropped): {joined}"
+        joined.contains("CODEBASE MAP LISTING"),
+        "map-listing marker must survive (coalesced, not dropped): {joined}"
     );
     assert!(
         joined.contains("SYSTEM_MARKER"),
@@ -3182,6 +3200,62 @@ fn hard_compress_with_task_carries_the_task_without_nesting() {
     );
 }
 
+#[test]
+fn hard_compress_with_task_keeps_full_long_task_when_room_allows_and_marks_truncation_otherwise() {
+    let long_task = format!(
+        "HEAD_TASK_SENTINEL {}\nTAIL_BEYOND_16K_SENTINEL",
+        "requirement clause ".repeat(1_000)
+    );
+    assert!(
+        long_task.chars().count() > crate::agent::context_management::TASK_ANCHOR_MAX_PINNED_CHARS
+    );
+
+    let msgs = vec![
+        Message::system("SYSTEM"),
+        Message::user("old turn"),
+        Message::assistant("reply"),
+        Message::user("recent 1"),
+        Message::assistant("recent 2"),
+        Message::user("recent 3"),
+    ];
+
+    // Roomy window: full >16k task is preserved verbatim including tail sentinel.
+    let roomy = crate::agent::context::ContextCompressor::new(64_000);
+    let kept = roomy.hard_compress_with_task(&msgs, Some(&long_task));
+    let roomy_joined: String = kept.iter().map(|m| m.content.text().to_string()).collect();
+    assert!(
+        roomy_joined.contains("TAIL_BEYOND_16K_SENTINEL"),
+        "full task must survive when post-compression history fits window"
+    );
+    assert!(roomy_joined.contains("[Original task, preserved across compression]:"));
+
+    // Tiny window: task must be truncated to fit and MUST NOT claim preservation.
+    let tiny = crate::agent::context::ContextCompressor::new(600);
+    let cut = tiny.hard_compress_with_task(&msgs, Some(&long_task));
+    let tiny_joined: String = cut.iter().map(|m| m.content.text().to_string()).collect();
+    assert!(
+        !tiny_joined.contains("[Original task, preserved across compression]:"),
+        "truncated task must not claim to be preserved: {tiny_joined}"
+    );
+    assert!(
+        tiny_joined.contains("task text truncated:"),
+        "truncated task must state exact char truncation: {tiny_joined}"
+    );
+
+    // `ensure_task_anchor_in_with_budget` restores the full >16k task when
+    // given a roomy window even if an earlier message already holds the 16k prefix.
+    let mut partial_msgs = cut;
+    assert!(
+        Agent::ensure_task_anchor_in_with_budget(&mut partial_msgs, &long_task, Some(64_000)),
+        "roomy window must restore full task when only truncated prefix was present"
+    );
+    let restored_joined: String = partial_msgs
+        .iter()
+        .map(|m| m.content.text().to_string())
+        .collect();
+    assert!(restored_joined.contains("TAIL_BEYOND_16K_SENTINEL"));
+}
+
 /// The c40 session log: hard_fallback 7 → 4 messages, trim 6 → 3, then
 /// hard_fallback 3 → 5. On a 3-message history the old tail (`len - 3` = 0)
 /// started AT the system prompt: the result carried the system prompt twice
@@ -3611,16 +3685,24 @@ async fn compact_tool_results_logged_compacts_seen_results_in_batch_checkpoints(
         .expect("should compact in batch");
 
     assert!(
-        report.stubbed.len() >= 2,
-        "batch checkpoint should compact multiple old results at once instead of 1, got {:?}",
-        report.stubbed
+        report.after_tokens <= target,
+        "after_tokens ({}) must fit target ({})",
+        report.after_tokens,
+        target
     );
     assert!(
-        report.after_tokens <= target * 3 / 4,
-        "after_tokens ({}) should reach the 75% batch target ({})",
+        report.after_tokens + 600 >= target,
+        "must stop at target rather than dropping 25% of context: after_tokens={}, target={}",
         report.after_tokens,
-        target * 3 / 4
+        target
     );
+    assert_eq!(
+        report.truncated.len(),
+        1,
+        "500-token excess must head-trim the oldest seen result instead of batch-stubbing: {:?}",
+        report
+    );
+    assert!(report.stubbed.is_empty(), "{report:?}");
     server.stop().await;
 }
 

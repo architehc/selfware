@@ -415,6 +415,39 @@ fn unmeasured_ram_and_disk_are_distinguished_from_fits() {
     assert!(!unmeasured_ram.ram_measured);
     assert!(!unmeasured_ram.ram_ok);
     assert!(!unmeasured_ram.is_ready());
+
+    // Cached file (`model_already_downloaded == true`) with unmeasured disk MUST STILL
+    // set `disk_ok == false` and `is_ready() == false` (64 MiB runtime scratch floor unverified).
+    let cached_unmeasured_disk = super::evaluate_model_resource_readiness_with_measurement(
+        fg, 32_768, true, 4096, true, 0, false,
+    );
+    assert!(cached_unmeasured_disk.ram_ok);
+    assert!(!cached_unmeasured_disk.disk_measured);
+    assert!(!cached_unmeasured_disk.disk_ok);
+    assert!(!cached_unmeasured_disk.is_ready());
+    assert!(cached_unmeasured_disk
+        .summary_line()
+        .contains("[UNMEASURED]"));
+    assert!(cached_unmeasured_disk
+        .tips
+        .iter()
+        .any(|t| t.contains("unmeasured")));
+
+    // Cached file with measured disk below the 64 MiB scratch floor fails `disk_ok` & `is_ready()`.
+    let cached_low_scratch = super::evaluate_model_resource_readiness_with_measurement(
+        fg, 32_768, true, 4096, true, 32, true,
+    );
+    assert!(cached_low_scratch.disk_measured);
+    assert!(!cached_low_scratch.disk_ok);
+    assert!(!cached_low_scratch.is_ready());
+
+    // Cached file with measured disk >= 64 MiB scratch floor passes `disk_ok` & `is_ready()`.
+    let cached_ok = super::evaluate_model_resource_readiness_with_measurement(
+        fg, 32_768, true, 4096, true, 64, true,
+    );
+    assert!(cached_ok.disk_measured);
+    assert!(cached_ok.disk_ok);
+    assert!(cached_ok.is_ready());
 }
 
 #[test]
@@ -1414,8 +1447,8 @@ fn wizard_option_zero_and_auto_plan_select_verified_cards_while_preserving_menu(
 
     // Tight disk (512 MiB) -> local-bundled (273 MiB)
     let env_tight_disk = build_boot_chat_environment_from_parts(
-        mac_64gb,
-        mem_64gb,
+        mac_64gb.clone(),
+        mem_64gb.clone(),
         512,
         true,
         tmp.path(),
@@ -1424,6 +1457,21 @@ fn wizard_option_zero_and_auto_plan_select_verified_cards_while_preserving_menu(
     assert_eq!(
         select_best_verified_card_for_environment(&env_tight_disk).name,
         "local-bundled"
+    );
+
+    // Unmeasured disk (`disk_measured == false`) -> MUST NOT select a local download card
+    // (`local-bundled`); falls back honestly to `openrouter-free`.
+    let env_unmeasured_disk = build_boot_chat_environment_from_parts(
+        mac_64gb,
+        mem_64gb,
+        0,
+        false,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    assert_eq!(
+        select_best_verified_card_for_environment(&env_unmeasured_disk).name,
+        "openrouter-free"
     );
 
     // Tiny VPS (256 MiB free RAM) -> honest fallback to openrouter-free
@@ -1726,4 +1774,101 @@ async fn download_model_spec_cleans_temp_file_on_timeout_cancellation() {
         "TempFileGuard must clean up partial .tmp-* files on cancellation, found: {leftover:?}"
     );
     server.abort();
+}
+
+#[test]
+fn extract_llama_props_n_ctx_parses_nested_and_top_level_and_rejects_stubs() {
+    let nested: serde_json::Value =
+        serde_json::from_str(r#"{"default_generation_settings":{"n_ctx":16384}}"#).unwrap();
+    assert_eq!(super::extract_llama_props_n_ctx(&nested), Some(16_384));
+
+    let top: serde_json::Value = serde_json::from_str(r#"{"n_ctx":65536}"#).unwrap();
+    assert_eq!(super::extract_llama_props_n_ctx(&top), Some(65_536));
+
+    let zero: serde_json::Value = serde_json::from_str(r#"{"n_ctx":0}"#).unwrap();
+    assert_eq!(super::extract_llama_props_n_ctx(&zero), None);
+
+    let stub: serde_json::Value =
+        serde_json::from_str(r#"{"is_stub":true,"default_generation_settings":{"n_ctx":32768}}"#)
+            .unwrap();
+    assert_eq!(super::extract_llama_props_n_ctx(&stub), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_server_records_live_props_n_ctx_and_rejects_explicit_undercut() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_llama_http(live_n_ctx: usize) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp","meta":{"n_ctx_train":32768}}]}"#.to_string()
+                } else if req.starts_with("GET /props") {
+                    format!(r#"{{"default_generation_settings":{{"n_ctx":{live_n_ctx}}}}}"#)
+                } else {
+                    r#"{"status":"ok","slots_idle":1}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (port, task)
+    }
+
+    let sleep_args = vec!["-c".to_string(), "sleep 30".to_string()];
+
+    // 1. Implicit context (`context_explicit == false`): stores live `/props` `n_ctx` (16384)
+    //    instead of requested 32768!
+    let (port1, srv1) = spawn_mock_llama_http(16_384).await;
+    let guard = super::spawn_server_with_args_and_provenance(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        port1,
+        32_768,
+        false,
+        &sleep_args,
+        &[],
+    )
+    .await
+    .expect("implicit undercut should succeed with warning and store live n_ctx");
+    assert_eq!(guard.ctx_size, 16_384);
+    drop(guard);
+    srv1.abort();
+
+    // 2. Explicit user context (`context_explicit == true`): fails closed when `/props` `n_ctx`
+    //    undercuts requested `32_768`!
+    let (port2, srv2) = spawn_mock_llama_http(16_384).await;
+    let err = match super::spawn_server_with_args_and_provenance(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        port2,
+        32_768,
+        true,
+        &sleep_args,
+        &[],
+    )
+    .await
+    {
+        Ok(_) => panic!("explicit context undercut must return Err"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("16384") && err.to_string().contains("32768"),
+        "unexpected error: {err}"
+    );
+    srv2.abort();
 }

@@ -305,13 +305,21 @@ fn test_window_manager_default() {
     let _ = format!("{:?}", "WindowManager created");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn test_escape_applescript_string() {
-    assert_eq!(
-        escape_applescript_string(r#"App "Name"\Test"#),
-        r#"App \"Name\"\\Test"#
-    );
+fn test_macos_focus_args_pass_app_name_via_argv_without_source_interpolation() {
+    let malicious = "Evil\"; do shell script \"id";
+    let args = build_macos_focus_args(malicious);
+    let sep = args
+        .iter()
+        .position(|a| a == "--")
+        .expect("argv separator '--' present");
+    for script_arg in &args[..sep] {
+        assert!(
+            !script_arg.contains("do shell script"),
+            "app name must never be interpolated into AppleScript source: {args:?}"
+        );
+    }
+    assert_eq!(args[sep + 1], malicious);
 }
 
 #[test]
@@ -331,9 +339,15 @@ fn test_display_server_equality() {
 #[tokio::test]
 async fn test_list_windows_does_not_panic() {
     let wm = WindowManager::new();
-    // Should not panic regardless of platform or available tools
+    // Should not panic regardless of platform; unsupported platforms return Err honestly.
     let result = wm.list_windows().await;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(result.is_ok());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("not supported on this platform"));
 }
 
 #[tokio::test]
@@ -475,14 +489,11 @@ mod macos {
 
     #[test]
     fn test_app_name_quoting_in_scripts() {
-        // Test that app names with quotes are properly escaped
-        let app_name = r#"My "App" Name"#;
-        let expected = r#"My \"App\" Name"#;
-        assert_eq!(app_name.replace('"', "\\\""), expected);
-
-        // Test normal app name (no change)
-        let app_name = "Safari";
-        assert_eq!(app_name.replace('"', "\\\""), "Safari");
+        let app_name = r#"My "App"; do shell script "id""#;
+        let args = build_macos_focus_args(app_name);
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert!(args[..sep].iter().all(|s| !s.contains("My \"App\"")));
+        assert_eq!(args[sep + 1], app_name);
     }
 
     #[tokio::test]
@@ -827,5 +838,88 @@ async fn linux_move_rolls_back_scaled_position_on_persistent_mutter_violation() 
         ops.restore_maximized_count
             .load(std::sync::atomic::Ordering::SeqCst),
         1
+    );
+}
+
+#[tokio::test]
+async fn linux_move_and_resize_reject_stale_unchanged_geometry_and_roll_back() {
+    let policy = rule6_policy();
+    // 1. Stale in-region pre-move coordinates `(1920, 800, 1200, 800)` repeated across
+    //    all polls when moving to `(400, 900)` must NOT be accepted on poll_idx >= 1!
+    let mut stale_move_polls = std::collections::VecDeque::new();
+    for _ in 0..16 {
+        stale_move_polls.push_back((1920, 800, 1200, 800));
+    }
+    let move_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x88),
+            title: "sw-stale-move".to_string(),
+            app_name: "kitty".to_string(),
+            x: 1920,
+            y: 800,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (1920, 800, 1200, 800),
+        verify_queue: std::sync::Mutex::new(stale_move_polls),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let move_err = linux_move_window_with_ops(Some(&policy), &move_ops, &WindowId(0x88), 400, 900)
+        .await
+        .expect_err("stale pre-move frame must fail verification and roll back");
+    assert!(move_err.to_string().contains("restored prior position"));
+    assert_eq!(
+        move_ops
+            .wmctrl_e_calls
+            .lock()
+            .unwrap()
+            .last()
+            .map(String::as_str),
+        Some("0,960,400,1200,800")
+    );
+
+    // 2. Stale pre-resize dimensions `(1200, 800)` when `800x600` was requested must
+    //    keep polling until deadline, fail, and roll back!
+    let mut stale_resize_polls = std::collections::VecDeque::new();
+    for _ in 0..8 {
+        stale_resize_polls.push_back((1920, 800, 1200, 800));
+    }
+    let resize_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x89),
+            title: "sw-stale-resize".to_string(),
+            app_name: "kitty".to_string(),
+            x: 1920,
+            y: 800,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (1920, 800, 1200, 800),
+        verify_queue: std::sync::Mutex::new(stale_resize_polls),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let resize_err =
+        linux_resize_window_with_ops(Some(&policy), &resize_ops, &WindowId(0x89), 800, 600)
+            .await
+            .expect_err("unchanged size after resize must fail verification and roll back");
+    assert!(resize_err
+        .to_string()
+        .contains("did not reach requested size"));
+    assert_eq!(
+        resize_ops
+            .wmctrl_e_calls
+            .lock()
+            .unwrap()
+            .last()
+            .map(String::as_str),
+        Some("0,960,400,1200,800")
     );
 }

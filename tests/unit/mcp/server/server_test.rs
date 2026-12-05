@@ -2338,3 +2338,85 @@ async fn test_resources_read_refuses_private_discovery_trees_and_symlinks() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_project_files_resource_reports_depth_and_count_truncation() {
+    let root = tempfile::tempdir().unwrap();
+    // Depth 9 file: root/d1/d2/d3/d4/d5/d6/d7/d8/deep.rs (depth 9 > max_depth 8)
+    let deep_dir = root.path().join("d1/d2/d3/d4/d5/d6/d7/d8");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    std::fs::write(deep_dir.join("deep.rs"), "pub fn deep() {}\n").unwrap();
+    std::fs::write(root.path().join("top.rs"), "pub fn top() {}\n").unwrap();
+
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+    initialize_server(&server).await;
+
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(Value::from(201)),
+        method: "resources/read".to_string(),
+        params: Some(serde_json::json!({"uri": "selfware://project/files"})),
+    };
+    let resp = server.handle_request(&req).await.unwrap();
+    let text = resp.result.unwrap()["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let payload: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(payload["truncated"], true);
+    assert_eq!(payload["max_depth"], 8);
+    assert_eq!(payload["max_files"], 10_000);
+    assert_eq!(payload["stop_reason"], "max_depth");
+    assert_eq!(payload["total_returned"], 1);
+
+    let count_capped = server.list_project_files_with_limits(16, 1);
+    assert!(count_capped.truncated);
+    assert_eq!(count_capped.total_returned, 1);
+    assert_eq!(count_capped.stop_reason.as_deref(), Some("max_files"));
+}
+
+#[tokio::test]
+async fn test_project_structure_resource_appends_truncation_footer_on_depth_or_entry_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let deep_dir = root.path().join("a/b/c/d");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    std::fs::write(deep_dir.join("leaf.rs"), "pub fn leaf() {}\n").unwrap();
+
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+    initialize_server(&server).await;
+
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(Value::from(202)),
+        method: "resources/read".to_string(),
+        params: Some(serde_json::json!({"uri": "selfware://project/structure"})),
+    };
+    let resp = server.handle_request(&req).await.unwrap();
+    let tree = resp.result.unwrap()["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        tree.contains("... [truncated: omitted 2 entries (max_depth=4, max_entries=2000)]"),
+        "expected truncation footer for depth-cut subtree, got:\n{tree}"
+    );
+
+    let entry_capped = server.build_directory_tree_with_limits(root.path(), 0, 10, 2);
+    assert!(
+        entry_capped.contains("... [truncated: omitted ")
+            && entry_capped.contains("(max_depth=10, max_entries=2)]"),
+        "expected entry-cap truncation footer, got:\n{entry_capped}"
+    );
+}

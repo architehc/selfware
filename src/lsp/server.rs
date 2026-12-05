@@ -5,7 +5,7 @@
 //! implements enough of the protocol for Zed to activate the extension and
 //! offer symbol search, outline, go-to-definition, and hover.
 
-use crate::cognitive::intelligence::{ProjectIntelligence, SearchResult, Symbol, SymbolKind};
+use crate::cognitive::intelligence::{ProjectIntelligence, Symbol, SymbolKind};
 use crate::mcp::transport::{read_content_length_message, write_message};
 use crate::safety::SafetyChecker;
 use anyhow::{Context, Result};
@@ -49,11 +49,18 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 
+#[derive(Debug, Clone)]
+struct OpenDocument {
+    language_id: Option<String>,
+    text: String,
+}
+
 pub struct SelfwareLspServer {
     initial_root: PathBuf,
     root: PathBuf,
     safety_config: crate::config::SafetyConfig,
     safety: SafetyChecker,
+    open_documents: std::collections::HashMap<PathBuf, OpenDocument>,
     shutdown_requested: bool,
 }
 
@@ -83,6 +90,7 @@ impl SelfwareLspServer {
             root,
             safety_config,
             safety,
+            open_documents: std::collections::HashMap::new(),
             shutdown_requested: false,
         }
     }
@@ -284,10 +292,66 @@ impl SelfwareLspServer {
             "exit" => {
                 self.shutdown_requested = true;
             }
-            "textDocument/didOpen"
-            | "textDocument/didChange"
-            | "textDocument/didClose"
-            | "workspace/didChangeConfiguration" => {}
+            "textDocument/didOpen" => {
+                if let Some(doc) = request.params.as_ref().and_then(|p| p.get("textDocument")) {
+                    if let (Some(uri), Some(text)) = (
+                        doc.get("uri").and_then(Value::as_str),
+                        doc.get("text").and_then(Value::as_str),
+                    ) {
+                        if let Ok(path) = self.resolve_validated_uri(uri) {
+                            let language_id = doc
+                                .get("languageId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            self.open_documents.insert(
+                                path,
+                                OpenDocument {
+                                    language_id,
+                                    text: text.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            "textDocument/didChange" => {
+                if let Some(params) = request.params.as_ref() {
+                    let uri = params
+                        .get("textDocument")
+                        .and_then(|d| d.get("uri"))
+                        .and_then(Value::as_str);
+                    let new_text = params
+                        .get("contentChanges")
+                        .and_then(Value::as_array)
+                        .and_then(|changes| changes.last())
+                        .and_then(|change| change.get("text"))
+                        .and_then(Value::as_str);
+                    if let (Some(uri), Some(text)) = (uri, new_text) {
+                        if let Ok(path) = self.resolve_validated_uri(uri) {
+                            let entry = self.open_documents.entry(path).or_insert(OpenDocument {
+                                language_id: None,
+                                text: String::new(),
+                            });
+                            entry.text = text.to_string();
+                        }
+                    }
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(uri) = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|d| d.get("uri"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(raw_path) = uri_to_path(uri) {
+                        let canonical = raw_path.canonicalize().unwrap_or(raw_path);
+                        self.open_documents.remove(&canonical);
+                    }
+                }
+            }
+            "workspace/didChangeConfiguration" => {}
             method => {
                 debug!("Ignoring LSP notification: {}", method);
             }
@@ -360,6 +424,9 @@ impl SelfwareLspServer {
                     ));
                 }
             }
+            if self.root != canon {
+                self.open_documents.clear();
+            }
             self.safety = SafetyChecker::with_working_dir(&self.safety_config, canon.clone());
             self.root = canon;
         }
@@ -389,11 +456,37 @@ impl SelfwareLspServer {
         };
 
         let path = self.resolve_validated_uri(uri)?;
+        let is_rust_path = path.extension().and_then(|e| e.to_str()) == Some("rs");
+
+        if let Some(open_doc) = self.open_documents.get(&path) {
+            let is_rust_doc = open_doc.language_id.as_deref() == Some("rust") || is_rust_path;
+            if !is_rust_doc {
+                return Err(invalid_params(
+                    "Document symbol indexing is only supported for Rust (.rs) files",
+                ));
+            }
+            let parsed = ProjectIntelligence::extract_rust_symbols(&path, &open_doc.text);
+            let result = parsed.iter().map(document_symbol_value).collect::<Vec<_>>();
+            return Ok(Value::Array(result));
+        }
+
+        if !is_rust_path {
+            return Err(invalid_params(
+                "Document symbol indexing is only supported for Rust (.rs) files",
+            ));
+        }
+
         let intelligence = self.load_intelligence()?;
         let symbols = intelligence
             .symbols()
             .read()
             .map_err(|_| internal_error("Failed to acquire symbol index"))?;
+
+        if !symbols.is_file_indexed(&path) {
+            return Err(internal_error(
+                "Document is not covered by the workspace symbol index",
+            ));
+        }
 
         let result = symbols
             .in_file(&path)
@@ -407,22 +500,29 @@ impl SelfwareLspServer {
         &self,
         params: Option<&Value>,
     ) -> std::result::Result<Value, JsonRpcError> {
+        const WORKSPACE_SYMBOL_LIMIT: usize = 100;
         let query = params
             .and_then(|p| p.get("query"))
             .and_then(Value::as_str)
             .unwrap_or("");
 
         let intelligence = self.load_intelligence()?;
-        let results = intelligence
-            .search(query)
-            .into_iter()
-            .filter_map(|result| match result {
-                SearchResult::Symbol(symbol) if self.is_trusted_symbol_file(&symbol.file) => {
-                    Some(workspace_symbol_value(&symbol))
+        let (matched, total_matches, truncated) =
+            intelligence.search_symbols_with_limit(query, WORKSPACE_SYMBOL_LIMIT, |symbol| {
+                self.is_trusted_symbol_file(&symbol.file)
+            });
+        let results = matched
+            .iter()
+            .map(|symbol| {
+                let mut val = workspace_symbol_value(symbol);
+                if truncated {
+                    val["data"] = serde_json::json!({
+                        "truncated": true,
+                        "total_matches": total_matches,
+                    });
                 }
-                _ => None,
+                val
             })
-            .take(100)
             .collect::<Vec<_>>();
 
         Ok(Value::Array(results))
@@ -740,3 +840,84 @@ fn internal_error(message: &str) -> JsonRpcError {
 #[cfg(test)]
 #[path = "../../tests/unit/lsp/server/server_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod slice5_server_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn did_open_buffer_is_used_for_document_symbols_and_non_rust_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let rust_file = root.join("src/lib.rs");
+        let py_file = root.join("src/script.py");
+        std::fs::write(&rust_file, "// empty on disk\n").unwrap();
+        std::fs::write(&py_file, "def greet():\n    pass\n").unwrap();
+
+        let mut server = SelfwareLspServer::with_root_and_safety_config(
+            root.to_path_buf(),
+            crate::config::SafetyConfig::default(),
+        );
+        let rust_uri = Url::from_file_path(&rust_file).unwrap().to_string();
+        let py_uri = Url::from_file_path(&py_file).unwrap().to_string();
+
+        // Opened buffer has unsaved symbol `live_symbol`; server must parse it from memory.
+        server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: None,
+                method: "textDocument/didOpen".into(),
+                params: Some(serde_json::json!({
+                    "textDocument": {
+                        "uri": rust_uri,
+                        "languageId": "rust",
+                        "version": 1,
+                        "text": "pub fn live_symbol() {}\n"
+                    }
+                })),
+            })
+            .await;
+
+        let syms = server
+            .document_symbols(Some(&serde_json::json!({
+                "textDocument": { "uri": rust_uri }
+            })))
+            .expect("document_symbols for opened .rs");
+        let arr = syms.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["name"], "live_symbol");
+
+        // Non-Rust file must return an error rather than a false empty array.
+        let err = server
+            .document_symbols(Some(&serde_json::json!({
+                "textDocument": { "uri": py_uri }
+            })))
+            .expect_err("non-Rust file must not return Ok([])");
+        assert!(err.message.contains("Rust"), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn workspace_symbols_marks_truncation_past_100_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut src = String::new();
+        for i in 0..105 {
+            src.push_str(&format!("pub fn repeated_target_{i:03}() {{}}\n"));
+        }
+        std::fs::write(root.join("src/many.rs"), src).unwrap();
+
+        let server = SelfwareLspServer::with_root_and_safety_config(
+            root.to_path_buf(),
+            crate::config::SafetyConfig::default(),
+        );
+        let ws = server
+            .workspace_symbols(Some(&serde_json::json!({ "query": "repeated_target" })))
+            .expect("workspace_symbols");
+        let arr = ws.as_array().unwrap();
+        assert_eq!(arr.len(), 100);
+        assert_eq!(arr[0]["data"]["truncated"], true);
+        assert_eq!(arr[0]["data"]["total_matches"], 105);
+    }
+}

@@ -93,9 +93,21 @@ fn format_micro_target_block(path: &Path, content: &str) -> String {
     format!("\n=== {} ===\n{}", path.display(), numbered)
 }
 
-/// Filter and limit mutation targets for micro mode
-/// Returns the smallest files first, limited by `MICRO_MAX_FILES` and measured
-/// token budget (`MICRO_MAX_CONTEXT_TOKENS`).
+/// Detailed outcome of packing configured `mutation_targets` into a micro-mode
+/// context budget. Surfaces any configured targets omitted due to token/file
+/// caps or unreadable/protected paths so callers never silently treat a partial
+/// pack as a full-target context.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MicroTargetSelection {
+    pub targets: Vec<(PathBuf, String)>,
+    pub omitted_targets: Vec<PathBuf>,
+    pub total_tokens: usize,
+}
+
+/// Test-only helper using `MICRO_MAX_CONTEXT_TOKENS` directly; production code
+/// must size the micro pack from the configured window via
+/// [`select_micro_targets_detailed`] / [`select_micro_targets_with_budget`].
+#[cfg(test)]
 pub fn select_micro_targets(all_targets: &[PathBuf], repo_root: &Path) -> Vec<(PathBuf, String)> {
     select_micro_targets_with_budget(all_targets, repo_root, MICRO_MAX_CONTEXT_TOKENS)
 }
@@ -105,47 +117,77 @@ pub fn select_micro_targets_with_budget(
     repo_root: &Path,
     token_budget: usize,
 ) -> Vec<(PathBuf, String)> {
-    let files_with_content: Vec<(PathBuf, usize, usize, String)> = all_targets
-        .iter()
-        .filter_map(|p| {
-            let rel = if p.is_absolute() {
-                p.strip_prefix(repo_root).ok()?
-            } else {
-                p.as_path()
-            };
-            if rel.as_os_str().is_empty()
-                || !rel
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-                || crate::evolution::is_protected(rel)
-            {
-                return None;
+    select_micro_targets_detailed(all_targets, repo_root, token_budget).targets
+}
+
+pub fn select_micro_targets_detailed(
+    all_targets: &[PathBuf],
+    repo_root: &Path,
+    token_budget: usize,
+) -> MicroTargetSelection {
+    let mut unique_targets = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for p in all_targets {
+        let key = p.to_string_lossy().to_string();
+        if seen.insert(key) {
+            unique_targets.push(p.clone());
+        }
+    }
+
+    let mut omitted_targets = Vec::new();
+    let mut files_with_content: Vec<(PathBuf, usize, usize, String)> = Vec::new();
+    for p in &unique_targets {
+        let rel = if p.is_absolute() {
+            match p.strip_prefix(repo_root) {
+                Ok(r) => r,
+                Err(_) => {
+                    omitted_targets.push(p.clone());
+                    continue;
+                }
             }
-            let full_path = repo_root.join(rel);
-            let content = crate::evolve::graph::read_broad_discovery_utf8(&full_path).ok()?;
-            let rendered = format_micro_target_block(p, &content);
-            let tokens = crate::token_count::estimate_content_tokens(&rendered);
-            let size = content.len();
-            Some((p.clone(), tokens, size, content))
-        })
-        .collect();
+        } else {
+            p.as_path()
+        };
+        if rel.as_os_str().is_empty()
+            || !rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || crate::evolution::is_protected(rel)
+        {
+            omitted_targets.push(p.clone());
+            continue;
+        }
+        let full_path = repo_root.join(rel);
+        let Ok(content) = crate::evolve::graph::read_broad_discovery_utf8(&full_path) else {
+            omitted_targets.push(p.clone());
+            continue;
+        };
+        let rendered = format_micro_target_block(p, &content);
+        let tokens = crate::token_count::estimate_content_tokens(&rendered);
+        let size = content.len();
+        files_with_content.push((p.clone(), tokens, size, content));
+    }
 
     // Sort by measured rendered token count (breaking ties by byte length)
-    let mut files_sorted = files_with_content;
-    files_sorted.sort_by_key(|(_, tokens, size, _)| (*tokens, *size));
+    files_with_content.sort_by_key(|(_, tokens, size, _)| (*tokens, *size));
 
     let mut selected = Vec::new();
     let mut total_tokens = 0usize;
 
-    for (path, tokens, _size, content) in files_sorted.into_iter().take(MICRO_MAX_FILES) {
-        if total_tokens.saturating_add(tokens) > token_budget {
-            break;
+    for (idx, (path, tokens, _size, content)) in files_with_content.into_iter().enumerate() {
+        if idx >= MICRO_MAX_FILES || total_tokens.saturating_add(tokens) > token_budget {
+            omitted_targets.push(path);
+            continue;
         }
         total_tokens += tokens;
         selected.push((path, content));
     }
 
-    selected
+    MicroTargetSelection {
+        targets: selected,
+        omitted_targets,
+        total_tokens,
+    }
 }
 
 /// Build micro-mode context with measured line-numbered formatting.

@@ -22,7 +22,8 @@ pub use budget::{Depth, TokenBudget};
 pub use parser::{parse, Language, ParsedFile, Symbol, SymbolKind, Visibility};
 pub use planner::{ActionType, EvolutionPlan, PlanPhase, RiskLevel};
 pub use query::{
-    extract_keywords, find_related_symbols, CodeQueryEngine, QueryResults, RankedResult,
+    extract_keywords, find_related_symbols, find_related_symbols_with_meta, CodeQueryEngine,
+    QueryResults, RankedResult,
 };
 pub use render::OutputRenderer;
 
@@ -887,6 +888,7 @@ impl Tool for CodeQuery {
         // Format results
         let mut output = Vec::new();
         let mut body_read_failures = 0usize;
+        let mut partial_bodies = 0usize;
         for result in results.results.iter().take(args.max_results) {
             let file_lines: Option<Vec<String>> = if args.include_bodies {
                 let loaded = query::read_query_source(&result.path, !exact_file)
@@ -912,16 +914,24 @@ impl Tool for CodeQuery {
                     entry["line_end"] = json!(end_line);
                 }
                 if args.include_bodies {
-                    let body = file_lines
-                        .as_ref()
-                        .and_then(|lines| {
-                            let start_idx = symbol.line_start.checked_sub(1)?;
-                            let end_line = symbol.line_end.unwrap_or(symbol.line_start);
-                            let end_idx = end_line.min(lines.len());
-                            (start_idx < end_idx).then(|| lines[start_idx..end_idx].join("\n"))
-                        })
-                        .unwrap_or_else(|| symbol.render().trim_end().to_string());
-                    entry["body"] = json!(body);
+                    let resolved_body = file_lines.as_ref().and_then(|lines| {
+                        let start_idx = symbol.line_start.checked_sub(1)?;
+                        let end_line = symbol.line_end?;
+                        if end_line < symbol.line_start || end_line > lines.len() {
+                            return None;
+                        }
+                        (start_idx < end_line).then(|| lines[start_idx..end_line].join("\n"))
+                    });
+                    match resolved_body {
+                        Some(body) => {
+                            entry["body"] = json!(body);
+                        }
+                        None => {
+                            entry["body"] = Value::Null;
+                            entry["body_partial"] = json!(true);
+                            partial_bodies = partial_bodies.saturating_add(1);
+                        }
+                    }
                 }
                 output.push(entry);
             }
@@ -936,7 +946,8 @@ impl Tool for CodeQuery {
             walked.dirs_not_walked > 0 || files_unreadable > 0 || walked.gitignore_error.is_some();
         let truncated = results.total_matches > returned_files
             || results.budget_dropped_files > 0
-            || incomplete_corpus;
+            || incomplete_corpus
+            || partial_bodies > 0;
 
         let mut response = json!({
             "query": args.query,
@@ -945,6 +956,7 @@ impl Tool for CodeQuery {
             "files_returned": returned_files,
             "tokens_used": tokens_used,
             "truncated": truncated,
+            "partial_bodies": partial_bodies,
             "incomplete_corpus": incomplete_corpus,
             "budget_dropped_files": results.budget_dropped_files,
             "files_unreadable": files_unreadable,

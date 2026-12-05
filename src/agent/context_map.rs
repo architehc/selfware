@@ -762,21 +762,27 @@ impl ContextMap {
 
     // ── L1 Tree rendering ───────────────────────────────────────────────
 
-    /// Render the L1 project tree as a compact string.
+    /// Render the L1 project tree as a compact string bounded by the map's token budget.
     pub fn render_tree(&self) -> String {
-        // Max files to render in the tree. Scales dynamically with context budget
-        // so small context windows (24k/40k) don't get blown out by 500 lines of tree.
-        let max_tree_lines = (self.budget / 400).clamp(50, 200);
+        self.render_tree_within(self.budget.max(512))
+    }
+
+    /// Render the L1 project tree within `max_tokens` measured tokens (dropping the
+    /// old hardcoded 200-line ceiling so large windows receive the full fitting tree).
+    pub fn render_tree_within(&self, max_tokens: usize) -> String {
+        use crate::token_count::estimate_content_tokens;
 
         let mut lines: Vec<String> = Vec::new();
         let mut sorted: Vec<_> = self.entries.values().collect();
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
         let total_files = sorted.len();
-        lines.push(format!(
+        let header = format!(
             "# Project tree ({} files, {}/{} tokens used)\n",
             total_files, self.total_tokens, self.budget,
-        ));
+        );
+        let mut used_tokens = estimate_content_tokens(&header).saturating_add(24);
+        lines.push(header);
 
         // Show loaded/skeleton files first (more relevant), then primary source
         // trees before docs/assets/benchmark artifacts so large repos don't hide
@@ -789,13 +795,6 @@ impl ContextMap {
         });
 
         for (shown, entry) in sorted.iter().enumerate() {
-            if shown >= max_tree_lines {
-                lines.push(format!(
-                    "\n  ... and {} more files (use directory_tree for full listing)",
-                    total_files - shown
-                ));
-                break;
-            }
             let level_marker = match entry.level {
                 ContextMode::Lite => "◆",
                 ContextMode::Full => "█",
@@ -807,13 +806,23 @@ impl ContextMap {
             } else {
                 format!("{}B", entry.file_size)
             };
-            lines.push(format!(
+            let row = format!(
                 "  {} {} ({}, ~{}tok)",
                 level_marker,
                 crate::safety::source_context::quote_untrusted_label(&entry.path.to_string_lossy()),
                 size_str,
                 entry.current_tokens
-            ));
+            );
+            let row_tokens = estimate_content_tokens(&row).saturating_add(1);
+            if shown > 0 && used_tokens.saturating_add(row_tokens) > max_tokens {
+                lines.push(format!(
+                    "\n  ... and {} more files (use directory_tree for full listing)",
+                    total_files - shown
+                ));
+                break;
+            }
+            used_tokens = used_tokens.saturating_add(row_tokens);
+            lines.push(row);
         }
 
         lines.push(String::new());

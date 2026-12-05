@@ -115,6 +115,16 @@ impl ChatStore {
 
     /// Save a chat with the given name
     pub fn save(&self, name: &str, messages: &[Message], model: &str) -> Result<ChatSaveStatus> {
+        self.save_with_encryption(name, messages, model, EncryptionManager::get())
+    }
+
+    pub(crate) fn save_with_encryption(
+        &self,
+        name: &str,
+        messages: &[Message],
+        model: &str,
+        encryption: Option<&EncryptionManager>,
+    ) -> Result<ChatSaveStatus> {
         if name.trim().is_empty() {
             anyhow::bail!("chat name must not be empty");
         }
@@ -143,7 +153,7 @@ impl ChatStore {
         // file that genuinely belongs to `name` (or does not exist) passes.
         if path.symlink_metadata().is_ok() {
             ensure_regular_chat_file(&path)?;
-            self.load(name).with_context(|| {
+            self.load_with_encryption(name, encryption).with_context(|| {
                 format!(
                     "refusing to overwrite chat file '{}' because it does not verify as session '{}'",
                     path.display(),
@@ -160,11 +170,8 @@ impl ChatStore {
         };
         let json = serde_json::to_string_pretty(&chat)?;
 
-        let (data, status) = if let Some(encryption) = EncryptionManager::get() {
-            (
-                encryption.encrypt(json.as_bytes())?,
-                ChatSaveStatus::Encrypted,
-            )
+        let (data, status) = if let Some(enc) = encryption {
+            (enc.encrypt(json.as_bytes())?, ChatSaveStatus::Encrypted)
         } else {
             // Never silently degrade to plaintext (AGENTS.md §3): the user
             // asked for keychain-backed encryption when initializing; if it
@@ -173,7 +180,7 @@ impl ChatStore {
                 "encryption unavailable — saving chat '{}' in plaintext",
                 name
             );
-            (json.into_bytes(), ChatSaveStatus::Plaintext)
+            (json.as_bytes().to_vec(), ChatSaveStatus::Plaintext)
         };
 
         // Atomic write: write to temp file then rename, preventing corruption
@@ -195,16 +202,28 @@ impl ChatStore {
         set_owner_only_file_permissions(&path)?;
         sync_chat_dir(&self.chats_dir)?;
 
+        if let Some(enc) = encryption {
+            verify_encrypted_chat_on_disk(&path, enc, json.as_bytes())?;
+        }
+
         Ok(status)
     }
 
     /// Load a saved chat by name
     pub fn load(&self, name: &str) -> Result<SavedChat> {
+        self.load_with_encryption(name, EncryptionManager::get())
+    }
+
+    pub(crate) fn load_with_encryption(
+        &self,
+        name: &str,
+        encryption: Option<&EncryptionManager>,
+    ) -> Result<SavedChat> {
         let path = self.chat_path(name);
         let data =
             read_regular_chat_file(&path).with_context(|| format!("Chat '{}' not found", name))?;
 
-        let json = if let Some(encryption) = EncryptionManager::get() {
+        let json = if let Some(encryption) = encryption {
             // Fail closed: if encryption is enabled and decryption fails, do NOT
             // silently fall back to reading the data as plain text.
             let plaintext = encryption.decrypt(&data).context(
@@ -438,6 +457,25 @@ fn read_regular_chat_file(path: &Path) -> Result<Vec<u8>> {
         );
     }
     Ok(data)
+}
+
+pub(crate) fn verify_encrypted_chat_on_disk(
+    path: &Path,
+    encryption: &EncryptionManager,
+    expected_plaintext: &[u8],
+) -> Result<()> {
+    let persisted = read_regular_chat_file(path)
+        .context("Failed to read back encrypted chat file after atomic write")?;
+    let decrypted = encryption
+        .decrypt(&persisted)
+        .context("Encrypted chat read-back decryption verification failed")?;
+    if decrypted.as_slice() != expected_plaintext {
+        anyhow::bail!(
+            "Encrypted chat read-back plaintext mismatch for {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {

@@ -304,6 +304,53 @@ impl Agent {
         self.last_no_action_prompt_hash = None;
     }
 
+    /// Verify and confirm a deferred [`crate::self_healing::RecoveryExecution`]
+    /// after the caller attempts to apply its effect (`compress_context`,
+    /// `switch_parsing_mode`, or peeked checkpoint restore).
+    #[cfg(feature = "resilience")]
+    pub(super) fn confirm_self_healing_outcome(
+        &self,
+        execution: &crate::self_healing::RecoveryExecution,
+        messages_before: usize,
+        tokens_before: usize,
+        native_fc_before: bool,
+        restored: bool,
+    ) -> bool {
+        let messages_after = self.messages.len();
+        let tokens_after = self.estimate_messages_tokens();
+        let requested_restore = execution.restored_checkpoint.is_some()
+            || execution.actions_executed.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "restore" | "restart" | "RestoreCheckpoint" | "Restart"
+                )
+            });
+        let requested_compress = execution
+            .actions_executed
+            .iter()
+            .any(|a| a == "compress_context");
+        let requested_switch = execution
+            .actions_executed
+            .iter()
+            .any(|a| a == "switch_parsing_mode");
+
+        let mut applied_ok = execution.success;
+        if requested_restore && !restored {
+            applied_ok = false;
+        }
+        if requested_compress && !(tokens_after < tokens_before || messages_after < messages_before)
+        {
+            applied_ok = false;
+        }
+        if requested_switch && (!native_fc_before || self.config.agent.native_function_calling) {
+            applied_ok = false;
+        }
+
+        self.self_healing
+            .confirm_recovery_outcome(execution, applied_ok);
+        applied_ok
+    }
+
     pub(super) fn missing_required_task_tools(&self) -> Vec<String> {
         let attempted_tools: std::collections::BTreeSet<String> = self
             .current_checkpoint

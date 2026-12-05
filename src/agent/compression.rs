@@ -7,7 +7,9 @@
 //! 3. **FullCompact** (nuclear option): Compresses entire conversation with file re-injection
 
 use crate::api::client::SideCall;
-use crate::api::types::{Message, MessageContent};
+use crate::api::types::Message;
+#[cfg(test)]
+use crate::api::types::MessageContent;
 use crate::api::ApiClient;
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -289,22 +291,6 @@ fn estimate_tokens(msg: &Message) -> usize {
     crate::token_count::estimate_message_tokens(msg)
 }
 
-fn truncate_chars_head_tail(s: &str, max_chars: usize) -> String {
-    let total_chars = s.chars().count();
-    if total_chars <= max_chars {
-        return s.to_string();
-    }
-    let head_chars = max_chars / 2;
-    let tail_chars = max_chars.saturating_sub(head_chars);
-    let head: String = s.chars().take(head_chars).collect();
-    let tail: String = s
-        .chars()
-        .skip(total_chars.saturating_sub(tail_chars))
-        .collect();
-    let omitted = total_chars.saturating_sub(head_chars + tail_chars);
-    format!("{head}\n...[{omitted} chars truncated by micro_compact]...\n{tail}")
-}
-
 /// MicroCompact: Fast local compression with no API call
 ///
 /// - Strips old tool outputs from conversation
@@ -312,18 +298,30 @@ fn truncate_chars_head_tail(s: &str, max_chars: usize) -> String {
 /// - Keeps last 10 message pairs minimum
 /// - Zero latency, runs synchronously
 pub fn micro_compact(messages: &mut Vec<Message>) -> CompressionMetrics {
+    micro_compact_with_budget(messages, None)
+}
+
+pub fn micro_compact_with_budget(
+    messages: &mut Vec<Message>,
+    max_context_tokens: Option<usize>,
+) -> CompressionMetrics {
     let start = std::time::Instant::now();
     let tokens_before = messages.iter().map(estimate_tokens).sum::<usize>();
     let messages_before = messages.len();
 
     if messages.len() <= 12 {
-        // Not enough messages to compress meaningfully
+        // Not enough messages to compress meaningfully; still enforce budget
+        // if an explicit `max_context_tokens` ceiling was requested.
+        if let Some(budget) = max_context_tokens {
+            super::result_compaction::trim_kept_tool_results_to_budget(messages, budget);
+        }
+        let tokens_after = messages.iter().map(estimate_tokens).sum::<usize>();
         return CompressionMetrics::new(
             CompressionMethod::Micro,
             tokens_before,
-            tokens_before,
+            tokens_after,
             messages_before,
-            messages_before,
+            messages.len(),
             start.elapsed().as_millis() as u64,
         );
     }
@@ -403,7 +401,8 @@ pub fn micro_compact(messages: &mut Vec<Message>) -> CompressionMetrics {
         compressed.push(Message::user(summary));
     }
 
-    // Add recent messages (with some cleaning)
+    // Add recent messages cleanly: leave kept tool bodies intact when the
+    // post-drop history fits `max_context_tokens` (`AGENTS.md` Rule 4).
     for (i, msg) in recent.iter().enumerate() {
         let mut cleaned = msg.clone();
 
@@ -414,29 +413,6 @@ pub fn micro_compact(messages: &mut Vec<Message>) -> CompressionMetrics {
             cleaned.reasoning_content = None;
         }
 
-        // For tool messages older than last 2, truncate content cleanly while
-        // preserving valid JSON structure for JSON tool payloads.
-        if msg.role == "tool" && !is_recent {
-            if let MessageContent::Text(text) = &msg.content {
-                let total_chars = text.chars().count();
-                if total_chars > 500 {
-                    let preview = truncate_chars_head_tail(text, 500);
-                    let compacted = if serde_json::from_str::<serde_json::Value>(text).is_ok() {
-                        serde_json::json!({
-                            super::result_compaction::COMPACTED_RESULT_KEY: "truncated",
-                            "preview": preview,
-                            "original_chars": total_chars,
-                            "note": "truncated by micro_compact",
-                        })
-                        .to_string()
-                    } else {
-                        preview
-                    };
-                    cleaned.content = MessageContent::Text(compacted);
-                }
-            }
-        }
-
         compressed.push(cleaned);
     }
 
@@ -445,7 +421,14 @@ pub fn micro_compact(messages: &mut Vec<Message>) -> CompressionMetrics {
     // `tool_calls` message whose results never landed — providers 400 on
     // both. Enforce the same tool-call pairing invariants as the hardened
     // compaction path so the post-compaction list is always API-valid.
-    let sanitized = super::Agent::apply_tool_call_pair_invariants(compressed);
+    let mut sanitized = super::Agent::apply_tool_call_pair_invariants(compressed);
+
+    // Only if the post-drop history still exceeds `max_context_tokens`, trim
+    // kept tool results by the measured excess with omitted-span and re-read
+    // instructions (`truncate_result`), rather than imposing a 500-char cap.
+    if let Some(budget) = max_context_tokens {
+        super::result_compaction::trim_kept_tool_results_to_budget(&mut sanitized, budget);
+    }
 
     let tokens_after = sanitized.iter().map(estimate_tokens).sum::<usize>();
     let messages_after = sanitized.len();
@@ -525,8 +508,11 @@ pub(crate) async fn auto_compact_cancelable(
     let max_ctx = client.config().context_length;
     let reserve = COMPACT_SUMMARY_MAX_TOKENS.min(max_ctx / 2) + 512;
     let summarizer_input_budget = max_ctx.saturating_sub(reserve).max(2_048);
-    let formatted_messages =
-        super::context::format_messages_for_summarizer(to_summarize, summarizer_input_budget);
+    let (formatted_messages, transcript_truncated) =
+        super::context::format_messages_for_summarizer_with_meta(
+            to_summarize,
+            summarizer_input_budget,
+        );
 
     let summary_content = format!(
         "Summarize the following conversation history concisely. \
@@ -579,11 +565,20 @@ pub(crate) async fn auto_compact_cancelable(
         }
     }
 
-    compressed.push(Message::user(format!(
-        "[AUTO-COMPACT SUMMARY — {} earlier messages]:\n{}",
-        to_summarize.len(),
-        summary
-    )));
+    let auto_header = if transcript_truncated {
+        format!(
+            "[AUTO-COMPACT SUMMARY — {} earlier messages (summarizer transcript truncated to fit budget)]:\n{}",
+            to_summarize.len(),
+            summary
+        )
+    } else {
+        format!(
+            "[AUTO-COMPACT SUMMARY — {} earlier messages]:\n{}",
+            to_summarize.len(),
+            summary
+        )
+    };
+    compressed.push(Message::user(auto_header));
 
     compressed.extend(recent_msgs);
 
@@ -689,8 +684,8 @@ async fn full_compact_with_safety_cancelable(
     let max_ctx = client.config().context_length;
     let reserve = COMPACT_SUMMARY_MAX_TOKENS.min(max_ctx / 2) + 512;
     let summarizer_input_budget = max_ctx.saturating_sub(reserve).max(2_048);
-    let formatted_conversation =
-        super::context::format_messages_for_summarizer(messages, summarizer_input_budget);
+    let (formatted_conversation, transcript_truncated) =
+        super::context::format_messages_for_summarizer_with_meta(messages, summarizer_input_budget);
 
     let summary_request = vec![
         Message::system("You are a comprehensive context summarizer. Preserve all critical information for continuing the task."),
@@ -740,10 +735,15 @@ async fn full_compact_with_safety_cancelable(
         }
     }
 
-    // 2. Full summary
+    // 2. Summary of the transcript the summarizer received (labeled honestly
+    // when that transcript had to be shrunk to fit `summarizer_input_budget`).
+    let summary_header = if transcript_truncated {
+        "[FULL-COMPACT — Summary of truncated conversation transcript (input shrunk to fit summarizer budget)]"
+    } else {
+        "[FULL-COMPACT — Summary of conversation transcript]"
+    };
     compressed.push(Message::user(format!(
-        "[FULL-COMPACT — Complete conversation summary]:\n{}\n\n[Recent files and context follow]",
-        summary
+        "{summary_header}:\n{summary}\n\n[Recent files and context follow]"
     )));
 
     // 3. Re-inject recently accessed files bounded to measured `target_budget`
@@ -757,17 +757,20 @@ async fn full_compact_with_safety_cancelable(
         let remaining_file_budget = target_budget.saturating_sub(base_tokens);
         let per_file_token_cap = (remaining_file_budget / recent_files.len().max(1)).max(64);
         let mut used_file_tokens = 0usize;
+        let mut skipped_for_budget: Vec<String> = Vec::new();
         let mut file_context = String::from("\n## Recently Accessed Files:\n");
         let validator = crate::safety::path_validator::PathValidator::new(
             safety,
             super::current_project_root(),
         );
         for path in recent_files {
-            if used_file_tokens >= remaining_file_budget {
-                break;
-            }
             let anchored = crate::tools::workspace_root::anchor(&path);
             if validator.validate(&anchored).is_err() {
+                continue;
+            }
+            if used_file_tokens >= remaining_file_budget {
+                skipped_for_budget
+                    .push(crate::safety::source_context::quote_untrusted_label(&path));
                 continue;
             }
             if let Ok(content) = crate::tools::file::read_to_string_capped_async(
@@ -787,7 +790,9 @@ async fn full_compact_with_safety_cancelable(
                 let file_cap =
                     per_file_token_cap.min(remaining_file_budget.saturating_sub(used_file_tokens));
                 if file_cap < 32 {
-                    break;
+                    skipped_for_budget
+                        .push(crate::safety::source_context::quote_untrusted_label(&path));
+                    continue;
                 }
                 let truncated = super::context::shrink_text_head_tail_to_tokens(&content, file_cap);
                 let section = format!(
@@ -812,6 +817,13 @@ async fn full_compact_with_safety_cancelable(
                     crate::safety::source_context::quote_untrusted_label(&path)
                 ));
             }
+        }
+        if !skipped_for_budget.is_empty() {
+            file_context.push_str(&format!(
+                "\n[Omitted {} recent file(s) due to {remaining_file_budget}-token budget: {}]\n",
+                skipped_for_budget.len(),
+                skipped_for_budget.join(", ")
+            ));
         }
         if file_context != "\n## Recently Accessed Files:\n" {
             compressed.push(Message::user(file_context));
@@ -879,6 +891,17 @@ impl CompressionOrchestrator {
     /// Run MicroCompact (synchronous, no API call)
     pub fn run_micro(&mut self, messages: &mut Vec<Message>) -> CompressionMetrics {
         let metrics = micro_compact(messages);
+        self.metrics_history.push(metrics.clone());
+        metrics
+    }
+
+    /// Run MicroCompact bounded to `max_context_tokens`
+    pub fn run_micro_with_budget(
+        &mut self,
+        messages: &mut Vec<Message>,
+        max_context_tokens: usize,
+    ) -> CompressionMetrics {
+        let metrics = micro_compact_with_budget(messages, Some(max_context_tokens));
         self.metrics_history.push(metrics.clone());
         metrics
     }
@@ -957,8 +980,12 @@ impl CompressionOrchestrator {
         max_context_tokens: usize,
         safety: &crate::config::SafetyConfig,
     ) -> Result<CompressionMetrics> {
-        // Leave headroom after nuclear compaction by targeting half of `max_context_tokens`.
-        let target_budget = (max_context_tokens / 2).max(1_024);
+        // Re-inject recent files into the measured context window (`AGENTS.md`
+        // Rule 4), leaving 1,024 tokens of turn-framing headroom rather than
+        // discarding half the window.
+        let target_budget = max_context_tokens
+            .saturating_sub(1_024)
+            .max(max_context_tokens.min(1_024));
         let metrics = full_compact_with_safety_cancelable(
             client,
             cancel,
@@ -995,7 +1022,7 @@ impl CompressionOrchestrator {
             }
             Err(e) => {
                 warn!("AutoCompact failed, falling back to MicroCompact: {}", e);
-                let metrics = self.run_micro(messages);
+                let metrics = self.run_micro_with_budget(messages, context_window);
                 info!("MicroCompact fallback: {}", metrics.summary());
                 Some(metrics)
             }

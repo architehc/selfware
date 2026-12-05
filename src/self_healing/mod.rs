@@ -34,7 +34,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 mod executor;
 pub mod recovery_tree;
 
-pub use executor::{ExecutorStats, ExecutorSummary, RecoveryExecution, RecoveryExecutor};
+pub use executor::{
+    ActionOutcome, CacheClearHandler, ExecutorStats, ExecutorSummary, FallbackHandler,
+    RecoveryExecution, RecoveryExecutor,
+};
 pub use recovery_tree::{
     classify, ContextOverflowCompress, CredentialReload, FailureKind, FailureSignal,
     LocalEndpointFallback, RateLimitBackoff, RecoveryContext, RecoveryDirective, RecoveryTree,
@@ -301,20 +304,27 @@ impl ErrorLearner {
 
     /// Record recovery result
     pub fn record_recovery(&self, pattern_id: &str, strategy: &str, success: bool) {
-        let mut history = self.recovery_history.write();
-        let results = history.entry(pattern_id.to_string()).or_default();
-        results.push(RecoveryResult {
-            strategy: strategy.to_string(),
-            success,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        });
+        {
+            let mut history = self.recovery_history.write();
+            let results = history.entry(pattern_id.to_string()).or_default();
+            results.push(RecoveryResult {
+                strategy: strategy.to_string(),
+                success,
+                timestamp: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            });
 
-        // Keep only recent results
-        while results.len() > 100 {
-            results.remove(0);
+            // Keep only recent results
+            while results.len() > 100 {
+                results.remove(0);
+            }
+        }
+
+        let best = self.find_best_recovery(pattern_id);
+        if let Some(pattern) = self.patterns.write().get_mut(pattern_id) {
+            pattern.recommended_recovery = best;
         }
     }
 
@@ -1321,18 +1331,20 @@ impl SelfHealingEngine {
             .unwrap_or_else(|| error_class.default_strategy());
 
         // Execute recovery with pattern tracking for exponential backoff
-        let execution = self
+        let mut execution = self
             .executor
             .execute_for_pattern(&strategy, &self.state, &pattern_key)
             .await;
 
         if execution.success {
-            // Record successful outcome for learning
-            self.learner
-                .record_recovery(&pattern_key, &strategy.name, true);
-
-            // Record healthy recovery in predictor
-            self.predictor.record("self_healing", true, None, 0);
+            if execution.deferred_to_caller {
+                execution.pending_pattern_key = Some(pattern_key.clone());
+            } else {
+                // Record successful outcome for learning only when executor applied it directly
+                self.learner
+                    .record_recovery(&pattern_key, &strategy.name, true);
+                self.predictor.record("self_healing", true, None, 0);
+            }
 
             // Only reset retry backoff state when a non-Retry recovery action
             // (e.g. RestoreCheckpoint, Restart, Fallback, ResetState) succeeded.
@@ -1357,23 +1369,27 @@ impl SelfHealingEngine {
         // Escalate: try the next strategy in the chain
         if let Some(escalation) = error_class.escalation_strategy() {
             let escalation_key = format!("{}_escalated", pattern_key);
-            let escalated_execution = self
+            let mut escalated_execution = self
                 .executor
                 .execute_for_pattern(&escalation, &self.state, &escalation_key)
                 .await;
-
-            self.learner.record_recovery(
-                &pattern_key,
-                &escalation.name,
-                escalated_execution.success,
-            );
 
             if escalated_execution.success {
                 // Reset backoff for both the primary and escalated patterns
                 // so subsequent failures start from a clean slate.
                 self.executor.reset_retry_state(&pattern_key);
                 self.executor.reset_retry_state(&escalation_key);
+
+                if escalated_execution.deferred_to_caller {
+                    escalated_execution.pending_pattern_key = Some(pattern_key);
+                } else {
+                    self.learner
+                        .record_recovery(&pattern_key, &escalation.name, true);
+                    self.predictor.record("self_healing", true, None, 0);
+                }
             } else {
+                self.learner
+                    .record_recovery(&pattern_key, &escalation.name, false);
                 self.predictor.record("self_healing", false, None, 1);
             }
 
@@ -1383,6 +1399,32 @@ impl SelfHealingEngine {
         // No escalation available
         self.predictor.record("self_healing", false, None, 1);
         Some(execution)
+    }
+
+    /// Confirm the real caller-side outcome of a deferred [`RecoveryExecution`].
+    ///
+    /// Records `learner` recovery outcome, `predictor` health sample, executor
+    /// success/failure counters, and `restores_performed` ONLY after the caller
+    /// applies and verifies the deferred action (e.g. context actually compressed,
+    /// parsing mode actually changed, or checkpoint `messages` deserialized).
+    pub fn confirm_recovery_outcome(&self, execution: &RecoveryExecution, applied_ok: bool) {
+        if !execution.deferred_to_caller {
+            return;
+        }
+        self.executor.record_confirmed_outcome(applied_ok);
+        if applied_ok && execution.restored_checkpoint.is_some() {
+            self.state.record_restore();
+        }
+        if let Some(ref pattern_key) = execution.pending_pattern_key {
+            self.learner
+                .record_recovery(pattern_key, &execution.strategy, applied_ok);
+        }
+        self.predictor.record(
+            "self_healing",
+            applied_ok,
+            None,
+            if applied_ok { 0 } else { 1 },
+        );
     }
 
     /// Checkpoint current state
@@ -1435,6 +1477,14 @@ impl SelfHealingEngine {
         F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
     {
         self.executor.set_fallback_handler(handler);
+    }
+
+    /// Register a real cache-eviction callback for [`RecoveryAction::ClearCache`].
+    pub fn set_cache_clear_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str) -> Result<usize, String> + Send + Sync + 'static,
+    {
+        self.executor.set_cache_clear_handler(handler);
     }
 
     /// Get comprehensive summary

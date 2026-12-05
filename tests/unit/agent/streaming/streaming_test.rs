@@ -922,3 +922,69 @@ fn display_filter_suppresses_functiongemma_thought_python_tag_and_mistral_tool_c
     let mistral = "Now:[TOOL_CALLS][{\"name\":\"git_status\",\"arguments\":{}}][/TOOL_CALLS]done";
     assert_shown_for_every_chunking(mistral, "Now:done");
 }
+
+#[tokio::test]
+async fn chat_streaming_fails_on_prompt_floor_violation_even_without_meta_out() {
+    use crate::errors::ApiError;
+    use crate::testing::mock_api::MockLlmServer;
+
+    let server = MockLlmServer::builder()
+        .with_default_response(crate::testing::mock_api::MockResponse::Text(
+            "shrunk prompt reply".to_string(),
+        ))
+        .with_usage(40, 8, 48)
+        .build()
+        .await;
+    let mut config = crate::config::Config {
+        endpoint: format!("{}/v1", server.url()),
+        context_length: 65_536,
+        max_tokens: 4_096,
+        ..Default::default()
+    };
+    config.cache.enabled = false;
+    let agent = Agent::new(config).await.unwrap();
+    let large_messages = vec![Message::user(
+        (0..1200)
+            .map(|i| format!("context_chunk_{i} "))
+            .collect::<String>(),
+    )];
+
+    // 1. Fails with PromptFloorViolation even when meta_out is None.
+    let err_no_meta = agent
+        .chat_streaming(large_messages.clone(), None, ThinkingMode::Disabled, None)
+        .await
+        .expect_err("chat_streaming must reject prompt-floor collapse when meta_out is None");
+    assert!(
+        matches!(
+            err_no_meta.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 40,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation when meta_out is None, got: {err_no_meta:?}"
+    );
+
+    // 2. Retains telemetry in meta_out on failure when meta_out is Some.
+    let mut meta = crate::api::types::ChatMetadata::default();
+    let err_with_meta = agent
+        .chat_streaming(
+            large_messages,
+            None,
+            ThinkingMode::Disabled,
+            Some(&mut meta),
+        )
+        .await
+        .expect_err("chat_streaming must reject prompt-floor collapse when meta_out is Some");
+    assert!(matches!(
+        err_with_meta.downcast_ref::<ApiError>(),
+        Some(ApiError::PromptFloorViolation {
+            effective_prompt_tokens: 40,
+            ..
+        })
+    ));
+    assert_eq!(meta.prompt_floor_verified, Some(false));
+    assert_eq!(meta.prompt_tokens, Some(40));
+
+    server.stop().await;
+}

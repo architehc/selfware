@@ -318,13 +318,29 @@ impl Tool for SubagentTool {
                     .filter(|s| !s.is_empty());
 
                 let effective_root = if let Some(raw_path) = workspace_override {
+                    if crate::safety::source_context::path_contains_private_discovery_state(
+                        Path::new(raw_path),
+                    ) {
+                        anyhow::bail!(
+                            "Subagent workspace path '{}' targets a forbidden private discovery directory",
+                            raw_path
+                        );
+                    }
                     let checker =
                         SafetyChecker::with_working_dir(&self.config.safety, base_root.path());
-                    checker.check_path(raw_path)?;
+                    checker.check_path_for_write(raw_path)?;
                     let resolved = base_root.resolve(Path::new(raw_path));
-                    checker.check_path(&resolved.to_string_lossy())?;
+                    if crate::safety::source_context::path_contains_private_discovery_state(
+                        &resolved,
+                    ) {
+                        anyhow::bail!(
+                            "Subagent workspace path '{}' resolves into a forbidden private discovery directory",
+                            resolved.display()
+                        );
+                    }
+                    checker.check_path_for_write(&resolved.to_string_lossy())?;
                     let resolved_probe = resolved.join("__subagent_workspace_probe__");
-                    checker.check_path(&resolved_probe.to_string_lossy())?;
+                    checker.check_path_for_write(&resolved_probe.to_string_lossy())?;
                     if !resolved.is_dir() {
                         anyhow::bail!(
                             "Subagent workspace path '{}' is not an existing directory",
@@ -343,9 +359,17 @@ impl Tool for SubagentTool {
                             canonical.display()
                         );
                     }
-                    checker.check_path(&canonical.to_string_lossy())?;
+                    if crate::safety::source_context::path_contains_private_discovery_state(
+                        &canonical,
+                    ) {
+                        anyhow::bail!(
+                            "Subagent workspace path '{}' canonicalizes into a forbidden private discovery directory",
+                            canonical.display()
+                        );
+                    }
+                    checker.check_path_for_write(&canonical.to_string_lossy())?;
                     let canonical_probe = canonical.join("__subagent_workspace_probe__");
-                    checker.check_path(&canonical_probe.to_string_lossy())?;
+                    checker.check_path_for_write(&canonical_probe.to_string_lossy())?;
                     WorkspaceRoot::fixed(canonical)
                 } else {
                     base_root

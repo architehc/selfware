@@ -78,15 +78,19 @@ pub(crate) async fn build_activation_plan(
     );
 
     let mut warnings = Vec::new();
+    let mut omitted_warnings = 0usize;
+    let mut post_census_skips = 0usize;
     if query_rewritten {
         push_warning(
             &mut warnings,
+            &mut omitted_warnings,
             "activation localization query exceeded bounded query limits and was rewritten; ranking covers only the bounded query subset".to_string(),
         );
     }
     if census.truncated {
         push_warning(
             &mut warnings,
+            &mut omitted_warnings,
             format!(
                 "activation census stopped at a configured resource ceiling after admitting {} file(s) and reading {} bytes; graph suggestions remain confined to the admitted census",
                 census.files.len(), census.scanned_bytes
@@ -96,6 +100,7 @@ pub(crate) async fn build_activation_plan(
     if census.walk_errors > 0 || census.read_errors > 0 {
         push_warning(
             &mut warnings,
+            &mut omitted_warnings,
             format!(
                 "activation census was incomplete after {} walk error(s) and {} checked-read error(s); omitted source is not covered by this run",
                 census.walk_errors, census.read_errors
@@ -105,6 +110,7 @@ pub(crate) async fn build_activation_plan(
     if census.ranking_truncated {
         push_warning(
             &mut warnings,
+            &mut omitted_warnings,
             "activation ranking reached its measured token ceiling; selected artifacts cover only completely ranked census entries".to_string(),
         );
     }
@@ -114,8 +120,10 @@ pub(crate) async fn build_activation_plan(
             break;
         }
         if let Err(error) = validate_relative_artifact_path(&candidate.path) {
+            post_census_skips = post_census_skips.saturating_add(1);
             push_warning(
                 &mut warnings,
+                &mut omitted_warnings,
                 format!("skipped {}: {error}", candidate.path),
             );
             continue;
@@ -130,16 +138,20 @@ pub(crate) async fn build_activation_plan(
         let (content, bytes) = match read {
             Ok(value) => value,
             Err(error) => {
+                post_census_skips = post_census_skips.saturating_add(1);
                 push_warning(
                     &mut warnings,
+                    &mut omitted_warnings,
                     format!("skipped {}: {}", candidate.path, safe_error(&error, &root)),
                 );
                 continue;
             }
         };
         if std::str::from_utf8(&bytes).is_err() {
+            post_census_skips = post_census_skips.saturating_add(1);
             push_warning(
                 &mut warnings,
+                &mut omitted_warnings,
                 format!("skipped {}: source is not valid UTF-8", candidate.path),
             );
             continue;
@@ -186,7 +198,8 @@ pub(crate) async fn build_activation_plan(
     let working_set_sha256 = working_set_digest(&assignments);
     let repository_id = sha256(root.to_string_lossy().as_bytes());
     let task_sha256 = sha256(task.as_bytes());
-    let activation_census_complete = census.census_complete();
+    let activation_census_complete =
+        census.census_complete() && omitted_warnings == 0 && post_census_skips == 0;
     let selection_mode = match &graph.status {
         GraphStatus::Loaded { .. } => "trusted_census_plus_frozen_graph",
         GraphStatus::Missing => "trusted_census_graph_missing",
@@ -436,7 +449,7 @@ async fn recomputed_localization_census(
     .context("artifact localization census task panicked")?
 }
 
-async fn load_advisory_graph(root: &Path, safety: &SafetyConfig) -> AdvisoryGraph {
+async fn load_advisory_graph(root: &Path, _safety: &SafetyConfig) -> AdvisoryGraph {
     let path = crate::evolve::graph_cache::graph_path(root);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -458,15 +471,8 @@ async fn load_advisory_graph(root: &Path, safety: &SafetyConfig) -> AdvisoryGrap
         }
         Ok(_) => {}
     }
-    let bytes = match super::safe_read::read_relative_regular(
-        root,
-        Path::new(".selfware/evolve-graph.yaml"),
-        safety,
-        MAX_GRAPH_BYTES,
-    )
-    .await
-    {
-        Ok((_text, bytes)) => bytes,
+    let bytes = match read_advisory_graph_bytes(root).await {
+        Ok(bytes) => bytes,
         Err(error) => {
             return AdvisoryGraph {
                 status: GraphStatus::Rejected {
@@ -963,20 +969,99 @@ pub(crate) async fn binding_changes(
     changes
 }
 
-async fn current_graph_digest(root: &Path, safety: &SafetyConfig) -> Option<String> {
+async fn current_graph_digest(root: &Path, _safety: &SafetyConfig) -> Option<String> {
     let path = crate::evolve::graph_cache::graph_path(root);
     if std::fs::symlink_metadata(&path).is_err() {
         return None;
     }
-    super::safe_read::read_relative_regular(
-        root,
-        Path::new(".selfware/evolve-graph.yaml"),
-        safety,
-        MAX_GRAPH_BYTES,
-    )
-    .await
-    .ok()
-    .map(|(_text, bytes)| sha256(&bytes))
+    read_advisory_graph_bytes(root)
+        .await
+        .ok()
+        .map(|bytes| sha256(&bytes))
+}
+
+async fn read_advisory_graph_bytes(root: &Path) -> Result<Vec<u8>> {
+    let root = root.to_path_buf();
+    crate::tools::workspace_root::spawn_blocking(move || read_advisory_graph_bytes_sync(&root))
+        .await
+        .context("advisory graph read task panicked")?
+}
+
+#[cfg(unix)]
+fn read_advisory_graph_bytes_sync(root: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let meta = std::fs::symlink_metadata(root)
+        .with_context(|| format!("cannot pin artifact harness root: {}", root.display()))?;
+    anyhow::ensure!(!meta.file_type().is_symlink(), "root is a symlink");
+    let expected = std::fs::canonicalize(root)?;
+    let root_dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
+    let real_root = crate::safety::path_validator::fd_real_path(&root_dir, &expected)?;
+    anyhow::ensure!(real_root == expected, "root changed during open");
+    let root_dev = root_dir.metadata()?.dev();
+
+    let openat_step =
+        |parent: &std::fs::File, name: &str, directory: bool| -> Result<std::fs::File> {
+            let c_name = std::ffi::CString::new(std::ffi::OsStr::new(name).as_bytes())?;
+            let flags = libc::O_RDONLY
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | if directory {
+                    libc::O_DIRECTORY
+                } else {
+                    libc::O_NONBLOCK
+                };
+            let fd = unsafe { libc::openat(parent.as_raw_fd(), c_name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        };
+
+    let dot_selfware = openat_step(&root_dir, ".selfware", true)?;
+    anyhow::ensure!(
+        dot_selfware.metadata()?.dev() == root_dev,
+        "graph directory crossed device"
+    );
+    let mut file = openat_step(&dot_selfware, "evolve-graph.yaml", false)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.dev() == root_dev, "graph file crossed device");
+    anyhow::ensure!(metadata.is_file(), "graph entry is not a regular file");
+    anyhow::ensure!(metadata.nlink() == 1, "graph file has multiple hard links");
+    unsafe {
+        let fd = file.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags != -1 {
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    let lexical = expected.join(".selfware/evolve-graph.yaml");
+    let real = crate::safety::path_validator::fd_real_path(&file, &lexical)?;
+    anyhow::ensure!(
+        real.starts_with(&real_root) && real != real_root,
+        "graph file resolved outside root"
+    );
+    anyhow::ensure!(metadata.len() <= MAX_GRAPH_BYTES, "graph file exceeds cap");
+    let mut bytes = Vec::with_capacity(metadata.len().min(MAX_GRAPH_BYTES) as usize);
+    file.by_ref()
+        .take(MAX_GRAPH_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_GRAPH_BYTES,
+        "graph file grew beyond cap"
+    );
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_advisory_graph_bytes_sync(_root: &Path) -> Result<Vec<u8>> {
+    anyhow::bail!("advisory graph secure component-relative reads are unavailable on this platform")
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -1011,9 +1096,28 @@ fn display_safe(value: &str) -> String {
         .collect()
 }
 
-fn push_warning(warnings: &mut Vec<String>, warning: String) {
-    if warnings.len() < 20 {
+const MAX_ACTIVATION_WARNINGS: usize = 20;
+
+fn push_warning(warnings: &mut Vec<String>, omitted_warnings: &mut usize, warning: String) {
+    if *omitted_warnings == 0 && warnings.len() < MAX_ACTIVATION_WARNINGS {
         warnings.push(warning);
+    } else if *omitted_warnings == 0 {
+        // Reserve the final slot for a non-droppable summary warning so callers
+        // never silently lose post-census skip notices past the 20-warning cap.
+        warnings.pop();
+        *omitted_warnings = 2;
+        warnings.push(format!(
+            "... and {} additional activation warnings omitted",
+            *omitted_warnings
+        ));
+    } else {
+        *omitted_warnings = omitted_warnings.saturating_add(1);
+        if let Some(last) = warnings.last_mut() {
+            *last = format!(
+                "... and {} additional activation warnings omitted",
+                *omitted_warnings
+            );
+        }
     }
 }
 

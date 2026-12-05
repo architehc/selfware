@@ -3621,3 +3621,35 @@ fn verify_with_key_does_not_leak_expected_hmac_and_caps_key_read() {
     };
     assert!(malformed.verify_with_key_path(&key_path).is_err());
 }
+
+#[test]
+fn hmac_key_persistence_verifies_durable_read_back_and_rejects_mismatch_or_symlink() {
+    let dir = tempdir().unwrap();
+    let key_path = dir.path().join("verified_hmac.key");
+
+    let key = CheckpointEnvelope::load_or_create_hmac_key_at(&key_path).unwrap();
+    CheckpointEnvelope::verify_persisted_hmac_key(&key_path, &key)
+        .expect("matching 32-byte key on disk must pass read-back check");
+
+    let mut wrong_key = key;
+    wrong_key[0] ^= 0xFF;
+    let mismatch = CheckpointEnvelope::verify_persisted_hmac_key(&key_path, &wrong_key)
+        .expect_err("mismatched on-disk HMAC key bytes must fail closed")
+        .to_string();
+    assert!(
+        mismatch.contains("read-back verification failed"),
+        "expected read-back failure message, got: {mismatch}"
+    );
+
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("symlink_hmac.key");
+        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+        let symlink_err = CheckpointEnvelope::verify_persisted_hmac_key(&link_path, &key)
+            .expect_err("O_NOFOLLOW read-back check must reject symlinked key path");
+        assert!(
+            format!("{symlink_err:#}").contains("symlink"),
+            "expected symlink refusal, got: {symlink_err:#}"
+        );
+    }
+}

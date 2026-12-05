@@ -268,10 +268,7 @@ fn loc(line: u32) -> crate::lsp::client::Location {
 fn test_references_empty_while_indexing_is_incomplete_not_ok() {
     // 0 references while the server is still indexing is NOT a confirmed
     // zero: it must not be reported as a plain `ok, count 0`.
-    let outcome = LspQueryOutcome::<Vec<crate::lsp::client::Location>> {
-        value: vec![],
-        still_indexing: true,
-    };
+    let outcome = LspQueryOutcome::<Vec<crate::lsp::client::Location>>::new(vec![], true);
     let r = list_response("references", &outcome, None);
     assert_eq!(r["status"], "incomplete", "{r}");
     assert_eq!(r["server_indexing"], true);
@@ -284,20 +281,14 @@ fn test_references_empty_while_indexing_is_incomplete_not_ok() {
 
 #[test]
 fn test_definition_empty_while_indexing_is_incomplete_not_not_found() {
-    let outcome = LspQueryOutcome::<Vec<crate::lsp::client::Location>> {
-        value: vec![],
-        still_indexing: true,
-    };
+    let outcome = LspQueryOutcome::<Vec<crate::lsp::client::Location>>::new(vec![], true);
     let r = list_response("definitions", &outcome, Some("No definition found"));
     assert_eq!(r["status"], "incomplete", "{r}");
 }
 
 #[test]
 fn test_list_response_after_indexing_is_confirmed() {
-    let done_empty = LspQueryOutcome::<Vec<crate::lsp::client::Location>> {
-        value: vec![],
-        still_indexing: false,
-    };
+    let done_empty = LspQueryOutcome::<Vec<crate::lsp::client::Location>>::new(vec![], false);
     // References: a confirmed zero stays `ok, count 0`.
     let r = list_response("references", &done_empty, None);
     assert_eq!(r["status"], "ok");
@@ -308,10 +299,7 @@ fn test_list_response_after_indexing_is_confirmed() {
     assert_eq!(r["status"], "not_found");
     assert_eq!(r["message"], "No definition found");
 
-    let found = LspQueryOutcome {
-        value: vec![loc(3), loc(9)],
-        still_indexing: false,
-    };
+    let found = LspQueryOutcome::new(vec![loc(3), loc(9)], false);
     let r = list_response("references", &found, None);
     assert_eq!(r["status"], "ok");
     assert_eq!(r["count"], 2);
@@ -320,10 +308,7 @@ fn test_list_response_after_indexing_is_confirmed() {
 
 #[test]
 fn test_list_response_nonempty_while_indexing_flags_partial() {
-    let partial = LspQueryOutcome {
-        value: vec![loc(1)],
-        still_indexing: true,
-    };
+    let partial = LspQueryOutcome::new(vec![loc(1)], true);
     let r = list_response("references", &partial, None);
     assert_eq!(r["status"], "ok");
     assert_eq!(r["count"], 1);
@@ -332,21 +317,63 @@ fn test_list_response_nonempty_while_indexing_flags_partial() {
 }
 
 #[test]
+fn test_list_response_unverified_open_empty_is_incomplete_not_ok() {
+    let mut unverified_refs =
+        LspQueryOutcome::<Vec<crate::lsp::client::Location>>::new(vec![], false);
+    unverified_refs.unverified_open = true;
+    let r = list_response("references", &unverified_refs, None);
+    assert_eq!(r["status"], "incomplete", "{r}");
+    assert_eq!(r["unverified_open"], true);
+    assert_eq!(r["count"], 0);
+    assert!(
+        r["message"]
+            .as_str()
+            .unwrap()
+            .contains("NOT a confirmed absence"),
+        "{r}"
+    );
+
+    let mut unverified_syms =
+        LspQueryOutcome::<Vec<crate::lsp::client::SymbolInfo>>::new(vec![], false);
+    unverified_syms.unverified_open = true;
+    let s = list_response("symbols", &unverified_syms, None);
+    assert_eq!(s["status"], "incomplete", "{s}");
+    assert_eq!(s["unverified_open"], true);
+    assert_eq!(s["count"], 0);
+}
+
+#[test]
+fn test_workspace_symbols_truncated_reports_partial_and_total_matches() {
+    let syms = (0..100)
+        .map(|i| crate::lsp::client::SymbolInfo {
+            name: format!("sym_{i}"),
+            kind: "function".to_string(),
+            line: i,
+            column: 0,
+        })
+        .collect::<Vec<_>>();
+    let outcome = LspQueryOutcome {
+        value: syms,
+        still_indexing: false,
+        truncated: true,
+        total_matches: Some(142),
+        unverified_open: false,
+    };
+    let r = list_response("symbols", &outcome, Some("No workspace symbols matched"));
+    assert_eq!(r["status"], "partial", "{r}");
+    assert_eq!(r["truncated"], true);
+    assert_eq!(r["count"], 100);
+    assert_eq!(r["total_matches"], 142);
+    assert!(r["note"].as_str().unwrap().contains("truncated"), "{r}");
+}
+
+#[test]
 fn test_hover_response_indexing_honesty() {
-    let r = hover_response(&LspQueryOutcome {
-        value: None,
-        still_indexing: true,
-    });
+    let r = hover_response(&LspQueryOutcome::new(None, true));
     assert_eq!(r["status"], "incomplete");
-    let r = hover_response(&LspQueryOutcome {
-        value: None,
-        still_indexing: false,
-    });
+    let r = hover_response(&LspQueryOutcome::new(None, false));
     assert_eq!(r["status"], "not_found");
-    let r = hover_response(&LspQueryOutcome {
-        value: Some("fn f()".to_string()),
-        still_indexing: false,
-    });
+    let r = hover_response(&LspQueryOutcome::new(Some("fn f()".to_string()), false));
     assert_eq!(r["status"], "ok");
     assert_eq!(r["hover"], "fn f()");
 }

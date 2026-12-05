@@ -1798,16 +1798,32 @@ pub(crate) fn tool_result_output_is_complete(result: &str) -> bool {
         return false;
     };
     map.iter().all(|(key, value)| {
+        if matches!(
+            key.as_str(),
+            "truncated"
+                | "capture_truncated"
+                | "stdout_truncated"
+                | "stderr_truncated"
+                | "stdout_capture_truncated"
+                | "stderr_capture_truncated"
+        ) && value.as_bool() == Some(true)
+        {
+            return false;
+        }
         if key.ends_with("pagination") {
             let has_more = value
                 .get("has_more")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true);
+            let capture_truncated = value
+                .get("capture_truncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let offset = value
                 .get("offset")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
-            return !has_more && offset == 0;
+            return !has_more && !capture_truncated && offset == 0;
         }
         match value.as_str() {
             Some(text) => !text.contains("[output truncated"),

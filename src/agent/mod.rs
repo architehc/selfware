@@ -1644,6 +1644,9 @@ pub struct Agent {
     /// Set when `with_task_control` explicitly injected a shared `TaskControl`
     /// so `with_cancel_token` does not overwrite it.
     task_control_explicit: bool,
+    /// True when running inside a background `RunSupervisor` task with no direct
+    /// terminal owner (must never block on `stdin` or interactive prompts).
+    supervised_background: bool,
 }
 
 fn compact_verification_rule(pt: ProjectType) -> &'static str {
@@ -2070,9 +2073,15 @@ impl Agent {
         let esc_paused = Arc::new(AtomicBool::new(false));
         let esc_pause_ack = Arc::new(AtomicBool::new(false));
         let task_control = crate::lifecycle::control::TaskControl::new(Arc::clone(&cancelled));
+        if config.yolo.sandbox {
+            task_control.set_sandbox_enabled(true);
+        }
+        if let Some(ref image) = config.yolo.sandbox_image {
+            crate::tools::shell_exec::set_container_sandbox_image(Some(image.clone()));
+        }
         tools.register_deferred(
             crate::tools::clarify::ClarificationTool::with_interactive_controls(
-                config.ui.allow_clarification,
+                Self::effective_allow_clarification_for(&config, false),
                 3,
                 Arc::clone(&esc_paused),
                 Arc::clone(&esc_pause_ack),
@@ -2102,6 +2111,7 @@ impl Agent {
                 max_hours: config.yolo.max_hours,
                 allow_git_push: config.yolo.allow_git_push,
                 allow_destructive_shell: config.yolo.allow_destructive_shell,
+                allow_sandbox_destructive: config.yolo.sandbox,
                 audit_log_path: config.yolo.audit_log_path.clone(),
                 status_interval: config.yolo.status_interval,
                 // Extend the file-op deny-globs to shell_exec command strings so
@@ -2310,12 +2320,17 @@ impl Agent {
         let permission_store =
             crate::safety::permissions::PermissionStore::from_config(&config.safety.permissions);
 
-        // Initialize session encryption from OS keychain (if available)
-        if let Ok(Some(password)) =
-            crate::session::encryption::EncryptionManager::load_from_keychain()
-        {
-            let _ = crate::session::encryption::EncryptionManager::init(&password);
-        }
+        // Initialize session encryption from OS keychain once per process (if available)
+        static KEYCHAIN_INIT_ONCE: std::sync::Once = std::sync::Once::new();
+        KEYCHAIN_INIT_ONCE.call_once(|| {
+            if crate::session::encryption::EncryptionManager::get().is_none() {
+                if let Ok(Some(password)) =
+                    crate::session::encryption::EncryptionManager::load_from_keychain()
+                {
+                    let _ = crate::session::encryption::EncryptionManager::init(&password);
+                }
+            }
+        });
 
         info!("Agent initialized with cognitive state, verification gate, and error analyzer");
 
@@ -2589,6 +2604,7 @@ impl Agent {
             role_system_prompt: None,
             delegated_mutating_calls: 0,
             task_control_explicit: false,
+            supervised_background: false,
         };
         agent.rebind_subagent_tool();
 
@@ -2967,9 +2983,16 @@ impl Agent {
                     "Recovery tree compressing context to ~{} tokens",
                     target_tokens
                 );
-                self.compress_to_structured_summary(*target_tokens);
-                info!("Context compression applied — caller should retry");
-                Ok(true)
+                if self.compress_to_structured_summary(*target_tokens) {
+                    info!("Context compression applied — caller should retry");
+                    Ok(true)
+                } else {
+                    warn!(
+                        "Context compression skipped — history already within {} tokens or too few messages to drop",
+                        target_tokens
+                    );
+                    Ok(false)
+                }
             }
             RecoveryDirective::ReloadCredentials => {
                 tracing::info!("Recovery tree reloading API credentials");
@@ -3561,6 +3584,7 @@ impl Agent {
             self.yolo_manager.disable();
         }
         self.rebind_subagent_tool();
+        self.rebind_clarification_tool();
     }
 
     /// Cycle to next execution mode (Shift+Tab): normal → auto-edit → yolo → daemon → normal
@@ -4024,16 +4048,7 @@ impl Agent {
         self.cancelled = cancel;
         self.compressor
             .set_cancel_token(Arc::clone(&self.cancelled));
-        self.tools.register_deferred(
-            crate::tools::clarify::ClarificationTool::with_interactive_controls(
-                self.config.ui.allow_clarification,
-                3,
-                Arc::clone(&self.esc_paused),
-                Arc::clone(&self.esc_pause_ack),
-                Arc::clone(&self.cancelled),
-                self.task_control.clone(),
-            ),
-        );
+        self.rebind_clarification_tool();
         self
     }
 
@@ -4048,9 +4063,162 @@ impl Agent {
         self.task_control_explicit = true;
         self.compressor
             .set_cancel_token(Arc::clone(&self.cancelled));
+        self.rebind_clarification_tool();
+        self
+    }
+
+    /// Whether interactive `ask_user` clarification prompts are permitted for
+    /// this session. Disabled unconditionally in autonomous execution modes
+    /// (`ExecutionMode::Yolo`, `ExecutionMode::Daemon`), when `yolo.unattended`
+    /// is set, and inside supervised background subagents (`is_supervised_subagent`)
+    /// so unattended extra-long runs never block or touch terminal raw mode on `ask_user`.
+    pub(crate) fn effective_allow_clarification_for(
+        config: &Config,
+        is_supervised_subagent: bool,
+    ) -> bool {
+        config.ui.allow_clarification
+            && !config.yolo.unattended
+            && !is_supervised_subagent
+            && !matches!(
+                config.execution_mode,
+                crate::config::ExecutionMode::Yolo | crate::config::ExecutionMode::Daemon
+            )
+    }
+
+    /// True when this agent runs unattended with no operator available to answer
+    /// interactive confirmation or clarification prompts (`--unattended`,
+    /// `--daemon`, or supervised background/subagent tasks).
+    #[inline]
+    pub fn is_unattended_autonomous(&self) -> bool {
+        self.config.yolo.unattended
+            || self.config.execution_mode == crate::config::ExecutionMode::Daemon
+            || self.supervised_background
+            || self.subagent_depth > 0
+    }
+
+    /// Enable or disable workspace-confined destructive auto-approval in YOLO/Daemon mode.
+    pub fn set_allow_destructive(&mut self, allow: bool) {
+        self.config.yolo.allow_destructive_shell = allow;
+        self.yolo_manager.set_allow_destructive_shell(allow);
+        self.rebind_subagent_tool();
+    }
+
+    /// Enable or disable container sandbox isolation and sandbox-confined destructive cleanup.
+    pub fn set_sandbox_mode(&mut self, enabled: bool) {
+        self.config.yolo.sandbox = enabled;
+        self.task_control.set_sandbox_enabled(enabled);
+        self.yolo_manager.set_sandbox_destructive(enabled);
+        self.rebind_subagent_tool();
+    }
+
+    /// Enable or disable unattended non-blocking mode (`--unattended` / `/yolo unattended`).
+    pub fn set_unattended(&mut self, unattended: bool) {
+        self.config.yolo.unattended = unattended;
+        self.rebind_clarification_tool();
+        self.rebind_subagent_tool();
+    }
+
+    /// Human-readable summary of active autonomy/sandbox settings.
+    pub fn autonomy_status_summary(&self) -> String {
+        let sandbox = if self.config.yolo.sandbox || self.task_control.is_sandbox_enabled() {
+            "on"
+        } else {
+            "off"
+        };
+        let destructive = if self.yolo_manager.allows_destructive_shell() {
+            "allow-destructive"
+        } else if self.yolo_manager.allows_sandbox_destructive() {
+            "sandbox-only"
+        } else {
+            "confirm"
+        };
+        let unattended = if self.is_unattended_autonomous() {
+            "on"
+        } else {
+            "off"
+        };
+        format!(
+            "mode={} · sandbox={sandbox} · destructive={destructive} · unattended={unattended}",
+            self.execution_mode()
+        )
+    }
+
+    /// Shared `/yolo` slash-command parser and applier across TUI, Reedline REPL, and basic REPL.
+    ///
+    /// Supported arguments:
+    /// - `""` / `"toggle"`: toggle `Yolo` <-> `Normal`
+    /// - `"on"` / `"true"` / `"1"` / `"enable"`: enable `Yolo`
+    /// - `"safe"`: enable `Yolo` with `allow_destructive_shell = false`
+    /// - `"sandbox"`: enable `Yolo` + container `--sandbox` isolation & cleanup
+    /// - `"full"` / `"destructive"`: enable `Yolo` + `--allow-destructive` workspace cleanup
+    /// - `"unattended"` / `"autonomous"`: enable `Yolo` + `--unattended` non-blocking skips
+    /// - `"status"`: report current autonomy settings without changing mode
+    /// - `"off"` / `"false"` / `"0"` / `"disable"` / `"normal"`: return to `Normal` mode and clear destructive/unattended overrides
+    pub fn apply_yolo_slash_arg(
+        &mut self,
+        arg: &str,
+    ) -> std::result::Result<(crate::config::ExecutionMode, String), &'static str> {
+        use crate::config::ExecutionMode;
+        const USAGE: &str =
+            "Usage: /yolo [on|off|safe|sandbox|full|unattended|status] — configure autonomous mode";
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "" | "toggle" => {
+                let next = match self.execution_mode() {
+                    ExecutionMode::Yolo => {
+                        self.set_allow_destructive(false);
+                        self.set_unattended(false);
+                        ExecutionMode::Normal
+                    }
+                    _ => ExecutionMode::Yolo,
+                };
+                self.set_execution_mode(next);
+                Ok((next, self.autonomy_status_summary()))
+            }
+            "on" | "true" | "1" | "enable" => {
+                self.set_execution_mode(ExecutionMode::Yolo);
+                Ok((ExecutionMode::Yolo, self.autonomy_status_summary()))
+            }
+            "safe" => {
+                self.set_allow_destructive(false);
+                self.set_execution_mode(ExecutionMode::Yolo);
+                Ok((ExecutionMode::Yolo, self.autonomy_status_summary()))
+            }
+            "sandbox" => {
+                self.set_sandbox_mode(true);
+                self.set_execution_mode(ExecutionMode::Yolo);
+                Ok((ExecutionMode::Yolo, self.autonomy_status_summary()))
+            }
+            "full" | "destructive" => {
+                self.set_allow_destructive(true);
+                self.set_execution_mode(ExecutionMode::Yolo);
+                Ok((ExecutionMode::Yolo, self.autonomy_status_summary()))
+            }
+            "unattended" | "autonomous" => {
+                self.set_unattended(true);
+                self.set_execution_mode(ExecutionMode::Yolo);
+                Ok((ExecutionMode::Yolo, self.autonomy_status_summary()))
+            }
+            "status" => Ok((self.execution_mode(), self.autonomy_status_summary())),
+            "off" | "false" | "0" | "disable" | "normal" => {
+                self.set_allow_destructive(false);
+                self.set_unattended(false);
+                self.set_execution_mode(ExecutionMode::Normal);
+                Ok((ExecutionMode::Normal, self.autonomy_status_summary()))
+            }
+            _ => Err(USAGE),
+        }
+    }
+
+    /// Rebind the session's `ask_user` (`ClarificationTool`) with the live
+    /// execution mode, subagent depth, ESC pause handshake, and `TaskControl`.
+    pub(crate) fn rebind_clarification_tool(&mut self) {
+        let enabled = Self::effective_allow_clarification_for(
+            &self.config,
+            self.subagent_depth > 0 || self.supervised_background,
+        );
         self.tools.register_deferred(
             crate::tools::clarify::ClarificationTool::with_interactive_controls(
-                self.config.ui.allow_clarification,
+                enabled,
                 3,
                 Arc::clone(&self.esc_paused),
                 Arc::clone(&self.esc_pause_ack),
@@ -4058,7 +4226,6 @@ impl Agent {
                 self.task_control.clone(),
             ),
         );
-        self
     }
 
     /// Rebind the session's `subagent` tool with the current supervisor, config,
@@ -4161,22 +4328,17 @@ impl Agent {
         self.cancelled = task_control.cancel_token();
         self.task_control = task_control;
         self.task_control_explicit = true;
+        self.supervised_background = true;
         self.compressor
             .set_cancel_token(Arc::clone(&self.cancelled));
-        self.tools.register_deferred(
-            crate::tools::clarify::ClarificationTool::with_interactive_controls(
-                self.config.ui.allow_clarification,
-                3,
-                Arc::clone(&self.esc_paused),
-                Arc::clone(&self.esc_pause_ack),
-                Arc::clone(&self.cancelled),
-                self.task_control.clone(),
-            ),
-        );
         self.run_supervisor = supervisor;
         self.subagent_depth = depth;
         self.max_subagent_depth = max_depth;
         self.config.agent.max_subagent_depth = max_depth;
+        // Supervised background runs (`RunSupervisor::start` at depth 0 and nested
+        // subagents at depth >= 1) have no interactive terminal owner, so disable
+        // `ask_user` prompts unconditionally here.
+        self.rebind_clarification_tool();
         self.rebind_subagent_tool();
         if let Some(prompt) = role_prompt {
             self.set_role_system_prompt(prompt);
@@ -4201,6 +4363,7 @@ impl Agent {
         self.max_subagent_depth = max_depth;
         self.config.agent.max_subagent_depth = max_depth;
         self.rebind_subagent_tool();
+        self.rebind_clarification_tool();
     }
 
     /// Set tool allowlist in place.
@@ -4479,7 +4642,9 @@ impl Agent {
         // Record progress (reads with their symbol digests) into the work
         // ledger before this compaction can drop any of it.
         self.compressor.observe_work(&self.messages);
-        let metrics = self.compression_orchestrator.run_micro(&mut self.messages);
+        let metrics = self
+            .compression_orchestrator
+            .run_micro_with_budget(&mut self.messages, self.max_context_tokens);
         self.ensure_task_anchor_present();
         info!("MicroCompact: {}", metrics.summary());
         self.rebase_summary_backoff();
@@ -5680,5 +5845,149 @@ mod scout_failover_tests {
             "qwen3-8b",
             "deepseek-v4.1-flash"
         ));
+    }
+
+    #[tokio::test]
+    async fn autonomous_yolo_daemon_and_supervised_modes_disable_blocking_ask_user() {
+        let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.ui.allow_clarification = true;
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+
+        // 1. Fresh Agent in Yolo mode immediately returns disabled null answer without blocking.
+        let mut agent = Agent::new(cfg).await.expect("construct yolo agent");
+        agent.tools.activate("ask_user");
+        let ask = agent.tools.get("ask_user").expect("ask_user registered");
+        let res = ask
+            .execute(serde_json::json!({ "question": "Should I proceed?" }))
+            .await
+            .expect("ask_user must not fail");
+        assert!(res["answer"].is_null());
+        assert!(
+            res["note"].as_str().is_some_and(|n| n.contains("disabled")),
+            "yolo mode must disable blocking ask_user even when ui.allow_clarification=true: {res}"
+        );
+
+        // 2. Switching Normal -> Daemon and Normal -> Yolo via set_execution_mode rebinds ask_user.
+        agent.set_execution_mode(crate::config::ExecutionMode::Normal);
+        assert!(Agent::effective_allow_clarification_for(
+            agent.config(),
+            false
+        ));
+
+        agent.set_execution_mode(crate::config::ExecutionMode::Daemon);
+        agent.tools.activate("ask_user");
+        let ask_daemon = agent.tools.get("ask_user").expect("ask_user registered");
+        let res_daemon = ask_daemon
+            .execute(serde_json::json!({ "question": "Interrupt overnight daemon?" }))
+            .await
+            .expect("daemon ask_user must not fail");
+        assert!(res_daemon["answer"].is_null());
+        assert!(
+            res_daemon["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("disabled")),
+            "daemon mode must disable blocking ask_user: {res_daemon}"
+        );
+
+        // 3. Supervised background run in Normal mode also disables blocking ask_user.
+        agent.set_execution_mode(crate::config::ExecutionMode::Normal);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tc = crate::lifecycle::control::TaskControl::new(cancel);
+        tc.set_tui_clarification_enabled(true);
+        let emitter: Arc<dyn crate::agent::tui_events::EventEmitter> =
+            Arc::new(crate::agent::tui_events::NoopEmitter);
+        let sup = Arc::new(crate::supervision::RunSupervisor::new());
+        agent.configure_supervised_runtime(emitter, tc, sup, 0, 2, None, None, false);
+        agent.tools.activate("ask_user");
+        let ask_sup = agent.tools.get("ask_user").expect("ask_user registered");
+        let res_sup = ask_sup
+            .execute(serde_json::json!({ "question": "Block background subagent?" }))
+            .await
+            .expect("supervised ask_user must not fail");
+        assert!(res_sup["answer"].is_null());
+        assert!(
+            res_sup["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("disabled")),
+            "supervised background agent must never block on ask_user even with TUI clarification enabled: {res_sup}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unattended_and_daemon_modes_skip_confirmation_without_blocking_tty_and_support_yolo_submodes(
+    ) {
+        let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.execution_mode = crate::config::ExecutionMode::Daemon;
+        let mut daemon_agent = Agent::new(cfg).await.expect("construct daemon agent");
+        // Simulate an interactive TTY (`stdin.is_terminal() == true`) so a regression
+        // falling through to `prompt_tool_confirmation` would block or fail.
+        daemon_agent.test_interactive = true;
+
+        let approved = daemon_agent
+            .confirm_tool_execution(
+                "shell_exec",
+                r#"{"command":"rm -rf ./target/tmp_test"}"#,
+                "call-daemon-1",
+                true,
+            )
+            .await
+            .expect("daemon confirmation gate must not error");
+        assert!(
+            !approved,
+            "default daemon mode must skip unapproved destructive command without blocking TTY"
+        );
+        assert!(
+            daemon_agent
+                .messages
+                .last()
+                .is_some_and(|m| m.content.text().contains("unattended session")),
+            "daemon skip should explain non-blocking denial to the model"
+        );
+
+        // `/yolo full` enables workspace-confined destructive auto-approval.
+        let (mode, summary) = daemon_agent
+            .apply_yolo_slash_arg("full")
+            .expect("/yolo full must succeed");
+        assert_eq!(mode, crate::config::ExecutionMode::Yolo);
+        assert!(summary.contains("destructive=allow-destructive"));
+        let approved_full = daemon_agent
+            .confirm_tool_execution(
+                "shell_exec",
+                r#"{"command":"rm -rf ./target/tmp_test"}"#,
+                "call-full-2",
+                true,
+            )
+            .await
+            .expect("yolo full confirmation gate must succeed");
+        assert!(
+            approved_full,
+            "/yolo full must auto-approve workspace rm -rf"
+        );
+
+        // `/yolo off` resets back to Normal mode and clears destructive/unattended overrides.
+        let (off_mode, off_summary) = daemon_agent
+            .apply_yolo_slash_arg("off")
+            .expect("/yolo off must succeed");
+        assert_eq!(off_mode, crate::config::ExecutionMode::Normal);
+        assert!(off_summary.contains("destructive=confirm"));
+        assert!(!daemon_agent.is_unattended_autonomous());
+
+        // `/yolo unattended` enables non-blocking unattended YOLO on an interactive TTY.
+        let (unattended_mode, unattended_summary) = daemon_agent
+            .apply_yolo_slash_arg("unattended")
+            .expect("/yolo unattended must succeed");
+        assert_eq!(unattended_mode, crate::config::ExecutionMode::Yolo);
+        assert!(unattended_summary.contains("unattended=on"));
+        assert!(daemon_agent.is_unattended_autonomous());
+        let approved_unattended = daemon_agent
+            .confirm_tool_execution(
+                "shell_exec",
+                r#"{"command":"rm -rf ./target/tmp_test"}"#,
+                "call-unattended-3",
+                true,
+            )
+            .await
+            .expect("yolo unattended must skip without blocking TTY");
+        assert!(!approved_unattended);
     }
 }

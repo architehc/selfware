@@ -51,7 +51,7 @@ agents:
          - Consistent terminology
          - Working code examples
       
-      Output: Updated documentation files
+      Output: Updated documentation files (if your output includes fenced code examples ` ``` `, execute/verify them and include `CODE_EXAMPLES_VERIFIED: PASS`)
     tools:
       - file_read
       - file_write
@@ -191,7 +191,7 @@ agents:
          - Error message explanations
          - Support resources
       
-      Output: User guides and tutorials
+      Output: User guides and tutorials (if your output includes fenced code examples ` ``` `, execute/verify them and include `CODE_EXAMPLES_VERIFIED: PASS`)
     tools:
       - file_read
       - file_write
@@ -417,6 +417,11 @@ state:
       description: "Whether documentation is complete"
       default: false
 
+    - name: code_examples_verified
+      type: boolean
+      description: "Whether fenced code examples were executed and verified"
+      default: false
+
 telemetry:
   enabled: true
   metrics:
@@ -434,26 +439,29 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Ensure code examples are marked as tested
+        // Block writer steps containing fenced code examples unless verified execution is recorded
         if args.agent_name == "technical_writer" || args.agent_name == "guide_writer" {
-          args.output.contains("```") == args.output.contains("tested")
+          !args.output.contains("```") ||
+            args.state.code_examples_verified == true ||
+            (args.output.contains("CODE_EXAMPLES_VERIFIED: PASS") &&
+             !args.output.contains("CODE_EXAMPLES_VERIFIED: FAIL"))
         } else {
           true
         }
-    on_violation: warn
+    on_violation: block
   
   - name: require_changelog_for_release
-    type: pre_agent
+    type: post_workflow
     condition:
       language: rust
       content: |
-        // Require changelog update for version bump
+        // Block release_docs when changelog update is unset or empty
         if args.workflow_name == "release_docs" {
-          args.state.changelog.is_some()
+          !args.state.changelog.is_empty()
         } else {
           true
         }
-    on_violation: warn
+    on_violation: block
   
   - name: no_placeholder_content
     type: post_agent

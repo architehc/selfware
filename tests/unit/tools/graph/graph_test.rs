@@ -1209,3 +1209,95 @@ async fn test_map_maps_symbol_to_parent_tests_and_name_matches() {
     assert_eq!(symbol_tests[0]["file"], "tests/alpha_test.rs");
     assert_eq!(symbol_tests[0]["source"], "name_match");
 }
+
+#[tokio::test]
+async fn graph_summary_reports_truncated_when_code_nodes_exceed_hotspot_cap_within_budget() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    let mut nodes = Vec::new();
+    for i in 0..25 {
+        let rel = format!("src/mod_{i:02}.rs");
+        std::fs::write(root.join(&rel), format!("pub fn fn_{i:02}() {{}}\n")).expect("write mod");
+        nodes.push(code_node(
+            &format!("crate::mod_{i:02}"),
+            &rel,
+            100 + i,
+            10,
+            Some(1.0),
+        ));
+    }
+    OntologyStore::new(root.join(".selfware/evolve-graph.yaml"))
+        .save(&Graph {
+            nodes,
+            edges: vec![],
+        })
+        .expect("save graph");
+
+    let tool = GraphSummaryTool::new(root.to_path_buf());
+    let out = tool
+        .execute(json!({"budget": 10000}))
+        .await
+        .expect("summary");
+    let payload = &out["payload"];
+    assert_eq!(payload["hotspots"].as_array().unwrap().len(), 20);
+    assert_eq!(payload["total_code_nodes"], 25);
+    assert!(!payload["clusters"].as_array().unwrap().is_empty());
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["dropped"]["hotspots"], 5);
+
+    let note = graph_summary_note(root).expect("summary note");
+    assert!(
+        note.contains("dropped:") && note.contains("\"hotspots\":5"),
+        "note must report pre-cap omitted code nodes: {note}"
+    );
+}
+
+#[tokio::test]
+async fn context_pack_reports_truncated_when_positive_seed_matches_exceed_seed_cap() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    let mut nodes = Vec::new();
+    for i in 0..10 {
+        let rel = format!("src/alpha_{i:02}.rs");
+        std::fs::write(
+            root.join(&rel),
+            format!("//! Alpha {i}.\npub fn alpha_{i:02}() {{}}\n"),
+        )
+        .expect("write alpha");
+        nodes.push(code_node(
+            &format!("crate::alpha_{i:02}"),
+            &rel,
+            100 + i,
+            10,
+            Some(2.0),
+        ));
+    }
+    OntologyStore::new(root.join(".selfware/evolve-graph.yaml"))
+        .save(&Graph {
+            nodes,
+            edges: vec![],
+        })
+        .expect("save graph");
+
+    let tool = ContextPackTool::new(root.to_path_buf());
+    let out = tool
+        .execute(json!({"task_keywords": "alpha", "token_budget": 16000}))
+        .await
+        .expect("pack");
+    let payload = &out["payload"];
+    assert_eq!(payload["fits"], true);
+    assert_eq!(payload["documents"].as_array().unwrap().len(), 8);
+    assert_eq!(payload["total_positive_seed_matches"], 10);
+    assert_eq!(payload["seeds_selected"], 8);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["dropped"]["seeds"], 2);
+    let dropped_detail = payload["dropped_detail"].as_array().unwrap();
+    assert_eq!(dropped_detail.len(), 2);
+    assert!(dropped_detail.iter().all(|d| d["role"] == "seed"
+        && d["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("seed cap")));
+}

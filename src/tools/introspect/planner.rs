@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::budget::PlanBudget;
-use super::query::{extract_keywords, find_related_symbols};
+use super::query::{extract_keywords, find_related_symbols_with_meta};
 
 /// An evolution plan with multiple phases
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,9 +29,12 @@ pub struct EvolutionPlan {
     pub risk: RiskLevel,
     /// Success criteria
     pub success_criteria: Vec<String>,
-    /// True if corpus discovery skipped directories, unreadable/>10 MiB files, or hit a gitignore error.
+    /// True if corpus discovery was incomplete or candidate symbol/file ranking caps dropped matches.
     #[serde(default)]
     pub truncated: bool,
+    /// True when the 20-symbol search cap or per-strategy phase file cap (`.take(3)` / `.take(5)`) dropped matched files.
+    #[serde(default)]
+    pub ranking_truncated: bool,
     #[serde(default)]
     pub incomplete_corpus: bool,
     #[serde(default)]
@@ -188,6 +191,13 @@ impl EvolutionPlanner {
         let (relevant_files, walk_stats) = self.find_relevant_files(&keywords).await?;
 
         // Generate phases based on strategy
+        let phase_files_truncated = match strategy {
+            PlanningStrategy::IntrospectionFirst | PlanningStrategy::ImpactAnalysis => {
+                relevant_files.len() > 3
+            }
+            PlanningStrategy::TargetedChange => relevant_files.len() > 5,
+            PlanningStrategy::Exploratory => false,
+        };
         let phases = match strategy {
             PlanningStrategy::IntrospectionFirst => {
                 self.plan_introspection_first(&relevant_files, false)
@@ -211,6 +221,7 @@ impl EvolutionPlanner {
         let incomplete_corpus = walk_stats.dirs_not_walked > 0
             || walk_stats.files_unreadable > 0
             || walk_stats.gitignore_error.is_some();
+        let ranking_truncated = walk_stats.ranking_truncated || phase_files_truncated;
 
         Ok(EvolutionPlan {
             goal: self.goal.clone(),
@@ -220,7 +231,8 @@ impl EvolutionPlanner {
             iteration_budget: self.budget.max_iterations,
             risk,
             success_criteria,
-            truncated: incomplete_corpus,
+            truncated: incomplete_corpus || ranking_truncated,
+            ranking_truncated,
             incomplete_corpus,
             dirs_not_walked: walk_stats.dirs_not_walked,
             files_unreadable: walk_stats.files_unreadable,
@@ -280,28 +292,29 @@ impl EvolutionPlanner {
                 files_unreadable = files_unreadable.saturating_add(1);
             }
         }
-        let stats = PlanWalkStats {
+        let mut stats = PlanWalkStats {
             dirs_not_walked: walked.dirs_not_walked,
             files_unreadable,
             gitignore_error: walked.gitignore_error,
+            ranking_truncated: false,
         };
         let files = walked.files;
 
-        // If we have keywords, try to find most relevant files
+        // If we have keywords, find the most relevant files while preserving BM25 relevance order.
         if !keywords.is_empty() {
             let query = keywords.join(" ");
-            let related = find_related_symbols(&query, &files, 20).await?;
+            let (related, _total_matches, symbols_truncated) =
+                find_related_symbols_with_meta(&query, &files, 20).await?;
+            stats.ranking_truncated = symbols_truncated;
 
-            // Extract unique file paths from results
-            let mut relevant: Vec<PathBuf> = related
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-
-            // Sort by path for consistency
-            relevant.sort();
+            // Deduplicate file paths while strictly preserving relevance score order.
+            let mut seen = std::collections::HashSet::new();
+            let mut relevant: Vec<PathBuf> = Vec::new();
+            for (path, _) in related {
+                if seen.insert(path.clone()) {
+                    relevant.push(path);
+                }
+            }
 
             if !relevant.is_empty() {
                 return Ok((relevant, stats));
@@ -680,6 +693,7 @@ struct PlanWalkStats {
     dirs_not_walked: usize,
     files_unreadable: usize,
     gitignore_error: Option<String>,
+    ranking_truncated: bool,
 }
 
 /// Change impact analysis result

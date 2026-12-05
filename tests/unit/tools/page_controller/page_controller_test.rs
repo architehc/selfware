@@ -199,8 +199,54 @@ fn test_validate_url_private_ip_allowed_with_opt_in() {
 
 #[test]
 fn test_validate_url_allows_public() {
-    let result = validate_url("https://example.com");
-    assert!(result.is_ok());
+    let resolved = validate_url_with_resolver("https://example.com", false, |_host, port| {
+        Ok(vec![std::net::SocketAddr::new(
+            "93.184.216.34".parse().unwrap(),
+            port,
+        )])
+    })
+    .expect("public DNS resolution must succeed");
+    assert_eq!(resolved, vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+}
+
+#[test]
+fn test_validate_url_fails_closed_on_dns_failure_and_rebinding() {
+    let dns_err = validate_url_with_resolver("https://rebind.example", false, |_host, _port| {
+        Err(std::io::Error::other("simulated lookup failure"))
+    })
+    .expect_err("DNS lookup failure must fail closed");
+    assert!(dns_err.to_string().contains("DNS resolution failed"));
+
+    let empty_err =
+        validate_url_with_resolver("https://empty.example", false, |_host, _port| Ok(vec![]))
+            .expect_err("empty DNS answer must fail closed");
+    assert!(empty_err.to_string().contains("no addresses"));
+
+    let rebind_err = validate_url_with_resolver("https://rebind.example", false, |_host, port| {
+        Ok(vec![
+            std::net::SocketAddr::new("93.184.216.34".parse().unwrap(), port),
+            std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+        ])
+    })
+    .expect_err("mixed public+loopback DNS answer must be blocked");
+    assert!(rebind_err.to_string().contains("DNS rebinding blocked"));
+}
+
+#[test]
+fn test_validate_url_blocks_private_discovery_file_urls() {
+    let workspace = tempdir().unwrap();
+    let _guard = crate::test_support::CwdGuard::enter(workspace.path());
+    for dir in [".claude", ".Claude", ".git", ".selfware"] {
+        let priv_dir = workspace.path().join(dir);
+        fs::create_dir_all(&priv_dir).unwrap();
+        let target = priv_dir.join("secret.html");
+        fs::write(&target, "<p>secret</p>").unwrap();
+        let url = format!("file://{}", target.display());
+        assert!(
+            validate_url(&url).is_err(),
+            "file:// URL inside {dir} must be refused"
+        );
+    }
 }
 
 #[test]

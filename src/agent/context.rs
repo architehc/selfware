@@ -128,34 +128,72 @@ pub(crate) fn shrink_text_head_tail_to_tokens(text: &str, token_budget: usize) -
 
 /// Render `to_summarize` messages for the Stage-2 / auto-compact summarizer
 /// within `summarizer_input_budget` tokens (measured via Rule-4
-/// `estimate_content_tokens`). Messages are passed untruncated whenever they
-/// fit; otherwise per-message budgets are allocated proportionally with
-/// head+tail preservation.
-pub(crate) fn format_messages_for_summarizer(
+/// `estimate_content_tokens`), returning `(rendered, was_truncated)`.
+/// Messages are passed untruncated whenever the rendered prompt fits;
+/// otherwise per-message budgets are allocated from a strictly bounded pool
+/// so their sum plus framing stays inside `summarizer_input_budget`.
+pub(crate) fn format_messages_for_summarizer_with_meta(
     to_summarize: &[Message],
     summarizer_input_budget: usize,
-) -> String {
+) -> (String, bool) {
+    if to_summarize.is_empty() {
+        return (String::new(), false);
+    }
+
+    let full_rendered = to_summarize
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            format!(
+                "[{}] {}: {}{}",
+                i,
+                m.role,
+                m.content.text(),
+                summarizer_tool_call_suffix(m)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if crate::token_count::estimate_content_tokens(&full_rendered) <= summarizer_input_budget {
+        return (full_rendered, false);
+    }
+
+    let n = to_summarize.len();
     let msg_tokens: Vec<usize> = to_summarize
         .iter()
         .map(|m| crate::token_count::estimate_content_tokens(m.content.text()))
         .collect();
     let total_tokens: usize = msg_tokens.iter().sum();
 
-    let min_per_msg = (summarizer_input_budget / to_summarize.len().max(1)).clamp(32, 128);
+    let framing_overhead: usize = to_summarize
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            crate::token_count::estimate_content_tokens(&format!(
+                "[{}] {}: {}\n\n",
+                i,
+                m.role,
+                summarizer_tool_call_suffix(m)
+            ))
+        })
+        .sum();
+    let body_budget = summarizer_input_budget
+        .saturating_sub(framing_overhead)
+        .max(n);
+    // Reserve at most half of `body_budget` for per-message floors so
+    // `sum(msg_budget) <= body_budget` always holds even on many messages.
+    let floor_per_msg = (body_budget / n.saturating_mul(2).max(1)).min(64);
+    let remaining_pool = body_budget.saturating_sub(floor_per_msg.saturating_mul(n));
 
-    to_summarize
+    let rendered = to_summarize
         .iter()
         .enumerate()
         .map(|(i, m)| {
             let raw = m.content.text();
-            let content = if total_tokens <= summarizer_input_budget {
-                raw.to_string()
-            } else {
-                let proportional = ((msg_tokens[i] as u128 * summarizer_input_budget as u128)
-                    / total_tokens.max(1) as u128) as usize;
-                let msg_budget = proportional.max(min_per_msg);
-                shrink_text_head_tail_to_tokens(raw, msg_budget)
-            };
+            let share = ((msg_tokens[i] as u128 * remaining_pool as u128)
+                / total_tokens.max(1) as u128) as usize;
+            let msg_budget = floor_per_msg.saturating_add(share).max(1);
+            let content = shrink_text_head_tail_to_tokens(raw, msg_budget);
             format!(
                 "[{}] {}: {}{}",
                 i,
@@ -165,7 +203,15 @@ pub(crate) fn format_messages_for_summarizer(
             )
         })
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    (rendered, true)
+}
+
+pub(crate) fn format_messages_for_summarizer(
+    to_summarize: &[Message],
+    summarizer_input_budget: usize,
+) -> String {
+    format_messages_for_summarizer_with_meta(to_summarize, summarizer_input_budget).0
 }
 
 /// Hard upper limit on message count. If the message list exceeds this,
@@ -351,6 +397,16 @@ impl ContextCompressor {
         let keys = self.path_keys();
         let presence = ContextPresence::from_messages_keyed(messages, &|m, p| keys.key_in(m, p));
         self.with_ledger(|l| l.render_in_context(max_tokens, &presence))
+    }
+
+    /// Whether the entire contents of `path` are currently present in `messages`
+    /// (as opposed to a chunked/ranged read or an evicted stub).
+    pub fn is_file_whole_in_context(&self, path: &str, messages: &[Message]) -> bool {
+        let keys = self.path_keys();
+        let presence = ContextPresence::from_messages_keyed(messages, &|m, p| keys.key_in(m, p));
+        let root = self.key_root();
+        let key = WorkLedger::normalize_path(path, Some(root.as_path()));
+        presence.whole(&key)
     }
 
     /// The ledger's recorded finding for a file (stub text for in-place
@@ -791,43 +847,115 @@ impl ContextCompressor {
         let body_start = sys_idx.map_or(0, |i| i + 1);
         let tail_start = messages.len().saturating_sub(3).max(body_start);
 
+        let tail_begin = safe_tail_start(messages, tail_start);
         // Preserve the original task objective so an emergency compaction
         // doesn't make the model forget the task on a long run: the explicit
         // (checkpoint) task when given, else the first user message before
-        // the kept tail.
-        let task_text = match task.filter(|t| !t.trim().is_empty()) {
-            Some(t) => Some(super::Agent::task_anchor_core(t).to_string()),
+        // the kept tail. Keep the FULL task whenever the post-compression
+        // history still has measured room (`AGENTS.md` Rule 4); truncate to
+        // fit only when the task itself exceeds remaining room, and label
+        // truncated tasks honestly rather than claiming they were preserved.
+        let raw_task = match task.filter(|t| !t.trim().is_empty()) {
+            Some(t) => Some(t.to_string()),
             None => messages
                 .iter()
                 .enumerate()
                 .find(|(idx, m)| *idx >= body_start && *idx < tail_start && m.role == "user")
                 .map(|(_, m)| m.content.text().to_string()),
         };
-        // Already a carried-forward boundary: do not wrap it again.
-        let task_text = task_text.map(|t| {
-            t.strip_prefix("[Original task, preserved across compression]:\n")
-                .map(str::to_string)
-                .unwrap_or(t)
+        // Already a carried-forward boundary: unwrap its outer header so
+        // repeated compactions do not nest headers.
+        let raw_task = raw_task.map(|t| {
+            if let Some(rest) = t.strip_prefix("[Original task, preserved across compression]:\n") {
+                rest.strip_suffix("\n\n[Earlier context was compressed due to length limits]")
+                    .unwrap_or(rest)
+                    .to_string()
+            } else if t.starts_with("[Original task (task text truncated:") {
+                if let Some((_, after_header)) = t.split_once("]:\n") {
+                    after_header
+                        .strip_suffix("\n\n[Earlier context was compressed due to length limits]")
+                        .unwrap_or(after_header)
+                        .to_string()
+                } else {
+                    t
+                }
+            } else {
+                t
+            }
         });
-        let tail_begin = safe_tail_start(messages, tail_start);
         // The kept tail already carries the task verbatim: don't duplicate it.
         let tail_carries_task = |t: &str| {
             messages[tail_begin..]
                 .iter()
                 .any(|m| m.role == "user" && m.content.text().contains(t))
         };
-        let task_text = task_text.filter(|t| !(task.is_some() && tail_carries_task(t)));
+        let raw_task = raw_task.filter(|t| !(task.is_some() && tail_carries_task(t)));
+
+        let fixed_tokens = crate::token_count::estimate_messages_tokens(&result)
+            .saturating_add(crate::token_count::estimate_messages_tokens(
+                &messages[tail_begin..],
+            ))
+            .saturating_add(64);
+        let task_room = self.token_budget.saturating_sub(fixed_tokens);
 
         // ONE boundary message combining the task anchor and the compression
         // note. The previous shape emitted two consecutive user-role markers
         // (plus the trailing continue prompt); strict role-alternation
         // providers reject consecutive same-role messages, so the markers are
         // folded together at source instead.
-        result.push(Message::user(match task_text {
-            Some(task) => format!(
-                "[Original task, preserved across compression]:\n{task}\n\n\
-                 [Earlier context was compressed due to length limits]"
-            ),
+        result.push(Message::user(match raw_task {
+            Some(full_task) => {
+                let already_marked_truncated = full_task.contains("...[task text truncated:");
+                let full_tokens = crate::token_count::estimate_content_tokens(&full_task);
+                if full_tokens <= task_room && !already_marked_truncated {
+                    format!(
+                        "[Original task, preserved across compression]:\n{full_task}\n\n\
+                         [Earlier context was compressed due to length limits]"
+                    )
+                } else if full_tokens <= task_room && already_marked_truncated {
+                    format!(
+                        "[Original task (truncated in an earlier pass)]:\n{full_task}\n\n\
+                         [Earlier context was compressed due to length limits]"
+                    )
+                } else {
+                    let core = super::Agent::task_anchor_core(&full_task);
+                    let pinned = if crate::token_count::estimate_content_tokens(core) <= task_room
+                        || task_room == 0
+                    {
+                        core.to_string()
+                    } else {
+                        let chars: Vec<char> = full_task.chars().collect();
+                        let mut lo = 0usize;
+                        let mut hi = chars.len();
+                        while lo < hi {
+                            let mid = lo + (hi - lo).div_ceil(2);
+                            let cand: String = chars[..mid].iter().collect();
+                            if crate::token_count::estimate_content_tokens(&cand)
+                                <= task_room.max(64)
+                            {
+                                lo = mid;
+                            } else {
+                                hi = mid - 1;
+                            }
+                        }
+                        chars[..lo.max(1).min(chars.len())].iter().collect()
+                    };
+                    let pinned_chars = pinned.chars().count();
+                    let total_chars = full_task.chars().count();
+                    if pinned_chars < total_chars {
+                        format!(
+                            "[Original task (task text truncated: first {pinned_chars} of {total_chars} chars pinned to fit context window)]:\n\
+                             {pinned}\n...[task text truncated: first {pinned_chars} of {total_chars} chars pinned]\n\n\
+                             [Earlier context was compressed due to length limits]"
+                        )
+                    } else {
+                        format!(
+                            "[Original task, preserved across compression]:\n{pinned}\n\n\
+                             [Earlier context was compressed due to length limits]"
+                        )
+                    }
+                }
+            }
             None => "[Earlier context was compressed due to length limits]".to_string(),
         }));
 
@@ -2145,7 +2273,11 @@ impl WorkLedger {
                  need (file_read with line_range); never answer from memory of content that \
                  is not in context. Do not re-read whole files only to rebuild this record.{}",
                 self.turn,
-                if presence.is_some_and(|p| self.files.iter().any(|f| !p.whole(&f.path))) {
+                if presence.is_some_and(|p| {
+                    self.files
+                        .iter()
+                        .any(|f| !p.whole(&f.path) && p.ranges(&f.path).is_empty())
+                }) {
                     // Live 65,536 rerun: the model tried to hold all 14 files
                     // at once before writing (98 reads, 14 distinct). Say
                     // plainly that the window cannot, and how to proceed.

@@ -138,9 +138,9 @@ pub(crate) fn load_or_create_salt_at(path: &Path) -> Result<Vec<u8>> {
             path.display()
         )
     })?;
-    if read_back.len() != SALT_LEN {
+    if read_back != salt {
         anyhow::bail!(
-            "Durable encryption salt verification failed for {} (expected {} bytes, found {})",
+            "Durable encryption salt verification failed for {} (expected {} bytes matching written salt, found {} bytes)",
             path.display(),
             SALT_LEN,
             read_back.len()
@@ -218,6 +218,9 @@ impl EncryptionManager {
     /// cannot be read from or atomically written to disk, ensuring
     /// `EncryptionManager::get()` never exposes an ephemeral session-only key.
     pub fn init(password: &str) -> Result<()> {
+        if INSTANCE.get().is_some() {
+            anyhow::bail!("Encryption already initialized");
+        }
         let key = derive_key(password)?;
 
         let manager = EncryptionManager { key };

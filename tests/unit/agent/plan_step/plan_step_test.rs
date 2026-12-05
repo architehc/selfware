@@ -200,8 +200,7 @@ async fn test_plan_increments_turn_artifact_seq() {
 }
 
 /// `plan` accumulates token-usage metadata from the API response into
-/// `cumulative_token_usage`. The mock server returns
-/// `prompt_tokens=10, completion_tokens=5, total_tokens=15`.
+/// `cumulative_token_usage`.
 #[tokio::test]
 #[cfg_attr(
     target_os = "windows",
@@ -209,6 +208,7 @@ async fn test_plan_increments_turn_artifact_seq() {
 )]
 async fn test_plan_accumulates_token_usage_from_metadata() {
     let server = MockLlmServer::builder()
+        .with_usage(4_200, 5, 4_205)
         .with_response("Analyzing...")
         .build()
         .await;
@@ -224,7 +224,7 @@ async fn test_plan_accumulates_token_usage_from_metadata() {
 
     assert_eq!(
         agent.cumulative_token_usage.input,
-        input_before + 10,
+        input_before + 4_200,
         "plan should accumulate prompt_tokens from API metadata"
     );
     assert_eq!(
@@ -820,8 +820,8 @@ async fn test_plan_works_with_single_user_message() {
 }
 
 /// `plan` total token usage is consistent with input + output after a
-/// successful call. The mock returns prompt_tokens=10,
-/// completion_tokens=5, total_tokens=15.
+/// successful call. The mock returns prompt_tokens=4000,
+/// completion_tokens=5, total_tokens=4005 (above the armed prompt floor).
 #[tokio::test]
 #[cfg_attr(
     target_os = "windows",
@@ -830,6 +830,7 @@ async fn test_plan_works_with_single_user_message() {
 async fn test_plan_total_tokens_consistent_with_input_plus_output() {
     let server = MockLlmServer::builder()
         .with_response("Some response.")
+        .with_usage(4_000, 5, 4_005)
         .build()
         .await;
 
@@ -841,10 +842,10 @@ async fn test_plan_total_tokens_consistent_with_input_plus_output() {
 
     let _ = agent.plan().await;
 
-    // The mock returns total_tokens=15, so total should increase by 15.
+    // The mock returns total_tokens=4005, so total should increase by 4005.
     assert_eq!(
         agent.cumulative_token_usage.total,
-        total_before + 15,
+        total_before + 4_005,
         "total token usage should increase by the total_tokens from metadata"
     );
     // total should equal input + output after accumulation.

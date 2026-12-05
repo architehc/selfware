@@ -859,3 +859,66 @@ async fn test_knowledge_auto_extract_disambiguates_duplicate_names_and_builds_pa
         "both methods must attach Contains to impl block: {impl_query}"
     );
 }
+
+#[tokio::test]
+async fn test_knowledge_auto_extract_scans_all_rust_items_and_reports_partial_lexical() {
+    let extract = KnowledgeAutoExtract::with_safety_config(SafetyConfig {
+        allowed_paths: vec!["/**".to_string()],
+        ..SafetyConfig::default()
+    });
+    assert!(
+        !extract.description().contains("Uses LSP"),
+        "description must not claim LSP parsing when using lexical line scan"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("items_kg_scan.rs");
+    std::fs::write(
+        &file,
+        r#"/// Maximum capacity
+pub const KG_MAX_ITEMS: usize = 64;
+pub static mut KG_GLOBAL_COUNTER: usize = 0;
+pub type KgItemId = u64;
+pub union KgRawBits {
+    pub raw: u64,
+}
+macro_rules! kg_make_item {
+    () => {};
+}
+pub unsafe extern "C" fn kg_ffi_hook() {}
+"#,
+    )
+    .unwrap();
+
+    let out = extract
+        .execute(json!({"file_path": file.to_string_lossy(), "dry_run": true}))
+        .await
+        .unwrap();
+    assert_eq!(out["success"], true, "{out}");
+    assert_eq!(out["partial"], true, "{out}");
+    assert_eq!(out["extraction_method"], "lexical_line_scan", "{out}");
+    assert!(
+        !out["uncovered_constructs"].as_array().unwrap().is_empty(),
+        "{out}"
+    );
+
+    let names: Vec<&str> = out["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    for expected in [
+        "KG_MAX_ITEMS",
+        "KG_GLOBAL_COUNTER",
+        "KgItemId",
+        "KgRawBits",
+        "kg_make_item",
+        "kg_ffi_hook",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "expected {expected} in extracted entities, got {names:?}"
+        );
+    }
+}

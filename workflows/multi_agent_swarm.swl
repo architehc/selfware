@@ -245,8 +245,10 @@ guardrails:
     condition:
       language: rust
       content: |
-        // For critical tasks, require consensus from consensus_aggregator or explicit consensus_reached
-        let is_critical = args.task_priority == "critical";
-        let has_consensus = args.state.consensus_reached || args.agent_outputs.contains_key("consensus_spec");
-        !is_critical || has_consensus
-    on_violation: warn
+        // Block critical workflows unless consensus_reached is explicitly true
+        if args.task_priority == "critical" {
+          args.state.consensus_reached == true
+        } else {
+          true
+        }
+    on_violation: block

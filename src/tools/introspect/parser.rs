@@ -179,7 +179,7 @@ static RUST_USE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*use\s+(.+);$").expect("valid rust use regex"));
 static RUST_FN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)(?:async\s+)?(?:fn|const\s+fn)\s+(\w+)\s*(<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^\{;]+))?",
+        r##"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#?"[^"]*"#?)?)\s+)*fn\s+(\w+)\s*(<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^\{;]+))?"##,
     )
     .expect("valid rust fn regex")
 });
@@ -269,7 +269,7 @@ pub fn parse_rust(content: &str) -> ParsedFile {
     for cap in RUST_FN_REGEX.captures_iter(&masked) {
         let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
         let line_start = line_number_at(&masked, start_byte);
-        let line_end = find_brace_span_end_line(&masked, start_byte);
+        let line_end = find_rust_fn_body_end_line(&masked, start_byte);
         let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
         let name = cap
             .get(2)
@@ -802,6 +802,20 @@ fn mask_c_like_or_ts_preserving_layout(content: &str) -> String {
 /// Find the 1-based ending line of a brace-delimited or `;`-terminated item
 /// starting at `match_start` in an already comment/string-masked buffer.
 fn find_brace_span_end_line(masked_content: &str, match_start: usize) -> Option<usize> {
+    find_brace_span_end_line_inner(masked_content, match_start, true)
+}
+
+/// Find the 1-based ending line of a Rust function's `{ ... }` body.
+/// Returns `None` for bodiless declarations (`fn foo();`) or unclosed braces.
+fn find_rust_fn_body_end_line(masked_content: &str, match_start: usize) -> Option<usize> {
+    find_brace_span_end_line_inner(masked_content, match_start, false)
+}
+
+fn find_brace_span_end_line_inner(
+    masked_content: &str,
+    match_start: usize,
+    allow_semicolon_without_body: bool,
+) -> Option<usize> {
     let bytes = masked_content.as_bytes();
     let mut i = match_start.min(bytes.len());
     let mut brace_depth = 0usize;
@@ -816,7 +830,7 @@ fn find_brace_span_end_line(masked_content: &str, match_start: usize) -> Option<
                 paren_or_bracket_depth = paren_or_bracket_depth.saturating_sub(1);
             }
             b';' if !saw_open && paren_or_bracket_depth == 0 => {
-                return Some(line_number_at(masked_content, i));
+                return allow_semicolon_without_body.then(|| line_number_at(masked_content, i));
             }
             b'{' => {
                 saw_open = true;

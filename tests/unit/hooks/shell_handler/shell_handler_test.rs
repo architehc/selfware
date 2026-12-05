@@ -72,9 +72,8 @@ fn test_expand_placeholders_escapes_for_double_quoted_context() {
         expand_placeholders(&crate::hooks::builtin::auto_commit().command, &ctx).unwrap();
     assert_eq!(
         builtin_cmd,
-        "git add -- 'CHANGELOG $(touch x) `touch y` \"a\\b.md' && git commit --no-verify -m \
-         '[selfware] auto-commit: file_edit CHANGELOG $(touch x) `touch y` \"a\\b.md' \
-         2>/dev/null || true"
+        "git add -- 'CHANGELOG $(touch x) `touch y` \"a\\b.md' && git commit -m \
+         '[selfware] auto-commit: file_edit CHANGELOG $(touch x) `touch y` \"a\\b.md'"
     );
 
     // A `$(…)` inside "…" is a fresh unquoted context again.

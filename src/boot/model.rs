@@ -1385,7 +1385,7 @@ pub struct ModelResourceReadiness {
 impl ModelResourceReadiness {
     /// Whether both RAM and disk checks were measured and passed.
     pub fn is_ready(&self) -> bool {
-        self.ram_ok && self.disk_ok
+        self.ram_measured && self.disk_measured && self.ram_ok && self.disk_ok
     }
 
     /// Concise one-line status summary for `boot --check` and `llm-doctor`.
@@ -1412,11 +1412,7 @@ impl ModelResourceReadiness {
             )
         };
         let disk_status = if !self.disk_measured {
-            if self.model_already_downloaded {
-                "CACHED"
-            } else {
-                "UNMEASURED"
-            }
+            "UNMEASURED"
         } else if self.disk_ok {
             "OK"
         } else {
@@ -1532,11 +1528,7 @@ pub fn evaluate_model_resource_readiness_with_measurement(
         model_mb.saturating_add(64)
     };
     let ram_ok = ram_measured && available_ram_mb >= required_ram_mb;
-    let disk_ok = if disk_measured {
-        available_disk_mb >= required_disk_mb
-    } else {
-        model_already_downloaded
-    };
+    let disk_ok = disk_measured && available_disk_mb >= required_disk_mb;
 
     let (recommended_model_id, recommended_context_length) =
         if !ram_measured || available_ram_mb < 520 {
@@ -1592,11 +1584,18 @@ pub fn evaluate_model_resource_readiness_with_measurement(
             ));
         }
     }
-    if !disk_measured && !model_already_downloaded {
-        tips.push(format!(
-            "Disk space unmeasured for `{}` (need {} MiB; mount point returned 0 / unknown): verify free space or set `SELFWARE_BOOT_MODEL` to an existing GGUF path.",
-            spec.file_name, required_disk_mb
-        ));
+    if !disk_measured {
+        if model_already_downloaded {
+            tips.push(format!(
+                "Disk space unmeasured for cached `{}` (need {} MiB runtime scratch floor; mount point returned 0 / unknown): verify mount free space.",
+                spec.file_name, required_disk_mb
+            ));
+        } else {
+            tips.push(format!(
+                "Disk space unmeasured for `{}` (need {} MiB; mount point returned 0 / unknown): verify free space or set `SELFWARE_BOOT_MODEL` to an existing GGUF path.",
+                spec.file_name, required_disk_mb
+            ));
+        }
     } else if !disk_ok {
         tips.push(format!(
             "Disk space low (need {} MiB to store `{}`, have {} MiB): free disk space, use `boot-assistant` (`functiongemma-270m-it`, 273 MiB), or point `SELFWARE_BOOT_MODEL` to an external volume.",
@@ -1971,7 +1970,7 @@ pub(crate) fn has_llama_health_proof(v: &serde_json::Value) -> bool {
     has_slots || is_native_engine_health(v)
 }
 
-fn is_native_engine_health(v: &serde_json::Value) -> bool {
+pub(crate) fn is_native_engine_health(v: &serde_json::Value) -> bool {
     !is_stub_json_value(v)
         && v.get("engine").and_then(|s| s.as_str()).is_some_and(|s| {
             s.eq_ignore_ascii_case(crate::engine::native_server::NATIVE_ENGINE_LABEL)
@@ -1985,7 +1984,7 @@ fn is_native_engine_health(v: &serde_json::Value) -> bool {
 /// Return `true` when a single `/v1/models` `data` entry carries genuine
 /// `llama-server` or `selfware-rust-native` engine metadata rather than a
 /// bare flag-less placeholder catalog item (`{"id":"..."}`).
-fn has_llama_model_entry_proof(item: &serde_json::Value) -> bool {
+pub(crate) fn has_llama_model_entry_proof(item: &serde_json::Value) -> bool {
     if is_stub_json_value(item) {
         return false;
     }
@@ -2113,6 +2112,37 @@ async fn verify_boot_server_ready(
                     || model_id_matches_boot_expectation(hm, Some(id), is_native_engine)
             })
     })
+}
+
+/// Extract the active `llama-server` context window (`n_ctx`) from a `/props`
+/// JSON response (`default_generation_settings.n_ctx` or top-level `n_ctx`),
+/// ignoring non-neural stub payloads.
+pub(crate) fn extract_llama_props_n_ctx(json: &serde_json::Value) -> Option<usize> {
+    if is_stub_json_value(json) {
+        return None;
+    }
+    json.get("default_generation_settings")
+        .and_then(|s| s.get("n_ctx"))
+        .or_else(|| json.get("n_ctx"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+}
+
+/// Query `http://127.0.0.1:<port>/props` for the live `n_ctx` window allocated
+/// by `llama-server` (`AGENTS.md` Rule 4: record measured active `-c` window
+/// rather than assuming the requested argument).
+pub(crate) async fn query_llama_server_props_n_ctx(
+    client: &reqwest::Client,
+    port: u16,
+) -> Option<usize> {
+    let url = format!("http://127.0.0.1:{}/props", port);
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    extract_llama_props_n_ctx(&json)
 }
 
 pub(crate) async fn is_boot_server_healthy_for_model(
@@ -3401,11 +3431,12 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
             )
         };
 
-        let guard = match spawn_server_with_args(
+        let guard = match spawn_server_with_args_and_provenance(
             &server_bin,
             alias,
             target_port,
             effective_ctx,
+            context_explicit,
             &server_args,
             &extra_env,
         )
@@ -3518,7 +3549,8 @@ pub async fn spawn_server_with_context(
         find_available_boot_port().unwrap_or(port)
     };
     let args = build_server_args_with_context(model, alias, actual_port, ctx_size);
-    spawn_server_with_args(binary, alias, actual_port, ctx_size, &args, &[]).await
+    spawn_server_with_args_and_provenance(binary, alias, actual_port, ctx_size, false, &args, &[])
+        .await
 }
 
 /// Read the last `max_lines` non-empty lines from `log_path` (bounded to the
@@ -3580,11 +3612,12 @@ pub(crate) fn format_llama_server_early_exit_error(
     )
 }
 
-async fn spawn_server_with_args(
+pub(crate) async fn spawn_server_with_args_and_provenance(
     binary: &Path,
     alias: &str,
     actual_port: u16,
     ctx_size: usize,
+    context_explicit: bool,
     args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<LlamaServerGuard> {
@@ -3633,11 +3666,32 @@ async fn spawn_server_with_args(
             );
         }
         if verify_boot_server_ready(&client, actual_port, Some(alias)).await {
+            let live_ctx = query_llama_server_props_n_ctx(&client, actual_port)
+                .await
+                .unwrap_or(ctx_size);
+            if live_ctx < ctx_size {
+                if context_explicit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(
+                        "llama-server for `{}` initialized with n_ctx={} (< explicitly requested context_length={}); increase VRAM/RAM or lower --ctx-size / context_length",
+                        alias,
+                        live_ctx,
+                        ctx_size
+                    );
+                }
+                tracing::warn!(
+                    alias = %alias,
+                    requested_ctx = ctx_size,
+                    live_ctx,
+                    "llama-server reported smaller active n_ctx on /props than requested -c; storing live n_ctx"
+                );
+            }
             return Ok(LlamaServerGuard {
                 child,
                 port: actual_port,
                 alias: alias.to_string(),
-                ctx_size,
+                ctx_size: live_ctx,
             });
         }
         if std::time::Instant::now() > deadline {

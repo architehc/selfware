@@ -608,7 +608,7 @@ pub struct FunctionDefinition {
 /// //   "usage": {...}
 /// // }
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatResponse {
     /// Unique identifier for this chat completion.
     pub id: String,
@@ -623,6 +623,12 @@ pub struct ChatResponse {
     /// Token usage statistics for this request.
     #[serde(default)]
     pub usage: Usage,
+    /// Effective `max_tokens` sent on the wire after context-window fitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_max_tokens: Option<usize>,
+    /// True when `effective_max_tokens` was clamped below the caller's requested `max_tokens`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_tokens_clamped: bool,
 }
 
 /// A single completion choice within a chat response.

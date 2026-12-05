@@ -74,6 +74,31 @@ pub(crate) struct Cli {
     #[arg(long, global = true, help_heading = "Mode & safety")]
     pub(crate) daemon: bool,
 
+    /// Run shell commands in an isolated container sandbox (--network none, --cap-drop ALL)
+    /// and auto-approve workspace-local destructive cleanup in YOLO/Daemon mode
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) sandbox: bool,
+
+    /// Container image for --sandbox (default: SELFWARE_SANDBOX_IMAGE or alpine:latest)
+    #[arg(
+        long,
+        value_name = "IMAGE",
+        global = true,
+        help_heading = "Mode & safety"
+    )]
+    pub(crate) sandbox_image: Option<String>,
+
+    /// In YOLO/Daemon mode, auto-approve workspace-confined destructive operations
+    /// (rm -rf ./target, git reset --hard, file_delete) for sandboxed/VM environments
+    /// while keeping forbidden-op, protected-path, and secret-read blocks enforced
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) allow_destructive: bool,
+
+    /// Never pause on interactive terminal or TUI prompts (ask_user or tool confirmations);
+    /// unapproved operations are skipped immediately with guidance so extra-long runs never stall
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) unattended: bool,
+
     /// Disable colored output
     #[arg(long, help_heading = "Output")]
     pub(crate) no_color: bool,

@@ -309,6 +309,66 @@ pub struct MutationTargets {
     pub cognitive: Vec<PathBuf>,
 }
 
+impl MutationTargets {
+    /// Normalize a repository-relative path to clean `Normal` segments.
+    /// Rejects empty paths, absolute paths, and any `..` traversal.
+    pub fn normalize_repo_rel(path: &std::path::Path) -> Option<PathBuf> {
+        use std::path::Component;
+        if path.is_absolute() {
+            return None;
+        }
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::Normal(seg) => out.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        (!out.as_os_str().is_empty()).then_some(out)
+    }
+
+    /// Deduplicated normalized allowlist of all configured source target files
+    /// (`prompt_logic` + `tool_code` + `cognitive`).
+    pub fn normalized_allowed_paths(&self) -> Vec<PathBuf> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for p in self
+            .prompt_logic
+            .iter()
+            .chain(self.tool_code.iter())
+            .chain(self.cognitive.iter())
+        {
+            if let Some(norm) = Self::normalize_repo_rel(p) {
+                if seen.insert(norm.clone()) {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` iff `candidate` normalizes to one of the configured
+    /// `prompt_logic`, `tool_code`, or `cognitive` paths and is not protected.
+    pub fn allows_path(&self, candidate: &std::path::Path) -> bool {
+        if is_protected(candidate) {
+            return false;
+        }
+        let Some(norm_candidate) = Self::normalize_repo_rel(candidate) else {
+            return false;
+        };
+        if is_protected(&norm_candidate) {
+            return false;
+        }
+        self.prompt_logic
+            .iter()
+            .chain(self.tool_code.iter())
+            .chain(self.cognitive.iter())
+            .filter_map(|p| Self::normalize_repo_rel(p))
+            .any(|allowed| allowed == norm_candidate)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SafetyConfig {
     /// Files that cannot be modified under any circumstances

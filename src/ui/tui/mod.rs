@@ -762,11 +762,21 @@ pub(crate) fn write_clipboard_mirror_file(
         .map(|()| ".selfware/clipboard/last-clipboard.txt")
 }
 
-/// Read plain text from the OS clipboard as a fallback when the terminal
-/// emulator intercepts or does not emit bracketed paste events (`Ctrl+V`).
-pub(crate) fn read_system_clipboard() -> Option<String> {
+pub(crate) const CLIPBOARD_INVALID_UTF8_MSG: &str =
+    "📋 System clipboard contains non-UTF-8 bytes; paste rejected without modifying input.";
+
+pub(crate) fn decode_clipboard_stdout(
+    stdout: Vec<u8>,
+) -> std::result::Result<Option<String>, &'static str> {
+    let text = String::from_utf8(stdout).map_err(|_| CLIPBOARD_INVALID_UTF8_MSG)?;
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Read plain text from the OS clipboard, distinguishing invalid UTF-8 bytes
+/// (`Err`) from an empty/unavailable clipboard (`Ok(None)`).
+pub(crate) fn read_system_clipboard_checked() -> std::result::Result<Option<String>, &'static str> {
     if is_clipboard_mirror_only() {
-        return None;
+        return Ok(None);
     }
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
@@ -782,6 +792,7 @@ pub(crate) fn read_system_clipboard() -> Option<String> {
         ("xsel", &["--clipboard", "--output"]),
     ];
 
+    let mut saw_invalid_utf8 = false;
     for (bin, args) in candidates {
         let mut cmd = std::process::Command::new(bin);
         crate::safety::process_env::sanitize_std_command_env_preserve(
@@ -790,14 +801,25 @@ pub(crate) fn read_system_clipboard() -> Option<String> {
         );
         if let Ok(output) = cmd.args(*args).output() {
             if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout).to_string();
-                if !text.is_empty() {
-                    return Some(text);
+                match decode_clipboard_stdout(output.stdout) {
+                    Ok(Some(text)) => return Ok(Some(text)),
+                    Ok(None) => {}
+                    Err(_) => saw_invalid_utf8 = true,
                 }
             }
         }
     }
-    None
+    if saw_invalid_utf8 {
+        Err(CLIPBOARD_INVALID_UTF8_MSG)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Read plain text from the OS clipboard as a fallback when the terminal
+/// emulator intercepts or does not emit bracketed paste events (`Ctrl+V`).
+pub(crate) fn read_system_clipboard() -> Option<String> {
+    read_system_clipboard_checked().ok().flatten()
 }
 
 /// Format an OSC 52 terminal clipboard escape sequence (`\x1b]52;c;<base64>\x07`)
@@ -2186,8 +2208,16 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         && key.modifiers == KeyModifiers::CONTROL
                         && pane.editor.is_some()
                     {
-                        if let Some(clip) = read_system_clipboard() {
-                            let _ = pane.on_paste(&clip);
+                        match read_system_clipboard_checked() {
+                            Ok(Some(clip)) => {
+                                let _ = pane.on_paste(&clip);
+                            }
+                            Err(err_msg) => {
+                                with_dashboard_state(&shared_state, |state| {
+                                    state.log(LogLevel::Warning, err_msg);
+                                });
+                            }
+                            Ok(None) => {}
                         }
                         continue;
                     }
@@ -4950,16 +4980,26 @@ pub(crate) fn paste_clipboard_or_image(
             });
             return msg;
         }
-        if let Some(clip) = read_system_clipboard() {
-            if let PasteTarget::PaletteFilter(inserted) = app.on_paste_target(&clip) {
-                if inserted > 0 {
-                    let msg = format!("📋 Pasted {inserted} filter char(s) into Command Palette.");
-                    with_dashboard_state(shared_state, |state| {
-                        state.log(LogLevel::Info, &msg);
-                    });
-                    return msg;
+        match read_system_clipboard_checked() {
+            Ok(Some(clip)) => {
+                if let PasteTarget::PaletteFilter(inserted) = app.on_paste_target(&clip) {
+                    if inserted > 0 {
+                        let msg =
+                            format!("📋 Pasted {inserted} filter char(s) into Command Palette.");
+                        with_dashboard_state(shared_state, |state| {
+                            state.log(LogLevel::Info, &msg);
+                        });
+                        return msg;
+                    }
                 }
             }
+            Err(err_msg) => {
+                with_dashboard_state(shared_state, |state| {
+                    state.log(LogLevel::Warning, err_msg);
+                });
+                return err_msg.to_string();
+            }
+            Ok(None) => {}
         }
         let msg = "📋 System clipboard is empty (Command Palette filter unchanged).".to_string();
         with_dashboard_state(shared_state, |state| {
@@ -5044,8 +5084,9 @@ pub(crate) fn paste_clipboard_or_image(
     }
 
     // 3. Default (`Ctrl+V` or `/paste` or `/paste text`): check text clipboard first, then image clipboard
-    if let Some(clip) = read_system_clipboard() {
-        if let Some(img_path) = detect_image_path_in_text(&clip, cwd) {
+    let clip_checked = read_system_clipboard_checked();
+    if let Ok(Some(clip)) = &clip_checked {
+        if let Some(img_path) = detect_image_path_in_text(clip, cwd) {
             let token = format!("[Image: {img_path}] ");
             if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
                 let msg = format!("🖼️ Attached image `{img_path}` from clipboard into Chat input!");
@@ -5059,7 +5100,7 @@ pub(crate) fn paste_clipboard_or_image(
                 return msg;
             }
         }
-        if let PasteTarget::ChatInput(inserted) = app.on_paste_target(&clip) {
+        if let PasteTarget::ChatInput(inserted) = app.on_paste_target(clip) {
             if inserted > 0 {
                 let msg =
                     format!("📋 Pasted {inserted} char(s) from system clipboard into Chat input.");
@@ -5089,6 +5130,14 @@ pub(crate) fn paste_clipboard_or_image(
                 return msg;
             }
         }
+    }
+
+    if let Err(err_msg) = clip_checked {
+        app.add_system_message(err_msg);
+        with_dashboard_state(shared_state, |state| {
+            state.log(LogLevel::Warning, err_msg);
+        });
+        return err_msg.to_string();
     }
 
     let msg = "📋 System clipboard is empty (or try terminal paste `Ctrl+Shift+V` / `Cmd+V` / `/import <path>`).".to_string();

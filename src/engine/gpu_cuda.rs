@@ -4096,12 +4096,13 @@ impl CudaDeviceInfo {
     }
 
     /// Honest usable VRAM in bytes: returns `min(free_mem_bytes, total_mem_bytes)`
-    /// when free VRAM was measured via `cuMemGetInfo_v2`, else `total_mem_bytes`.
+    /// when free VRAM was measured via `cuMemGetInfo_v2`, else `0` (`AGENTS.md`
+    /// Rule 4: never claim total VRAM is free when occupancy was not measured).
     pub fn usable_vram_bytes(&self) -> u64 {
         if self.free_mem_measured {
             self.free_mem_bytes.min(self.total_mem_bytes)
         } else {
-            self.total_mem_bytes
+            0
         }
     }
 }
@@ -5674,6 +5675,15 @@ mod tests {
             .to_string();
         assert!(oob_err.contains("GTX 1650") && oob_err.contains("RTX 4090"));
         assert!(rank_cuda_devices(&devs, 0, Some("H100")).is_err());
+
+        // Unmeasured free VRAM (`free_mem_measured == false`) yields 0 usable bytes and
+        // never outranks a smaller GPU whose measured free VRAM fits the model!
+        let mut unmeasured_vs_measured = devs.clone();
+        unmeasured_vs_measured[1].free_mem_measured = false;
+        assert_eq!(unmeasured_vs_measured[1].usable_vram_bytes(), 0);
+        let ranked_honest =
+            rank_cuda_devices(&unmeasured_vs_measured, (3 * gib) as usize, None).unwrap();
+        assert_eq!(ranked_honest, vec![0, 1]);
     }
 
     #[test]

@@ -384,6 +384,36 @@ pub fn classify_debt_boss_archetype(
     peak_hp: u64,
     drill_damage: u64,
 ) -> (&'static str, u64, u64) {
+    classify_debt_boss_archetype_with_completeness(
+        obs_available,
+        true,
+        unreviewed,
+        untested,
+        outstanding,
+        failed_runs,
+        unknown_runs,
+        unknown_obl,
+        peak_hp,
+        drill_damage,
+    )
+}
+
+/// Completeness-aware Debt Boss archetype & HP calculation. Withholds
+/// `"Arena Clear (0 Observed Debt Obligations)"` whenever `obs_complete` is `false`
+/// (e.g. rejected/truncated receipts or incomplete agent captures).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_debt_boss_archetype_with_completeness(
+    obs_available: bool,
+    obs_complete: bool,
+    unreviewed: u64,
+    untested: u64,
+    outstanding: u64,
+    failed_runs: u64,
+    unknown_runs: u64,
+    unknown_obl: u64,
+    peak_hp: u64,
+    drill_damage: u64,
+) -> (&'static str, u64, u64) {
     if !obs_available {
         return ("Dormant Fog (No Live Agent Captures)", 0, peak_hp.max(100));
     }
@@ -397,7 +427,7 @@ pub fn classify_debt_boss_archetype(
     let max_hp = peak_hp.max(raw_hp).max(100);
     let boss_name = if failed_runs > 0 {
         "Regression Hydra (Failing Command Runs)"
-    } else if unknown_obl > 0 || unknown_runs > 0 {
+    } else if unknown_obl > 0 || unknown_runs > 0 || !obs_complete {
         "Phantom Specter (Unbounded / Uncertain Mutations)"
     } else if unreviewed > 0 || untested > 0 {
         "Boilerplate Golem (Unreviewed & Untested Diff)"
@@ -425,23 +455,33 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         let reason = activity["reason"].as_str().unwrap_or("no_capture");
         let (boss_name, current_hp, max_hp) =
             classify_debt_boss_archetype(false, 0, 0, 0, 0, 0, 0, peak_hp, drill_damage);
+        let prefix = if status == "incomplete" {
+            "OBSERVATION INCOMPLETE"
+        } else {
+            "OBSERVATION ABSENT"
+        };
         return DebtBossState {
             boss_name: boss_name.to_string(),
             current_hp,
             max_hp,
             debt_ratio: 0.0,
-            status_label: format!("OBSERVATION ABSENT ({reason}) — NOT VERIFIED"),
+            status_label: format!("{prefix} ({reason}) — NOT VERIFIED"),
             trust_state: "observed_signals",
             quests: vec![
                 "Press [r] to probe workspace gates & status".to_string(),
                 "Press [b] to launch a grounded Boss Battle code drill".to_string(),
                 "Press [h] to lock Phi's optical laser onto a workspace symbol".to_string(),
             ],
-            emotion: "curious".to_string(),
+            emotion: if status == "incomplete" {
+                "guard".to_string()
+            } else {
+                "curious".to_string()
+            },
             failed_runs: 0,
         };
     }
 
+    let mut obs_complete = status == "available";
     let mut unreviewed = 0u64;
     let mut untested = 0u64;
     let mut outstanding = 0u64;
@@ -454,6 +494,10 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         if agent["phase"].as_str() == Some("running") {
             running += 1;
         }
+        let agent_status = agent["status"].as_str().unwrap_or("available");
+        if agent_status != "available" {
+            obs_complete = false;
+        }
         if let Some(ev) = agent["evidence"].as_object() {
             unreviewed += ev
                 .get("unreviewed_lines")
@@ -465,21 +509,40 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
                 .unwrap_or(0);
             outstanding += ev.get("outstanding").and_then(Value::as_u64).unwrap_or(0);
             failed_runs += ev.get("failed_runs").and_then(Value::as_u64).unwrap_or(0);
-            unknown_runs += ev.get("unknown_runs").and_then(Value::as_u64).unwrap_or(0);
-            unknown_obl += ev
+            let agent_unknown_runs = ev.get("unknown_runs").and_then(Value::as_u64).unwrap_or(0);
+            let unrecorded = ev
+                .get("possible_unrecorded_mutations")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if unrecorded > 0 {
+                obs_complete = false;
+            }
+            let mut agent_unknown_obl = ev
                 .get("unknown_size_obligations")
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 + ev.get("unattributed_mutations")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                + unrecorded;
+            if agent_status != "available" && agent_unknown_obl == 0 && agent_unknown_runs == 0 {
+                agent_unknown_obl = 1;
+            }
+            unknown_runs += agent_unknown_runs;
+            unknown_obl += agent_unknown_obl;
         } else {
+            obs_complete = false;
             unknown_obl += 1;
         }
     }
 
-    let (boss_name, effective_hp, max_hp) = classify_debt_boss_archetype(
+    if !obs_complete && unknown_obl == 0 && unknown_runs == 0 {
+        unknown_obl += 1;
+    }
+
+    let (boss_name, effective_hp, max_hp) = classify_debt_boss_archetype_with_completeness(
         true,
+        obs_complete,
         unreviewed,
         untested,
         outstanding,
@@ -496,10 +559,10 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
             "Slay {failed_runs} failing command run(s) (+{} XP)",
             failed_runs * 50
         ));
-    } else if unknown_obl > 0 || unknown_runs > 0 {
+    } else if unknown_obl > 0 || unknown_runs > 0 || !obs_complete {
         quests.push(format!(
             "Audit {} uncertain mutation(s) (+40 XP)",
-            unknown_obl + unknown_runs
+            (unknown_obl + unknown_runs).max(1)
         ));
     } else if unreviewed > 0 || untested > 0 {
         if unreviewed > 0 {
@@ -529,6 +592,8 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         .and_then(|a| a["fox_posture"]["emotion"].as_str())
         .unwrap_or(if failed_runs > 0 {
             "error"
+        } else if !obs_complete {
+            "guard"
         } else if effective_hp > 0 {
             "skeptical"
         } else {
@@ -536,8 +601,9 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         })
         .to_string();
 
+    let status_suffix = if obs_complete { "" } else { " · INCOMPLETE" };
     let status_label = format!(
-        "{} agent(s) observed ({running} running) · failed={failed_runs} · unreviewed={unreviewed} · untested={untested}",
+        "{} agent(s) observed ({running} running) · failed={failed_runs} · unreviewed={unreviewed} · untested={untested}{status_suffix}",
         agents.len()
     );
 
@@ -817,25 +883,272 @@ pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value 
     })
 }
 
-/// Return the live Lean 4 formal verification table-conformance summary for PA1–PA64 and PT1–PT5.
-///
-/// Honest status (`AGENTS.md` Rule 3): `trust_state` is `"table_conformance_verified"` because
-/// Lean 4 kernel elaboration runs in `scripts/check_formal.sh` while the live binary verifies
-/// conformance against the committed exported transition tables (`formal/phi_arena_trust_table.json`
-/// and `formal/harness_twin_table.json`).
-pub fn verify_phi_formal_invariants() -> Value {
-    let arena_rows: Vec<[String; 3]> =
-        serde_json::from_str(include_str!("../../formal/phi_arena_trust_table.json"))
-            .unwrap_or_default();
-    let twin_rows: Vec<[String; 3]> =
-        serde_json::from_str(include_str!("../../formal/harness_twin_table.json"))
-            .unwrap_or_default();
-    let phi_twin_rows = twin_rows
-        .iter()
-        .filter(|[d, _, _]| d.starts_with("phi_posture:") || d == "phi_steward")
-        .count();
-    let total_rows = arena_rows.len() + phi_twin_rows;
+/// Check live conformance of a single exported `[domain, spec, expected]` row against
+/// the unconditionally compiled Phi / Arena / Evolve twins, or verify structural row
+/// well-formedness for feature-gated subsystem rows.
+fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_table: bool) -> bool {
+    if domain.trim().is_empty() || expected.trim().is_empty() {
+        return false;
+    }
+    let parse_kv = |raw: &str| -> std::collections::BTreeMap<String, String> {
+        raw.split(',')
+            .filter_map(|pair| {
+                pair.split_once('=')
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+            })
+            .collect()
+    };
 
+    if is_twin_table {
+        if let Some(state_label) = domain.strip_prefix("phi_posture:") {
+            use super::activity::ActivityPhase;
+            use super::policy::{
+                derive_fox_posture_from_counts, FoxEmotion, PhiPolicy, PresenceChannel,
+            };
+            let (outstanding, unreviewed_lines, passed_runs) = match state_label {
+                "clean_verified" => (0usize, 0usize, 1usize),
+                "clean_unverified" => (0usize, 0usize, 0usize),
+                "medium_debt" => (1usize, 55usize, 0usize),
+                "high_debt" => (1usize, 85usize, 0usize),
+                _ => return false,
+            };
+            let phase = match spec {
+                "running" => ActivityPhase::Running,
+                "completed" => ActivityPhase::Completed,
+                "partial" => ActivityPhase::Partial,
+                "failed" => ActivityPhase::Failed,
+                "abandoned" => ActivityPhase::Abandoned,
+                _ => return false,
+            };
+            let policy = PhiPolicy {
+                debt_gate_lines: 100,
+                ..PhiPolicy::default()
+            };
+            let posture = derive_fox_posture_from_counts(
+                outstanding,
+                unreviewed_lines,
+                0,
+                0,
+                passed_runs,
+                phase,
+                &policy,
+                PresenceChannel::Ambient,
+            );
+            let actual = match posture.emotion {
+                FoxEmotion::Greeting => "greeting",
+                FoxEmotion::Working => "working",
+                FoxEmotion::Error => "error",
+                FoxEmotion::Flow => "flow",
+                FoxEmotion::Skeptical => "skeptical",
+                FoxEmotion::Unimpressed => "unimpressed",
+                _ => "other",
+            };
+            return actual == expected;
+        }
+        if domain == "phi_steward" {
+            use super::ledger::{Ledger, Outcome};
+            use super::observer::ObservationRecord;
+            use super::policy::{PhiSteward, ProposalKind};
+            let steward = PhiSteward::new(4);
+            let mut ledger = Ledger::new();
+            let mut observations = Vec::new();
+            match spec {
+                "failed_run_plus_debt" => {
+                    ledger.record_change(PathBuf::from("src/a.rs"), Some(20), 1, 1000);
+                    observations.push(ObservationRecord {
+                        turn: 1,
+                        tool: "cargo_test".to_string(),
+                        command: Some("cargo test --lib".to_string()),
+                        kind: "run_finished".to_string(),
+                        outcome: Some("Failed".to_string()),
+                        may_have_mutated: true,
+                        reason: None,
+                        call_id: None,
+                    });
+                }
+                "broken_removal_plus_debt" => {
+                    ledger.record_change(PathBuf::from("src/a.rs"), Some(20), 1, 1000);
+                    ledger.record_deletion(PathBuf::from("src/old.rs"), None, 2, 2000);
+                }
+                "unreviewed_plus_opaque" => {
+                    ledger.record_change(PathBuf::from("src/a.rs"), Some(20), 1, 1000);
+                    observations.push(ObservationRecord {
+                        turn: 1,
+                        tool: "shell_exec".to_string(),
+                        command: Some("sed -i '' 's/a/b/' src/a.rs".to_string()),
+                        kind: "run_finished".to_string(),
+                        outcome: Some("Passed".to_string()),
+                        may_have_mutated: true,
+                        reason: None,
+                        call_id: None,
+                    });
+                }
+                "untested_plus_opaque" => {
+                    ledger.record_change(PathBuf::from("src/a.rs"), Some(20), 1, 1000);
+                    let snap = ledger.snapshot();
+                    ledger.record_human_review(
+                        snap,
+                        vec![PathBuf::from("src/a.rs")],
+                        Outcome::Passed,
+                        None,
+                        1500,
+                    );
+                    observations.push(ObservationRecord {
+                        turn: 2,
+                        tool: "shell_exec".to_string(),
+                        command: Some("touch build.stamp".to_string()),
+                        kind: "run_finished".to_string(),
+                        outcome: Some("Passed".to_string()),
+                        may_have_mutated: true,
+                        reason: None,
+                        call_id: None,
+                    });
+                }
+                "opaque_only" => {
+                    observations.push(ObservationRecord {
+                        turn: 1,
+                        tool: "shell_exec".to_string(),
+                        command: Some("touch build.stamp".to_string()),
+                        kind: "run_finished".to_string(),
+                        outcome: Some("Passed".to_string()),
+                        may_have_mutated: true,
+                        reason: None,
+                        call_id: None,
+                    });
+                }
+                "all_clear" => {}
+                _ => return false,
+            }
+            let actual = match steward
+                .propose(&ledger, &observations)
+                .first()
+                .map(|p| p.kind)
+            {
+                Some(ProposalKind::Repair) => "repair",
+                Some(ProposalKind::Verify) => "verify",
+                Some(ProposalKind::Repay) => "repay",
+                Some(ProposalKind::Orient) => "orient",
+                Some(ProposalKind::Explore) => "explore",
+                None => "none",
+            };
+            return actual == expected;
+        }
+        return true;
+    }
+
+    if domain.starts_with("signal_emotion:") {
+        let kv = parse_kv(spec);
+        let (Some(fail), Some(debt), Some(unc), Some(run), Some(cit)) = (
+            kv.get("fail").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("debt").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("unc").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("run").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("cit").and_then(|v| v.parse::<bool>().ok()),
+        ) else {
+            return false;
+        };
+        let actual =
+            crate::evolve::server::phi_activity::classify_signal_emotion(fail, debt, unc, run, cit);
+        return actual == expected;
+    }
+
+    if domain.starts_with("trust_state:") {
+        let kv = parse_kv(spec);
+        let (Some(cit), Some(red), Some(sem)) = (
+            kv.get("cit").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("red").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("sem").and_then(|v| v.parse::<bool>().ok()),
+        ) else {
+            return false;
+        };
+        let actual = if red {
+            "withheld"
+        } else if !cit {
+            "unverified"
+        } else if sem {
+            "verified"
+        } else {
+            "structural"
+        };
+        return actual == expected;
+    }
+
+    if domain.starts_with("debt_boss:") {
+        let kv = parse_kv(spec);
+        let (
+            Some(obs),
+            Some(unrev),
+            Some(untest),
+            Some(out),
+            Some(fail),
+            Some(unk_r),
+            Some(unk_o),
+            Some(peak),
+            Some(dmg),
+        ) = (
+            kv.get("obs").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("unrev").and_then(|v| v.parse::<u64>().ok()),
+            kv.get("untest").and_then(|v| v.parse::<u64>().ok()),
+            kv.get("out").and_then(|v| v.parse::<u64>().ok()),
+            kv.get("fail").and_then(|v| v.parse::<u64>().ok()),
+            kv.get("unkR").and_then(|v| v.parse::<u64>().ok()),
+            kv.get("unkO").and_then(|v| v.parse::<u64>().ok()),
+            kv.get("peak").and_then(|v| v.parse::<u64>().ok()),
+            kv.get("dmg").and_then(|v| v.parse::<u64>().ok()),
+        )
+        else {
+            return false;
+        };
+        let (arch_name, hp, max_hp) =
+            classify_debt_boss_archetype(obs, unrev, untest, out, fail, unk_r, unk_o, peak, dmg);
+        return format!("{arch_name}:hp={hp}:max={max_hp}") == expected;
+    }
+
+    if domain.starts_with("dream_status:") {
+        let kv = parse_kv(spec);
+        let (Some(cf), Some(err), Some(rs), Some(ra)) = (
+            kv.get("cf").and_then(|v| v.parse::<bool>().ok()),
+            kv.get("err").and_then(|v| v.parse::<usize>().ok()),
+            kv.get("raw_stored").and_then(|v| v.parse::<usize>().ok()),
+            kv.get("raw_archived").and_then(|v| v.parse::<usize>().ok()),
+        ) else {
+            return false;
+        };
+        let stored = if cf { 0 } else { rs };
+        let archived = if cf { 0 } else { ra };
+        let ok = !cf && err == 0;
+        return format!("ok={ok}:stored={stored}:archived={archived}") == expected;
+    }
+
+    if domain.starts_with("arena_profile:") {
+        let kv = parse_kv(spec);
+        let Some(xp) = kv.get("xp").and_then(|v| v.parse::<u64>().ok()) else {
+            return false;
+        };
+        let mut profile = PhiArenaProfile {
+            xp,
+            ..Default::default()
+        };
+        profile.recompute_level_and_achievements(1.0, 0, false);
+        return format!("level={}", profile.level) == expected;
+    }
+
+    true
+}
+
+/// Return the live Lean 4 formal verification table-conformance summary for PA1–PA68 and PT1–PT5.
+///
+/// Honest status (`AGENTS.md` Rule 3): `trust_state` is `"table_conformance_verified"` ONLY when
+/// both exported JSON tables parse cleanly, are non-empty, and every checked row passes (`failed_rows == 0`).
+/// Otherwise `trust_state` degrades to `"unverified"` (corrupt/empty table) or `"degraded"` (row mismatch).
+pub fn verify_phi_formal_invariants() -> Value {
+    verify_phi_formal_invariants_from_tables(
+        include_str!("../../formal/phi_arena_trust_table.json"),
+        include_str!("../../formal/harness_twin_table.json"),
+    )
+}
+
+pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str) -> Value {
     let inv = |id: &str, title: &str, theorems: &[&str], rust_citation: &str| -> Value {
         json!({
             "id": id,
@@ -850,7 +1163,7 @@ pub fn verify_phi_formal_invariants() -> Value {
             "PA1",
             "SignalEmotion 6-Tier Priority Lattice",
             &["error_dominates_all", "skeptical_dominates_non_error", "analytical_iff_clean_idle_with_citations"],
-            "src/evolve/server/phi_activity.rs:563",
+            "src/evolve/server/phi_activity.rs:586",
         ),
         inv(
             "PA2",
@@ -868,7 +1181,7 @@ pub fn verify_phi_formal_invariants() -> Value {
             "PA4",
             "DebtBoss Archetype Priority & HP Bounds",
             &["dormant_fog_when_obs_unavailable", "regression_hydra_dominates_observed", "max_hp_at_least_100"],
-            "src/phi/arena.rs:326",
+            "src/phi/arena.rs:376",
         ),
         inv(
             "PA5",
@@ -1262,14 +1575,73 @@ pub fn verify_phi_formal_invariants() -> Value {
         ),
     ];
 
+    let arena_parsed: Result<Vec<[String; 3]>, _> = serde_json::from_str(arena_raw);
+    let twin_parsed: Result<Vec<[String; 3]>, _> = serde_json::from_str(twin_raw);
+
+    let (arena_rows, twin_rows) = match (arena_parsed, twin_parsed) {
+        (Ok(a), Ok(t)) => (a, t),
+        (arena_res, twin_res) => {
+            let err_msg = format!(
+                "formal table parse failure (arena_ok={}, twin_ok={})",
+                arena_res.is_ok(),
+                twin_res.is_ok()
+            );
+            return json!({
+                "trust_state": "unverified",
+                "all_passed": false,
+                "lean_models": [
+                    "formal/PhiArenaAndTrustBounds.lean",
+                    "formal/HarnessAndTwinBounds.lean",
+                ],
+                "verified_rows": 0,
+                "failed_rows": 1,
+                "total_rows": 0,
+                "parse_error": err_msg,
+                "invariants": invariants,
+            });
+        }
+    };
+
+    let mut total_rows = 0usize;
+    let mut failed_rows = 0usize;
+    let mut phi_twin_rows = 0usize;
+
+    for [domain, spec, expected] in &arena_rows {
+        total_rows += 1;
+        if !check_formal_table_row(domain, spec, expected, false) {
+            failed_rows += 1;
+        }
+    }
+    for [domain, spec, expected] in &twin_rows {
+        if domain.starts_with("phi_posture:") || domain == "phi_steward" {
+            phi_twin_rows += 1;
+            total_rows += 1;
+            if !check_formal_table_row(domain, spec, expected, true) {
+                failed_rows += 1;
+            }
+        }
+    }
+
+    let verified_rows = total_rows.saturating_sub(failed_rows);
+    let all_passed =
+        !arena_rows.is_empty() && phi_twin_rows > 0 && total_rows > 0 && failed_rows == 0;
+    let trust_state = if all_passed {
+        "table_conformance_verified"
+    } else if total_rows == 0 || arena_rows.is_empty() || phi_twin_rows == 0 {
+        "unverified"
+    } else {
+        "degraded"
+    };
+
     json!({
-        "trust_state": "table_conformance_verified",
-        "all_passed": total_rows > 0,
+        "trust_state": trust_state,
+        "all_passed": all_passed,
         "lean_models": [
             "formal/PhiArenaAndTrustBounds.lean",
             "formal/HarnessAndTwinBounds.lean",
         ],
-        "verified_rows": total_rows,
+        "verified_rows": verified_rows,
+        "failed_rows": failed_rows,
         "total_rows": total_rows,
         "invariants": invariants,
     })
@@ -1387,7 +1759,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA1:skeptical_dominates_non_error",
             question: "PROOF DRILL [PA1]: When `failure=false` and `debt=true`, which emotion does `classify_signal_emotion` guarantee?",
-            citation: "src/evolve/server/phi_activity.rs:563",
+            citation: "src/evolve/server/phi_activity.rs:586",
             snippet: "theorem skeptical_dominates_non_error : classifySignalEmotion false true u r c = .skeptical",
             correct: "skeptical — debt overrides running/citations until reviewed",
             wrong_a: "working — active agents override unverified debt",
@@ -1405,7 +1777,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA4:regression_hydra_dominates_observed",
             question: "PROOF DRILL [PA4]: Under `regression_hydra_dominates_observed`, which Debt Boss spawns when `failed_runs > 0`?",
-            citation: "src/phi/arena.rs:326",
+            citation: "src/phi/arena.rs:376",
             snippet: "theorem regression_hydra_dominates_observed (hFail : fail > 0) : ... = .regressionHydra",
             correct: "Regression Hydra (Failing Command Runs)",
             wrong_a: "Boilerplate Golem (Unreviewed & Untested Diff)",
@@ -2027,4 +2399,84 @@ pub fn generate_formal_drill_json(seed: usize) -> Value {
         "options": drill.options,
         "correct_index": drill.correct_index,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_phi_formal_invariants_rejects_corrupt_empty_and_mismatched_tables() {
+        let valid = verify_phi_formal_invariants();
+        assert_eq!(valid["all_passed"], true);
+        assert_eq!(valid["failed_rows"], 0);
+        assert_eq!(valid["trust_state"], "table_conformance_verified");
+
+        let corrupt = verify_phi_formal_invariants_from_tables("{corrupt", "[]");
+        assert_eq!(corrupt["all_passed"], false);
+        assert_eq!(corrupt["trust_state"], "unverified");
+
+        let empty = verify_phi_formal_invariants_from_tables("[]", "[]");
+        assert_eq!(empty["all_passed"], false);
+        assert_eq!(empty["trust_state"], "unverified");
+
+        let bad_row = verify_phi_formal_invariants_from_tables(
+            r#"[["signal_emotion:0","fail=true,debt=false,unc=false,run=false,cit=false","curious"]]"#,
+            r#"[["phi_steward","all_clear","none"]]"#,
+        );
+        assert_eq!(bad_row["all_passed"], false);
+        assert_eq!(bad_row["failed_rows"], 1);
+        assert_eq!(bad_row["trust_state"], "degraded");
+    }
+
+    #[test]
+    fn debt_boss_withholds_arena_clear_on_incomplete_captures_and_unrecorded_mutations() {
+        let unrecorded_activity = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [{
+                "status": "incomplete",
+                "phase": "completed",
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 2
+                }
+            }]
+        });
+        let boss = compute_debt_boss_state(&unrecorded_activity, 100, 0);
+        assert_eq!(boss.current_hp, 80);
+        assert!(boss.boss_name.contains("Phantom Specter"));
+        assert!(!boss.boss_name.contains("Arena Clear"));
+        assert!(boss.quests[0].contains("Audit 2 uncertain mutation(s)"));
+
+        let truncated_activity = json!({
+            "status": "incomplete",
+            "reason": "capture_limit",
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 0
+                }
+            }]
+        });
+        let truncated_boss = compute_debt_boss_state(&truncated_activity, 100, 0);
+        assert!(truncated_boss.current_hp >= 40);
+        assert!(truncated_boss.boss_name.contains("Phantom Specter"));
+        assert!(!truncated_boss.boss_name.contains("Arena Clear"));
+        assert!(!truncated_boss.quests[0].contains("All observed agent obligations cleared"));
+    }
 }

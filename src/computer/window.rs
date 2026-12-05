@@ -429,7 +429,7 @@ impl WindowManager {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            Ok(Vec::new())
+            anyhow::bail!("window listing is not supported on this platform")
         }
     }
 
@@ -1357,17 +1357,21 @@ impl WindowManager {
             let window_id = WindowId(i as u64);
             new_id_to_app.insert(window_id.clone(), app_name.to_string());
 
-            // Get window info for each app
-            let escaped_app = escape_applescript_string(app_name);
+            // Get window info for each app via argv-separated `osascript`
             let mut cmd = tokio::process::Command::new("osascript");
             sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
             let window_output = cmd
                 .args([
                     "-e",
-                    &format!(
-                        "tell application \"System Events\" to tell process \"{}\" to get {{position, size}} of window 1",
-                        escaped_app
-                    ),
+                    "on run argv",
+                    "-e",
+                    "set targetApp to item 1 of argv",
+                    "-e",
+                    "tell application \"System Events\" to tell process targetApp to get {position, size} of window 1",
+                    "-e",
+                    "end run",
+                    "--",
+                    app_name,
                 ])
                 .output()
                 .await;
@@ -1419,25 +1423,10 @@ impl WindowManager {
     #[cfg(target_os = "macos")]
     async fn focus_window_macos(&self, id: &WindowId) -> Result<()> {
         let app_name = self.resolve_macos_app_name(id).await?;
-        let escaped_app_name = escape_applescript_string(&app_name);
 
         debug!("Focusing macOS window for app: {}", app_name);
 
-        // First bring the owning app to the foreground, then raise its front window.
-        let focus_script = format!(
-            r#"tell application "{app}" to activate
-tell application "System Events"
-    tell process "{app}"
-        set frontmost to true
-        try
-            perform action "AXRaise" of window 1
-        end try
-    end tell
-end tell"#,
-            app = escaped_app_name
-        );
-
-        run_macos_focus_script(&focus_script).await?;
+        run_macos_focus_script(&app_name).await?;
 
         info!("Focused macOS window for app: {}", app_name);
         Ok(())
@@ -1469,17 +1458,33 @@ end tell"#,
     }
 }
 
-#[cfg(target_os = "macos")]
-fn escape_applescript_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+/// Build `osascript` argv that passes `app_name` via `on run argv` (`item 1 of argv`)
+/// rather than interpolating untrusted characters into AppleScript source.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_focus_args(app_name: &str) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 1 of argv".to_string(),
+        "-e".to_string(),
+        "tell application targetApp to activate".to_string(),
+        "-e".to_string(),
+        "tell application \"System Events\" to tell process targetApp\n    set frontmost to true\n    try\n        perform action \"AXRaise\" of window 1\n    end try\nend tell".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
+    ]
 }
 
-/// Run an AppleScript focus snippet via osascript.
+/// Run an AppleScript focus invocation via `osascript` `on run argv`.
 #[cfg(all(target_os = "macos", not(test)))]
-async fn run_macos_focus_script(script: &str) -> Result<()> {
+async fn run_macos_focus_script(app_name: &str) -> Result<()> {
     let mut cmd = tokio::process::Command::new("osascript");
     sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
-    let output = cmd.args(["-e", script]).output().await?;
+    let args = build_macos_focus_args(app_name);
+    let output = cmd.args(&args).output().await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1499,7 +1504,8 @@ async fn run_macos_focus_script(script: &str) -> Result<()> {
 /// Without this, tests running on macOS actually activate and raise real desktop
 /// application windows, violating Rule 6 ("stay inside visible region, touch only your own windows").
 #[cfg(all(target_os = "macos", test))]
-async fn run_macos_focus_script(_script: &str) -> Result<()> {
+async fn run_macos_focus_script(app_name: &str) -> Result<()> {
+    let _ = build_macos_focus_args(app_name);
     Ok(())
 }
 
@@ -1631,16 +1637,31 @@ async fn linux_current_window_info_with_ops(
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn placement_matches_expectations(
+    geom: (i32, i32, u32, u32),
+    expected_pos: Option<(i32, i32)>,
+    expected_size: Option<(u32, u32)>,
+    region: Option<VisibleRegion>,
+) -> bool {
+    let (lx, ly, lw, lh) = geom;
+    let inside = region.is_none_or(|r| placement_inside_region(&r, lx, ly, lw, lh));
+    let pos_ok = expected_pos.is_none_or(|(tx, ty)| lx.abs_diff(tx) <= 64 && ly.abs_diff(ty) <= 64);
+    let size_ok =
+        expected_size.is_none_or(|(tw, th)| lw.abs_diff(tw) <= 64 && lh.abs_diff(th) <= 64);
+    inside && pos_ok && size_ok
+}
+
 /// Poll `wmctrl -l -G -p` briefly so async X11/Mutter `ConfigureNotify`
-/// geometry updates settle before post-move verification evaluates bounds.
-/// Only short-circuits on `poll_idx == 0` when the observed geometry already
-/// satisfies `region` (if configured), preventing stale pre-move coordinates
-/// within 64px of a region boundary from prematurely failing verification.
+/// geometry updates settle before post-move/resize verification evaluates bounds.
+/// Never treats unchanged geometry as settled unless it satisfies `region` AND
+/// is within acceptance tolerance of any requested `(x, y)` and `(width, height)`.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) async fn linux_verify_placement_settled_with_ops(
     ops: &dyn LinuxWindowOps,
     id: &WindowId,
-    expected: Option<(i32, i32)>,
+    expected_pos: Option<(i32, i32)>,
+    expected_size: Option<(u32, u32)>,
     region: Option<VisibleRegion>,
 ) -> Result<Option<(i32, i32, u32, u32)>> {
     let mut prev: Option<(i32, i32, u32, u32)> = None;
@@ -1649,17 +1670,13 @@ pub(crate) async fn linux_verify_placement_settled_with_ops(
             ops.sleep_poll().await;
         }
         let current = ops.verify_placement(id.0).await?;
-        if let Some((lx, ly, lw, lh)) = current {
-            let inside = region.is_none_or(|r| placement_inside_region(&r, lx, ly, lw, lh));
-            if inside {
-                if let Some((tx, ty)) = expected {
-                    if lx.abs_diff(tx) <= 64 && ly.abs_diff(ty) <= 64 {
-                        return Ok(Some((lx, ly, lw, lh)));
-                    }
-                }
-            }
-            if poll_idx >= 1 && prev == Some((lx, ly, lw, lh)) {
-                return Ok(Some((lx, ly, lw, lh)));
+        if let Some(geom) = current {
+            if placement_matches_expectations(geom, expected_pos, expected_size, region)
+                && (expected_pos.is_some()
+                    || expected_size.is_some()
+                    || (poll_idx >= 1 && prev == Some(geom)))
+            {
+                return Ok(Some(geom));
             }
         }
         prev = current;
@@ -1770,29 +1787,29 @@ pub(crate) async fn linux_resize_window_with_ops(
     }
 
     if verify {
-        let geometry = linux_verify_placement_settled_with_ops(ops, id, None, region).await?;
-        match (geometry, region) {
-            (Some((lx, ly, lw, lh)), Some(region))
-                if !placement_inside_region(&region, lx, ly, lw, lh) =>
-            {
+        let expected_size = Some((width, height));
+        let geometry =
+            linux_verify_placement_settled_with_ops(ops, id, None, expected_size, region).await?;
+        match geometry {
+            Some(geom) if placement_matches_expectations(geom, None, expected_size, region) => {}
+            Some((lx, ly, lw, lh)) => {
                 linux_rollback_window_placement_with_ops(
                     ops,
                     id,
                     orig_geom,
                     orig_was_maximized,
                     scale,
-                    Some(region),
+                    region,
                 )
                 .await;
                 anyhow::bail!(
-                    "window 0x{:x} is at device ({lx}, {ly}) {lw}x{lh} after the resize — \
-                     outside the configured visible region \
-                     (computer.window_policy.visible_region)",
+                    "window 0x{:x} is at device ({lx}, {ly}) {lw}x{lh} after requesting resize \
+                     to {width}x{height} — did not reach requested size or visible region \
+                     (computer.window_policy)",
                     id.0
                 );
             }
-            (Some(_), _) => {}
-            (None, _) => anyhow::bail!(
+            None => anyhow::bail!(
                 "window 0x{:x} not found in `wmctrl -lG` after the resize — cannot verify \
                  it (computer.window_policy.verify_after_move)",
                 id.0
@@ -1821,10 +1838,12 @@ async fn linux_move_window_xdotool_with_ops(
         return Ok(());
     }
     let region = policy.and_then(|p| p.visible_region);
-    let geometry = linux_verify_placement_settled_with_ops(ops, id, Some((x, y)), region).await?;
+    let expected_pos = Some((x, y));
+    let geometry =
+        linux_verify_placement_settled_with_ops(ops, id, expected_pos, None, region).await?;
     match geometry {
-        Some((lx, ly, lw, lh))
-            if region.is_none_or(|r| placement_inside_region(&r, lx, ly, lw, lh)) =>
+        Some(geom @ (lx, ly, _, _))
+            if placement_matches_expectations(geom, expected_pos, None, region) =>
         {
             debug!("Moved window {} to {}, {} via xdotool", id.0, lx, ly);
             Ok(())
@@ -1840,9 +1859,9 @@ async fn linux_move_window_xdotool_with_ops(
             )
             .await;
             anyhow::bail!(
-                "window 0x{:x} landed at device ({lx}, {ly}) {lw}x{lh} — outside the configured \
-                 visible region (computer.window_policy); restored prior position rather than \
-                 leave it misplaced",
+                "window 0x{:x} landed at device ({lx}, {ly}) {lw}x{lh} instead of ({x}, {y}) — \
+                 outside tolerance or visible region (computer.window_policy); restored prior \
+                 position rather than leave it misplaced",
                 id.0
             )
         }
@@ -1884,7 +1903,7 @@ pub(crate) async fn linux_move_window_with_ops(
             ops.clear_maximized(id.0).await;
             unmaximized_early = true;
             if let Ok(Some((ux, uy, uw, uh))) =
-                linux_verify_placement_settled_with_ops(ops, id, None, None).await
+                linux_verify_placement_settled_with_ops(ops, id, None, None, None).await
             {
                 info.x = ux;
                 info.y = uy;
@@ -1952,11 +1971,10 @@ pub(crate) async fn linux_move_window_with_ops(
             return Ok(());
         }
 
-        match linux_verify_placement_settled_with_ops(ops, id, Some((target_x, target_y)), region)
-            .await
-        {
-            Ok(Some((lx, ly, lw, lh)))
-                if region.is_none_or(|r| placement_inside_region(&r, lx, ly, lw, lh)) =>
+        let expected_pos = Some((target_x, target_y));
+        match linux_verify_placement_settled_with_ops(ops, id, expected_pos, None, region).await {
+            Ok(Some(geom @ (lx, ly, _, _)))
+                if placement_matches_expectations(geom, expected_pos, None, region) =>
             {
                 debug!("Moved window {} to {}, {}", id.0, lx, ly);
                 return Ok(());

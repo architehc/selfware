@@ -31,7 +31,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::compute_backend::{
-    AmdWeightBacking, ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
+    metal_single_cb_state_budget_bytes, AmdWeightBacking, ComputeBackendKind,
+    ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
 };
 use super::gguf_loader::{
     sample_logits_with_scratch, GgufModelFile, GgufTokenizer, IncrementalTokenState,
@@ -1365,7 +1366,9 @@ fn matrix_resolvable_on_gpu(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
         return false;
     }
     match gpu {
-        GpuComputeExecutor::Metal { weights, backend } => {
+        GpuComputeExecutor::Metal {
+            weights, backend, ..
+        } => {
             let page_size = weights.page_size().max(1);
             let max_buf = (backend.device_info().max_buffer_length as usize).max(page_size);
             let chunk_cap = (max_buf / page_size) * page_size;
@@ -1377,7 +1380,9 @@ fn matrix_resolvable_on_gpu(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
                 chunk_cap,
             )
         }
-        GpuComputeExecutor::Cuda { weights, backend } => {
+        GpuComputeExecutor::Cuda {
+            weights, backend, ..
+        } => {
             let align = backend.required_weight_alignment(mat.qtype);
             mat.range.end <= weights.byte_len()
                 && mat.range.start.is_multiple_of(align)
@@ -1409,6 +1414,9 @@ fn can_dispatch_gpu_group(
     batch_size: usize,
     mats: &[&MatrixRef],
 ) -> bool {
+    if gpu.has_runtime_fallback() {
+        return false;
+    }
     let total_ops = mats
         .iter()
         .fold(0usize, |acc, m| acc.saturating_add(m.ops()))
@@ -1420,11 +1428,15 @@ fn can_dispatch_gpu_group(
 }
 
 fn record_gpu_fallback(
+    gpu: &GpuComputeExecutor,
+    runtime_fallback: &AtomicBool,
     warned: &mut bool,
-    backend: ComputeBackendKind,
     op: &str,
     err: &anyhow::Error,
 ) {
+    gpu.latch_runtime_fallback();
+    runtime_fallback.store(true, Ordering::Release);
+    let backend = gpu.kind();
     if !*warned {
         tracing::warn!(
             backend = %backend,
@@ -2273,13 +2285,18 @@ impl Gemma3MetalDecodeState {
             });
         }
 
-        let max_state_budget = if info.recommended_max_working_set_bytes > 0 {
-            let remaining = info
-                .recommended_max_working_set_bytes
-                .saturating_sub(weight_region.byte_len() as u64);
-            (remaining.saturating_mul(7) / 10).max(64 * 1024 * 1024)
-        } else {
-            4u64 * 1024 * 1024 * 1024
+        let Some(max_state_budget) = metal_single_cb_state_budget_bytes(
+            info.recommended_max_working_set_bytes,
+            weight_region.byte_len() as u64,
+        ) else {
+            tracing::debug!(
+                recommended_max_working_set_bytes = info.recommended_max_working_set_bytes,
+                weight_bytes = weight_region.byte_len(),
+                max_context = config.max_context,
+                kv_precision = %kv_precision.as_kv_precision(),
+                "Gemma3 Metal single-CB disabled: working-set size unmeasured or exhausted by weights"
+            );
+            return Ok(None);
         };
         if total_kv_bytes > max_state_budget {
             tracing::debug!(
@@ -2595,6 +2612,7 @@ pub struct NativeGemma3Engine {
     cpu_isa: CpuIsa,
     gpu_min_batch_ops: usize,
     gpu_dispatches_any: bool,
+    gpu_runtime_fallback: AtomicBool,
     gpu_fallback_warned: bool,
     token_embd: MatrixRef,
     output_weight: MatrixRef,
@@ -3062,6 +3080,7 @@ impl NativeGemma3Engine {
             cpu_isa,
             gpu_min_batch_ops,
             gpu_dispatches_any,
+            gpu_runtime_fallback: AtomicBool::new(false),
             gpu_fallback_warned: false,
             token_embd,
             output_weight,
@@ -3101,9 +3120,14 @@ impl NativeGemma3Engine {
     /// otherwise honestly reports [`ComputeBackendKind::CpuSimd`]
     /// (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         if self.metal_decode.is_some() || self.gpu_dispatches_any {
             if let Some(gpu) = &self.gpu {
-                return gpu.kind();
+                if !gpu.has_runtime_fallback() {
+                    return gpu.kind();
+                }
             }
         }
         ComputeBackendKind::CpuSimd
@@ -3112,7 +3136,9 @@ impl NativeGemma3Engine {
     /// Returns `true` when the single-command-buffer full-GPU Metal decode and
     /// batched prefill pipeline is active.
     pub fn uses_metal_single_cb(&self) -> bool {
-        self.metal_decode.is_some()
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.metal_decode.is_some()
+            && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
     }
 
     /// Model display/catalog identifier parsed from `general.name` (or file stem).
@@ -3263,11 +3289,14 @@ impl NativeGemma3Engine {
                     Ok(()) => done_on_gpu = true,
                     Err(err) => {
                         record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
                             &mut self.gpu_fallback_warned,
-                            gpu.kind(),
                             "output_weight",
                             &err,
                         );
+                        self.gpu_dispatches_any = false;
+                        self.metal_decode = None;
                     }
                 }
             }
@@ -3320,19 +3349,39 @@ impl NativeGemma3Engine {
             self.config.max_context
         );
 
-        if self.metal_decode.is_some()
+        if self.uses_metal_single_cb()
             && self
                 .gpu
                 .as_ref()
                 .and_then(GpuComputeExecutor::as_metal)
                 .is_some()
         {
-            return self.forward_step_metal_single_cb(
+            match self.forward_step_metal_single_cb(
                 token_id,
                 pos,
                 compute_logits,
                 copy_metal_logits,
-            );
+            ) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
+                            &mut self.gpu_fallback_warned,
+                            "metal_single_cb_decode",
+                            &err,
+                        );
+                    } else {
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    }
+                    self.gpu_dispatches_any = false;
+                    self.metal_decode = None;
+                    if pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         let raw_file = self.gguf.raw_bytes();
@@ -3411,11 +3460,14 @@ impl NativeGemma3Engine {
                         Ok(()) => qkv_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 "attn_qkv",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
+                            self.metal_decode = None;
                         }
                     }
                 }
@@ -3523,11 +3575,14 @@ impl NativeGemma3Engine {
                         Ok(()) => attn_out_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 "attn_output",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
+                            self.metal_decode = None;
                         }
                     }
                 }
@@ -3579,11 +3634,14 @@ impl NativeGemma3Engine {
                         Ok(()) => ffn_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 "geglu_ffn",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
+                            self.metal_decode = None;
                         }
                     }
                 }
@@ -4521,19 +4579,39 @@ impl NativeGemma3Engine {
             );
         }
 
-        if self.metal_decode.is_some()
+        if self.uses_metal_single_cb()
             && self
                 .gpu
                 .as_ref()
                 .and_then(GpuComputeExecutor::as_metal)
                 .is_some()
         {
-            return self.forward_prefill_chunk_metal_single_cb(
+            match self.forward_prefill_chunk_metal_single_cb(
                 token_ids,
                 start_pos,
                 compute_last_logits,
                 copy_metal_logits,
-            );
+            ) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
+                            &mut self.gpu_fallback_warned,
+                            "metal_single_cb_prefill",
+                            &err,
+                        );
+                    } else {
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    }
+                    self.gpu_dispatches_any = false;
+                    self.metal_decode = None;
+                    if start_pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         self.prefill_scratch
@@ -4634,11 +4712,14 @@ impl NativeGemma3Engine {
                         Ok(()) => qkv_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 "attn_qkv_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
+                            self.metal_decode = None;
                         }
                     }
                 }
@@ -4748,11 +4829,14 @@ impl NativeGemma3Engine {
                         Ok(()) => attn_out_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 "attn_output_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
+                            self.metal_decode = None;
                         }
                     }
                 }
@@ -4810,11 +4894,14 @@ impl NativeGemma3Engine {
                         Ok(()) => ffn_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 "geglu_ffn_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
+                            self.metal_decode = None;
                         }
                     }
                 }

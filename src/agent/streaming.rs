@@ -948,6 +948,7 @@ impl Agent {
         // Boxed: keeps the large request future out of this (already deep)
         // async frame — inlining it overflowed the test-thread stack.
         let cancel = self.cancel_token();
+        let attempts_before = self.client.usage_attempts().len();
         let mut send_fut = Box::pin(self.client.chat_stream_with_meta(messages, tools, thinking));
         let (stream, request_meta) = loop {
             tokio::select! {
@@ -1659,25 +1660,37 @@ impl Agent {
         // Recorded before the meta block consumes it below.
         let provider_explained_itself = captured_finish_reason.is_some();
 
+        let expected_prompt_floor =
+            crate::api::types::expected_prompt_floor_for(prompt_tokens_estimate);
+        let ledger_attempt = self
+            .client
+            .usage_attempts()
+            .into_iter()
+            .skip(attempts_before)
+            .last();
+        let ledger_floor_verified = ledger_attempt
+            .as_ref()
+            .and_then(|a| a.prompt_floor_verified);
+        let effective_prompt_for_floor = reported_usage.effective_prompt_tokens_for_floor();
+        let prompt_floor_verified = ledger_floor_verified.or_else(|| {
+            let _ = captured_prompt_tokens.filter(|&p| p > 0)?;
+            if effective_prompt_for_floor == 0 {
+                return None;
+            }
+            let floor = expected_prompt_floor?;
+            let ok = reported_usage.verifies_prompt_floor(floor);
+            if !ok {
+                warn!(
+                    reported_prompt_tokens = reported_usage.prompt_tokens,
+                    effective_prompt_tokens = effective_prompt_for_floor,
+                    expected_prompt_floor = floor,
+                    "Streaming response failed prompt-floor verification"
+                );
+            }
+            Some(ok)
+        });
+
         if let Some(slot) = meta_out {
-            let ledger_floor_verified = self
-                .client
-                .usage_attempts()
-                .last()
-                .and_then(|a| a.prompt_floor_verified);
-            let prompt_floor_verified = ledger_floor_verified.or_else(|| {
-                let reported_p = captured_prompt_tokens.filter(|&p| p > 0)? as usize;
-                let floor = crate::api::types::expected_prompt_floor_for(prompt_tokens_estimate)?;
-                let ok = reported_p >= floor;
-                if !ok {
-                    warn!(
-                        reported_prompt_tokens = reported_p,
-                        expected_prompt_floor = floor,
-                        "Streaming response failed prompt-floor verification"
-                    );
-                }
-                Some(ok)
-            });
             *slot = crate::api::types::ChatMetadata {
                 request_body: request_meta.request_body,
                 elapsed_ms: whole_call_ms,
@@ -1718,6 +1731,25 @@ impl Agent {
 
         if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::is_shutdown_requested() {
             return Err(crate::errors::AgentError::for_current_shutdown().into());
+        }
+
+        if prompt_floor_verified == Some(false) {
+            let effective_prompt_tokens = ledger_attempt
+                .as_ref()
+                .and_then(|a| a.raw_usage.as_ref().or(a.usage.as_ref()))
+                .map(|u| u.effective_prompt_tokens_for_floor())
+                .filter(|&p| p > 0)
+                .unwrap_or(effective_prompt_for_floor);
+            let expected_floor = ledger_attempt
+                .as_ref()
+                .and_then(|a| a.expected_prompt_floor)
+                .or(expected_prompt_floor)
+                .unwrap_or(0);
+            return Err(crate::errors::ApiError::PromptFloorViolation {
+                effective_prompt_tokens,
+                expected_floor,
+            }
+            .into());
         }
 
         Ok((

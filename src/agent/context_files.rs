@@ -634,7 +634,11 @@ impl Agent {
         let mut expanded = input.to_string();
         let mut included_files = Vec::new();
         let workspace = ContextWorkspace::capture();
-        let mut remaining_tokens = (self.max_context_tokens / 2).max(256);
+        let used_tokens = self
+            .estimate_messages_tokens()
+            .saturating_add(crate::token_count::estimate_content_tokens(input))
+            .saturating_add(256);
+        let mut remaining_tokens = self.max_context_tokens.saturating_sub(used_tokens);
         let default_confinement =
             self.config.safety.allowed_paths == crate::config::default_allowed_paths();
 
@@ -676,29 +680,47 @@ impl Agent {
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
             if is_dir {
-                // Directory reference: include a bounded tree listing (max depth 3).
+                // Directory reference: include a bounded tree listing (max depth 3,
+                // max 1,000 files), counting any omitted deeper or overflow files so
+                // the block never claims to be the complete tree.
                 let walk_path = path.clone();
-                let (entries, walk_truncated) =
+                let (entries, cap_omitted_files, depth_omitted_files, count_capped) =
                     crate::tools::workspace_root::spawn_blocking(move || {
                         let mut entries = Vec::new();
-                        let mut walk_truncated = false;
+                        let mut cap_omitted_files = 0usize;
+                        let mut depth_omitted_files = 0usize;
+                        let mut visited = 0usize;
+                        let mut count_capped = false;
                         for entry in walkdir::WalkDir::new(walk_path)
-                            .max_depth(3)
                             .follow_links(false)
                             .into_iter()
                             .filter_entry(retain_public_context_entry)
                             .filter_map(|e| e.ok())
                         {
-                            let entry_path = entry.path();
-                            if entry.file_type().is_file() {
-                                if entries.len() >= 1_000 {
-                                    walk_truncated = true;
-                                    break;
-                                }
-                                entries.push(entry_path.to_path_buf());
+                            visited += 1;
+                            if visited > 20_000 {
+                                count_capped = true;
+                                break;
                             }
+                            if !entry.file_type().is_file() {
+                                continue;
+                            }
+                            if entry.depth() > 3 {
+                                depth_omitted_files += 1;
+                                continue;
+                            }
+                            if entries.len() >= 1_000 {
+                                cap_omitted_files += 1;
+                                continue;
+                            }
+                            entries.push(entry.path().to_path_buf());
                         }
-                        (entries, walk_truncated)
+                        (
+                            entries,
+                            cap_omitted_files,
+                            depth_omitted_files,
+                            count_capped,
+                        )
                     })
                     .await
                     .unwrap_or_default();
@@ -719,24 +741,44 @@ impl Agent {
                 );
                 let (mut bounded_dir, shown_lines, total_lines, tok_truncated) =
                     crate::cli::truncate_attachment_to_tokens(&dir_content, remaining_tokens);
-                if walk_truncated || tok_truncated {
-                    bounded_dir.push_str(&format!(
-                        "\n[truncated: shown {shown_lines} of {total_lines} lines{}]",
-                        if walk_truncated {
-                            "; directory walk capped at 1000 files"
-                        } else {
-                            ""
-                        }
-                    ));
+                let plus = if count_capped { "+" } else { "" };
+                let total_omitted = cap_omitted_files.saturating_add(depth_omitted_files);
+                if total_omitted > 0 || count_capped || tok_truncated {
+                    let mut reasons = Vec::new();
+                    if tok_truncated {
+                        reasons.push(format!("shown {shown_lines} of {total_lines} lines"));
+                    }
+                    if depth_omitted_files > 0 || count_capped {
+                        reasons.push(format!(
+                            "max_depth=3 ({depth_omitted_files}{plus} deeper files omitted)"
+                        ));
+                    }
+                    if cap_omitted_files > 0 {
+                        reasons.push(format!(
+                            "1000-file cap ({cap_omitted_files}{plus} files omitted)"
+                        ));
+                    }
+                    bounded_dir.push_str(&format!("\n[truncated: {}]", reasons.join("; ")));
                 }
                 remaining_tokens = remaining_tokens
                     .saturating_sub(crate::token_count::estimate_content_tokens(&bounded_dir));
                 expanded = expanded.replacen(full_match, &bounded_dir, 1);
-                included_files.push(format!(
-                    "{}/ ({} files)",
-                    file_path.trim_end_matches('/'),
-                    file_count
-                ));
+                let label_entry = if total_omitted > 0 || count_capped || tok_truncated {
+                    format!(
+                        "{}/ ({} files shown; {}{} omitted, max_depth=3)",
+                        file_path.trim_end_matches('/'),
+                        file_count,
+                        total_omitted,
+                        plus
+                    )
+                } else {
+                    format!(
+                        "{}/ ({} files)",
+                        file_path.trim_end_matches('/'),
+                        file_count
+                    )
+                };
+                included_files.push(label_entry);
             } else {
                 let Ok(content) = crate::tools::file::read_to_string_capped_async(
                     &path,

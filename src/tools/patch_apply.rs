@@ -404,8 +404,8 @@ async fn git_patch_paths(patch_file: &str) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-/// Reject absolute paths and parent-directory escapes, then run the safety
-/// validator on a path the diff touches.
+/// Reject absolute paths, parent-directory escapes, and private discovery trees,
+/// then run the mutation safety validator on a path the diff touches.
 fn validate_patch_path(path: &str, safety: &crate::config::SafetyConfig) -> Result<()> {
     if path.starts_with('/') {
         anyhow::bail!("patch_apply rejects absolute paths: {}", path);
@@ -416,7 +416,15 @@ fn validate_patch_path(path: &str, safety: &crate::config::SafetyConfig) -> Resu
             path
         );
     }
-    crate::tools::file::validate_tool_path(path, safety)
+    if crate::safety::source_context::path_contains_private_discovery_state(std::path::Path::new(
+        path,
+    )) {
+        anyhow::bail!(
+            "patch_apply rejects private discovery directory path: {}",
+            path
+        );
+    }
+    crate::tools::file::validate_tool_path_for_write(path, safety)
         .map_err(|e| anyhow!("patch_apply path validation failed for '{}': {}", path, e))
 }
 

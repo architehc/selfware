@@ -1659,7 +1659,7 @@ fn test_read_mutation_targets_sorts_by_size() {
         config_keys: vec![],
     };
 
-    let context = read_mutation_targets(&targets, tmp);
+    let context = read_mutation_targets(&targets, tmp, &LlmConfig::default());
     // small.rs should appear before big.rs (sorted by size ascending)
     let small_pos = context.find("src/small.rs").unwrap();
     let medium_pos = context.find("src/medium.rs").unwrap();
@@ -1686,7 +1686,7 @@ fn test_read_mutation_targets_includes_line_numbers() {
         config_keys: vec![],
     };
 
-    let context = read_mutation_targets(&targets, tmp);
+    let context = read_mutation_targets(&targets, tmp, &LlmConfig::default());
     assert!(
         context.contains("1| fn main()"),
         "Should contain line numbers: {}",
@@ -1707,7 +1707,7 @@ fn test_read_mutation_targets_empty() {
         config_keys: vec![],
     };
 
-    let context = read_mutation_targets(&targets, tmp);
+    let context = read_mutation_targets(&targets, tmp, &LlmConfig::default());
     assert!(context.is_empty());
 }
 
@@ -1723,7 +1723,7 @@ fn test_read_mutation_targets_missing_file() {
         config_keys: vec![],
     };
 
-    let context = read_mutation_targets(&targets, tmp);
+    let context = read_mutation_targets(&targets, tmp, &LlmConfig::default());
     // Should gracefully skip missing files
     assert!(context.is_empty() || !context.contains("```rust"));
 }
@@ -4984,4 +4984,159 @@ fn test_read_mutation_targets_with_budget_scales_by_measured_tokens() {
         "131k window must include entire 600-line file without 45k char cap"
     );
     assert!(wide.contains("pub fn item_600("));
+}
+
+#[test]
+fn test_mutation_targets_allowlist_blocks_unlisted_paths_everywhere() {
+    let temp = tempfile::tempdir().unwrap();
+    let tmp = temp.path();
+    let _ = Command::new("git").args(["init"]).current_dir(tmp).output();
+    let _ = Command::new("git")
+        .args(["config", "user.email", "evo@test"])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Evo Test"])
+        .current_dir(tmp)
+        .output();
+    std::fs::create_dir_all(tmp.join("src/tools")).unwrap();
+    std::fs::create_dir_all(tmp.join("src/agent")).unwrap();
+    std::fs::write(
+        tmp.join("src/tools/allowed.rs"),
+        "pub fn a() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/agent/unlisted.rs"),
+        "pub fn u() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(tmp)
+        .output();
+
+    let targets = super::super::MutationTargets {
+        prompt_logic: vec![],
+        tool_code: vec![PathBuf::from("src/tools/allowed.rs")],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+
+    let unlisted_sr = serde_json::json!([{
+        "file": "src/agent/unlisted.rs",
+        "search": "pub fn u() -> u32 { 1 }",
+        "replace": "pub fn u() -> u32 { 2 }"
+    }])
+    .to_string();
+    let unlisted_hyp = Hypothesis {
+        id: "h-unlisted".into(),
+        description: "touches unlisted file".into(),
+        patch: unlisted_sr.clone(),
+        target_files: vec![PathBuf::from("src/tools/allowed.rs")],
+        property_test: None,
+    };
+    assert!(
+        hypothesis_safety_rejection(&unlisted_hyp, Some(&targets)).is_some(),
+        "Hypothesis safety gate must reject patch editing file outside MutationTargets"
+    );
+    assert!(
+        !apply_edits_with_targets(tmp, &unlisted_sr, Some(&targets)),
+        "apply_edits_with_targets must reject search-replace outside MutationTargets"
+    );
+
+    let unlisted_diff = "--- a/src/agent/unlisted.rs\n+++ b/src/agent/unlisted.rs\n@@ -1 +1 @@\n-pub fn u() -> u32 { 1 }\n+pub fn u() -> u32 { 2 }\n";
+    assert!(
+        !apply_edits_with_targets(tmp, unlisted_diff, Some(&targets)),
+        "apply_edits_with_targets must reject unified diff outside MutationTargets"
+    );
+    assert!(
+        !apply_tested_diff_to_repo_with_targets(tmp, unlisted_diff, Some(&targets)),
+        "apply_tested_diff_to_repo_with_targets must reject tested diff outside MutationTargets"
+    );
+
+    // Allowed path succeeds cleanly.
+    let allowed_sr = serde_json::json!([{
+        "file": "src/tools/allowed.rs",
+        "search": "pub fn a() -> u32 { 1 }",
+        "replace": "pub fn a() -> u32 { 2 }"
+    }])
+    .to_string();
+    assert!(apply_edits_with_targets(tmp, &allowed_sr, Some(&targets)));
+}
+
+#[test]
+fn test_fuzzy_find_and_replace_refuses_ambiguous_trimmed_matches_and_diff_is_strict() {
+    let content =
+        "fn a() {\n    let x = compute();\n}\n\nfn b() {\n        let x = compute();\n}\n";
+    assert!(
+        fuzzy_find_and_replace(content, "  let x = compute();", "  let x = fast();").is_none(),
+        "fuzzy_find_and_replace must refuse ambiguous trimmed matches"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let tmp = temp.path();
+    let _ = Command::new("git").args(["init"]).current_dir(tmp).output();
+    let _ = Command::new("git")
+        .args(["config", "user.email", "evo@test"])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Evo Test"])
+        .current_dir(tmp)
+        .output();
+    std::fs::write(
+        tmp.join("file.rs"),
+        "line1_changed\nline2\ntarget_old\nline4\nline5_changed\n",
+    )
+    .unwrap();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(tmp)
+        .output();
+
+    // Patch whose outer context lines do not match (would only apply under -C1 or -F3).
+    let fuzzed_patch = "--- a/file.rs\n+++ b/file.rs\n@@ -1,5 +1,5 @@\n stale_line1\n line2\n-target_old\n+target_new\n line4\n stale_line5\n";
+    assert!(
+        !apply_unified_diff(tmp, fuzzed_patch),
+        "apply_unified_diff must reject hunks that require -C1 or patch -F3 fuzz"
+    );
+}
+
+#[test]
+fn test_revert_applied_diff_surfaces_reverse_apply_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let tmp = temp.path();
+    let _ = Command::new("git").args(["init"]).current_dir(tmp).output();
+    let _ = Command::new("git")
+        .args(["config", "user.email", "evo@test"])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Evo Test"])
+        .current_dir(tmp)
+        .output();
+    std::fs::write(tmp.join("file.rs"), "fn untouched() {}\n").unwrap();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(tmp)
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(tmp)
+        .output();
+
+    let non_matching_diff =
+        "--- a/file.rs\n+++ b/file.rs\n@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n";
+    let err = revert_applied_diff(tmp, non_matching_diff)
+        .expect_err("revert_applied_diff must return Err when git apply -R fails");
+    assert!(err.contains("git apply -R"));
 }

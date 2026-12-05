@@ -38,8 +38,15 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
-/// Default worktree base directory within .selfware/
-const DEFAULT_WORKTREE_BASE: &str = ".selfware/worktrees";
+/// Default worktree base directory within the git repository root.
+/// Placed outside `.selfware` so repository-discovery tools (`grep_search`,
+/// `glob_find`, `symbol_search`, `directory_tree`) treat an entered worktree
+/// as a public corpus at `depth == 0` while pruning `.worktrees` from parent walks.
+pub(crate) const DEFAULT_WORKTREE_BASE: &str = ".worktrees";
+
+/// Legacy worktree base directory retained so stale records from older sessions
+/// are still recognized as selfware-created during `prune_stale_selfware_worktrees`.
+const LEGACY_WORKTREE_BASE: &str = ".selfware/worktrees";
 
 /// Cap on captured worktree git command output (256 KiB).
 const MAX_WORKTREE_GIT_OUTPUT_BYTES: usize = 256 * 1024;
@@ -171,12 +178,14 @@ async fn record_created_worktree(repo_dir: &Path, path: &Path) {
 }
 
 /// Whether selfware created the worktree recorded at `path`: it lives under
-/// the default `.selfware/worktrees` base, or it is in the created ledger.
+/// the default `.worktrees` base (or legacy `.selfware/worktrees`), or it is in
+/// the created ledger.
 fn is_selfware_worktree(path: &Path, ledger: &[PathBuf]) -> bool {
     let components: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
-    let under_default_base = components
-        .windows(2)
-        .any(|w| w[0] == ".selfware" && w[1] == "worktrees");
+    let under_default_base = components.iter().any(|c| *c == DEFAULT_WORKTREE_BASE)
+        || components
+            .windows(2)
+            .any(|w| w[0] == ".selfware" && w[1] == "worktrees");
     under_default_base || ledger.iter().any(|p| p == path)
 }
 
@@ -302,12 +311,15 @@ static STARTUP_PRUNED: std::sync::LazyLock<std::sync::Mutex<std::collections::Ha
     std::sync::LazyLock::new(Default::default);
 
 /// Tool-startup hook: when the worktree tools are registered for a workspace
-/// that has a `.selfware/worktrees` base (selfware has created worktrees
-/// here), prune stale selfware records once per process, in the background.
+/// that has a `.worktrees` (or legacy `.selfware/worktrees`) base, prune stale
+/// selfware records once per process, in the background.
 /// A no-op without a Tokio runtime, outside such a workspace, and in unit
 /// tests (which must not touch the developer's repository).
 pub fn startup_prune(workspace: &Path) {
-    if cfg!(test) || !workspace.join(DEFAULT_WORKTREE_BASE).is_dir() {
+    if cfg!(test)
+        || (!workspace.join(DEFAULT_WORKTREE_BASE).is_dir()
+            && !workspace.join(LEGACY_WORKTREE_BASE).is_dir())
+    {
         return;
     }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -429,7 +441,7 @@ impl Tool for EnterWorktreeTool {
     fn description(&self) -> &str {
         "Create and enter a git worktree for isolated development. Moves this agent's workspace root to the new worktree \
          (relative paths, path checks and commands then resolve there). \
-         If no path is provided, creates worktree at .selfware/worktrees/{timestamp}/. \
+         If no path is provided, creates worktree at .worktrees/{timestamp}/. \
          If no branch is provided, creates a detached worktree."
     }
 
@@ -439,7 +451,7 @@ impl Tool for EnterWorktreeTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path for the new worktree (default: .selfware/worktrees/{timestamp}/)"
+                    "description": "Path for the new worktree (default: .worktrees/{timestamp}/)"
                 },
                 "branch": {
                     "type": "string",
@@ -594,17 +606,53 @@ impl Tool for ExitWorktreeTool {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
-        let _path_arg = args.get("path").and_then(|v| v.as_str());
+        let path_arg = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let remove = args
             .get("remove")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let root = workspace_root::current();
+        if let Some(requested) = path_arg {
+            let active_wt = root
+                .current_worktree()
+                .ok_or_else(|| anyhow::anyhow!("Not currently in a worktree"))?;
+            let active_canon = active_wt
+                .canonicalize()
+                .unwrap_or_else(|_| active_wt.clone());
+            let req_path = Path::new(requested);
+            let candidates = if req_path.is_absolute() {
+                vec![req_path.to_path_buf()]
+            } else {
+                vec![root.resolve(req_path), root.base().join(req_path)]
+            };
+            let matches_active = candidates.into_iter().any(|cand| {
+                cand.canonicalize()
+                    .map(|canon| canon == active_canon)
+                    .unwrap_or(false)
+            });
+            if !matches_active {
+                anyhow::bail!(
+                    "Requested worktree path '{}' does not match the currently active worktree '{}'",
+                    requested,
+                    active_wt.display()
+                );
+            }
+        }
+
         // `restored_path` is the directory the workspace root was restored to
         // (the level below the one exited); for a single-level entry that is
         // the base workspace root. The process cwd is never touched.
-        let (restored_path, left_path) = workspace_root::current().exit()?;
-        let removed_path = if remove { Some(left_path) } else { None };
+        let (restored_path, left_path) = root.exit()?;
+        let removed_path = if remove {
+            Some(left_path.clone())
+        } else {
+            None
+        };
 
         // If remove is requested, run git worktree remove
         let mut removed = false;
@@ -649,7 +697,7 @@ impl Tool for ExitWorktreeTool {
 
         Ok(serde_json::json!({
             "success": true,
-            "previous_path": removed_path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            "previous_path": left_path.to_string_lossy().to_string(),
             "current_path": restored_path.to_string_lossy().to_string(),
             "removed": removed,
             "pruned_stale_worktrees": pruned
@@ -769,8 +817,17 @@ fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
         if let Some(path) = line.strip_prefix("worktree ") {
             current.path = path.to_string();
         } else if let Some(branch) = line.strip_prefix("branch ") {
-            // Extract branch name from ref (refs/heads/branch-name)
-            current.branch = branch.split('/').next_back().map(|s| s.to_string());
+            // Strip a single `refs/heads/` or `refs/remotes/<remote>/` prefix
+            // while preserving slashes inside branch names (e.g. `feature/foo`).
+            let stripped = branch
+                .strip_prefix("refs/heads/")
+                .or_else(|| {
+                    branch
+                        .strip_prefix("refs/remotes/")
+                        .and_then(|rest| rest.split_once('/').map(|(_, b)| b))
+                })
+                .unwrap_or(branch);
+            current.branch = Some(stripped.to_string());
         } else if line == "detached" {
             current.detached = true;
         } else if line == "bare" {

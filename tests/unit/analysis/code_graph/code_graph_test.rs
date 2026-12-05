@@ -784,3 +784,61 @@ fn test_write_json_escapes_special_characters() {
     assert_eq!(parsed["nodes"][0]["name"], "fn\"weird");
     assert_eq!(parsed["nodes"][0]["file"], "src/\"quoted\"/mod.rs");
 }
+
+#[test]
+fn test_find_cycles_discovers_overlapping_cycles_is_stack_safe_and_flags_bounds() {
+    // 1. Overlapping cycles sharing already-visited nodes: `a -> b -> a` and `a -> c -> b -> a`.
+    let mut overlap = CodeGraph::new("overlap");
+    for name in ["a", "b", "c"] {
+        overlap.add_node(GraphNode::new(name, NodeType::Function));
+    }
+    overlap.connect("a", "b", EdgeType::Calls);
+    overlap.connect("b", "a", EdgeType::Calls);
+    overlap.connect("a", "c", EdgeType::Calls);
+    overlap.connect("c", "b", EdgeType::Calls);
+    let (cycles, partial) = overlap.find_cycles_with_completeness();
+    assert!(!partial);
+    assert_eq!(
+        cycles.len(),
+        2,
+        "must find both overlapping cycles, got: {cycles:?}"
+    );
+
+    // 2. Deep graph (3,000-node cycle) must run iteratively without overflowing the call stack.
+    let mut deep = CodeGraph::new("deep");
+    let mut prev: Option<String> = None;
+    let mut first: Option<String> = None;
+    for i in 0..3_000 {
+        let id = deep.add_node(GraphNode::new(&format!("n_{i:04}"), NodeType::Function));
+        if first.is_none() {
+            first = Some(id.clone());
+        }
+        if let Some(p) = prev.replace(id.clone()) {
+            deep.add_edge(GraphEdge::new(&p, &id, EdgeType::Calls));
+        }
+    }
+    deep.add_edge(GraphEdge::new(
+        prev.as_ref().unwrap(),
+        first.as_ref().unwrap(),
+        EdgeType::Calls,
+    ));
+    let (deep_cycles, deep_partial) = deep.find_cycles_with_completeness();
+    assert!(!deep_partial);
+    assert_eq!(deep_cycles.len(), 1);
+
+    // 3. Hitting `max_cycles` sets `cycles_partial = true`.
+    let mut clique = CodeGraph::new("clique");
+    let ids: Vec<String> = (0..5)
+        .map(|i| clique.add_node(GraphNode::new(&format!("k{i}"), NodeType::Function)))
+        .collect();
+    for (i, src) in ids.iter().enumerate() {
+        for (j, dst) in ids.iter().enumerate() {
+            if i != j {
+                clique.add_edge(GraphEdge::new(src, dst, EdgeType::Calls));
+            }
+        }
+    }
+    let (capped, capped_partial) = clique.find_cycles_bounded(3, 200_000);
+    assert!(capped_partial);
+    assert_eq!(capped.len(), 3);
+}

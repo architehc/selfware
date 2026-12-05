@@ -21,6 +21,7 @@ pub(crate) fn task_anchor_text(task: &str) -> String {
     let trimmed = task.trim_start();
     if trimmed.starts_with(TASK_ANCHOR_MARKER)
         || trimmed.starts_with("[Original task, preserved across compression]:")
+        || trimmed.starts_with("[Original task (")
     {
         task.to_string()
     } else {
@@ -279,23 +280,78 @@ impl Agent {
     /// text (or its pinned prefix), re-insert it right after the leading
     /// system prompt(s) under a stable marker. Returns true when it had to
     /// restore the anchor.
+    #[cfg(test)]
     pub(super) fn ensure_task_anchor_in(messages: &mut Vec<Message>, desc: &str) -> bool {
+        Self::ensure_task_anchor_in_with_budget(messages, desc, None)
+    }
+
+    pub(super) fn ensure_task_anchor_in_with_budget(
+        messages: &mut Vec<Message>,
+        desc: &str,
+        max_context_tokens: Option<usize>,
+    ) -> bool {
         let core = Self::task_anchor_core(desc);
-        if core.trim().is_empty()
-            || messages
-                .iter()
-                .any(|m| m.role == "user" && m.content.text().contains(core))
+        if core.trim().is_empty() {
+            return false;
+        }
+        // Full task already present in a user message: nothing to restore.
+        if messages
+            .iter()
+            .any(|m| m.role == "user" && m.content.text().contains(desc))
         {
             return false;
         }
-        let text = if core.len() < desc.len() {
+
+        let current_tokens = crate::token_count::estimate_messages_tokens(messages);
+        if let Some(existing_idx) = messages
+            .iter()
+            .position(|m| m.role == "user" && m.content.text().contains(core))
+        {
+            // Only the 16k prefix is present (`desc.len() > core.len()`).
+            // Restore the full task when the measured window still holds it;
+            // otherwise ensure the truncation note is explicitly present.
+            let extra_tokens =
+                crate::token_count::estimate_content_tokens(&desc[core.len()..]).saturating_add(32);
+            if let Some(max_ctx) = max_context_tokens {
+                if current_tokens.saturating_add(extra_tokens) <= max_ctx {
+                    let insert_at = messages
+                        .iter()
+                        .position(|m| m.role != "system")
+                        .unwrap_or(messages.len());
+                    messages.insert(
+                        insert_at,
+                        Message::user(format!("{TASK_ANCHOR_MARKER}\n{desc}")),
+                    );
+                    return true;
+                }
+            }
+            let existing_text = messages[existing_idx].content.text().to_string();
+            if !existing_text.contains("task text truncated:") {
+                let note = format!(
+                    "\n...[task text truncated: first {} of {} chars pinned]",
+                    core.chars().count(),
+                    desc.chars().count()
+                );
+                messages[existing_idx].content =
+                    crate::api::types::MessageContent::Text(format!("{existing_text}{note}"));
+            }
+            return false;
+        }
+
+        let full_fits = max_context_tokens.is_some_and(|max_ctx| {
+            current_tokens
+                .saturating_add(crate::token_count::estimate_content_tokens(desc))
+                .saturating_add(16)
+                <= max_ctx
+        });
+        let text = if core.len() < desc.len() && !full_fits {
             format!(
                 "{TASK_ANCHOR_MARKER}\n{core}\n...[task text truncated: first {} of {} chars pinned]",
                 core.chars().count(),
                 desc.chars().count()
             )
         } else {
-            format!("{TASK_ANCHOR_MARKER}\n{core}")
+            format!("{TASK_ANCHOR_MARKER}\n{desc}")
         };
         let insert_at = messages
             .iter()
@@ -305,14 +361,18 @@ impl Agent {
         true
     }
 
-    /// [`Self::ensure_task_anchor_in`] against the live history for the
+    /// [`Self::ensure_task_anchor_in_with_budget`] against the live history for the
     /// active checkpoint's task, with a visible turn decision when the
     /// anchor had to be restored.
     pub(super) fn ensure_task_anchor_present(&mut self) -> bool {
         let Some(desc) = self.current_task_text().map(str::to_string) else {
             return false;
         };
-        let restored = Self::ensure_task_anchor_in(&mut self.messages, &desc);
+        let restored = Self::ensure_task_anchor_in_with_budget(
+            &mut self.messages,
+            &desc,
+            Some(self.max_context_tokens),
+        );
         if restored {
             tracing::warn!("Task anchor was missing from the history after compaction — restored");
             self.emit_progress(super::progress::ProgressEvent::TurnDecision {
@@ -1107,7 +1167,11 @@ impl Agent {
             .map(|c| c.task_description.as_str())
             .filter(|d| !d.trim().is_empty())
         {
-            Self::ensure_task_anchor_in(&mut request_messages, desc);
+            Self::ensure_task_anchor_in_with_budget(
+                &mut request_messages,
+                desc,
+                Some(max_context_tokens),
+            );
         }
 
         if estimate_messages_tokens(&request_messages) > max_context_tokens {
@@ -1631,14 +1695,12 @@ impl Agent {
         let compressor = &self.compressor;
         let path_keys = compressor.path_keys();
         let stub_budget = rc::stub_token_budget(self.max_context_tokens);
-        // Batch-checkpoint pass: compact already-seen old results down to 75%
-        // of `target_tokens` in one batch so the next 10–15 turns reuse a
-        // stable KV prefix cache instead of mutating 1 message at the front
-        // of history on every turn.
-        let batch_target = target_tokens.saturating_mul(3) / 4;
+        // Stop once the measured history fits `target_tokens` (`AGENTS.md`
+        // Rule 4) rather than dropping an extra 25% of context the window can
+        // hold.
         let mut report = rc::compact_tool_results_to_budget_opts(
             &mut self.messages,
-            batch_target.max(1),
+            target_tokens.max(1),
             rc::RECENT_RESULTS_KEPT_INTACT,
             stub_budget,
             &|path| compressor.file_finding(path),
@@ -1822,7 +1884,9 @@ impl Agent {
             .collect();
         files_at_tree.sort_by_key(|a| skeleton_sort_key(a));
 
-        let skeleton_token_budget = (self.context_map.budget() / 2).max(1);
+        let used_conv = self.estimate_messages_tokens().saturating_add(512);
+        let free_conv = self.max_context_tokens.saturating_sub(used_conv);
+        let skeleton_token_budget = self.context_map.budget().min(free_conv);
         let mut total_skeleton_tokens: usize = self
             .context_map
             .files_at_level(ContextMode::Lite)
@@ -2136,27 +2200,19 @@ impl Agent {
         summary
     }
 
-    /// Compress the context to fit within `target_tokens` by generating
-    /// a structured summary and replacing old messages.
-    /// Unlike the flat LLM-based compression, this is deterministic and fast.
-    pub fn compress_to_structured_summary(&mut self, target_tokens: usize) {
+    /// Drop older messages down to a codebase-map listing when the measured
+    /// history exceeds `target_tokens` and has messages beyond `system + recent`.
+    /// Returns `true` only when messages were actually replaced.
+    pub fn compress_to_structured_summary(&mut self, target_tokens: usize) -> bool {
         self.compressor.observe_work(&self.messages);
         let current = self.estimate_messages_tokens();
-        if current <= target_tokens {
-            return;
+        let keep_recent = 4;
+        if current <= target_tokens || self.messages.len() <= keep_recent + 1 {
+            return false;
         }
 
-        let summary = self.generate_structured_summary();
-        let summary_tokens = crate::token_count::estimate_content_tokens(&summary);
-
-        tracing::info!(
-            "Structured compression: {} tokens → ~{} token summary (target: {})",
-            current,
-            summary_tokens,
-            target_tokens,
-        );
-
-        // Downgrade all L3 files to L2 to free context map space.
+        // Downgrade all L3 files to L2 to free context map space only once we
+        // know messages will actually be replaced.
         let l3_files: Vec<std::path::PathBuf> = self
             .context_map
             .files_at_level(crate::evolve::ContextMode::Full)
@@ -2167,97 +2223,128 @@ impl Agent {
             self.context_map.downgrade_to_skeleton(path);
         }
 
-        // Replace old messages with the structured summary.
-        // Keep: system message + last 4 messages.
-        let keep_recent = 4;
-        if self.messages.len() > keep_recent + 1 {
-            // Preserve the ACTUAL system message by role, not just the first
-            // message. If the first message isn't the system prompt, taking
-            // first() kept the wrong message as "system" and silently discarded
-            // the real system prompt during compression (found by GLM-5.2
-            // reviewing context_management.rs; verified + fixed by Claude).
-            let system_msg = self
-                .messages
-                .iter()
-                .find(|m| m.role == "system")
-                .cloned()
-                .or_else(|| self.messages.first().cloned());
-            let messages_before = self.messages.len();
-            // Keep the window from OPENING on a message whose role/partner
-            // was compacted away. `apply_tool_call_pair_invariants` below
-            // handles `role = "tool"` results, but the XML tool-calling
-            // convention carries results as role=user (`<tool_result>`
-            // markup); a tool-result USER message at the window start would
-            // sit directly after the boundary marker and cannot be coalesced
-            // (merging breaks the tool_use/tool_result pairing). Skip past
-            // it so the boundary always opens on a plain role.
-            let mut recent: Vec<Message> = self
-                .messages
-                .iter()
-                .rev()
-                .take(keep_recent)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            while recent
-                .first()
-                .is_some_and(Self::is_tool_result_user_message)
-            {
-                recent.remove(0);
-            }
-            let compressed_count = messages_before
-                .saturating_sub(recent.len())
-                .saturating_sub(usize::from(system_msg.is_some()));
+        let summary = self.generate_structured_summary();
+        let summary_tokens = crate::token_count::estimate_content_tokens(&summary);
 
-            // Preserve the CURRENT TASK so compression down to
-            // "system + last 4 + summary" doesn't drop the objective and make
-            // the model lose the plot on long runs. The anchor follows the
-            // active checkpoint (current task), NOT the first user message —
-            // in an interactive session that would re-anchor turn 1's zombie
-            // task. Skip if it's already within the recent window.
-            // The checkpoint's description is authoritative; the history
-            // heuristic is only the no-checkpoint fallback.
-            let original_task: Option<String> = self
-                .current_task_text()
-                .map(|d| Self::task_anchor_core(d).to_string())
-                .or_else(|| {
-                    self.current_task_anchor()
-                        .map(|m| m.content.text().to_string())
-                });
-            self.messages.clear();
-            if let Some(sys) = system_msg {
-                self.messages.push(sys);
-            }
-            if let Some(task) = original_task {
-                if !recent
-                    .iter()
-                    .any(|r| r.role == "user" && r.content.text().contains(task.as_str()))
-                {
-                    self.messages
-                        .push(crate::api::types::Message::user(task_anchor_text(&task)));
+        // Preserve the ACTUAL system message by role, not just the first
+        // message. If the first message isn't the system prompt, taking
+        // first() kept the wrong message as "system" and silently discarded
+        // the real system prompt during compression (found by GLM-5.2
+        // reviewing context_management.rs; verified + fixed by Claude).
+        let system_msg = self
+            .messages
+            .iter()
+            .find(|m| m.role == "system")
+            .cloned()
+            .or_else(|| self.messages.first().cloned());
+        let messages_before = self.messages.len();
+        // Keep the window from OPENING on a message whose role/partner
+        // was compacted away. `apply_tool_call_pair_invariants` below
+        // handles `role = "tool"` results, but the XML tool-calling
+        // convention carries results as role=user (`<tool_result>`
+        // markup); a tool-result USER message at the window start would
+        // sit directly after the boundary marker and cannot be coalesced
+        // (merging breaks the tool_use/tool_result pairing). Skip past
+        // it so the boundary always opens on a plain role.
+        let mut recent: Vec<Message> = self
+            .messages
+            .iter()
+            .rev()
+            .take(keep_recent)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        while recent
+            .first()
+            .is_some_and(Self::is_tool_result_user_message)
+        {
+            recent.remove(0);
+        }
+        let compressed_count = messages_before
+            .saturating_sub(recent.len())
+            .saturating_sub(usize::from(system_msg.is_some()));
+        if compressed_count == 0 {
+            return false;
+        }
+
+        tracing::info!(
+            "Codebase-map context drop: {} tokens → ~{} token map listing, dropping {} messages (target: {})",
+            current,
+            summary_tokens,
+            compressed_count,
+            target_tokens,
+        );
+
+        // Preserve the CURRENT TASK so compression down to
+        // "system + last 4 + map listing" doesn't drop the objective and make
+        // the model lose the plot on long runs. Keep the full task whenever
+        // the post-drop window still holds it (`AGENTS.md` Rule 4), and add
+        // an explicit truncation marker if only the prefix fits.
+        let sys_and_recent_tokens = system_msg
+            .as_ref()
+            .map(crate::token_count::estimate_message_tokens)
+            .unwrap_or(0)
+            .saturating_add(crate::token_count::estimate_messages_tokens(&recent))
+            .saturating_add(summary_tokens)
+            .saturating_add(64);
+        let task_room = self
+            .max_context_tokens
+            .saturating_sub(sys_and_recent_tokens);
+
+        let original_task: Option<String> = if let Some(desc) = self.current_task_text() {
+            if crate::token_count::estimate_content_tokens(desc) <= task_room {
+                Some(desc.to_string())
+            } else {
+                let core = Self::task_anchor_core(desc);
+                if core.len() < desc.len() {
+                    Some(format!(
+                        "{core}\n...[task text truncated: first {} of {} chars pinned]",
+                        core.chars().count(),
+                        desc.chars().count()
+                    ))
+                } else {
+                    Some(core.to_string())
                 }
             }
-            self.messages.push(crate::api::types::Message::user(format!(
-                "[STRUCTURED SUMMARY — {} earlier messages compressed]\n{}",
-                compressed_count, summary
-            )));
-            self.messages
-                .push(crate::api::types::Message::user("[RECENT CONTEXT]:"));
-            self.messages.extend(recent);
+        } else {
+            self.current_task_anchor()
+                .map(|m| m.content.text().to_string())
+        };
 
-            // The boundary markers above are three consecutive user-role
-            // messages; strict role-alternation providers reject that shape
-            // with a 400. Coalesce adjacent PLAIN user turns (never XML
-            // tool-result user messages) so the rebuilt boundary alternates,
-            // then enforce the tool-call pairing invariants like trim does
-            // (review round 7).
-            let mut rebuilt =
-                Self::coalesce_adjacent_user_turns(std::mem::take(&mut self.messages));
-            rebuilt = Self::apply_tool_call_pair_invariants(rebuilt);
-            self.messages = rebuilt;
+        self.messages.clear();
+        if let Some(sys) = system_msg {
+            self.messages.push(sys);
         }
+        if let Some(task) = original_task {
+            let check_probe = self.current_task_text().unwrap_or(task.as_str());
+            if !recent
+                .iter()
+                .any(|r| r.role == "user" && r.content.text().contains(check_probe))
+            {
+                self.messages
+                    .push(crate::api::types::Message::user(task_anchor_text(&task)));
+            }
+        }
+        self.messages.push(crate::api::types::Message::user(format!(
+            "[CODEBASE MAP LISTING — {} earlier messages dropped (not summarized)]\n{}",
+            compressed_count, summary
+        )));
+        self.messages
+            .push(crate::api::types::Message::user("[RECENT CONTEXT]:"));
+        self.messages.extend(recent);
+
+        // The boundary markers above are three consecutive user-role
+        // messages; strict role-alternation providers reject that shape
+        // with a 400. Coalesce adjacent PLAIN user turns (never XML
+        // tool-result user messages) so the rebuilt boundary alternates,
+        // then enforce the tool-call pairing invariants like trim does
+        // (review round 7).
+        let mut rebuilt = Self::coalesce_adjacent_user_turns(std::mem::take(&mut self.messages));
+        rebuilt = Self::apply_tool_call_pair_invariants(rebuilt);
+        self.messages = rebuilt;
+        true
     }
 
     /// Estimate total tokens from accumulated messages (the actual context sent to API)

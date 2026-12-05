@@ -1688,24 +1688,60 @@ impl Agent {
             if self.current_task_requires_mutation() && contains_unwritten_code(&content) {
                 info!("Rejected text response containing code — nudging to use tools");
                 self.note_mutation_no_tool_stall("code-like text without extractable path")?;
+                let target = self
+                    .last_read_file
+                    .as_deref()
+                    .unwrap_or("PATH_YOU_ALREADY_READ");
+                let target_whole = self
+                    .last_read_file
+                    .as_deref()
+                    .is_some_and(|p| self.compressor.is_file_whole_in_context(p, &self.messages));
+                let target_json = serde_json::to_string(target)
+                    .unwrap_or_else(|_| "\"PATH_YOU_ALREADY_READ\"".into());
                 let directive = if self.config.agent.native_function_calling {
-                    "<selfware_system_directive>\n\
-                     You wrote code in your text response instead of using tools. \
-                     DO NOT output code as text. Use file_edit on the existing target file you already read. \
-                     Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
-                     Invoke `file_write` with `{\"path\": \"PATH_YOU_ALREADY_READ\", \"content\": \"FULL UPDATED FILE CONTENT\"}` via native function calling.\n\
-                     </selfware_system_directive>"
-                        .to_string()
+                    if target_whole {
+                        format!(
+                            "<selfware_system_directive>\n\
+                             You wrote code in your text response instead of using tools. \
+                             DO NOT output code as text. Use file_edit on the existing target file you already read. \
+                             Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
+                             Invoke `file_edit` with `{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}` \
+                             (or `file_write` with `{{\"path\": {target_json}, \"content\": \"FULL UPDATED FILE CONTENT\"}}` since the full file is in context) via native function calling.\n\
+                             </selfware_system_directive>"
+                        )
+                    } else {
+                        format!(
+                            "<selfware_system_directive>\n\
+                             You wrote code in your text response instead of using tools. \
+                             DO NOT output code as text, and do NOT overwrite the whole file with `file_write` unless you have read all of its lines in full. \
+                             Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
+                             Invoke `file_edit` with `{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT FROM LINES IN CONTEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}` via native function calling \
+                             (if the target lines were not in your earlier ranged/chunked read, call `file_read` with `line_range` on those lines first).\n\
+                             </selfware_system_directive>"
+                        )
+                    }
+                } else if target_whole {
+                    format!(
+                        "<selfware_system_directive>\n\
+                         You wrote code in your text response instead of using tools. \
+                         DO NOT output code as text. Use file_edit on the existing target file you already read. \
+                         Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
+                         <tool>\n<name>file_edit</name>\n\
+                         <arguments>{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}</arguments>\n\
+                         </tool>\n\
+                         </selfware_system_directive>"
+                    )
                 } else {
-                    "<selfware_system_directive>\n\
-                     You wrote code in your text response instead of using tools. \
-                     DO NOT output code as text. Use file_edit on the existing target file you already read. \
-                     Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
-                     <tool>\n<name>file_write</name>\n\
-                     <arguments>{\"path\": \"PATH_YOU_ALREADY_READ\", \"content\": \"FULL UPDATED FILE CONTENT\"}</arguments>\n\
-                     </tool>\n\
-                     </selfware_system_directive>"
-                        .to_string()
+                    format!(
+                        "<selfware_system_directive>\n\
+                         You wrote code in your text response instead of using tools. \
+                         DO NOT output code as text, and do NOT overwrite the whole file with `file_write` unless you have read all of its lines in full. \
+                         Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
+                         <tool>\n<name>file_edit</name>\n\
+                         <arguments>{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT FROM LINES IN CONTEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}</arguments>\n\
+                         </tool>\n\
+                         </selfware_system_directive>"
+                    )
                 };
                 self.messages
                     .push(crate::api::types::Message::user(directive));

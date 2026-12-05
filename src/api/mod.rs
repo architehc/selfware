@@ -113,17 +113,50 @@ fn canonicalize_message_order_with_options(
         .collect();
 
     if sys_indices.len() > 1 {
-        let merged_content: String = sys_indices
-            .iter()
-            .map(|&i| messages[i].content.to_string())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let has_non_text = sys_indices.iter().any(|&i| match &messages[i].content {
+            MessageContent::Text(_) => false,
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .any(|b| !matches!(b, ContentBlock::Text { .. })),
+        });
+        let merged_content = if has_non_text {
+            let mut merged_blocks = Vec::new();
+            for &i in &sys_indices {
+                match &messages[i].content {
+                    MessageContent::Text(text) => {
+                        merged_blocks.push(ContentBlock::Text { text: text.clone() });
+                    }
+                    MessageContent::Blocks(blocks) => {
+                        merged_blocks.extend(blocks.iter().cloned());
+                    }
+                }
+            }
+            MessageContent::Blocks(merged_blocks)
+        } else {
+            MessageContent::Text(
+                sys_indices
+                    .iter()
+                    .map(|&i| messages[i].content.text_all())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )
+        };
 
         for &i in sys_indices.iter().rev() {
             messages.remove(i);
         }
 
-        messages.insert(0, Message::system(merged_content));
+        messages.insert(
+            0,
+            Message {
+                role: "system".to_string(),
+                content: merged_content,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        );
     }
 
     // Mid-conversation system pushes (hoisted above) and interrupted turns

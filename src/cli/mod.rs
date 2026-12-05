@@ -1313,6 +1313,44 @@ pub async fn run() -> Result<()> {
         );
     }
 
+    if cli.sandbox {
+        config.yolo.sandbox = true;
+        config.sources.set(
+            "yolo.sandbox",
+            crate::config::ConfigSource::CliArg("--sandbox".into()),
+        );
+    }
+    if let Some(ref image) = cli.sandbox_image {
+        let trimmed = image.trim();
+        if !trimmed.is_empty() {
+            config.yolo.sandbox_image = Some(trimmed.to_string());
+            config.sources.set(
+                "yolo.sandbox_image",
+                crate::config::ConfigSource::CliArg("--sandbox-image".into()),
+            );
+        }
+    }
+    if cli.allow_destructive {
+        config.yolo.allow_destructive_shell = true;
+        config.sources.set(
+            "yolo.allow_destructive_shell",
+            crate::config::ConfigSource::CliArg("--allow-destructive".into()),
+        );
+    }
+    if cli.unattended {
+        config.yolo.unattended = true;
+        config.sources.set(
+            "yolo.unattended",
+            crate::config::ConfigSource::CliArg("--unattended".into()),
+        );
+    }
+    if config.yolo.sandbox {
+        crate::tools::shell_exec::set_container_sandbox_enabled(true);
+    }
+    if let Some(ref image) = config.yolo.sandbox_image {
+        crate::tools::shell_exec::set_container_sandbox_image(Some(image.clone()));
+    }
+
     if config.execution_mode == ExecutionMode::Daemon {
         let addr = "127.0.0.1:9090"
             .parse()
@@ -2425,30 +2463,13 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                     }
                     if input == "/yolo" || input.starts_with("/yolo ") {
                         let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
-                        let next_mode = match arg.to_ascii_lowercase().as_str() {
-                            "" | "toggle" => match agent.execution_mode() {
-                                crate::config::ExecutionMode::Yolo => {
-                                    Some(crate::config::ExecutionMode::Normal)
-                                }
-                                _ => Some(crate::config::ExecutionMode::Yolo),
-                            },
-                            "on" | "true" | "1" | "enable" => {
-                                Some(crate::config::ExecutionMode::Yolo)
-                            }
-                            "off" | "false" | "0" | "disable" | "normal" => {
-                                Some(crate::config::ExecutionMode::Normal)
-                            }
-                            _ => None,
-                        };
-                        match next_mode {
-                            Some(mode) => {
-                                agent.set_execution_mode(mode);
+                        match agent.apply_yolo_slash_arg(arg) {
+                            Ok((mode, summary)) => {
                                 let _ = bridge_event_tx
                                     .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
+                                log_line(format!("/yolo: {summary}"));
                             }
-                            None => log_line(
-                                "Usage: /yolo [on|off] — toggle or set YOLO mode".to_string(),
-                            ),
+                            Err(usage) => log_line(usage.to_string()),
                         }
                         continue;
                     }
@@ -2488,13 +2509,19 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                     if input == "/compact" {
                         let before = agent.message_count();
                         let target = agent.compaction_threshold();
-                        agent.compress_to_structured_summary(target);
-                        log_line(format!(
-                        "/compact: context compression pass complete — {} → {} messages (target ~{} tokens)",
-                        before,
-                        agent.message_count(),
-                        target
-                    ));
+                        let did_compact = agent.compress_to_structured_summary(target);
+                        if did_compact {
+                            log_line(format!(
+                                "/compact: dropped older messages to codebase-map listing — {} → {} messages (target ~{} tokens)",
+                                before,
+                                agent.message_count(),
+                                target
+                            ));
+                        } else {
+                            log_line(format!(
+                                "/compact: no messages dropped — history ({before} messages) already fits target ~{target} tokens"
+                            ));
+                        }
                         continue;
                     }
                     if input == "/ctx" {
@@ -2863,7 +2890,7 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                         let sub = input.strip_prefix("/unstuck").map(str::trim).unwrap_or("");
                         let before = agent.message_count();
                         let target = agent.compaction_threshold();
-                        agent.compress_to_structured_summary(target);
+                        let _ = agent.compress_to_structured_summary(target);
                         let after = agent.message_count();
                         if sub.eq_ignore_ascii_case("reset") {
                             agent.reset_cancellation();
@@ -2900,6 +2927,7 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                 ));
                             }
                             "on" | "true" | "1" | "enable" => {
+                                agent.set_sandbox_mode(true);
                                 task_control.set_sandbox_enabled(true);
                                 let rt = crate::ui::tui::detect_container_runtime()
                                     .unwrap_or("none detected");
@@ -2908,6 +2936,7 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                 ));
                             }
                             "off" | "false" | "0" | "disable" => {
+                                agent.set_sandbox_mode(false);
                                 task_control.set_sandbox_enabled(false);
                                 log_line("/sandbox: container isolation DISABLED".to_string());
                             }
@@ -3251,7 +3280,7 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                         message: "⚡ Auto-recovering from CALL_TIME_CAP…".to_string(),
                     });
                     let target = agent.compaction_threshold();
-                    agent.compress_to_structured_summary(target);
+                    let _ = agent.compress_to_structured_summary(target);
                     agent.reset_cancellation();
                     let recovery_task = format!(
                         "Continue the autonomous workflow for the task below from the current workspace state. \
@@ -5265,7 +5294,7 @@ pub(crate) fn slash_help_text() -> String {
         "  /compact         — compress context now (structured summary pass)",
         "  /cost            — token totals and cost (when the endpoint bills)",
         "  /model [name]    — show current model/endpoint; with a name, hot-switch the session model",
-        "  /yolo [on|off]   — toggle or set YOLO mode (auto-approve tools; Ctrl+Y in TUI)",
+        "  /yolo [mode]     — autonomous mode (`on|off|safe|sandbox|full|unattended|status`; Ctrl+Y in TUI)",
         "  /mode [mode]     — cycle or set execution mode (normal|auto-edit|yolo|daemon)",
         "  /queue [cmd]     — list, clear, drop, or add messages queued while agent is running",
         "  /unstuck [mode]  — nudge a looping agent or `/unstuck reset` to recover (Ctrl+U in TUI)",
@@ -5617,10 +5646,11 @@ pub(crate) fn permissions_text(agent: &crate::agent::Agent) -> String {
         crate::config::ExecutionMode::Normal => "normal — asks for confirmation on mutating tools",
         crate::config::ExecutionMode::AutoEdit => "auto-edit — auto-approves file operations",
         crate::config::ExecutionMode::Yolo => "yolo — executes all tools without confirmation",
-        crate::config::ExecutionMode::Daemon => "daemon — permanent yolo",
+        crate::config::ExecutionMode::Daemon => "daemon — permanent unattended yolo",
     };
     format!(
-        "approval mode: {description}\nchange with: `/yolo [on|off]`, `/mode [normal|auto-edit|yolo|daemon]`, `Ctrl+Y`, `-m`, `--yolo`, or SELFWARE_MODE env var"
+        "approval mode: {description} ({})\nchange with: `/yolo [on|off|safe|sandbox|full|unattended]`, `/sandbox [on|off]`, `/mode [normal|auto-edit|yolo|daemon]`, `Ctrl+Y`, `-m`, `--yolo`, `--sandbox`, `--allow-destructive`, `--unattended`, or SELFWARE_MODE env var",
+        agent.autonomy_status_summary()
     )
 }
 
@@ -6736,5 +6766,27 @@ mod rollback_and_probe_tests {
             "redirect from /models must not be followed as Connected: {detail}"
         );
         assert!(detail.contains("307"), "expected 307 status, got: {detail}");
+    }
+
+    #[test]
+    fn cli_parses_sandbox_allow_destructive_and_unattended_flags() {
+        use clap::Parser;
+        let parsed = super::Cli::try_parse_from([
+            "selfware",
+            "--yolo",
+            "--sandbox",
+            "--sandbox-image",
+            "rust:1.85-slim",
+            "--allow-destructive",
+            "--unattended",
+            "-p",
+            "run long autonomous benchmark",
+        ])
+        .expect("CLI must accept autonomous/sandbox flags");
+        assert!(parsed.yolo);
+        assert!(parsed.sandbox);
+        assert_eq!(parsed.sandbox_image.as_deref(), Some("rust:1.85-slim"));
+        assert!(parsed.allow_destructive);
+        assert!(parsed.unattended);
     }
 }

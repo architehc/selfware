@@ -55,6 +55,10 @@ pub struct ContextMap {
     /// Sum of every component's full-code tokens — the cost the map replaces.
     pub full_tokens: usize,
     pub components: usize,
+    /// True when one or more `NodeLayer::Code` nodes could not be read from disk
+    /// and were omitted from the compiled map.
+    #[serde(default)]
+    pub had_unreadable_nodes: bool,
 }
 
 /// Validate that a node path is a safe repository-relative source path and read
@@ -76,11 +80,14 @@ fn read_safe_node_source(root: &Path, rel: &str) -> Option<String> {
 pub fn build_map(graph: &Graph, root: &Path) -> ContextMap {
     let mut cards = Vec::new();
     let mut full_tokens = 0usize;
+    let mut had_unreadable_nodes = false;
     for node in graph.nodes.iter().filter(|n| n.layer == NodeLayer::Code) {
         let Some(rel) = node.path.as_deref() else {
+            had_unreadable_nodes = true;
             continue;
         };
         let Some(src) = read_safe_node_source(root, rel) else {
+            had_unreadable_nodes = true;
             continue;
         };
         full_tokens += node.tokens;
@@ -95,6 +102,7 @@ pub fn build_map(graph: &Graph, root: &Path) -> ContextMap {
         map_tokens,
         rendered,
         cards,
+        had_unreadable_nodes,
     }
 }
 

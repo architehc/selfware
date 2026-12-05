@@ -490,15 +490,15 @@ fn reference_verdict(lines: &[(usize, String)], cited: usize, quote: &[String]) 
         }
     }
     let Some(at) = nearest else {
-        return QuoteVerdict::Unverified("");
+        return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(""));
     };
     let delivered = lines.iter().any(|(l, _)| *l == cited);
     if at == cited || (at <= cited && cited < at + quote.len() && delivered) {
         QuoteVerdict::Verified
-    } else if at.abs_diff(cited) <= 30 || cands.len() == 1 {
+    } else if at.abs_diff(cited) <= 30 {
         QuoteVerdict::Relocated(at)
     } else {
-        QuoteVerdict::Unverified("")
+        QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(""))
     }
 }
 

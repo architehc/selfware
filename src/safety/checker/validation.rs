@@ -755,8 +755,13 @@ impl SafetyChecker {
                     .or_else(|| args.get("file_path"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let is_mutation = matches!(tool_name, "file_write" | "file_edit" | "file_delete");
                 if !file_path.is_empty() {
-                    self.check_path(file_path)?;
+                    if is_mutation {
+                        self.check_path_for_write(file_path)?;
+                    } else {
+                        self.check_path(file_path)?;
+                    }
                 }
                 // Inspect the field the selected tool actually writes. Unknown fields
                 // must not shadow the executed payload (e.g. file_edit content:"ok"
@@ -2971,8 +2976,9 @@ impl SafetyChecker {
                     // `cd ..` and command-substituted `cd` move `cwd` (or fail
                     // on subsequent file operands) without refusing pure
                     // directory-navigation controls (`cd ..; pwd`).
-                    if matches!(verb, "cd" | "pushd")
-                        && (tok == "~" || tok == "." || tok == ".." || tok.contains("$("))
+                    if (matches!(verb, "cd" | "pushd")
+                        && (tok == "~" || tok == "." || tok == ".." || tok.contains("$(")))
+                        || (verb == "ls" && tok == "~")
                     {
                         continue;
                     }
@@ -3059,7 +3065,8 @@ impl SafetyChecker {
             };
         let validate_path = |p: &str| match mode {
             ShellPathMode::DirCreate => self.check_path_for_dir_create(p),
-            ShellPathMode::Read | ShellPathMode::Write => self.check_path(p),
+            ShellPathMode::Write => self.check_path_for_write(p),
+            ShellPathMode::Read => self.check_path(p),
         };
         // If `base` is a subdirectory and `expanded` uses `..` traversal to
         // reference a path that does not exist on disk (`cat ../package.json`
@@ -4542,11 +4549,24 @@ impl SafetyChecker {
         Ok(())
     }
 
-    /// Check file path
+    /// Check file path (read/inspect policy)
     pub fn check_path(&self, path: &str) -> Result<()> {
         use crate::safety::path_validator::PathValidator;
         let validator = PathValidator::new(&self.config, self.working_dir.clone());
         validator.validate(path).map_err(|e| match e {
+            crate::errors::SelfwareError::Safety(safety_err) => {
+                crate::errors::SelfwareError::Safety(safety_err)
+            }
+            other => other,
+        })
+    }
+
+    /// Check mutation target path (write/edit/delete/workspace-override policy;
+    /// also rejects `.selfware/tool_results/**`).
+    pub fn check_path_for_write(&self, path: &str) -> Result<()> {
+        use crate::safety::path_validator::PathValidator;
+        let validator = PathValidator::new(&self.config, self.working_dir.clone());
+        validator.validate_for_write(path).map_err(|e| match e {
             crate::errors::SelfwareError::Safety(safety_err) => {
                 crate::errors::SelfwareError::Safety(safety_err)
             }
@@ -5947,7 +5967,7 @@ enum ShellPathMode {
 /// its mode operand; see [`SafetyChecker::check_shell_command_paths`].
 const FILE_TARGET_VERBS: &[&str] = &[
     "cat", "cp", "mv", "rm", "chmod", "ln", "link", "mkdir", "touch", "truncate", "mkfifo", "head",
-    "tail", "less", "more", "dd", "install", "rsync", "scp", "cd", "pushd",
+    "tail", "less", "more", "ls", "dd", "install", "rsync", "scp", "cd", "pushd",
     // Content-dumping readers (red-team wave-15): `grep -i password .env`
     // bypassed the denied-path check because grep was READ_ONLY but not a
     // file verb, so its `.env` operand was never a candidate — the same

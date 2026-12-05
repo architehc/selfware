@@ -671,6 +671,7 @@ impl Agent {
                     });
             if !paths_allowed {
                 let removed = "[trust-gate: restored tool output withheld because its source path is no longer allowed]";
+                self.trust_gate_findings += 1;
                 message.content = if xml_body.is_some() {
                     format!("<tool_result>{removed}</tool_result>").into()
                 } else {
@@ -1060,15 +1061,12 @@ impl Agent {
                     )
                 })
                 .any(|call| {
-                    call.success
-                        && super::tool_dispatch::tool_call_is_verification(
-                            &call.tool_name,
-                            &call.arguments,
-                        )
-                        && !call
-                            .result
-                            .as_deref()
-                            .is_some_and(super::tool_dispatch::runner_output_proves_failure)
+                    agent.logged_call_proves_in_scope_verification_pass(
+                        &call.tool_name,
+                        &call.arguments,
+                        call.success,
+                        call.result.as_deref(),
+                    )
                 });
             if has_passing_trailing_check {
                 agent.last_successful_verification_mutation_sequence = agent.mutation_sequence;
@@ -2154,6 +2152,10 @@ impl Agent {
         // so dynamically configured or already-switched profiles are evaluated accurately.
         Self::install_self_healing_fallback_handler(&self.self_healing, &self.config);
 
+        let messages_before = self.messages.len();
+        let tokens_before = self.estimate_messages_tokens();
+        let native_fc_before = self.config.agent.native_function_calling;
+
         let occurrence = ErrorOccurrence::new("agent_execution_error", error, context);
         let Some(execution) = self.self_healing.handle_error(occurrence).await else {
             return false;
@@ -2186,6 +2188,8 @@ impl Agent {
                     "Self-healing strategy '{}' emitted unapplied action '{}'",
                     execution.strategy, action
                 );
+                self.self_healing
+                    .confirm_recovery_outcome(&execution, false);
                 return false;
             }
         }
@@ -2212,6 +2216,8 @@ impl Agent {
                 "Self-healing strategy '{}' required checkpoint restore, but no valid checkpoint state was applied",
                 execution.strategy
             );
+            self.self_healing
+                .confirm_recovery_outcome(&execution, false);
             return false;
         }
 
@@ -2235,6 +2241,8 @@ impl Agent {
                         "Self-healing strategy '{}' signaled fallback without switching endpoint/profile",
                         execution.strategy
                     );
+                    self.self_healing
+                        .confirm_recovery_outcome(&execution, false);
                     return false;
                 }
             }
@@ -2245,12 +2253,21 @@ impl Agent {
             .iter()
             .any(|a| a == "compress_context");
         if requested_compress {
-            let target_tokens = (self.max_context_tokens / 2).max(1024);
-            self.compress_to_structured_summary(target_tokens);
-            info!(
-                "Self-healing recovery '{}' compressed context (target {} tokens)",
-                execution.strategy, target_tokens
-            );
+            let target_tokens = self.max_context_tokens.max(1024);
+            if self.compress_to_structured_summary(target_tokens) {
+                info!(
+                    "Self-healing recovery '{}' dropped older turns for codebase-map listing (target {} tokens)",
+                    execution.strategy, target_tokens
+                );
+            } else if execution.actions_executed.len() == 1 && !restored {
+                warn!(
+                    "Self-healing recovery '{}' requested compress_context, but history was already within {} tokens or had nothing to drop",
+                    execution.strategy, target_tokens
+                );
+                self.self_healing
+                    .confirm_recovery_outcome(&execution, false);
+                return false;
+            }
         }
 
         let requested_switch_parsing = execution
@@ -2269,8 +2286,24 @@ impl Agent {
                     "Self-healing recovery '{}' requested switch_parsing_mode, but native_function_calling was already false",
                     execution.strategy
                 );
+                self.self_healing
+                    .confirm_recovery_outcome(&execution, false);
                 return false;
             }
+        }
+
+        if !self.confirm_self_healing_outcome(
+            &execution,
+            messages_before,
+            tokens_before,
+            native_fc_before,
+            restored,
+        ) {
+            warn!(
+                "Self-healing recovery '{}' failed post-apply outcome confirmation",
+                execution.strategy
+            );
+            return false;
         }
 
         if restored {

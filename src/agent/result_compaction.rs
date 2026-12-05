@@ -641,7 +641,12 @@ pub(crate) fn build_stub(
                 .as_ref()
                 .and_then(crate::tools::line_numbers::raw_file_read_content)
                 .unwrap_or_else(|| content.to_string());
-            let hash = format!("{:016x}", super::context::content_fingerprint(&raw));
+            let hash = parsed
+                .as_ref()
+                .and_then(|v| v.get("content_hash"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{:016x}", super::context::content_fingerprint(&raw)));
             let what = match range {
                 Some((a, b)) => format!("lines {a}-{b} of `{path}`"),
                 None => format!("`{path}`"),
@@ -1038,6 +1043,16 @@ fn truncate_result_with(
                 .as_ref()
                 .and_then(|v| v.get("total_lines"))
                 .and_then(|t| t.as_u64());
+            let raw = parsed
+                .as_ref()
+                .and_then(crate::tools::line_numbers::raw_file_read_content)
+                .unwrap_or_else(|| content.to_string());
+            let content_hash = parsed
+                .as_ref()
+                .and_then(|v| v.get("content_hash"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{:016x}", super::context::content_fingerprint(&raw)));
             // The read's outline (its items with line numbers, including
             // those in the cut lines — and those a chunk indexed), fitted
             // once to the share of the budget a chunk's index gets, so the
@@ -1063,6 +1078,7 @@ fn truncate_result_with(
                     "path": path,
                     "total_lines": total_lines,
                     "shown_line_range": [first_line, shown_end],
+                    "content_hash": content_hash,
                     "note": note,
                     "content": lines[..keep].join("\n"),
                 });
@@ -1128,6 +1144,7 @@ pub(crate) const CHUNKED_WHOLE_READ_KEY: &str = "whole_file_chunked";
 /// Smallest chunk a whole-file read is cut to, however little room is
 /// left: ~60 lines of Rust. Below that a chunk buys less than the re-read
 /// it forces.
+#[cfg(test)]
 pub(crate) const MIN_WHOLE_READ_CHUNK_TOKENS: usize = 1_024;
 
 /// Share of a chunk's budget its whole-file symbol index may use.
@@ -1149,8 +1166,7 @@ const CHUNK_SYMBOLS_SHARE_DIV: usize = 4;
 /// first request 23,760) the room is ~10.2k — the 5-9k reads arrive whole,
 /// verification.rs (~35k) as a chunk.
 pub(crate) fn chunk_whole_read(payload: &str, room: usize) -> Option<String> {
-    let room = room.max(MIN_WHOLE_READ_CHUNK_TOKENS);
-    if estimate_content_tokens(payload) <= room {
+    if room == 0 || estimate_content_tokens(payload) <= room {
         return None;
     }
     let parsed: Value = serde_json::from_str(payload).ok()?;
@@ -1384,7 +1400,8 @@ impl ResultCompactionReport {
         }
         if !self.truncated.is_empty() {
             parts.push(format!(
-                "latest result cut to fit: {}",
+                "{} result(s) cut by excess to fit: {}",
+                self.truncated.len(),
                 list(&self.truncated)
             ));
         }
@@ -1687,7 +1704,12 @@ pub(crate) fn compact_tool_results_to_budget_opts(
         };
     slim_pass(messages, &mut total, &mut report);
 
-    // Stages 3 and 5: stubs, oldest first.
+    // Stages 3 and 5: shrink older results, oldest first. When a single
+    // candidate holds more than `excess + stub_tokens + 128` tokens, trim
+    // ONLY the measured excess from its tail (`truncate_result`) so the
+    // model keeps everything the configured window still holds; fall back to
+    // a 200–500 token stub only when the result must lose almost all of its
+    // body anyway.
     let stub_range = |messages: &mut [Message],
                       total: &mut usize,
                       report: &mut ResultCompactionReport,
@@ -1704,8 +1726,29 @@ pub(crate) fn compact_tool_results_to_budget_opts(
             let Some(env) = open_envelope(&text, r.xml) else {
                 continue;
             };
-            if is_compacted_payload(&env.payload) {
+            if serde_json::from_str::<Value>(&env.payload)
+                .ok()
+                .and_then(|v| {
+                    v.get(COMPACTED_RESULT_KEY)
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .as_deref()
+                == Some("stub")
+            {
                 continue;
+            }
+            let old_tokens = estimate_content_tokens(&text);
+            let excess = total.saturating_sub(max_tokens);
+            if messages[r.idx].content.image_count() == 0
+                && old_tokens > excess.saturating_add(stub_tokens.saturating_add(128))
+            {
+                if let Some(new_text) = head_trim_paired_result(&text, &env, r, excess) {
+                    messages[r.idx].content = MessageContent::Text(new_text);
+                    *total = estimate_messages_tokens(messages);
+                    report.truncated.push(label(&r.name, &r.args));
+                    continue;
+                }
             }
             // The finding is per file: only the stub of the path's last
             // content-carrying result carries it (the ledger has it for
@@ -1736,28 +1779,18 @@ pub(crate) fn compact_tool_results_to_budget_opts(
         let text = messages[r.idx].content.text().to_string();
         if messages[r.idx].content.image_count() == 0 {
             if let Some(env) = open_envelope(&text, r.xml) {
-                if !is_compacted_payload(&env.payload) {
-                    let old_tokens = estimate_content_tokens(&text);
+                let already_stub = serde_json::from_str::<Value>(&env.payload)
+                    .ok()
+                    .and_then(|v| {
+                        v.get(COMPACTED_RESULT_KEY)
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .as_deref()
+                    == Some("stub");
+                if !already_stub {
                     let excess = total - max_tokens;
-                    // Tokens the whole message may measure (envelope and XML
-                    // escaping included — measured, then corrected).
-                    let needed = old_tokens.saturating_sub(excess);
-                    let mut target = needed.saturating_sub(16).max(MIN_TRUNCATED_RESULT_TOKENS);
-                    let mut new_text = String::new();
-                    for _ in 0..4 {
-                        let cut = truncate_result(&r.name, &r.args, &env.payload, target);
-                        new_text = close_envelope(&env, &cut, r.xml);
-                        let measured = estimate_content_tokens(&new_text);
-                        if measured <= needed || target == MIN_TRUNCATED_RESULT_TOKENS {
-                            break;
-                        }
-                        target = target
-                            .saturating_sub(measured - needed + 16)
-                            .max(MIN_TRUNCATED_RESULT_TOKENS);
-                    }
-                    if !new_text.is_empty()
-                        && estimate_content_tokens(&new_text) + MIN_SAVING_TOKENS <= old_tokens
-                    {
+                    if let Some(new_text) = head_trim_paired_result(&text, &env, r, excess) {
                         messages[r.idx].content = MessageContent::Text(new_text);
                         total = estimate_messages_tokens(messages);
                         report.truncated.push(label(&r.name, &r.args));
@@ -1776,6 +1809,85 @@ pub(crate) fn compact_tool_results_to_budget_opts(
 
     report.after_tokens = total;
     report.changed().then_some(report)
+}
+
+/// Trim `r` down by `excess` tokens using [`truncate_result`], returning the
+/// closed envelope text when it either pays the full `excess` (`measured <= needed`
+/// and `< old_tokens`) or strictly saves at least [`MIN_SAVING_TOKENS`] tokens.
+fn head_trim_paired_result(
+    text: &str,
+    env: &Envelope,
+    r: &PairedResult,
+    excess: usize,
+) -> Option<String> {
+    let old_tokens = estimate_content_tokens(text);
+    let needed = old_tokens.saturating_sub(excess);
+    let mut target = needed.saturating_sub(4).max(MIN_TRUNCATED_RESULT_TOKENS);
+    let mut new_text = String::new();
+    for _ in 0..5 {
+        let cut = truncate_result(&r.name, &r.args, &env.payload, target);
+        new_text = close_envelope(env, &cut, r.xml);
+        let measured = estimate_content_tokens(&new_text);
+        if measured <= needed || target == MIN_TRUNCATED_RESULT_TOKENS {
+            break;
+        }
+        target = target
+            .saturating_sub((measured - needed).max(8))
+            .max(MIN_TRUNCATED_RESULT_TOKENS);
+    }
+    if new_text.is_empty() {
+        return None;
+    }
+    let measured = estimate_content_tokens(&new_text);
+    (measured < old_tokens && (measured <= needed || measured + MIN_SAVING_TOKENS <= old_tokens))
+        .then_some(new_text)
+}
+
+/// Trim kept tool results in `messages` ONLY when `estimate_messages_tokens`
+/// exceeds `max_tokens`, shrinking oldest-first by the measured excess with
+/// [`truncate_result`] (naming the omitted span and re-read instructions).
+pub(crate) fn trim_kept_tool_results_to_budget(messages: &mut [Message], max_tokens: usize) {
+    let mut total = estimate_messages_tokens(messages);
+    if total <= max_tokens {
+        return;
+    }
+    let results = paired_tool_results(messages);
+    if results.is_empty() {
+        return;
+    }
+    // First pass skips the last 2 tool results; second pass touches them only
+    // if the history still exceeds `max_tokens`.
+    let protected_tail = results.len().saturating_sub(2);
+    for range in [0..protected_tail, protected_tail..results.len()] {
+        for pos in range {
+            if total <= max_tokens {
+                return;
+            }
+            let r = &results[pos];
+            if messages[r.idx].content.image_count() > 0 {
+                continue;
+            }
+            let text = messages[r.idx].content.text().to_string();
+            let Some(env) = open_envelope(&text, r.xml) else {
+                continue;
+            };
+            if is_compacted_payload(&env.payload) {
+                continue;
+            }
+            let excess = total.saturating_sub(max_tokens);
+            let old_tokens = estimate_content_tokens(&text);
+            let trimmed = head_trim_paired_result(&text, &env, r, excess).or_else(|| {
+                let needed = old_tokens.saturating_sub(excess).max(96);
+                let cut = truncate_result(&r.name, &r.args, &env.payload, needed);
+                let closed = close_envelope(&env, &cut, r.xml);
+                (estimate_content_tokens(&closed) < old_tokens).then_some(closed)
+            });
+            if let Some(new_text) = trimmed {
+                messages[r.idx].content = MessageContent::Text(new_text);
+                total = estimate_messages_tokens(messages);
+            }
+        }
+    }
 }
 
 /// Rewrite every "unchanged since turn N" re-read note (see

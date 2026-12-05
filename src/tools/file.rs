@@ -673,7 +673,7 @@ impl Tool for FileWrite {
         let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
-        validate_tool_path(&args.path, &safety)?;
+        validate_tool_path_for_write(&args.path, &safety)?;
         let path = PathBuf::from(&args.path);
 
         // Never write file_read's line-number prefixes into a file. Content
@@ -815,7 +815,7 @@ impl Tool for FileEdit {
         let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
-        validate_tool_path(&args.path, &safety)?;
+        validate_tool_path_for_write(&args.path, &safety)?;
 
         // Stale-guard: reject if file changed since last read
         if let Some(true) = is_file_stale(&args.path) {
@@ -943,7 +943,7 @@ impl Tool for FileDelete {
         let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
-        validate_tool_path(&args.path, &safety)?;
+        validate_tool_path_for_write(&args.path, &safety)?;
         let path = PathBuf::from(&args.path);
 
         if !path.exists() {
@@ -1050,7 +1050,7 @@ impl Tool for FileMultiEdit {
 
         // Validate paths and stale-guard first
         for edit in &args.edits {
-            validate_tool_path(&edit.path, &safety)?;
+            validate_tool_path_for_write(&edit.path, &safety)?;
             if let Some(true) = is_file_stale(&edit.path) {
                 return Err(ToolError::FileStale {
                     path: edit.path.clone(),
@@ -1363,7 +1363,7 @@ impl Tool for DirectoryTree {
         let max_depth = args.max_depth;
         let include_hidden = args.include_hidden;
 
-        let (tree, omitted_subdirs, walk_errors): (TreeNode, usize, usize) =
+        let (tree, omitted_subdirs, walk_errors, root_refused): (TreeNode, usize, usize, bool) =
             crate::tools::workspace_root::spawn_blocking(move || {
                 // Use filter_entry (not filter_map) so hidden directories are not descended into.
                 // filter_map would skip the hidden entry from output but still walk its children.
@@ -1381,9 +1381,11 @@ impl Tool for DirectoryTree {
                     "cmake-build-debug",
                 ];
 
+                let root_refused =
+                    crate::safety::source_context::discovery_root_is_private(Path::new(&walk_path));
                 let is_visible_entry = |e: &walkdir::DirEntry| -> bool {
                     if e.depth() == 0 {
-                        return !crate::safety::source_context::discovery_root_is_private(e.path());
+                        return !root_refused;
                     }
                     if !crate::evolve::graph::retain_repository_entry(e) {
                         return false;
@@ -1413,7 +1415,7 @@ impl Tool for DirectoryTree {
 
                 let mut entries: Vec<EntryInfo> = Vec::new();
                 let mut omitted_subdirs: usize = 0;
-                let mut walk_errors: usize = 0;
+                let mut walk_errors: usize = usize::from(root_refused);
 
                 for entry_res in walker {
                     let entry = match entry_res {
@@ -1485,22 +1487,31 @@ impl Tool for DirectoryTree {
                 }
 
                 sort_tree_node(&mut root);
-                (root, omitted_subdirs, walk_errors)
+                (root, omitted_subdirs, walk_errors, root_refused)
             })
             .await?;
 
         let total = count_tree_nodes(&tree);
-        let truncated = omitted_subdirs > 0 || walk_errors > 0;
+        let incomplete_corpus = walk_errors > 0 || root_refused;
+        let truncated = omitted_subdirs > 0 || incomplete_corpus;
 
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "root": args.path,
             "tree": tree,
             "total": total,
             "max_depth": max_depth,
             "omitted_subdirs": omitted_subdirs,
             "walk_errors": walk_errors,
+            "incomplete_corpus": incomplete_corpus,
             "truncated": truncated
-        }))
+        });
+        if root_refused {
+            response["reason"] = serde_json::Value::String(
+                "directory_tree root is inside a private discovery directory and was omitted"
+                    .to_string(),
+            );
+        }
+        Ok(response)
     }
 
     fn metadata(&self) -> crate::safety::ToolMetadata {
@@ -1548,6 +1559,23 @@ pub(crate) fn validate_tool_path(path: &str, config: &SafetyConfig) -> Result<()
     // a worktree moves that root, never the process-global cwd.
     PathValidator::new(config, canonical_workspace_root())
         .validate(path)
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Validate a mutating tool path (disallows even `.selfware/tool_results/**`).
+pub(crate) fn validate_tool_path_for_write(path: &str, config: &SafetyConfig) -> Result<()> {
+    #[cfg(test)]
+    {
+        if std::env::var("SELFWARE_TEST_MODE").is_ok() {
+            if !path.starts_with("tests/e2e-projects/") && !path.starts_with("/tmp/selfware-test-")
+            {
+                anyhow::bail!("Test mode only valid for test fixtures, got: {}", path);
+            }
+            return Ok(());
+        }
+    }
+    PathValidator::new(config, canonical_workspace_root())
+        .validate_for_write(path)
         .map_err(|e| anyhow::anyhow!(e))
 }
 

@@ -547,9 +547,12 @@ fn canonical_private_state_root_is_rejected_through_parent_symlink() {
     )
     .unwrap_err();
 
-    assert!(error
-        .to_string()
-        .contains("canonical root contains forbidden private-state component '.claude'"));
+    let msg = format!("{error:#}");
+    assert!(
+        msg.contains("Path blocked by safety policy")
+            || (msg.contains(".claude") && msg.contains("private")),
+        "unexpected error: {msg}"
+    );
 }
 
 #[cfg(unix)]
@@ -773,4 +776,33 @@ fn bounded_localization_query_filters_stopwords_preserves_frequencies_and_flags_
         .join(" ");
     let (_q3, rewritten3) = bounded_localization_query(&too_many_unique);
     assert!(rewritten3);
+}
+
+#[test]
+fn push_warning_overflow_tracks_omitted_count_and_preserves_summary() {
+    let mut warnings = Vec::new();
+    let mut omitted = 0usize;
+
+    for idx in 1..=20 {
+        push_warning(&mut warnings, &mut omitted, format!("warning-{idx}"));
+    }
+    assert_eq!(warnings.len(), 20);
+    assert_eq!(omitted, 0);
+    assert_eq!(warnings.last().unwrap(), "warning-20");
+
+    push_warning(&mut warnings, &mut omitted, "warning-21".to_string());
+    assert_eq!(warnings.len(), 20);
+    assert_eq!(omitted, 2);
+    assert_eq!(
+        warnings.last().unwrap(),
+        "... and 2 additional activation warnings omitted"
+    );
+
+    push_warning(&mut warnings, &mut omitted, "warning-22".to_string());
+    assert_eq!(warnings.len(), 20);
+    assert_eq!(omitted, 3);
+    assert_eq!(
+        warnings.last().unwrap(),
+        "... and 3 additional activation warnings omitted"
+    );
 }

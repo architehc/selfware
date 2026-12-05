@@ -32,6 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
 
@@ -39,7 +40,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::compute_backend::{
-    ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
+    metal_single_cb_state_budget_bytes, ComputeBackendKind, ComputeDevicePreference,
+    GpuComputeExecutor, GpuMatvecJob,
 };
 use super::gguf_loader::{
     sample_logits_with_scratch, GgufArray, GgufModelFile, GgufTokenizer, GgufValue,
@@ -1422,13 +1424,18 @@ impl BonsaiMetalDecodeState {
             .saturating_mul(kv_buf_bytes_per_layer as u64);
         let total_decode_state_bytes = total_gdn_bytes.saturating_add(total_kv_bytes);
 
-        let max_state_budget = if info.recommended_max_working_set_bytes > 0 {
-            let remaining = info
-                .recommended_max_working_set_bytes
-                .saturating_sub(weight_region.byte_len() as u64);
-            (remaining.saturating_mul(7) / 10).max(64 * 1024 * 1024)
-        } else {
-            4u64 * 1024 * 1024 * 1024
+        let Some(max_state_budget) = metal_single_cb_state_budget_bytes(
+            info.recommended_max_working_set_bytes,
+            weight_region.byte_len() as u64,
+        ) else {
+            tracing::debug!(
+                recommended_max_working_set_bytes = info.recommended_max_working_set_bytes,
+                weight_bytes = weight_region.byte_len(),
+                max_context = config.max_context,
+                kv_precision = %kv_precision.as_kv_precision(),
+                "Bonsai Metal single-CB disabled: working-set size unmeasured or exhausted by weights"
+            );
+            return Ok(None);
         };
         if total_decode_state_bytes > max_state_budget {
             tracing::debug!(
@@ -1846,6 +1853,7 @@ pub struct NativeBonsaiEngine {
     gpu: Option<GpuComputeExecutor>,
     gguf: GgufModelFile,
     has_gpu_eligible_projection: bool,
+    gpu_runtime_fallback: AtomicBool,
     model_id: String,
     config: BonsaiConfig,
     prism: PrismHadamardRuntime,
@@ -2329,7 +2337,7 @@ impl NativeBonsaiEngine {
         let has_gpu_eligible_projection =
             mark_gpu_eligible_projections(gpu.as_ref(), &mut output_weight, &mut layers);
 
-        let metal_decode = if enable_metal_single_cb {
+        let metal_decode = if enable_metal_single_cb && has_gpu_eligible_projection {
             if let Some((metal, weight_region)) =
                 gpu.as_ref().and_then(GpuComputeExecutor::as_metal)
             {
@@ -2364,6 +2372,7 @@ impl NativeBonsaiEngine {
             gpu,
             gguf,
             has_gpu_eligible_projection,
+            gpu_runtime_fallback: AtomicBool::new(false),
             model_id,
             config,
             prism,
@@ -2402,9 +2411,14 @@ impl NativeBonsaiEngine {
     /// `AmdMlirHip` ONLY when at least one loaded projection passes GPU
     /// dispatch eligibility; otherwise `CpuSimd`).
     pub fn compute_backend(&self) -> ComputeBackendKind {
-        if self.has_gpu_eligible_projection {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
+        if self.metal_decode.is_some() || self.has_gpu_eligible_projection {
             if let Some(gpu) = &self.gpu {
-                return gpu.kind();
+                if !gpu.has_runtime_fallback() {
+                    return gpu.kind();
+                }
             }
         }
         ComputeBackendKind::CpuSimd
@@ -2413,7 +2427,12 @@ impl NativeBonsaiEngine {
     /// Returns `true` when the single-command-buffer full-GPU Metal decode and
     /// batched prefill pipeline is active.
     pub fn uses_metal_single_cb(&self) -> bool {
-        self.metal_decode.is_some()
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.metal_decode.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| !gpu.has_runtime_fallback())
     }
 
     /// Model display/catalog identifier parsed from `general.name` (or file stem).
@@ -2472,14 +2491,32 @@ impl NativeBonsaiEngine {
             self.config.max_context
         );
 
-        if self.metal_decode.is_some()
+        if self.uses_metal_single_cb()
             && self
                 .gpu
                 .as_ref()
                 .and_then(GpuComputeExecutor::as_metal)
                 .is_some()
         {
-            return self.forward_step_metal_single_cb(token_id, pos, compute_logits);
+            match self.forward_step_metal_single_cb(token_id, pos, compute_logits) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.latch_runtime_fallback();
+                    }
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.has_gpu_eligible_projection = false;
+                    self.metal_decode = None;
+                    tracing::warn!(
+                        pos,
+                        error = %err,
+                        "NativeBonsaiEngine single-CB Metal decode failed; latching CPU SIMD fallback"
+                    );
+                    if pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
         }
         self.forward_step_cpu_or_legacy(token_id, pos, compute_logits)
     }
@@ -4639,7 +4676,7 @@ impl NativeBonsaiEngine {
             );
         }
 
-        let use_metal_single_cb = self.metal_decode.is_some()
+        let mut use_metal_single_cb = self.uses_metal_single_cb()
             && self
                 .gpu
                 .as_ref()
@@ -4658,7 +4695,31 @@ impl NativeBonsaiEngine {
             let is_last_chunk = end == tokens.len();
             let want_logits = compute_last_logits && is_last_chunk;
             if use_metal_single_cb {
-                self.forward_prefill_chunk_metal_single_cb(chunk, start_pos + offset, want_logits)?;
+                match self.forward_prefill_chunk_metal_single_cb(
+                    chunk,
+                    start_pos + offset,
+                    want_logits,
+                ) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        if let Some(gpu) = &self.gpu {
+                            gpu.latch_runtime_fallback();
+                        }
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        self.has_gpu_eligible_projection = false;
+                        self.metal_decode = None;
+                        use_metal_single_cb = false;
+                        tracing::warn!(
+                            start_pos = start_pos + offset,
+                            error = %err,
+                            "NativeBonsaiEngine single-CB Metal prefill failed; latching CPU SIMD fallback"
+                        );
+                        if start_pos + offset > 0 {
+                            return Err(err);
+                        }
+                        self.forward_prefill_chunk_cpu(chunk, start_pos + offset, want_logits)?;
+                    }
+                }
             } else {
                 self.forward_prefill_chunk_cpu(chunk, start_pos + offset, want_logits)?;
             }
@@ -5415,7 +5476,7 @@ fn run_matvec(
     isa: CpuIsa,
     num_threads: usize,
 ) -> Result<()> {
-    if let Some(exec) = gpu {
+    if let Some(exec) = gpu.filter(|exec| !exec.has_runtime_fallback()) {
         if mat.gpu_eligible {
             match exec.matvec_quant(
                 mat.qtype,
@@ -5427,6 +5488,7 @@ fn run_matvec(
             ) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
+                    exec.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         qtype = mat.qtype.name(),
@@ -5447,7 +5509,7 @@ fn run_matvec_batch<'a>(
     isa: CpuIsa,
     num_threads: usize,
 ) -> Result<()> {
-    if let Some(exec) = gpu {
+    if let Some(exec) = gpu.filter(|exec| !exec.has_runtime_fallback()) {
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(items.len());
         let batch_res = {
             let mut jobs: Vec<GpuMatvecJob<'_>> = Vec::with_capacity(items.len());
@@ -5473,6 +5535,7 @@ fn run_matvec_batch<'a>(
             }
         };
         if let Err(err) = batch_res {
+            exec.latch_runtime_fallback();
             tracing::warn!(
                 error = %err,
                 jobs = gpu_indices.len(),
@@ -5511,62 +5574,66 @@ fn run_matvec_multi_token(
     }
 
     if mat.gpu_eligible {
-        if let Some((metal, weight_region)) = gpu.and_then(GpuComputeExecutor::as_metal) {
-            let mut flat_x = Vec::with_capacity(batch_len * mat.in_cols);
-            for &x in xs {
-                flat_x.extend_from_slice(x);
-            }
-            let mut flat_out = vec![0.0f32; batch_len * mat.out_rows];
-            match metal.matvec_quant_multi_token(
-                mat.qtype,
-                weight_region,
-                mat.range.start,
-                mat.out_rows,
-                mat.in_cols,
-                batch_len,
-                &flat_x,
-                &mut flat_out,
-            ) {
-                Ok(()) => {
-                    for (t, out) in outs.iter_mut().enumerate() {
-                        let start = t * mat.out_rows;
-                        out.copy_from_slice(&flat_out[start..start + mat.out_rows]);
-                    }
-                    return Ok(());
+        if let Some(exec) = gpu.filter(|exec| !exec.has_runtime_fallback()) {
+            if let Some((metal, weight_region)) = exec.as_metal() {
+                let mut flat_x = Vec::with_capacity(batch_len * mat.in_cols);
+                for &x in xs {
+                    flat_x.extend_from_slice(x);
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        qtype = mat.qtype.name(),
-                        batch_len,
-                        "NativeBonsaiEngine Metal multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
-                    );
-                }
-            }
-        } else if let Some(exec) = gpu {
-            let mut ok_all = true;
-            for (&x, out) in xs.iter().zip(outs.iter_mut()) {
-                if let Err(err) = exec.matvec_quant(
+                let mut flat_out = vec![0.0f32; batch_len * mat.out_rows];
+                match metal.matvec_quant_multi_token(
                     mat.qtype,
+                    weight_region,
                     mat.range.start,
                     mat.out_rows,
                     mat.in_cols,
-                    x,
-                    out,
+                    batch_len,
+                    &flat_x,
+                    &mut flat_out,
                 ) {
-                    tracing::warn!(
-                        backend = %exec.kind(),
-                        error = %err,
-                        qtype = mat.qtype.name(),
-                        batch_len,
-                        "NativeBonsaiEngine GPU multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
-                    );
-                    ok_all = false;
-                    break;
+                    Ok(()) => {
+                        for (t, out) in outs.iter_mut().enumerate() {
+                            let start = t * mat.out_rows;
+                            out.copy_from_slice(&flat_out[start..start + mat.out_rows]);
+                        }
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        exec.latch_runtime_fallback();
+                        tracing::warn!(
+                            error = %err,
+                            qtype = mat.qtype.name(),
+                            batch_len,
+                            "NativeBonsaiEngine Metal multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
+                        );
+                    }
                 }
-            }
-            if ok_all {
-                return Ok(());
+            } else {
+                let mut ok_all = true;
+                for (&x, out) in xs.iter().zip(outs.iter_mut()) {
+                    if let Err(err) = exec.matvec_quant(
+                        mat.qtype,
+                        mat.range.start,
+                        mat.out_rows,
+                        mat.in_cols,
+                        x,
+                        out,
+                    ) {
+                        exec.latch_runtime_fallback();
+                        tracing::warn!(
+                            backend = %exec.kind(),
+                            error = %err,
+                            qtype = mat.qtype.name(),
+                            batch_len,
+                            "NativeBonsaiEngine GPU multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
+                        );
+                        ok_all = false;
+                        break;
+                    }
+                }
+                if ok_all {
+                    return Ok(());
+                }
             }
         }
     }

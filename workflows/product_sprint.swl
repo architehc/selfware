@@ -96,6 +96,7 @@ agents:
       4. Coverage goal: 80% minimum, 100% for critical paths
       5. Atomic commits: one logical change per commit
       6. Document public APIs with doc comments
+      7. Execute the test suite and end your report with "TESTS_VERIFIED: PASS" once all tests pass (or "TESTS_VERIFIED: FAIL" if tests fail)
       
       Stop and ask if architecture doesn't make sense.
     tools:
@@ -374,6 +375,11 @@ state:
       type: string
       description: "URL of opened PR"
 
+    - name: tests_verified
+      type: boolean
+      description: "Whether the implementer test run passed"
+      default: false
+
 telemetry:
   enabled: true
   metrics:
@@ -401,10 +407,15 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Ensure implementer added/ran tests without failing non-implementer agents
-        args.agent_name != "implementer" ||
-        args.output.contains("test")
-    on_violation: warn
+        // Block implementer step unless a verified test run was recorded
+        if args.agent_name == "implementer" {
+          args.state.tests_verified == true ||
+            (args.output.contains("TESTS_VERIFIED: PASS") &&
+             !args.output.contains("TESTS_VERIFIED: FAIL"))
+        } else {
+          true
+        }
+    on_violation: block
   
   - name: security_scan
     type: pre_tool

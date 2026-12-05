@@ -15115,7 +15115,7 @@ cc = "1.0"
                         "llama_health_and_engine_status_stub_rejection",
                         "rejects_is_stub_or_non_neural_health_and_withholds_live_neural_on_disk_only_binary",
                     ) => {
-                        use crate::boot::model::is_llama_health_json;
+                        use crate::boot::model::{has_llama_health_proof, is_llama_health_json};
                         use crate::engine::{
                             probe_local_engine_status, CpuIsa, HardwareProfile,
                         };
@@ -15124,12 +15124,28 @@ cc = "1.0"
                         use std::path::Path;
                         use std::time::Duration;
 
-                        let real_ok = is_llama_health_json(r#"{"status":"ok"}"#);
-                        let stub_ok = is_llama_health_json(
-                            r#"{"status":"ok","is_stub":true,"neural_inference":false}"#,
-                        );
-                        let non_neural_ok =
-                            is_llama_health_json(r#"{"status":"ok","neural_inference":false}"#);
+                        let bare_raw = r#"{"status":"ok"}"#;
+                        let bare_val: serde_json::Value = serde_json::from_str(bare_raw).unwrap();
+                        let bare_ok =
+                            is_llama_health_json(bare_raw) && has_llama_health_proof(&bare_val);
+
+                        let real_raw = r#"{"status":"ok","slots_idle":1}"#;
+                        let real_val: serde_json::Value = serde_json::from_str(real_raw).unwrap();
+                        let real_ok =
+                            is_llama_health_json(real_raw) && has_llama_health_proof(&real_val);
+
+                        let stub_raw =
+                            r#"{"status":"ok","is_stub":true,"neural_inference":false,"slots_idle":1}"#;
+                        let stub_val: serde_json::Value = serde_json::from_str(stub_raw).unwrap();
+                        let stub_ok =
+                            is_llama_health_json(stub_raw) || has_llama_health_proof(&stub_val);
+
+                        let non_neural_raw =
+                            r#"{"status":"ok","neural_inference":false,"slots_idle":1}"#;
+                        let non_neural_val: serde_json::Value =
+                            serde_json::from_str(non_neural_raw).unwrap();
+                        let non_neural_ok = is_llama_health_json(non_neural_raw)
+                            || has_llama_health_proof(&non_neural_val);
 
                         let hw = HardwareProfile {
                             os: "macos".into(),
@@ -15161,11 +15177,43 @@ cc = "1.0"
                             Duration::from_millis(50),
                         );
 
-                        // Live neural health listener -> reports neural_inference=true & endpoint=Some.
-                        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                        let live_port = live_listener.local_addr().unwrap().port();
-                        let srv = std::thread::spawn(move || {
-                            if let Ok((mut s, _)) = live_listener.accept() {
+                        // Bare `{"status":"ok"}` + id-only `/v1/models` row -> lacks neural proof, must withhold!
+                        let unverified_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let unverified_port = unverified_listener.local_addr().unwrap().port();
+                        let unverified_srv = std::thread::spawn(move || {
+                            for _ in 0..2 {
+                                if let Ok((mut s, _)) = unverified_listener.accept() {
+                                    let mut buf = [0u8; 512];
+                                    let n = s.read(&mut buf).unwrap_or(0);
+                                    let req = String::from_utf8_lossy(&buf[..n]);
+                                    let body = if req.starts_with("GET /v1/models") {
+                                        r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#
+                                    } else {
+                                        r#"{"status":"ok"}"#
+                                    };
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = s.write_all(resp.as_bytes());
+                                }
+                            }
+                        });
+                        let unverified_rep = probe_local_engine_status(
+                            &hw,
+                            unverified_port..=unverified_port,
+                            None,
+                            Some(Path::new("/nonexistent/llama-server")),
+                            Duration::from_millis(250),
+                        );
+                        let _ = unverified_srv.join();
+
+                        // 1-shot `{"status":"ok","model":"boot-assistant"}` with `/v1/models` unreachable -> must withhold!
+                        let oneshot_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let oneshot_port = oneshot_listener.local_addr().unwrap().port();
+                        let oneshot_srv = std::thread::spawn(move || {
+                            if let Ok((mut s, _)) = oneshot_listener.accept() {
                                 let mut buf = [0u8; 512];
                                 let _ = s.read(&mut buf);
                                 let body = r#"{"status":"ok","model":"boot-assistant"}"#;
@@ -15175,6 +15223,38 @@ cc = "1.0"
                                     body
                                 );
                                 let _ = s.write_all(resp.as_bytes());
+                            }
+                        });
+                        let oneshot_rep = probe_local_engine_status(
+                            &hw,
+                            oneshot_port..=oneshot_port,
+                            None,
+                            Some(Path::new("/nonexistent/llama-server")),
+                            Duration::from_millis(250),
+                        );
+                        let _ = oneshot_srv.join();
+
+                        // Verified neural server (`slots_idle` + `/v1/models` `owned_by` & `meta.n_ctx`) -> reports neural_inference=true & endpoint=Some.
+                        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let live_port = live_listener.local_addr().unwrap().port();
+                        let srv = std::thread::spawn(move || {
+                            for _ in 0..2 {
+                                if let Ok((mut s, _)) = live_listener.accept() {
+                                    let mut buf = [0u8; 512];
+                                    let n = s.read(&mut buf).unwrap_or(0);
+                                    let req = String::from_utf8_lossy(&buf[..n]);
+                                    let body = if req.starts_with("GET /v1/models") {
+                                        r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
+                                    } else {
+                                        r#"{"status":"ok","slots_idle":1}"#
+                                    };
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = s.write_all(resp.as_bytes());
+                                }
                             }
                         });
                         let live_rep = probe_local_engine_status(
@@ -15187,9 +15267,13 @@ cc = "1.0"
                         let _ = srv.join();
 
                         format!(
-                            "real_ok={real_ok}:stub_ok={stub_ok}:non_neural_ok={non_neural_ok}:disk_only={}/{}:live_verified={}/{}",
+                            "bare_ok={bare_ok}:real_ok={real_ok}:stub_ok={stub_ok}:non_neural_ok={non_neural_ok}:disk_only={}/{}:unverified_models={}/{}:oneshot_unverified={}/{}:live_verified={}/{}",
                             disk_rep.neural_inference,
                             disk_rep.endpoint.is_some(),
+                            unverified_rep.neural_inference,
+                            unverified_rep.endpoint.is_some(),
+                            oneshot_rep.neural_inference,
+                            oneshot_rep.endpoint.is_some(),
                             live_rep.neural_inference,
                             live_rep.endpoint.is_some()
                         )

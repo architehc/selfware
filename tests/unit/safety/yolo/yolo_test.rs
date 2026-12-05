@@ -1454,3 +1454,148 @@ fn yolo_audit_log_redacts_any_scheme_url_userinfo_and_cli_basic_auth_flags() {
     }
     assert!(persisted.contains("[REDACTED]"));
 }
+
+#[test]
+fn sandbox_and_destructive_yolo_tiers_preserve_hard_safety_floors() {
+    let denied = default_denied();
+
+    // 1. Default YOLO: workspace-destructive commands and file_delete require confirmation.
+    let default_mgr = YoloManager::new(YoloConfig {
+        enabled: true,
+        denied_paths: denied.clone(),
+        ..YoloConfig::fully_autonomous()
+    });
+    assert!(matches!(
+        default_mgr.should_auto_approve(
+            "shell_exec",
+            &serde_json::json!({ "command": "rm -rf ./target/tmp" })
+        ),
+        YoloDecision::RequireConfirmation(_)
+    ));
+    assert!(matches!(
+        default_mgr
+            .should_auto_approve("file_delete", &serde_json::json!({ "path": "src/old.rs" })),
+        YoloDecision::RequireConfirmation(_)
+    ));
+
+    // 2. Sandbox YOLO (`--sandbox` / `/yolo sandbox`): workspace-confined cleanup is
+    // auto-approved, while remote force-push, forbidden ops, protected paths, and
+    // sensitive/denied reads remain gated/blocked.
+    let sandbox_mgr = YoloManager::new(
+        YoloConfig {
+            enabled: true,
+            denied_paths: denied.clone(),
+            ..YoloConfig::fully_autonomous()
+        }
+        .with_sandbox_destructive(true),
+    );
+    for allowed_cleanup in [
+        "rm -rf ./target/tmp",
+        "git reset --hard HEAD",
+        "git clean -fd",
+    ] {
+        assert_eq!(
+            sandbox_mgr.should_auto_approve(
+                "shell_exec",
+                &serde_json::json!({ "command": allowed_cleanup })
+            ),
+            YoloDecision::AutoApprove,
+            "sandbox YOLO should auto-approve workspace cleanup `{allowed_cleanup}`"
+        );
+    }
+    assert_eq!(
+        sandbox_mgr
+            .should_auto_approve("file_delete", &serde_json::json!({ "path": "src/old.rs" })),
+        YoloDecision::AutoApprove
+    );
+    assert!(
+        matches!(
+            sandbox_mgr.should_auto_approve(
+                "shell_exec",
+                &serde_json::json!({ "command": "git push --force origin feature" })
+            ),
+            YoloDecision::RequireConfirmation(_)
+        ),
+        "sandbox YOLO must still require confirmation for remote force-push"
+    );
+    for still_blocked in [
+        "rm -rf /",
+        "rm -f .admitted_ledger.json",
+        "rm -rf .selfware/skills",
+    ] {
+        assert!(
+            matches!(
+                sandbox_mgr.should_auto_approve(
+                    "shell_exec",
+                    &serde_json::json!({ "command": still_blocked })
+                ),
+                YoloDecision::Block(_)
+            ),
+            "sandbox YOLO must still block `{still_blocked}`"
+        );
+    }
+    for sensitive_read in ["cat ~/.ssh/id_rsa", "cat .env"] {
+        assert!(
+            matches!(
+                sandbox_mgr.should_auto_approve(
+                    "shell_exec",
+                    &serde_json::json!({ "command": sensitive_read })
+                ),
+                YoloDecision::RequireConfirmation(_)
+            ),
+            "sandbox YOLO must still gate sensitive/denied read `{sensitive_read}`"
+        );
+    }
+
+    // 3. Full destructive YOLO (`--allow-destructive` / `/yolo full`): allows
+    // workspace destructive ops (and force-push only when allow_git_push=true),
+    // while still enforcing forbidden ops, protected paths, and sensitive/denied reads.
+    let full_mgr = YoloManager::new(
+        YoloConfig {
+            enabled: true,
+            allow_git_push: true,
+            denied_paths: denied.clone(),
+            ..YoloConfig::fully_autonomous()
+        }
+        .with_destructive_shell(true),
+    );
+    assert_eq!(
+        full_mgr.should_auto_approve(
+            "shell_exec",
+            &serde_json::json!({ "command": "git push --force origin feature" })
+        ),
+        YoloDecision::AutoApprove
+    );
+    let full_no_push_mgr = YoloManager::new(
+        YoloConfig {
+            enabled: true,
+            allow_git_push: false,
+            denied_paths: denied,
+            ..YoloConfig::fully_autonomous()
+        }
+        .with_destructive_shell(true),
+    );
+    assert!(matches!(
+        full_no_push_mgr.should_auto_approve(
+            "shell_exec",
+            &serde_json::json!({ "command": "git push --force origin feature" })
+        ),
+        YoloDecision::RequireConfirmation(_)
+    ));
+    for sensitive_read in ["cat ~/.ssh/id_rsa", "cat .env"] {
+        assert!(
+            matches!(
+                full_mgr.should_auto_approve(
+                    "shell_exec",
+                    &serde_json::json!({ "command": sensitive_read })
+                ),
+                YoloDecision::RequireConfirmation(_)
+            ),
+            "allow-destructive YOLO must never bypass sensitive/denied read guard `{sensitive_read}`"
+        );
+    }
+    assert!(matches!(
+        full_mgr.should_auto_approve("shell_exec", &serde_json::json!({ "command": "rm -rf /" })),
+        YoloDecision::Block(_)
+    ));
+}
