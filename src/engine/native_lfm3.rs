@@ -27,9 +27,10 @@
 //!   formats (`F32`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`,
 //!   `IQ4_XS`, `BF16`) for zero-allocation decode steps and `<2 GiB` peak RSS.
 
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -53,7 +54,10 @@ use super::kv_cache::{
     DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_server::{NativeCausalModel, NativeStreamResult};
-use super::quant_kernels::{detect_cpu_isa, CpuIsa};
+use super::quant_kernels::{
+    detect_cpu_isa, rms_norm_inplace, rms_norm_into, silu_mul_inplace, vec_add_inplace,
+    vec_fma_inplace, vec_mul_inplace, vec_mul_into, CpuIsa,
+};
 use super::EngineKind;
 
 // ============================================================================
@@ -583,38 +587,87 @@ struct Lfm3LayerWeights {
 }
 
 // ============================================================================
-// Persistent Dynamic-Tiled std::thread Matvec Worker Pool (Zero Allocations)
+// Persistent Dynamic-Tiled std::thread Matvec Worker Pool (Hybrid Spin-Park)
 // ============================================================================
 
+/// Adaptive two-stage hybrid spin-then-park budget:
+/// - Uncontended (idle mobile/desktop): workers spin up to `POOL_SPIN_BUDGET_MICROS`
+///   (60 us) and main waits up to `MAIN_WAIT_SPIN_BUDGET_MICROS` (60 us), covering
+///   89% of back-to-back projections (ShortConv/RMSNorm/SwiGLU gaps are 2-10 us)
+///   with zero `FUTEX_WAKE` / `park_mu` / `done_mu` syscalls.
+/// - Oversubscribed (heavy host load or background mobile apps): as soon as main
+///   must park on `done_cv`, `contended_countdown` switches both workers and main
+///   to `CONTENDED_SPIN_ITERS` (~1 us) for the next 64 dispatches so spinning
+///   never starves preempted workers, then automatically re-probes uncontended mode.
+const POOL_FAST_SPIN_ITERS: u32 = 1_024;
+const POOL_SPIN_BUDGET_MICROS: u64 = 60;
+const MAIN_WAIT_FAST_SPIN_ITERS: u32 = 2_048;
+const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 60;
+const CONTENDED_SPIN_ITERS: u32 = 256;
+const CONTENDED_BACKOFF_DISPATCHES: u32 = 64;
+const MAX_MULTI_MATRICES: usize = 3;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 #[derive(Clone, Copy)]
-struct MatvecJob {
+struct MatvecTarget {
     w_ptr: usize,
     w_len: usize,
-    x_ptr: usize,
-    x_len: usize,
-    act_q8_ptr: usize,
     out_ptr: usize,
     row_bytes: usize,
     qtype: GgmlType,
+    rows: usize,
+    row_offset: usize,
+}
+
+impl MatvecTarget {
+    const EMPTY: Self = Self {
+        w_ptr: 0,
+        w_len: 0,
+        out_ptr: 0,
+        row_bytes: 0,
+        qtype: GgmlType::F32,
+        rows: 0,
+        row_offset: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct MatvecJob {
+    targets: [MatvecTarget; MAX_MULTI_MATRICES],
+    num_targets: usize,
+    x_ptr: usize,
+    x_len: usize,
+    act_q8_ptr: usize,
     isa: CpuIsa,
     total_rows: usize,
     tile_rows: usize,
 }
 
-struct PoolState {
-    generation: u64,
-    shutdown: bool,
-    active_workers: usize,
-    job: Option<MatvecJob>,
+struct PoolShared {
+    generation: CachePadded<AtomicU64>,
+    active_workers: CachePadded<AtomicUsize>,
+    next_row: CachePadded<AtomicUsize>,
+    sleeping_workers: AtomicUsize,
+    contended_countdown: AtomicU32,
+    main_waiting: AtomicBool,
+    shutdown: AtomicBool,
+    had_error: AtomicBool,
+    dispatch_busy: AtomicBool,
+    job: UnsafeCell<Option<MatvecJob>>,
+    park_mu: Mutex<()>,
+    park_cv: Condvar,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
 }
 
-struct PoolShared {
-    state: Mutex<PoolState>,
-    work_cv: Condvar,
-    done_cv: Condvar,
-    next_row: AtomicUsize,
-    had_error: AtomicBool,
-}
+// SAFETY: `job` is written ONLY by the thread holding `dispatch_busy` while
+// `active_workers == 0`, published via `generation.fetch_add(1, SeqCst)`, read
+// ONLY by workers after observing a new `generation` with `Acquire`, and
+// cleared ONLY after `active_workers.load(Acquire) == 0` synchronizes-with
+// every worker's `active_workers.fetch_sub(1, SeqCst)` in `WorkerFinishGuard`.
+unsafe impl Sync for PoolShared {}
 
 struct WorkerFinishGuard<'a> {
     shared: &'a PoolShared,
@@ -622,53 +675,146 @@ struct WorkerFinishGuard<'a> {
 
 impl Drop for WorkerFinishGuard<'_> {
     fn drop(&mut self) {
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.active_workers = guard.active_workers.saturating_sub(1);
-        if guard.active_workers == 0 {
+        if thread::panicking() {
+            self.shared.had_error.store(true, Ordering::Relaxed);
+        }
+        let prev = self.shared.active_workers.0.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.shared.main_waiting.load(Ordering::SeqCst) {
+            let _guard = self
+                .shared
+                .done_mu
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             self.shared.done_cv.notify_one();
         }
     }
 }
 
-/// Dynamically claim disjoint 4-row-aligned row tiles via `next_row` and run
-/// 4-row shared-activation quantized dot products (`matvec_rows_q8_0`) so
+/// Ensures the calling thread always waits for every worker to drop its
+/// `WorkerFinishGuard` before releasing stack-borrowed pointers or
+/// `dispatch_busy`, even if the calling thread unwinds.
+struct MainWaitGuard<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for MainWaitGuard<'_> {
+    fn drop(&mut self) {
+        let contended = self.shared.contended_countdown.load(Ordering::Relaxed) > 0;
+        let fast_limit = if contended {
+            CONTENDED_SPIN_ITERS
+        } else {
+            MAIN_WAIT_FAST_SPIN_ITERS
+        };
+        let mut spins = 0u32;
+        let mut spin_start: Option<std::time::Instant> = None;
+        let budget = std::time::Duration::from_micros(MAIN_WAIT_SPIN_BUDGET_MICROS);
+        while self.shared.active_workers.0.load(Ordering::Acquire) > 0 {
+            if spins < fast_limit {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                let should_park = if contended {
+                    true
+                } else {
+                    let start = *spin_start.get_or_insert_with(std::time::Instant::now);
+                    spins & 0x7f == 0 && start.elapsed() >= budget
+                };
+                if should_park {
+                    self.shared
+                        .contended_countdown
+                        .store(CONTENDED_BACKOFF_DISPATCHES, Ordering::Relaxed);
+                    let mut guard = self
+                        .shared
+                        .done_mu
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    self.shared.main_waiting.store(true, Ordering::SeqCst);
+                    while self.shared.active_workers.0.load(Ordering::SeqCst) > 0 {
+                        guard = self
+                            .shared
+                            .done_cv
+                            .wait(guard)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                    }
+                    self.shared.main_waiting.store(false, Ordering::Relaxed);
+                    break;
+                }
+                core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+            }
+        }
+        // SAFETY: `active_workers == 0` with `Acquire`/`SeqCst` synchronizes-with
+        // every worker's `SeqCst` decrement, so no worker can still read `job`.
+        unsafe {
+            *self.shared.job.get() = None;
+        }
+        self.shared.dispatch_busy.store(false, Ordering::Release);
+    }
+}
+
+/// Dynamically claim disjoint 4-row-aligned virtual row tiles via `next_row`
+/// across 1..=3 matrices sharing the same `(x, act_q8)` input and run 4-row
+/// shared-activation quantized dot products (`matvec_rows_q8_0`) so
 /// heterogeneous P+E CPU cores stay load-balanced with zero per-call heap
 /// allocations.
 ///
 /// # Safety
-/// Caller guarantees `w`, `x`, `act_q8`, and `out` remain live for the entire
-/// duration of the job (`done_cv` barrier), and `next_row` hands out strictly
-/// disjoint row intervals `[start, end)` so output sub-slices never alias.
+/// Caller holds `MainWaitGuard` guaranteeing every target's weight/output slice
+/// plus `x` and `act_q8` remain live until all workers finish, and `next_row`
+/// hands out strictly disjoint virtual row intervals `[v_start, v_end)` so
+/// output sub-slices never alias.
 unsafe fn execute_matvec_dynamic(job: MatvecJob, next_row: &AtomicUsize) -> bool {
-    let w = std::slice::from_raw_parts(job.w_ptr as *const u8, job.w_len);
     let x = std::slice::from_raw_parts(job.x_ptr as *const f32, job.x_len);
     let act_q8 = &*(job.act_q8_ptr as *const Q8_0Activation);
 
+    if job.num_targets == 1 {
+        let t = &job.targets[0];
+        let w = std::slice::from_raw_parts(t.w_ptr as *const u8, t.w_len);
+        loop {
+            let start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+            if start >= job.total_rows {
+                return true;
+            }
+            let end = (start + job.tile_rows).min(job.total_rows);
+            let out_chunk =
+                std::slice::from_raw_parts_mut((t.out_ptr as *mut f32).add(start), end - start);
+            let w_chunk = &w[start * t.row_bytes..end * t.row_bytes];
+            if matvec_rows_q8_0(t.qtype, w_chunk, t.row_bytes, x, act_q8, out_chunk, job.isa)
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
     loop {
-        let start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
-        if start >= job.total_rows {
+        let v_start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+        if v_start >= job.total_rows {
             return true;
         }
-        let end = (start + job.tile_rows).min(job.total_rows);
-        let out_chunk =
-            std::slice::from_raw_parts_mut((job.out_ptr as *mut f32).add(start), end - start);
-        let w_chunk = &w[start * job.row_bytes..end * job.row_bytes];
-        if matvec_rows_q8_0(
-            job.qtype,
-            w_chunk,
-            job.row_bytes,
-            x,
-            act_q8,
-            out_chunk,
-            job.isa,
-        )
-        .is_err()
-        {
-            return false;
+        let v_end = (v_start + job.tile_rows).min(job.total_rows);
+        let mut cur = v_start;
+        while cur < v_end {
+            let mut t_idx = 0usize;
+            while t_idx + 1 < job.num_targets && cur >= job.targets[t_idx + 1].row_offset {
+                t_idx += 1;
+            }
+            let t = &job.targets[t_idx];
+            let seg_end = v_end.min(t.row_offset + t.rows);
+            let local_start = cur - t.row_offset;
+            let local_end = seg_end - t.row_offset;
+            let w = std::slice::from_raw_parts(t.w_ptr as *const u8, t.w_len);
+            let out_chunk = std::slice::from_raw_parts_mut(
+                (t.out_ptr as *mut f32).add(local_start),
+                local_end - local_start,
+            );
+            let w_chunk = &w[local_start * t.row_bytes..local_end * t.row_bytes];
+            if matvec_rows_q8_0(t.qtype, w_chunk, t.row_bytes, x, act_q8, out_chunk, job.isa)
+                .is_err()
+            {
+                return false;
+            }
+            cur = seg_end;
         }
     }
 }
@@ -683,16 +829,20 @@ impl MatvecPool {
     fn new(num_threads: usize) -> Self {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(PoolShared {
-            state: Mutex::new(PoolState {
-                generation: 0,
-                shutdown: false,
-                active_workers: 0,
-                job: None,
-            }),
-            work_cv: Condvar::new(),
-            done_cv: Condvar::new(),
-            next_row: AtomicUsize::new(0),
+            generation: CachePadded(AtomicU64::new(0)),
+            active_workers: CachePadded(AtomicUsize::new(0)),
+            next_row: CachePadded(AtomicUsize::new(0)),
+            sleeping_workers: AtomicUsize::new(0),
+            contended_countdown: AtomicU32::new(0),
+            main_waiting: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             had_error: AtomicBool::new(false),
+            dispatch_busy: AtomicBool::new(false),
+            job: UnsafeCell::new(None),
+            park_mu: Mutex::new(()),
+            park_cv: Condvar::new(),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
         });
 
         let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
@@ -703,29 +853,74 @@ impl MatvecPool {
                 .spawn(move || {
                     let mut seen_gen = 0u64;
                     loop {
-                        let job = {
-                            let mut guard =
-                                s.state.lock().unwrap_or_else(|poison| poison.into_inner());
-                            while guard.generation == seen_gen && !guard.shutdown {
-                                guard = s
-                                    .work_cv
-                                    .wait(guard)
-                                    .unwrap_or_else(|poison| poison.into_inner());
+                        // Phase 1+2: Adaptive bounded lock-free spin.
+                        let contended = s.contended_countdown.load(Ordering::Relaxed) > 0;
+                        let fast_limit = if contended {
+                            CONTENDED_SPIN_ITERS
+                        } else {
+                            POOL_FAST_SPIN_ITERS
+                        };
+                        let mut spins = 0u32;
+                        let mut spin_start: Option<std::time::Instant> = None;
+                        let budget = std::time::Duration::from_micros(POOL_SPIN_BUDGET_MICROS);
+                        loop {
+                            let g = s.generation.0.load(Ordering::Acquire);
+                            if g != seen_gen {
+                                seen_gen = g;
+                                break;
                             }
-                            if guard.shutdown {
+                            if s.shutdown.load(Ordering::Acquire) {
                                 return;
                             }
-                            seen_gen = guard.generation;
-                            guard.job
-                        };
+                            spins = spins.wrapping_add(1);
+                            if spins >= fast_limit {
+                                let should_park = if contended
+                                    || s.contended_countdown.load(Ordering::Relaxed) > 0
+                                {
+                                    true
+                                } else {
+                                    let start =
+                                        *spin_start.get_or_insert_with(std::time::Instant::now);
+                                    spins & 0x7f == 0 && start.elapsed() >= budget
+                                };
+                                if should_park {
+                                    // Phase 3: Park on `park_cv` with SeqCst Dekker check.
+                                    let mut guard = s
+                                        .park_mu
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner());
+                                    s.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                                    loop {
+                                        let g2 = s.generation.0.load(Ordering::SeqCst);
+                                        if g2 != seen_gen {
+                                            seen_gen = g2;
+                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        if s.shutdown.load(Ordering::SeqCst) {
+                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            return;
+                                        }
+                                        guard = s
+                                            .park_cv
+                                            .wait(guard)
+                                            .unwrap_or_else(|poison| poison.into_inner());
+                                    }
+                                    break;
+                                }
+                            }
+                            core::hint::spin_loop();
+                        }
 
+                        // SAFETY: `seen_gen` observed with `Acquire`/`SeqCst` synchronizes-with
+                        // main thread's `job` write before `generation.fetch_add(1, SeqCst)`.
+                        let job = unsafe { *s.job.get() };
                         let _finish = WorkerFinishGuard { shared: &s };
                         if let Some(j) = job {
-                            // SAFETY: Caller waits on `done_cv` until all `WorkerFinishGuard`s drop.
                             // Catch unwinds so a worker never exits permanently and deadlocks future jobs.
                             let ok =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                                    execute_matvec_dynamic(j, &s.next_row)
+                                    execute_matvec_dynamic(j, &s.next_row.0)
                                 }))
                                 .unwrap_or(false);
                             if !ok {
@@ -745,6 +940,135 @@ impl MatvecPool {
         }
     }
 
+    /// Execute 1..=3 matrices `out_i = W_i @ x` sharing a single caller-prepared
+    /// [`Q8_0Activation`] inside ONE lock-free spin-park dispatch barrier.
+    fn matvec_multi_with_act(
+        &self,
+        raw_file: &[u8],
+        items: &mut [(&MatrixRef, &mut [f32])],
+        x: &[f32],
+        act_q8: &Q8_0Activation,
+        isa: CpuIsa,
+    ) -> Result<()> {
+        ensure!(
+            !items.is_empty() && items.len() <= MAX_MULTI_MATRICES,
+            "matvec_multi_with_act expects 1..={MAX_MULTI_MATRICES} matrices, got {}",
+            items.len()
+        );
+        let mut total_rows = 0usize;
+        let mut total_ops = 0usize;
+        for (mat, out) in items.iter() {
+            ensure!(
+                x.len() == mat.in_cols && out.len() == mat.out_rows,
+                "matvec dimension mismatch: mat=[{}, {}], x={}, out={}",
+                mat.in_cols,
+                mat.out_rows,
+                x.len(),
+                out.len()
+            );
+            total_rows = total_rows.saturating_add(mat.out_rows);
+            total_ops = total_ops.saturating_add(mat.out_rows.saturating_mul(mat.in_cols));
+        }
+
+        // Small projections (e.g. `attn_gate` [2048 -> 16]) execute inline with
+        // zero worker wake/barrier overhead.
+        if self.num_threads <= 1
+            || total_rows < 64
+            || total_ops < 262_144
+            || self
+                .shared
+                .dispatch_busy
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            for (mat, out) in items.iter_mut() {
+                let w = &raw_file[mat.range.clone()];
+                matvec_rows_q8_0(mat.qtype, w, mat.row_bytes, x, act_q8, out, isa)?;
+            }
+            return Ok(());
+        }
+
+        let mut targets = [MatvecTarget::EMPTY; MAX_MULTI_MATRICES];
+        let mut row_offset = 0usize;
+        let mut num_targets = 0usize;
+        for (mat, out) in items.iter_mut() {
+            if mat.out_rows == 0 {
+                continue;
+            }
+            let w = &raw_file[mat.range.clone()];
+            targets[num_targets] = MatvecTarget {
+                w_ptr: w.as_ptr() as usize,
+                w_len: w.len(),
+                out_ptr: out.as_mut_ptr() as usize,
+                row_bytes: mat.row_bytes,
+                qtype: mat.qtype,
+                rows: mat.out_rows,
+                row_offset,
+            };
+            row_offset += mat.out_rows;
+            num_targets += 1;
+        }
+        if num_targets == 0 {
+            self.shared.dispatch_busy.store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        let n_workers = self.workers.len();
+        let tile_rows = ((total_rows / (self.num_threads * 4)).clamp(16, 256) + 3) & !3;
+        let job = MatvecJob {
+            targets,
+            num_targets,
+            x_ptr: x.as_ptr() as usize,
+            x_len: x.len(),
+            act_q8_ptr: (act_q8 as *const Q8_0Activation) as usize,
+            isa,
+            total_rows,
+            tile_rows,
+        };
+
+        // SAFETY: We own `dispatch_busy` and `active_workers == 0`.
+        unsafe {
+            *self.shared.job.get() = Some(job);
+        }
+        let prev_contended = self.shared.contended_countdown.load(Ordering::Relaxed);
+        if prev_contended > 0 {
+            self.shared
+                .contended_countdown
+                .store(prev_contended - 1, Ordering::Relaxed);
+        }
+        self.shared.had_error.store(false, Ordering::Relaxed);
+        self.shared.next_row.0.store(0, Ordering::Relaxed);
+        self.shared
+            .active_workers
+            .0
+            .store(n_workers, Ordering::Relaxed);
+
+        // Publish job + generation with `SeqCst`; only lock `park_mu` if any worker slept.
+        self.shared.generation.0.fetch_add(1, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .shared
+                .park_mu
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.shared.park_cv.notify_all();
+        }
+
+        // Calling thread participates in dynamic work-stealing alongside workers.
+        // SAFETY: `MainWaitGuard` guarantees every slice remains live until all workers finish.
+        let main_ok = {
+            let _wait_guard = MainWaitGuard {
+                shared: &self.shared,
+            };
+            unsafe { execute_matvec_dynamic(job, &self.shared.next_row.0) }
+        };
+
+        if !main_ok || self.shared.had_error.load(Ordering::Relaxed) {
+            bail!("matvec kernel error on {:?} matrix", items[0].0.qtype);
+        }
+        Ok(())
+    }
+
     /// Execute `out = W @ x` using a caller-prepared [`Q8_0Activation`] (which
     /// may be reused across multiple projections sharing the same input `x`).
     fn matvec_with_act(
@@ -756,91 +1080,59 @@ impl MatvecPool {
         out: &mut [f32],
         isa: CpuIsa,
     ) -> Result<()> {
-        ensure!(
-            x.len() == mat.in_cols && out.len() == mat.out_rows,
-            "matvec dimension mismatch: mat=[{}, {}], x={}, out={}",
-            mat.in_cols,
-            mat.out_rows,
-            x.len(),
-            out.len()
-        );
-        let w = &raw_file[mat.range.clone()];
+        let mut items = [(mat, out)];
+        self.matvec_multi_with_act(raw_file, &mut items, x, act_q8, isa)
+    }
 
-        // Small projections (e.g. `attn_gate` [2048 -> 16]) execute inline with
-        // zero worker wake/barrier overhead.
-        let work_ops = mat.out_rows.saturating_mul(mat.in_cols);
-        if self.num_threads <= 1 || mat.out_rows < 64 || work_ops < 262_144 {
-            return matvec_rows_q8_0(mat.qtype, w, mat.row_bytes, x, act_q8, out, isa);
-        }
+    /// Execute two projections sharing `(x, act_q8)` in a single barrier (e.g.
+    /// SwiGLU `ffn_gate` + `ffn_up`).
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_pair_with_act(
+        &self,
+        raw_file: &[u8],
+        mat0: &MatrixRef,
+        out0: &mut [f32],
+        mat1: &MatrixRef,
+        out1: &mut [f32],
+        x: &[f32],
+        act_q8: &Q8_0Activation,
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let mut items = [(mat0, out0), (mat1, out1)];
+        self.matvec_multi_with_act(raw_file, &mut items, x, act_q8, isa)
+    }
 
-        let n_workers = self.workers.len();
-        let tile_rows = ((mat.out_rows / (self.num_threads * 4)).clamp(16, 256) + 3) & !3;
-        self.shared.had_error.store(false, Ordering::Relaxed);
-        self.shared.next_row.store(0, Ordering::Relaxed);
-
-        let job = MatvecJob {
-            w_ptr: w.as_ptr() as usize,
-            w_len: w.len(),
-            x_ptr: x.as_ptr() as usize,
-            x_len: x.len(),
-            act_q8_ptr: (act_q8 as *const Q8_0Activation) as usize,
-            out_ptr: out.as_mut_ptr() as usize,
-            row_bytes: mat.row_bytes,
-            qtype: mat.qtype,
-            isa,
-            total_rows: mat.out_rows,
-            tile_rows,
-        };
-
-        {
-            let mut guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            guard.job = Some(job);
-            guard.active_workers = n_workers;
-            guard.generation = guard.generation.wrapping_add(1);
-            self.shared.work_cv.notify_all();
-        }
-
-        // Calling thread participates in dynamic work-stealing alongside workers.
-        // SAFETY: `w`, `x`, `act_q8`, and `out` remain live until all workers finish below.
-        let main_ok = unsafe { execute_matvec_dynamic(job, &self.shared.next_row) };
-
-        {
-            let mut guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            while guard.active_workers > 0 {
-                guard = self
-                    .shared
-                    .done_cv
-                    .wait(guard)
-                    .unwrap_or_else(|poison| poison.into_inner());
-            }
-            guard.job = None;
-        }
-
-        if !main_ok || self.shared.had_error.load(Ordering::Relaxed) {
-            bail!("matvec kernel error on {:?} matrix", mat.qtype);
-        }
-        Ok(())
+    /// Execute three projections sharing `(x, act_q8)` in a single barrier
+    /// (e.g. GQA `attn_q` + `attn_k` + `attn_v`).
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_triple_with_act(
+        &self,
+        raw_file: &[u8],
+        mat0: &MatrixRef,
+        out0: &mut [f32],
+        mat1: &MatrixRef,
+        out1: &mut [f32],
+        mat2: &MatrixRef,
+        out2: &mut [f32],
+        x: &[f32],
+        act_q8: &Q8_0Activation,
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let mut items = [(mat0, out0), (mat1, out1), (mat2, out2)];
+        self.matvec_multi_with_act(raw_file, &mut items, x, act_q8, isa)
     }
 }
 
 impl Drop for MatvecPool {
     fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
         {
-            let mut guard = self
+            let _guard = self
                 .shared
-                .state
+                .park_mu
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            guard.shutdown = true;
-            self.shared.work_cv.notify_all();
+            self.shared.park_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
@@ -2031,9 +2323,7 @@ fn gpu_fused_swiglu_ffn(
         ];
         gpu.matvec_quant_batch(&mut jobs)?;
     }
-    for (g, &u) in ffn_gate.iter_mut().zip(ffn_up.iter()) {
-        *g = silu(*g) * u;
-    }
+    silu_mul_inplace(ffn_gate, ffn_up);
     gpu.matvec_quant(
         layer.ffn_down.qtype,
         layer.ffn_down.range.start,
@@ -2181,9 +2471,7 @@ fn gpu_fused_swiglu_ffn_batch(
     }
     gpu_matvec_multi_token_generic(gpu, &layer.ffn_gate, batch_size, normed, ffn_gate)?;
     gpu_matvec_multi_token_generic(gpu, &layer.ffn_up, batch_size, normed, ffn_up)?;
-    for (g, &u) in ffn_gate.iter_mut().zip(ffn_up.iter()) {
-        *g = silu(*g) * u;
-    }
+    silu_mul_inplace(ffn_gate, ffn_up);
     gpu_matvec_multi_token_generic(gpu, &layer.ffn_down, batch_size, ffn_gate, proj)
 }
 
@@ -2264,11 +2552,13 @@ impl Lfm3MetalKvPrecision {
     #[inline]
     fn resolve(requested: Option<KvPrecision>, chosen: KvPrecision) -> Option<Self> {
         match requested {
-            Some(KvPrecision::Q8_0) => None,
+            Some(KvPrecision::Q8_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0) => None,
             Some(KvPrecision::RotatedQ4_0) => Some(Self::RotatedQ4_0),
             Some(KvPrecision::F16 | KvPrecision::F32) => Some(Self::F16),
             None => Some(match chosen {
-                KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+                KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
+                    Self::RotatedQ4_0
+                }
                 KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
             }),
         }
@@ -3817,41 +4107,17 @@ impl NativeLfm3Engine {
                     let (b_slice, cx_slice) = self.scratch.sc_bcx.split_at(n_embd);
                     let (c_slice, x_slice) = cx_slice.split_at(n_embd);
 
-                    for ((dst, &b_val), &x_val) in self
-                        .scratch
-                        .sc_bx
-                        .iter_mut()
-                        .zip(b_slice.iter())
-                        .zip(x_slice.iter())
-                    {
-                        *dst = b_val * x_val;
-                    }
+                    vec_mul_into(b_slice, x_slice, &mut self.scratch.sc_bx);
 
                     // Causal depthwise conv1d over `[lag=d_conv, ..., lag=1, current]`.
                     let sc_state = self.kv_cache.shortconv_state_mut(l)?;
                     let w_cur = &sc.conv_taps[d_conv * n_embd..(d_conv + 1) * n_embd];
-                    for ((dst, &bx_val), &w_val) in self
-                        .scratch
-                        .sc_y
-                        .iter_mut()
-                        .zip(self.scratch.sc_bx.iter())
-                        .zip(w_cur.iter())
-                    {
-                        *dst = bx_val * w_val;
-                    }
+                    vec_mul_into(&self.scratch.sc_bx, w_cur, &mut self.scratch.sc_y);
                     for j in 0..d_conv {
                         let lag = d_conv - j;
                         let hist = sc_state.history_lag(lag)?;
                         let w_tap = &sc.conv_taps[j * n_embd..(j + 1) * n_embd];
-                        for ((dst, &h_val), &w_val) in self
-                            .scratch
-                            .sc_y
-                            .iter_mut()
-                            .zip(hist.iter())
-                            .zip(w_tap.iter())
-                        {
-                            *dst += h_val * w_val;
-                        }
+                        vec_fma_inplace(&mut self.scratch.sc_y, hist, w_tap);
                     }
                     sc_state.push(&self.scratch.sc_bx)?;
 
@@ -3880,9 +4146,7 @@ impl NativeLfm3Engine {
                         }
                     }
                     if !out_proj_ran_gpu {
-                        for (dst, &c_val) in self.scratch.sc_y.iter_mut().zip(c_slice.iter()) {
-                            *dst *= c_val;
-                        }
+                        vec_mul_inplace(&mut self.scratch.sc_y, c_slice);
 
                         if uses_q8_0_activation(sc.out_proj.qtype) {
                             self.scratch.act_q8.quantize_into(&self.scratch.sc_y)?;
@@ -3951,28 +4215,16 @@ impl NativeLfm3Engine {
                             self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
                         }
 
-                        self.pool.matvec_with_act(
+                        self.pool.matvec_triple_with_act(
                             raw_file,
                             &attn.attn_q,
-                            &self.scratch.normed,
-                            &self.scratch.act_q8,
                             &mut self.scratch.q,
-                            isa,
-                        )?;
-                        self.pool.matvec_with_act(
-                            raw_file,
                             &attn.attn_k,
-                            &self.scratch.normed,
-                            &self.scratch.act_q8,
                             &mut self.scratch.k[..k_len],
-                            isa,
-                        )?;
-                        self.pool.matvec_with_act(
-                            raw_file,
                             &attn.attn_v,
+                            &mut self.scratch.v[..v_len],
                             &self.scratch.normed,
                             &self.scratch.act_q8,
-                            &mut self.scratch.v[..v_len],
                             isa,
                         )?;
                         self.pool.matvec_with_act(
@@ -4095,9 +4347,7 @@ impl NativeLfm3Engine {
             if let Some(post_norm) = &layer.post_attention_norm {
                 rms_norm_inplace(&mut self.scratch.proj, post_norm, rms_eps);
             }
-            for (dst, &delta) in self.scratch.x.iter_mut().zip(self.scratch.proj.iter()) {
-                *dst += delta;
-            }
+            vec_add_inplace(&mut self.scratch.x, &self.scratch.proj);
 
             // 2d. Pre-FFN RMSNorm + SwiGLU dense FFN + optional post-FFN RMSNorm + residual add.
             let mut ffn_ran_gpu = false;
@@ -4142,30 +4392,17 @@ impl NativeLfm3Engine {
                 {
                     self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
                 }
-                self.pool.matvec_with_act(
+                self.pool.matvec_pair_with_act(
                     raw_file,
                     &layer.ffn_gate,
-                    &self.scratch.normed,
-                    &self.scratch.act_q8,
                     &mut self.scratch.ffn_gate,
-                    isa,
-                )?;
-                self.pool.matvec_with_act(
-                    raw_file,
                     &layer.ffn_up,
+                    &mut self.scratch.ffn_up,
                     &self.scratch.normed,
                     &self.scratch.act_q8,
-                    &mut self.scratch.ffn_up,
                     isa,
                 )?;
-                for (g, &u) in self
-                    .scratch
-                    .ffn_gate
-                    .iter_mut()
-                    .zip(self.scratch.ffn_up.iter())
-                {
-                    *g = silu(*g) * u;
-                }
+                silu_mul_inplace(&mut self.scratch.ffn_gate, &self.scratch.ffn_up);
                 if uses_q8_0_activation(layer.ffn_down.qtype) {
                     self.scratch.act_q8.quantize_into(&self.scratch.ffn_gate)?;
                 }
@@ -4181,9 +4418,7 @@ impl NativeLfm3Engine {
             if let Some(post_ffw) = &layer.post_ffw_norm {
                 rms_norm_inplace(&mut self.scratch.proj, post_ffw, rms_eps);
             }
-            for (dst, &delta) in self.scratch.x.iter_mut().zip(self.scratch.proj.iter()) {
-                *dst += delta;
-            }
+            vec_add_inplace(&mut self.scratch.x, &self.scratch.proj);
         }
 
         // 3. Final RMSNorm + tied vocabulary projection (skipped on non-final prefill tokens).
@@ -5434,51 +5669,20 @@ impl NativeLfm3Engine {
                         let (b_slice, cx_slice) = bcx_t.split_at(n_embd);
                         let (c_slice, x_slice) = cx_slice.split_at(n_embd);
 
-                        for ((dst, &b_val), &x_val) in self
-                            .scratch
-                            .sc_bx
-                            .iter_mut()
-                            .zip(b_slice.iter())
-                            .zip(x_slice.iter())
-                        {
-                            *dst = b_val * x_val;
-                        }
-
-                        for ((dst, &bx_val), &w_val) in self
-                            .scratch
-                            .sc_y
-                            .iter_mut()
-                            .zip(self.scratch.sc_bx.iter())
-                            .zip(w_cur.iter())
-                        {
-                            *dst = bx_val * w_val;
-                        }
+                        vec_mul_into(b_slice, x_slice, &mut self.scratch.sc_bx);
+                        vec_mul_into(&self.scratch.sc_bx, w_cur, &mut self.scratch.sc_y);
                         for j in 0..d_conv {
                             let lag = d_conv - j;
                             let hist = sc_state.history_lag(lag)?;
                             let w_tap = &sc.conv_taps[j * n_embd..(j + 1) * n_embd];
-                            for ((dst, &h_val), &w_val) in self
-                                .scratch
-                                .sc_y
-                                .iter_mut()
-                                .zip(hist.iter())
-                                .zip(w_tap.iter())
-                            {
-                                *dst += h_val * w_val;
-                            }
+                            vec_fma_inplace(&mut self.scratch.sc_y, hist, w_tap);
                         }
                         sc_state.push(&self.scratch.sc_bx)?;
 
                         // Output gating `y = c * conv_out` packed contiguously for batched `out_proj`.
                         let gated_t =
                             &mut self.prefill_scratch.sc_gated[t * n_embd..(t + 1) * n_embd];
-                        for ((dst, &y_val), &c_val) in gated_t
-                            .iter_mut()
-                            .zip(self.scratch.sc_y.iter())
-                            .zip(c_slice.iter())
-                        {
-                            *dst = y_val * c_val;
-                        }
+                        vec_mul_into(&self.scratch.sc_y, c_slice, gated_t);
                     }
 
                     // Batched ShortConv `out_proj` across all B tokens.
@@ -5742,9 +5946,7 @@ impl NativeLfm3Engine {
                     rms_norm_inplace(proj_t, post_norm, rms_eps);
                 }
                 let x_t = &mut self.prefill_scratch.xs[off..off + n_embd];
-                for (dst, &delta) in x_t.iter_mut().zip(proj_t.iter()) {
-                    *dst += delta;
-                }
+                vec_add_inplace(x_t, proj_t);
             }
 
             // 2d. Pre-FFN RMSNorm + batched SwiGLU FFN + optional post-FFN RMSNorm + residual add.
@@ -5824,11 +6026,12 @@ impl NativeLfm3Engine {
                     isa,
                     num_threads,
                 )?;
-                for (g, &u) in self.prefill_scratch.ffn_gate[..bn_ff]
-                    .iter_mut()
-                    .zip(self.prefill_scratch.ffn_up[..bn_ff].iter())
-                {
-                    *g = silu(*g) * u;
+                for t in 0..batch_size {
+                    let off = t * n_ff;
+                    silu_mul_inplace(
+                        &mut self.prefill_scratch.ffn_gate[off..off + n_ff],
+                        &self.prefill_scratch.ffn_up[off..off + n_ff],
+                    );
                 }
                 cpu_matvec_batch(
                     raw_file,
@@ -5849,9 +6052,7 @@ impl NativeLfm3Engine {
                     rms_norm_inplace(proj_t, post_ffw, rms_eps);
                 }
                 let x_t = &mut self.prefill_scratch.xs[off..off + n_embd];
-                for (dst, &delta) in x_t.iter_mut().zip(proj_t.iter()) {
-                    *dst += delta;
-                }
+                vec_add_inplace(x_t, proj_t);
             }
         }
 
@@ -6392,32 +6593,6 @@ fn resolve_native_thread_count(cfg: &Lfm3Config) -> usize {
     }
 }
 
-#[inline]
-fn rms_norm_into(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-    let mut sum_sq = 0.0f64;
-    for &v in x {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
-    }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for ((dst, &val), &w) in out.iter_mut().zip(x.iter()).zip(weight.iter()) {
-        *dst = val * inv_rms * w;
-    }
-}
-
-#[inline]
-fn rms_norm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
-    let mut sum_sq = 0.0f64;
-    for &v in x.iter() {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
-    }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for (val, &w) in x.iter_mut().zip(weight.iter()) {
-        *val = *val * inv_rms * w;
-    }
-}
-
 /// Apply NeoX half-split RoPE (`GGML_ROPE_TYPE_NEOX`) in-place to one head
 /// vector, rotating pairs `(i, i + half)` for `i in 0..cos.len()`.
 #[inline]
@@ -6440,11 +6615,6 @@ fn apply_rope_neox_inplace(head: &mut [f32], cos: &[f32], sin: &[f32]) {
 #[inline]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
-}
-
-#[inline]
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
 }
 
 fn emit_utf8_chunks(
@@ -9149,6 +9319,175 @@ mod tests {
                 );
                 assert_eq!(warm_2b.text, cold_2b.text);
             }
+        }
+    }
+
+    #[test]
+    fn matvec_pool_multi_matrix_pair_and_triple_exact_match() {
+        use super::super::quant_kernels::f32_to_f16;
+
+        let isa = detect_cpu_isa();
+        let in_cols = 512usize;
+        let mut rng = SplitMix64::new(0x1F30_CAFE_0001);
+        let x: Vec<f32> = (0..in_cols).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let act_q8 = Q8_0Activation::quantize(&x).unwrap();
+
+        let make_mat =
+            |rng: &mut SplitMix64, qtype: GgmlType, rows: usize, buf: &mut Vec<u8>| -> MatrixRef {
+                let row_bytes = row_byte_size(qtype, in_cols).unwrap();
+                let start = buf.len();
+                let total = rows * row_bytes;
+                buf.resize(start + total, 0);
+                for byte in &mut buf[start..start + total] {
+                    *byte = (rng.next_u64() & 0xff) as u8;
+                }
+                // Write finite f16 scales at each block header so outputs are finite.
+                let (qk, bsz, f16_offs): (usize, usize, &[usize]) = match qtype {
+                    GgmlType::Q8_0 => (32, 34, &[0]),
+                    GgmlType::Iq4Xs => (256, 136, &[0]),
+                    GgmlType::Q6K => (256, 210, &[208]),
+                    _ => unreachable!(),
+                };
+                let blocks = rows * (in_cols / qk);
+                for b in 0..blocks {
+                    for &off in f16_offs {
+                        let s = f32_to_f16((rng.next_f32() - 0.5) * 0.5).to_le_bytes();
+                        buf[start + b * bsz + off] = s[0];
+                        buf[start + b * bsz + off + 1] = s[1];
+                    }
+                }
+                MatrixRef {
+                    range: start..start + total,
+                    qtype,
+                    in_cols,
+                    out_rows: rows,
+                    row_bytes,
+                }
+            };
+
+        // Intentionally mix quantization formats AND non-multiple-of-4 row counts
+        // so virtual tiles cross matrix boundaries on unaligned rows!
+        let mut raw_file = Vec::new();
+        let m_q = make_mat(&mut rng, GgmlType::Iq4Xs, 321, &mut raw_file);
+        let m_k = make_mat(&mut rng, GgmlType::Q6K, 131, &mut raw_file);
+        let m_v = make_mat(&mut rng, GgmlType::Q8_0, 195, &mut raw_file);
+
+        let mut ref_q = vec![0.0f32; m_q.out_rows];
+        let mut ref_k = vec![0.0f32; m_k.out_rows];
+        let mut ref_v = vec![0.0f32; m_v.out_rows];
+        let pool1 = MatvecPool::new(1);
+        pool1
+            .matvec_with_act(&raw_file, &m_q, &x, &act_q8, &mut ref_q, isa)
+            .unwrap();
+        pool1
+            .matvec_with_act(&raw_file, &m_k, &x, &act_q8, &mut ref_k, isa)
+            .unwrap();
+        pool1
+            .matvec_with_act(&raw_file, &m_v, &x, &act_q8, &mut ref_v, isa)
+            .unwrap();
+
+        let pool4 = MatvecPool::new(4);
+        let mut pair_q = vec![0.0f32; m_q.out_rows];
+        let mut pair_k = vec![0.0f32; m_k.out_rows];
+        pool4
+            .matvec_pair_with_act(
+                &raw_file,
+                &m_q,
+                &mut pair_q,
+                &m_k,
+                &mut pair_k,
+                &x,
+                &act_q8,
+                isa,
+            )
+            .unwrap();
+        assert_eq!(pair_q, ref_q);
+        assert_eq!(pair_k, ref_k);
+
+        let mut tri_q = vec![0.0f32; m_q.out_rows];
+        let mut tri_k = vec![0.0f32; m_k.out_rows];
+        let mut tri_v = vec![0.0f32; m_v.out_rows];
+        pool4
+            .matvec_triple_with_act(
+                &raw_file, &m_q, &mut tri_q, &m_k, &mut tri_k, &m_v, &mut tri_v, &x, &act_q8, isa,
+            )
+            .unwrap();
+        assert_eq!(tri_q, ref_q);
+        assert_eq!(tri_k, ref_k);
+        assert_eq!(tri_v, ref_v);
+    }
+
+    #[test]
+    fn matvec_pool_hybrid_spin_park_rapid_dispatch_and_idle_wake_stress() {
+        use super::super::quant_kernels::f32_to_f16;
+
+        let isa = detect_cpu_isa();
+        let in_cols = 512usize;
+        let rows = 512usize;
+        let row_bytes = row_byte_size(GgmlType::Q8_0, in_cols).unwrap();
+        let mut rng = SplitMix64::new(0x5B1B_9A4B_0042);
+        let x: Vec<f32> = (0..in_cols).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let act_q8 = Q8_0Activation::quantize(&x).unwrap();
+        let mut raw = vec![0u8; rows * row_bytes];
+        for byte in &mut raw {
+            *byte = (rng.next_u64() & 0xff) as u8;
+        }
+        for b in 0..(rows * (in_cols / 32)) {
+            let s = f32_to_f16((rng.next_f32() - 0.5) * 0.25).to_le_bytes();
+            raw[b * 34] = s[0];
+            raw[b * 34 + 1] = s[1];
+        }
+        let mat = MatrixRef {
+            range: 0..raw.len(),
+            qtype: GgmlType::Q8_0,
+            in_cols,
+            out_rows: rows,
+            row_bytes,
+        };
+
+        let mut expected = vec![0.0f32; rows];
+        matvec_rows_q8_0(mat.qtype, &raw, row_bytes, &x, &act_q8, &mut expected, isa).unwrap();
+
+        let pool = Arc::new(MatvecPool::new(4));
+        let mut out = vec![0.0f32; rows];
+        // Burst 1: 150 rapid back-to-back dispatches (hot spin path, zero FUTEX_WAKE).
+        for _ in 0..150 {
+            pool.matvec_with_act(&raw, &mat, &x, &act_q8, &mut out, isa)
+                .unwrap();
+            assert_eq!(out, expected);
+        }
+        // Sleep 10 ms so workers exhaust `POOL_SPIN_ITERS` and park on `park_cv`.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Burst 2: wake parked workers cleanly and run 50 more rapid dispatches.
+        for _ in 0..50 {
+            pool.matvec_with_act(&raw, &mat, &x, &act_q8, &mut out, isa)
+                .unwrap();
+            assert_eq!(out, expected);
+        }
+        // Burst 3: concurrent multi-thread callers sharing `&MatvecPool` (exercises `dispatch_busy` inline fallback).
+        let raw_arc = Arc::new(raw);
+        let x_arc = Arc::new(x);
+        let act_arc = Arc::new(act_q8);
+        let exp_arc = Arc::new(expected);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&pool);
+            let r = Arc::clone(&raw_arc);
+            let xv = Arc::clone(&x_arc);
+            let av = Arc::clone(&act_arc);
+            let ev = Arc::clone(&exp_arc);
+            let m = mat.clone();
+            handles.push(thread::spawn(move || {
+                let mut local_out = vec![0.0f32; rows];
+                for _ in 0..32 {
+                    p.matvec_with_act(&r, &m, &xv, &av, &mut local_out, isa)
+                        .unwrap();
+                    assert_eq!(local_out, *ev);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("MatvecPool stress thread panicked");
         }
     }
 }

@@ -24,6 +24,8 @@
 //!   constrained decoding, bounded 1-retry JSON self-repair, and real OS lifecycle hooks.
 //! - [`voice_router`]: Dual-Tier Voice Orchestrator (`tool_choice="required"` router, compact
 //!   `<=950`-token builder prompt, deterministic offline synthesizer, and 4 GB–16 GB planner).
+//! - [`jepa_predictor`]: Ultra-small encoder-only JEPA next-step predictor (`< 128 KiB`,
+//!   `< 1 ms`, `0` decode tokens) and natural clause-paced voice prosody planner.
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -32,6 +34,7 @@
 pub mod engine;
 pub mod ffi;
 pub mod grammar;
+pub mod jepa_predictor;
 pub mod micro_app;
 pub mod neural;
 pub mod privacy;
@@ -44,6 +47,11 @@ pub use grammar::{
     normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
     ALLOWED_EXPORT_FORMATS, ALLOWED_GUARDRAIL_CHECK_TYPES, ALLOWED_SUMMARY_OPS,
     ALLOWED_SWL_ACTION_TYPES, ALLOWED_SWL_TRIGGER_TYPES, ALLOWED_UI_NODE_TYPES,
+};
+pub use jepa_predictor::{
+    plan_natural_voice_clauses, JepaContextEncoder, JepaContextInput, JepaNextStepPredictor,
+    JepaNextStepSuggestion, JepaPredictionReport, NaturalVoicePlan, SpokenClause, ThemePolarity,
+    JEPA_LATENT_DIM, JEPA_MAX_FOOTPRINT_BYTES, JEPA_NEURAL_HIDDEN_DIM, JEPA_TARGET_BANK_SIZE,
 };
 pub use micro_app::{
     serialize_swl_manifest, to_manifest_swl, validate_app_id, validate_hex_color,

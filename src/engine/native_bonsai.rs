@@ -1164,7 +1164,9 @@ enum BonsaiMetalKvPrecision {
 impl BonsaiMetalKvPrecision {
     fn from_kv_precision(precision: KvPrecision) -> Self {
         match precision {
-            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
+                Self::RotatedQ4_0
+            }
             KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
         }
     }

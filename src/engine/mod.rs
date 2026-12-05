@@ -70,6 +70,7 @@ pub mod gguf_preflight;
 pub mod gpu_amd_mlir;
 pub mod gpu_cuda;
 pub mod gpu_metal;
+pub mod gpu_vulkan;
 pub mod hardware_probe;
 pub mod iq_lowbit;
 pub mod k_quants;
@@ -109,6 +110,9 @@ pub use gpu_cuda::{CudaComputeBackend, CudaDeviceInfo, CudaKernelCompileMode, Cu
 pub use gpu_metal::{
     MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalDeviceInfo, MetalMatvecJob, MetalPod,
     MetalWeightRegion,
+};
+pub use gpu_vulkan::{
+    VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanProbeStatus, VulkanVendorFamily,
 };
 pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,

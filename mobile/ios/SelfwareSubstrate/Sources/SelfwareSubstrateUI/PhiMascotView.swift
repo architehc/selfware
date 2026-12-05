@@ -909,6 +909,101 @@ public struct PhiParametricGeometry: Sendable {
     }
 }
 
+// MARK: - Liquid-Substrate Animation Policy & Bounds
+
+/// Deterministic animation policy helpers governing Liquid-Substrate widget materialization,
+/// 16-band neural halo rendering, thermal throttling, and Reduce Motion accessibility.
+public enum LiquidSubstrateMotion: Sendable {
+    public static let maxStaggerDelayMs: Int = 280
+    public static let staggerStepMs: Int = 45
+    public static let vaultSealShimmerDurationMs: Int = 550
+    public static let haloBandCount: Int = 16
+
+    /// Returns `true` when thermal pressure is `.serious` or `.critical` and animations should throttle.
+    public static func isThermalThrottled(_ level: MobileThermalLevel) -> Bool {
+        level == .serious || level == .critical
+    }
+
+    /// Computes capped entrance stagger delay in milliseconds (`0...280 ms`).
+    /// Returns `0` immediately when `reduceMotion` or `thermalThrottled` is active.
+    public static func staggerDelayMs(
+        index: Int,
+        reduceMotion: Bool,
+        thermalThrottled: Bool = false
+    ) -> Int {
+        guard !reduceMotion && !thermalThrottled else { return 0 }
+        let safeIndex = max(0, index)
+        return min(maxStaggerDelayMs, safeIndex * staggerStepMs)
+    }
+
+    /// Computes capped entrance stagger delay in seconds (`0.0...0.28 s`).
+    public static func staggerDelaySeconds(
+        index: Int,
+        reduceMotion: Bool,
+        thermalThrottled: Bool = false
+    ) -> Double {
+        Double(staggerDelayMs(index: index, reduceMotion: reduceMotion, thermalThrottled: thermalThrottled)) / 1000.0
+    }
+
+    /// Initial vertical translation (`10 pt`, or `0 pt` under Reduce Motion / thermal throttling).
+    public static func entranceOffsetY(reduceMotion: Bool, thermalThrottled: Bool = false) -> CGFloat {
+        (reduceMotion || thermalThrottled) ? 0.0 : 10.0
+    }
+
+    /// Initial entrance scale (`0.95`, or `1.0` under Reduce Motion / thermal throttling).
+    public static func entranceInitialScale(reduceMotion: Bool, thermalThrottled: Bool = false) -> CGFloat {
+        (reduceMotion || thermalThrottled) ? 1.0 : 0.95
+    }
+
+    /// Returns `false` when Reduce Motion or thermal throttling disables orbital particles and halos.
+    public static func particlesEnabled(reduceMotion: Bool, thermalThrottled: Bool) -> Bool {
+        !(reduceMotion || thermalThrottled)
+    }
+
+    /// Clamps and pads/truncates incoming spectrum bands to exactly 16 normalized values (`0.0...1.0`).
+    /// Returns 16 zeros when calm mode (`reduceMotion || thermalThrottled`) or idle.
+    public static func normalizedHaloBands(
+        _ audioBands: [Double],
+        audioLevel: Double = 0.0,
+        isListening: Bool,
+        reduceMotion: Bool,
+        thermalThrottled: Bool
+    ) -> [Double] {
+        guard isListening, particlesEnabled(reduceMotion: reduceMotion, thermalThrottled: thermalThrottled) else {
+            return Array(repeating: 0.0, count: haloBandCount)
+        }
+        let clampedLevel = audioLevel.isFinite ? max(0.0, min(1.0, audioLevel)) : 0.0
+        var out = Array(repeating: 0.0, count: haloBandCount)
+        if !audioBands.isEmpty {
+            for idx in 0..<haloBandCount {
+                let raw = idx < audioBands.count ? audioBands[idx] : 0.0
+                out[idx] = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
+            }
+            return out
+        }
+        for idx in 0..<haloBandCount {
+            let contour = 0.55 + 0.45 * sin(Double(idx) * 0.785)
+            out[idx] = max(0.0, min(1.0, clampedLevel * contour))
+        }
+        return out
+    }
+
+    /// Smooth decode breathing glow intensity (`0.0...1.0`) synced to `streamingTokenCount`.
+    public static func decodeGlowIntensity(
+        streamingTokenCount: Int,
+        isDecoding: Bool,
+        reduceMotion: Bool,
+        thermalThrottled: Bool
+    ) -> Double {
+        guard isDecoding || streamingTokenCount > 0 else { return 0.0 }
+        guard particlesEnabled(reduceMotion: reduceMotion, thermalThrottled: thermalThrottled) else {
+            return 0.35
+        }
+        let wave = 0.5 + 0.5 * sin(Double(max(0, streamingTokenCount)) * 0.55)
+        return max(0.0, min(1.0, 0.32 + 0.48 * wave))
+    }
+}
+
 // MARK: - 120 Hz Animation State Engine
 
 /// Mutable per-instance animation rig mutated strictly inside `TimelineView` + `Canvas` frames
@@ -956,11 +1051,15 @@ private final class PhiAnimationRig {
     var twitchVelocity: Double = 0.0
     var nextTwitchIn: Double = 4.2
 
-    // Interpolated Preston Blair mouth pose
+    // Interpolated Preston Blair mouth pose & 16-band neural halo springs
     var mouthPose: PhiMouthPose = PhiViseme.rest.mouthPose
     var activeViseme: PhiViseme = .rest
     var smoothedAudioLevel: Double = 0.0
+    var smoothedBands: [Double] = Array(repeating: 0.0, count: LiquidSubstrateMotion.haloBandCount)
+    var bandVelocities: [Double] = Array(repeating: 0.0, count: LiquidSubstrateMotion.haloBandCount)
     var auraOpacity: Double = 0.0
+    var listeningHaloOpacity: Double = 0.0
+    var decodeGlowIntensity: Double = 0.0
 
     init(initialMood: PhiMood) {
         let s = initialMood.spec
@@ -991,7 +1090,10 @@ private final class PhiAnimationRig {
         isListening: Bool,
         isSpeaking: Bool,
         audioLevel: Double,
-        reduceMotion: Bool
+        audioBands: [Double],
+        streamingTokenCount: Int,
+        reduceMotion: Bool,
+        thermalThrottled: Bool
     ) {
         let dt: Double
         if let prev = lastFrameDate {
@@ -1001,9 +1103,10 @@ private final class PhiAnimationRig {
         }
         lastFrameDate = date
 
+        let calmMode = reduceMotion || thermalThrottled
         let target = mood.spec
-        let poseBlend = reduceMotion ? 1.0 : (1.0 - exp(-7.5 * dt))
-        let mouthBlend = reduceMotion ? 1.0 : (1.0 - exp(-28.0 * dt))
+        let poseBlend = calmMode ? 1.0 : (1.0 - exp(-7.5 * dt))
+        let mouthBlend = calmMode ? 1.0 : (1.0 - exp(-28.0 * dt))
 
         // Smooth expression interpolation (never hard-snaps on mood change)
         browAngle += (target.browAngle - browAngle) * poseBlend
@@ -1017,24 +1120,62 @@ private final class PhiAnimationRig {
         tailEnergy += (target.tailEnergy - tailEnergy) * poseBlend
 
         // Audio / speaking level smoothing
-        let clampedAudio = max(0.0, min(1.0, audioLevel))
+        let clampedAudio = audioLevel.isFinite ? max(0.0, min(1.0, audioLevel)) : 0.0
         let effectiveAudio: Double
         if clampedAudio > 0.01 {
             effectiveAudio = clampedAudio
         } else if isSpeaking && viseme != .rest {
-            effectiveAudio = 0.55 + 0.35 * sin(elapsed * 14.0)
+            effectiveAudio = calmMode ? 0.45 : (0.55 + 0.35 * sin(elapsed * 14.0))
         } else if isListening {
-            effectiveAudio = 0.28 + 0.16 * sin(elapsed * 5.2)
+            effectiveAudio = calmMode ? 0.25 : (0.18 + 0.10 * sin(elapsed * 4.8))
         } else {
             effectiveAudio = 0.0
         }
-        smoothedAudioLevel += (effectiveAudio - smoothedAudioLevel) * (reduceMotion ? 1.0 : (1.0 - exp(-18.0 * dt)))
+        smoothedAudioLevel += (effectiveAudio - smoothedAudioLevel) * (calmMode ? 1.0 : (1.0 - exp(-18.0 * dt)))
 
-        // Morphing aura ring opacity (.evolve / .flow)
-        let targetAura = (mood == .evolve || mood == .flow) ? 1.0 : 0.0
+        // 16-band neural soundwave halo spring interpolation
+        let targetHaloOpacity = isListening ? 1.0 : 0.0
+        listeningHaloOpacity += (targetHaloOpacity - listeningHaloOpacity) * poseBlend
+        let targetBands = LiquidSubstrateMotion.normalizedHaloBands(
+            audioBands,
+            audioLevel: effectiveAudio,
+            isListening: isListening,
+            reduceMotion: reduceMotion,
+            thermalThrottled: thermalThrottled
+        )
+        if calmMode {
+            smoothedBands = targetBands
+            bandVelocities = Array(repeating: 0.0, count: LiquidSubstrateMotion.haloBandCount)
+        } else {
+            let slice = min(dt, 1.0 / 60.0)
+            for idx in 0..<LiquidSubstrateMotion.haloBandCount {
+                let targetVal = targetBands[idx]
+                // Crisp damped spring (`stiffness = 240`, `damping = 22`) for organic audio reactivity
+                let force = (targetVal - smoothedBands[idx]) * 240.0 - bandVelocities[idx] * 22.0
+                bandVelocities[idx] += force * slice
+                smoothedBands[idx] = max(0.0, min(1.0, smoothedBands[idx] + bandVelocities[idx] * slice))
+                if !smoothedBands[idx].isFinite {
+                    smoothedBands[idx] = 0.0
+                    bandVelocities[idx] = 0.0
+                }
+            }
+        }
+
+        // Rotating routing / morphing spark ring opacity (.thinking / .evolve / .flow)
+        let targetAura = (mood == .thinking || mood == .evolve || mood == .flow) ? 1.0 : 0.0
         auraOpacity += (targetAura - auraOpacity) * poseBlend
 
-        if !reduceMotion {
+        // Breathing decode glow synced to streamingTokenCount
+        let isDecoding = (mood == .evolve || mood == .flow || streamingTokenCount > 0)
+        let targetDecodeGlow = LiquidSubstrateMotion.decodeGlowIntensity(
+            streamingTokenCount: streamingTokenCount,
+            isDecoding: isDecoding,
+            reduceMotion: reduceMotion,
+            thermalThrottled: thermalThrottled
+        )
+        decodeGlowIntensity += (targetDecodeGlow - decodeGlowIntensity) * (calmMode ? 1.0 : (1.0 - exp(-10.0 * dt)))
+
+        if !calmMode {
             elapsed += dt
             // Thoracic breathing (1.55 rad/s, matching phi_rig.js)
             let breathRate = mood == .sleep ? 0.95 : 1.55
@@ -1079,8 +1220,9 @@ private final class PhiAnimationRig {
             twitchVelocity = 0.0
         }
 
-        // Parametric ear height tracks earTilt + voice reactivity (exact phi_rig.js formula)
-        let reactiveEarTilt = max(-20.0, min(14.0, earTilt + smoothedAudioLevel * 6.0))
+        // Parametric ear height tracks earTilt + subtle live audioLevel ear-perk while listening
+        let earAudioBoost = isListening ? (smoothedAudioLevel * 8.5) : (smoothedAudioLevel * 5.0)
+        let reactiveEarTilt = max(-20.0, min(14.0, earTilt + earAudioBoost))
         let targetEars = PhiParametricGeometry.earsMin
             + ((reactiveEarTilt + 20.0) / 34.0) * (PhiParametricGeometry.earsMax - PhiParametricGeometry.earsMin)
         let targetCurl = max(
@@ -1137,18 +1279,24 @@ public enum PhiMascotStyle: String, Sendable, Equatable {
     }
 }
 
-/// Native 120 Hz vector animated mascot view rendering Selfware's canonical Phi (Φ) the Fox.
+/// Native 120 Hz vector animated mascot view rendering Selfware's canonical Phi (Φ) the Fox
+/// with a 16-band audio-reactive neural soundwave halo, rotating routing spark ring, and
+/// token-synced breathing decode glow.
 public struct PhiMascotView: View {
     public let mood: PhiMood
     public let viseme: PhiViseme
     public let isListening: Bool
     public let isSpeaking: Bool
     public let audioLevel: Double
+    public let audioBands: [Double]
+    public let streamingTokenCount: Int
+    public let reduceMotionOverride: Bool?
+    public let thermalThrottled: Bool
     public let style: PhiMascotStyle
     public let customSize: CGFloat?
     public let onTap: (() -> Void)?
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var envReduceMotion
     @State private var rig: PhiAnimationRig
     @State private var isPressed: Bool = false
 
@@ -1158,6 +1306,10 @@ public struct PhiMascotView: View {
         isListening: Bool = false,
         isSpeaking: Bool = false,
         audioLevel: Double = 0.0,
+        audioBands: [Double] = [],
+        streamingTokenCount: Int = 0,
+        reduceMotion: Bool? = nil,
+        thermalThrottled: Bool = false,
         style: PhiMascotStyle = .hero,
         size: CGFloat? = nil,
         onTap: (() -> Void)? = nil
@@ -1167,10 +1319,22 @@ public struct PhiMascotView: View {
         self.isListening = isListening
         self.isSpeaking = isSpeaking
         self.audioLevel = audioLevel
+        self.audioBands = audioBands
+        self.streamingTokenCount = streamingTokenCount
+        self.reduceMotionOverride = reduceMotion
+        self.thermalThrottled = thermalThrottled
         self.style = style
         self.customSize = size
         self.onTap = onTap
         self._rig = State(initialValue: PhiAnimationRig(initialMood: mood))
+    }
+
+    private var effectiveReduceMotion: Bool {
+        reduceMotionOverride ?? envReduceMotion
+    }
+
+    private var calmMode: Bool {
+        effectiveReduceMotion || thermalThrottled
     }
 
     private var dimension: CGFloat {
@@ -1184,17 +1348,30 @@ public struct PhiMascotView: View {
         return mood.spec.accentColor
     }
 
+    private var decodeGlowBoost: Double {
+        LiquidSubstrateMotion.decodeGlowIntensity(
+            streamingTokenCount: streamingTokenCount,
+            isDecoding: mood == .evolve || mood == .flow || streamingTokenCount > 0,
+            reduceMotion: effectiveReduceMotion,
+            thermalThrottled: thermalThrottled
+        )
+    }
+
     public var body: some View {
         Group {
             if let onTap {
                 Button {
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.6)) {
-                        isPressed = true
-                    }
-                    onTap()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
-                            isPressed = false
+                    if calmMode {
+                        onTap()
+                    } else {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.6)) {
+                            isPressed = true
+                        }
+                        onTap()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                                isPressed = false
+                            }
                         }
                     }
                 } label: {
@@ -1211,13 +1388,19 @@ public struct PhiMascotView: View {
     }
 
     private var mascotVisual: some View {
-        ZStack {
-            // Subtle ambient mood halo
+        let baseHaloOpacity: Double = style == .hero
+            ? (isListening ? 0.34 : 0.22)
+            : (isListening ? 0.38 : 0.20)
+        let activeHaloOpacity = min(0.62, baseHaloOpacity + decodeGlowBoost * 0.24)
+        let haloScale: CGFloat = calmMode ? 1.12 : CGFloat(1.12 + decodeGlowBoost * 0.08)
+
+        return ZStack {
+            // Subtle ambient mood halo synced to streaming decode pulse
             Circle()
                 .fill(
                     RadialGradient(
                         colors: [
-                            accentColor.opacity(style == .hero ? (isListening ? 0.34 : 0.22) : (isListening ? 0.38 : 0.20)),
+                            accentColor.opacity(activeHaloOpacity),
                             accentColor.opacity(0.0),
                         ],
                         center: .center,
@@ -1225,7 +1408,7 @@ public struct PhiMascotView: View {
                         endRadius: dimension * 0.56
                     )
                 )
-                .frame(width: dimension * 1.12, height: dimension * 1.12)
+                .frame(width: dimension * haloScale, height: dimension * haloScale)
 
             if style == .compact {
                 Circle()
@@ -1240,7 +1423,7 @@ public struct PhiMascotView: View {
                     )
             }
 
-            TimelineView(.animation(paused: reduceMotion)) { timeline in
+            TimelineView(.animation(paused: calmMode)) { timeline in
                 Canvas(opaque: false, colorMode: .linear, rendersAsynchronously: false) { context, canvasSize in
                     rig.step(
                         to: timeline.date,
@@ -1249,7 +1432,10 @@ public struct PhiMascotView: View {
                         isListening: isListening,
                         isSpeaking: isSpeaking,
                         audioLevel: audioLevel,
-                        reduceMotion: reduceMotion
+                        audioBands: audioBands,
+                        streamingTokenCount: streamingTokenCount,
+                        reduceMotion: effectiveReduceMotion,
+                        thermalThrottled: thermalThrottled
                     )
                     drawPhi(in: &context, size: canvasSize)
                 }
@@ -1292,15 +1478,20 @@ public struct PhiMascotView: View {
             endPoint: CGPoint(x: 195, y: 175)
         )
 
-        // 0. Optional Evolve / Flow rotating golden ring aura
+        // 0a. 16-band audio-reactive organic radial soundwave halo while listening
+        if isListening || rig.listeningHaloOpacity > 0.02 {
+            drawListeningSoundwaveHalo(in: &context, opacity: max(isListening ? 1.0 : 0.0, rig.listeningHaloOpacity))
+        }
+
+        // 0b. Optional Thinking / Evolve / Flow rotating golden/accent routing spark ring
         if rig.auraOpacity > 0.02 {
             drawMorphAura(in: &context, opacity: rig.auraOpacity)
         }
 
         // 1. Thoracic breathing transform on body group (exact `phi_rig.js` math)
-        let breathY = reduceMotion ? 0.0 : 1.6 * sin(rig.breathPhase)
-        let breathScaleX = reduceMotion ? 1.0 : (1.0 + 0.010 * cos(rig.breathPhase))
-        let breathScaleY = reduceMotion ? 1.0 : (1.0 - 0.007 * cos(rig.breathPhase))
+        let breathY = calmMode ? 0.0 : 1.6 * sin(rig.breathPhase)
+        let breathScaleX = calmMode ? 1.0 : (1.0 + 0.010 * cos(rig.breathPhase))
+        let breathScaleY = calmMode ? 1.0 : (1.0 - 0.007 * cos(rig.breathPhase))
 
         var bodyCtx = context
         bodyCtx.translateBy(x: 0, y: breathY)
@@ -1309,7 +1500,7 @@ public struct PhiMascotView: View {
         bodyCtx.translateBy(x: -100, y: -152)
 
         // 1a. Golden-spiral tail swaying about TAIL_PIVOT
-        let tailSwayDegrees = reduceMotion
+        let tailSwayDegrees = calmMode
             ? 0.0
             : (4.4 * sin(rig.tailPhase * 1.6 - 0.4) * rig.tailEnergy)
         var tailCtx = bodyCtx
@@ -1335,8 +1526,8 @@ public struct PhiMascotView: View {
         )
 
         // 2. Head group countering the breath a beat late, pivoting around NECK
-        let counterBob = reduceMotion ? 0.0 : (-0.9 * sin(rig.breathPhase - 0.4))
-        let headAngle = reduceMotion ? 0.0 : (rig.twitchValue * 0.35 + (isListening ? sin(rig.elapsed * 2.1) * 2.2 : 0.0))
+        let counterBob = calmMode ? 0.0 : (-0.9 * sin(rig.breathPhase - 0.4))
+        let headAngle = calmMode ? 0.0 : (rig.twitchValue * 0.35 + (isListening ? sin(rig.elapsed * 2.1) * 2.2 : 0.0))
         let neck = PhiParametricGeometry.NECK
 
         var headCtx = bodyCtx
@@ -1370,10 +1561,78 @@ public struct PhiMascotView: View {
         }
     }
 
+    private func drawListeningSoundwaveHalo(in context: inout GraphicsContext, opacity: Double) {
+        let center = CGPoint(x: 100.0, y: 104.0)
+        let emerald = HexColor.parse("#10B981").swiftUIColor
+        let mint = HexColor.parse("#34D399").swiftUIColor
+
+        // Calm static ring when Reduce Motion or thermal throttling is active.
+        if calmMode {
+            let staticRing = Path(ellipseIn: CGRect(x: center.x - 84, y: center.y - 84, width: 168, height: 168))
+            context.stroke(
+                staticRing,
+                with: .color(emerald.opacity(0.55 * opacity)),
+                style: StrokeStyle(lineWidth: style == .hero ? 2.0 : 3.0)
+            )
+            return
+        }
+
+        // Subtle inner guide ring
+        let guideRing = Path(ellipseIn: CGRect(x: center.x - 80, y: center.y - 80, width: 160, height: 160))
+        context.stroke(
+            guideRing,
+            with: .color(emerald.opacity(0.24 * opacity)),
+            style: StrokeStyle(lineWidth: 1.0)
+        )
+
+        // 16 organic radial soundwave capsules spring-driven from `rig.smoothedBands`
+        let count = LiquidSubstrateMotion.haloBandCount
+        let baseRadius: Double = 80.5
+        let maxExtension: Double = (style == .hero) ? 16.5 : 13.0
+        let barWidth: CGFloat = (style == .hero) ? 3.2 : 4.2
+
+        for idx in 0..<count {
+            let angle = (Double(idx) / Double(count)) * (Double.pi * 2.0) - Double.pi * 0.5
+            let bandVal = idx < rig.smoothedBands.count ? rig.smoothedBands[idx] : 0.0
+            let idleRipple = 0.08 + 0.05 * sin(rig.elapsed * 3.8 + Double(idx) * 0.65)
+            let energy = max(idleRipple, bandVal)
+            let innerR = baseRadius
+            let outerR = baseRadius + 3.0 + energy * maxExtension
+
+            let startPt = CGPoint(x: center.x + cos(angle) * innerR, y: center.y + sin(angle) * innerR)
+            let endPt = CGPoint(x: center.x + cos(angle) * outerR, y: center.y + sin(angle) * outerR)
+
+            var barPath = Path()
+            barPath.move(to: startPt)
+            barPath.addLine(to: endPt)
+
+            let barColor: Color = energy > 0.62 ? PhiPalette.spark : (idx.isMultiple(of: 2) ? emerald : mint)
+            context.stroke(
+                barPath,
+                with: .color(barColor.opacity((0.42 + 0.54 * energy) * opacity)),
+                style: StrokeStyle(lineWidth: barWidth, lineCap: .round)
+            )
+        }
+    }
+
     private func drawMorphAura(in context: inout GraphicsContext, opacity: Double) {
+        let ringColor = (mood == .thinking) ? mood.spec.accentColor : PhiPalette.spark
+
+        // Calm static ring when Reduce Motion or thermal throttling is active (zero rotating particles).
+        if calmMode {
+            let calmRing = Path(ellipseIn: CGRect(x: 16, y: 20, width: 168, height: 168))
+            context.stroke(
+                calmRing,
+                with: .color(ringColor.opacity(0.45 * opacity)),
+                style: StrokeStyle(lineWidth: 1.5)
+            )
+            return
+        }
+
         var auraCtx = context
-        auraCtx.opacity = opacity * 0.85
-        let angle = reduceMotion ? 0.0 : rig.elapsed * 26.0
+        auraCtx.opacity = opacity * (0.72 + 0.22 * rig.decodeGlowIntensity)
+        let rotationSpeed = (mood == .flow) ? 42.0 : 28.0
+        let angle = rig.elapsed * rotationSpeed
         auraCtx.translateBy(x: 100, y: 104)
         auraCtx.rotate(by: .degrees(angle))
         auraCtx.translateBy(x: -100, y: -104)
@@ -1381,8 +1640,8 @@ public struct PhiMascotView: View {
         let innerRing = Path(ellipseIn: CGRect(x: 16, y: 20, width: 168, height: 168))
         auraCtx.stroke(
             innerRing,
-            with: .color(PhiPalette.spark),
-            style: StrokeStyle(lineWidth: 1.5, dash: [6, 4, 18, 4])
+            with: .color(ringColor),
+            style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [8, 5, 20, 5])
         )
 
         let outerRing = Path(ellipseIn: CGRect(x: 7, y: 11, width: 186, height: 186))
@@ -1391,6 +1650,16 @@ public struct PhiMascotView: View {
             with: .color(PhiPalette.sage.opacity(0.75)),
             style: StrokeStyle(lineWidth: 1.1, dash: [20, 8, 4, 8])
         )
+
+        // 3 luminous orbital routing sparks
+        for sparkIdx in 0..<3 {
+            let sparkAngle = (Double(sparkIdx) / 3.0) * Double.pi * 2.0
+            let sx = 100.0 + cos(sparkAngle) * 84.0
+            let sy = 104.0 + sin(sparkAngle) * 84.0
+            let sparkRadius = 2.4 + 0.8 * rig.decodeGlowIntensity
+            let dotRect = CGRect(x: sx - sparkRadius, y: sy - sparkRadius, width: sparkRadius * 2, height: sparkRadius * 2)
+            auraCtx.fill(Path(ellipseIn: dotRect), with: .color(ringColor))
+        }
     }
 
     private func drawEarEqualizer(in context: inout GraphicsContext, level: Double) {
@@ -1593,7 +1862,7 @@ public struct PhiMascotView: View {
     }
 
     private func drawAccessory(_ accessory: PhiAccessory, in context: inout GraphicsContext) {
-        let bob = reduceMotion ? 0.0 : sin(rig.elapsed * 2.6) * 1.8
+        let bob = calmMode ? 0.0 : sin(rig.elapsed * 2.6) * 1.8
 
         switch accessory {
         case .thoughts:
@@ -1639,7 +1908,7 @@ public struct PhiMascotView: View {
             let cyan = HexColor.parse("#38BDF8").swiftUIColor
             var ctx = context
             ctx.translateBy(x: 170, y: 40)
-            if !reduceMotion {
+            if !calmMode {
                 ctx.rotate(by: .degrees(rig.elapsed * 22.0))
             }
             ctx.stroke(
@@ -1673,7 +1942,7 @@ public struct PhiMascotView: View {
 
         case .speedlines:
             let amber = HexColor.parse("#F59E0B").swiftUIColor
-            let shift = reduceMotion ? 0.0 : sin(rig.elapsed * 12.0) * 3.0
+            let shift = calmMode ? 0.0 : sin(rig.elapsed * 12.0) * 3.0
             var lines = Path()
             lines.move(to: CGPoint(x: 30 + shift, y: 62))
             lines.addLine(to: CGPoint(x: 8 + shift, y: 62))
@@ -1711,8 +1980,9 @@ public struct PhiMascotView: View {
             ctx.stroke(check, with: .color(rose), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
 
         case .sparkles:
+            guard !thermalThrottled else { return }
             let gold = HexColor.parse("#FDE047").swiftUIColor
-            let pulse = reduceMotion ? 1.0 : (0.85 + 0.15 * sin(rig.elapsed * 6.0))
+            let pulse = calmMode ? 1.0 : (0.85 + 0.15 * sin(rig.elapsed * 6.0))
             drawFourPointStar(in: &context, center: CGPoint(x: 172, y: 46), outer: 12 * pulse, inner: 3 * pulse, color: gold)
             drawFourPointStar(in: &context, center: CGPoint(x: 28, y: 58), outer: 8 * pulse, inner: 2 * pulse, color: gold)
             drawFourPointStar(in: &context, center: CGPoint(x: 190, y: 77), outer: 5 * pulse, inner: 1.2 * pulse, color: gold)

@@ -60,6 +60,170 @@ public typealias SubstrateActionDispatcher = (
     _ activeTab: String?
 ) -> Void
 
+/// Progressive "Liquid Substrate" spring-bloom entrance modifier (`opacity 0 -> 1`, `scale 0.95 -> 1.0`,
+/// `offsetY 10pt -> 0`, staggered with delay strictly capped `<= 280 ms`).
+/// Automatically disabled when Reduce Motion or thermal throttling is active.
+private struct LiquidMaterializeModifier: ViewModifier {
+    let materializationKey: String
+    let siblingIndex: Int
+    let thermalThrottled: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared: Bool = false
+
+    private var calmMode: Bool {
+        reduceMotion || thermalThrottled
+    }
+
+    func body(content: Content) -> some View {
+        let isVisible = calmMode || appeared
+        let initialScale = LiquidSubstrateMotion.entranceInitialScale(
+            reduceMotion: reduceMotion,
+            thermalThrottled: thermalThrottled
+        )
+        let initialOffset = LiquidSubstrateMotion.entranceOffsetY(
+            reduceMotion: reduceMotion,
+            thermalThrottled: thermalThrottled
+        )
+        content
+            .opacity(isVisible ? 1.0 : 0.0)
+            .scaleEffect(isVisible ? 1.0 : initialScale, anchor: .center)
+            .offset(y: isVisible ? 0.0 : initialOffset)
+            .onAppear {
+                triggerBloom()
+            }
+            .onChange(of: materializationKey) { _, _ in
+                if calmMode {
+                    appeared = true
+                } else {
+                    appeared = false
+                    triggerBloom()
+                }
+            }
+    }
+
+    private func triggerBloom() {
+        if calmMode {
+            appeared = true
+            return
+        }
+        let delaySec = LiquidSubstrateMotion.staggerDelaySeconds(
+            index: siblingIndex,
+            reduceMotion: reduceMotion,
+            thermalThrottled: thermalThrottled
+        )
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.84).delay(delaySec)) {
+            appeared = true
+        }
+    }
+}
+
+private extension View {
+    func liquidMaterialize(key: String, index: Int, thermalThrottled: Bool) -> some View {
+        modifier(
+            LiquidMaterializeModifier(
+                materializationKey: key,
+                siblingIndex: index,
+                thermalThrottled: thermalThrottled
+            )
+        )
+    }
+}
+
+/// Encrypted `RECORDS` pill with a crisp 550 ms emerald SWMV lock-shimmer border ripple
+/// whenever an encrypted vault write increments `totalRecords`.
+private struct VaultSealRecordsBadge: View {
+    let totalRecords: Int
+    let thermalThrottled: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lastSeenCount: Int = 0
+    @State private var sealShimmerActive: Bool = false
+    @State private var shimmerSweep: CGFloat = -1.0
+    @State private var clearTask: Task<Void, Never>?
+
+    private var calmMode: Bool {
+        reduceMotion || thermalThrottled
+    }
+
+    var body: some View {
+        let baseColor = sealShimmerActive ? SelfwarePalette.statusVerified : SelfwarePalette.statusInfo
+        HStack(spacing: 4) {
+            if sealShimmerActive {
+                Image(systemName: "lock.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.statusVerified)
+            }
+            Text("\(totalRecords) RECORDS")
+                .font(.caption.monospaced().weight(.semibold))
+                .foregroundStyle(baseColor)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(baseColor.opacity(sealShimmerActive ? 0.22 : 0.14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(
+                    sealShimmerActive && !calmMode
+                        ? AnyShapeStyle(
+                            LinearGradient(
+                                colors: [
+                                    SelfwarePalette.statusVerified.opacity(0.35),
+                                    SelfwarePalette.statusVerified,
+                                    Color.white.opacity(0.9),
+                                    SelfwarePalette.statusVerified,
+                                    SelfwarePalette.statusVerified.opacity(0.35),
+                                ],
+                                startPoint: UnitPoint(x: shimmerSweep, y: 0.0),
+                                endPoint: UnitPoint(x: shimmerSweep + 1.0, y: 1.0)
+                            )
+                        )
+                        : AnyShapeStyle(baseColor.opacity(sealShimmerActive ? 0.92 : 0.45)),
+                    lineWidth: sealShimmerActive ? 1.6 : 1.0
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .shadow(
+            color: sealShimmerActive ? SelfwarePalette.statusVerified.opacity(0.45) : .clear,
+            radius: sealShimmerActive ? 6 : 0
+        )
+        .accessibilityLabel("Encrypted vault records: \(totalRecords)")
+        .onAppear {
+            lastSeenCount = totalRecords
+        }
+        .onChange(of: totalRecords) { oldValue, newValue in
+            let baseline = max(oldValue, lastSeenCount)
+            lastSeenCount = newValue
+            if newValue > baseline {
+                triggerVaultSealShimmer()
+            }
+        }
+        .onDisappear {
+            clearTask?.cancel()
+            clearTask = nil
+        }
+    }
+
+    private func triggerVaultSealShimmer() {
+        clearTask?.cancel()
+        sealShimmerActive = true
+        let durationMs = LiquidSubstrateMotion.vaultSealShimmerDurationMs
+        if !calmMode {
+            shimmerSweep = -1.0
+            withAnimation(.easeInOut(duration: Double(durationMs) / 1000.0)) {
+                shimmerSweep = 1.6
+            }
+        }
+        clearTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(durationMs))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                sealShimmerActive = false
+            }
+        }
+    }
+}
+
 /// Native 120 Hz declarative SwiftUI renderer for versioned `MicroAppBundle` trees.
 /// Renders all 24 `UiNodeKind` primitives directly with SwiftUI + Metal (no WebView or dynamic JS/JIT)
 /// and binds every interactive control to `sw_mobile_dispatch_action` + dynamic `accentHex` morphing.
@@ -68,6 +232,7 @@ public struct SubstrateRendererView: View {
     public let renderedState: RenderedAppState?
     public let inferenceMode: InferenceMode
     public let computeBackend: String?
+    public let thermalThrottled: Bool
     @Binding public var appState: [String: String]
     public let onDispatchAction: SubstrateActionDispatcher
     public let onVoicePrompt: (String) -> Void
@@ -81,6 +246,7 @@ public struct SubstrateRendererView: View {
         renderedState: RenderedAppState? = nil,
         inferenceMode: InferenceMode = .offlineDeterministic,
         computeBackend: String? = nil,
+        thermalThrottled: Bool = false,
         appState: Binding<[String: String]>,
         onDispatchAction: @escaping SubstrateActionDispatcher,
         onVoicePrompt: @escaping (String) -> Void,
@@ -90,6 +256,7 @@ public struct SubstrateRendererView: View {
         self.renderedState = renderedState ?? bundle.renderedState
         self.inferenceMode = inferenceMode
         self.computeBackend = computeBackend
+        self.thermalThrottled = thermalThrottled
         self._appState = appState
         self.onDispatchAction = onDispatchAction
         self.onVoicePrompt = onVoicePrompt
@@ -108,6 +275,7 @@ public struct SubstrateRendererView: View {
             bundle: bundle,
             renderedState: bundle.renderedState,
             inferenceMode: .offlineDeterministic,
+            thermalThrottled: false,
             appState: appState,
             onDispatchAction: { actionId, inputs, _, _ in
                 let stringInputs = inputs.mapValues { JsonValue.fromAny($0).stringValue }
@@ -124,6 +292,10 @@ public struct SubstrateRendererView: View {
 
     private var dynamicAccentColor: Color {
         Color.fromHexOrAmber(effectiveRenderedState?.accentHex ?? bundle.accentHex)
+    }
+
+    private var bundleVersionKey: String {
+        "\(bundle.appId)-v\(bundle.version)"
     }
 
     private var inferenceBadgeLabel: String {
@@ -147,6 +319,9 @@ public struct SubstrateRendererView: View {
                 UiNodeView(
                     node: bundle.ui,
                     depth: 0,
+                    siblingIndex: 0,
+                    bundleVersionKey: bundleVersionKey,
+                    thermalThrottled: thermalThrottled,
                     accentColor: dynamicAccentColor,
                     renderedState: effectiveRenderedState,
                     appState: $appState,
@@ -204,7 +379,7 @@ public struct SubstrateRendererView: View {
                     level: inferenceMode == .neuralLive ? .verified : .partial
                 )
                 if let totalRecords = effectiveRenderedState?.recordCounts.values.reduce(0, +), totalRecords > 0 {
-                    HonestStatusBadge("\(totalRecords) RECORDS", level: .info)
+                    VaultSealRecordsBadge(totalRecords: totalRecords, thermalThrottled: thermalThrottled)
                 }
                 Spacer()
                 if bundle.canRollback {
@@ -241,6 +416,9 @@ public struct UiNodeView: View {
 
     public let node: UiNode
     public let depth: Int
+    public let siblingIndex: Int
+    public let bundleVersionKey: String
+    public let thermalThrottled: Bool
     public let accentColor: Color
     public let renderedState: RenderedAppState?
     @Binding public var appState: [String: String]
@@ -252,6 +430,9 @@ public struct UiNodeView: View {
     public init(
         node: UiNode,
         depth: Int = 0,
+        siblingIndex: Int = 0,
+        bundleVersionKey: String = "",
+        thermalThrottled: Bool = false,
         accentColor: Color = SelfwarePalette.phiAmber,
         renderedState: RenderedAppState? = nil,
         appState: Binding<[String: String]>,
@@ -262,6 +443,9 @@ public struct UiNodeView: View {
     ) {
         self.node = node
         self.depth = depth
+        self.siblingIndex = siblingIndex
+        self.bundleVersionKey = bundleVersionKey
+        self.thermalThrottled = thermalThrottled
         self.accentColor = accentColor
         self.renderedState = renderedState
         self._appState = appState
@@ -269,6 +453,10 @@ public struct UiNodeView: View {
         self._activeTabOverrides = activeTabOverrides
         self.onDispatchAction = onDispatchAction
         self.onVoicePrompt = onVoicePrompt
+    }
+
+    private var nodeMaterializationKey: String {
+        "\(bundleVersionKey)::\(node.id)"
     }
 
     public var body: some View {
@@ -284,16 +472,21 @@ public struct UiNodeView: View {
         switch node.kind {
         case .vStack:
             VStack(alignment: .leading, spacing: CGFloat(node.spacing ?? 12)) {
-                ForEach(node.children) { child in
-                    childView(child)
+                ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+                    childView(child, siblingIndex: idx)
+                        .liquidMaterialize(
+                            key: "\(bundleVersionKey)::\(child.id)",
+                            index: idx,
+                            thermalThrottled: thermalThrottled
+                        )
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .hStack:
             HStack(alignment: .top, spacing: CGFloat(node.spacing ?? 10)) {
-                ForEach(node.children) { child in
-                    childView(child)
+                ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+                    childView(child, siblingIndex: idx)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -310,8 +503,8 @@ public struct UiNodeView: View {
                         .font(.subheadline)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
-                ForEach(node.children) { child in
-                    childView(child)
+                ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+                    childView(child, siblingIndex: idx)
                 }
             }
             .padding(14)
@@ -322,6 +515,11 @@ public struct UiNodeView: View {
                     .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 12))
+            .liquidMaterialize(
+                key: nodeMaterializationKey,
+                index: siblingIndex,
+                thermalThrottled: thermalThrottled
+            )
             .accessibilityElement(children: .contain)
             .accessibilityLabel(node.title ?? "Card")
 
@@ -451,10 +649,13 @@ public struct UiNodeView: View {
         }
     }
 
-    private func childView(_ child: UiNode) -> UiNodeView {
+    private func childView(_ child: UiNode, siblingIndex: Int = 0) -> UiNodeView {
         UiNodeView(
             node: child,
             depth: depth + 1,
+            siblingIndex: siblingIndex,
+            bundleVersionKey: bundleVersionKey,
+            thermalThrottled: thermalThrottled,
             accentColor: accentColor,
             renderedState: renderedState,
             appState: $appState,
@@ -817,6 +1018,11 @@ public struct UiNodeView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 10))
         }
+        .liquidMaterialize(
+            key: nodeMaterializationKey,
+            index: siblingIndex,
+            thermalThrottled: thermalThrottled
+        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel(node.title ?? "Data Table")
     }
@@ -828,8 +1034,8 @@ public struct UiNodeView: View {
                     .font(.headline)
                     .foregroundStyle(SelfwarePalette.textPrimary)
             }
-            ForEach(node.children) { child in
-                childView(child)
+            ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+                childView(child, siblingIndex: idx)
             }
             if let action = node.action, !action.isEmpty {
                 Button {
@@ -852,6 +1058,11 @@ public struct UiNodeView: View {
                 .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .liquidMaterialize(
+            key: nodeMaterializationKey,
+            index: siblingIndex,
+            thermalThrottled: thermalThrottled
+        )
     }
 
     private var textInputView: some View {

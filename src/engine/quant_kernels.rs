@@ -2370,6 +2370,615 @@ unsafe fn axpby_f32_neon(dst: &mut [f32], alpha: f32, src: &[f32], beta: f32) {
 }
 
 // ============================================================================
+// NEON-Vectorized Decode Glue (RMSNorm, SiLU/GEGLU FFN, ShortConv MACs)
+// ============================================================================
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_sq_f64_neon(x: &[f32]) -> f64 {
+    use std::arch::aarch64::*;
+    let n = x.len();
+    let ptr = x.as_ptr();
+    let mut acc0 = vdupq_n_f64(0.0);
+    let mut acc1 = vdupq_n_f64(0.0);
+    let mut acc2 = vdupq_n_f64(0.0);
+    let mut acc3 = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v0 = vld1q_f32(ptr.add(i));
+        let v1 = vld1q_f32(ptr.add(i + 4));
+        let d0 = vcvt_f64_f32(vget_low_f32(v0));
+        let d1 = vcvt_high_f64_f32(v0);
+        let d2 = vcvt_f64_f32(vget_low_f32(v1));
+        let d3 = vcvt_high_f64_f32(v1);
+        acc0 = vfmaq_f64(acc0, d0, d0);
+        acc1 = vfmaq_f64(acc1, d1, d1);
+        acc2 = vfmaq_f64(acc2, d2, d2);
+        acc3 = vfmaq_f64(acc3, d3, d3);
+        i += 8;
+    }
+    while i + 4 <= n {
+        let v0 = vld1q_f32(ptr.add(i));
+        let d0 = vcvt_f64_f32(vget_low_f32(v0));
+        let d1 = vcvt_high_f64_f32(v0);
+        acc0 = vfmaq_f64(acc0, d0, d0);
+        acc1 = vfmaq_f64(acc1, d1, d1);
+        i += 4;
+    }
+    let mut sum = vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
+    while i < n {
+        let v = f64::from(*ptr.add(i));
+        sum += v * v;
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn sum_sq_f64(x: &[f32]) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above.
+        return unsafe { sum_sq_f64_neon(x) };
+    }
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let chunks = x.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let v0 = f64::from(c[0]);
+        let v1 = f64::from(c[1]);
+        let v2 = f64::from(c[2]);
+        let v3 = f64::from(c[3]);
+        s0 += v0 * v0;
+        s1 += v1 * v1;
+        s2 += v2 * v2;
+        s3 += v3 * v3;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for &v in rem {
+        let vf = f64::from(v);
+        sum += vf * vf;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rms_norm_scale_into_neon(x: &[f32], weight: &[f32], inv_rms: f32, out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = x.len().min(weight.len()).min(out.len());
+    let xp = x.as_ptr();
+    let wp = weight.as_ptr();
+    let op = out.as_mut_ptr();
+    let v_inv = vdupq_n_f32(inv_rms);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x0 = vld1q_f32(xp.add(i));
+        let w0 = vld1q_f32(wp.add(i));
+        let x1 = vld1q_f32(xp.add(i + 4));
+        let w1 = vld1q_f32(wp.add(i + 4));
+        vst1q_f32(op.add(i), vmulq_f32(vmulq_f32(x0, v_inv), w0));
+        vst1q_f32(op.add(i + 4), vmulq_f32(vmulq_f32(x1, v_inv), w1));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let x0 = vld1q_f32(xp.add(i));
+        let w0 = vld1q_f32(wp.add(i));
+        vst1q_f32(op.add(i), vmulq_f32(vmulq_f32(x0, v_inv), w0));
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) = *xp.add(i) * inv_rms * *wp.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rms_norm_scale_inplace_neon(x: &mut [f32], weight: &[f32], inv_rms: f32) {
+    use std::arch::aarch64::*;
+    let n = x.len().min(weight.len());
+    let xp = x.as_mut_ptr();
+    let wp = weight.as_ptr();
+    let v_inv = vdupq_n_f32(inv_rms);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x0 = vld1q_f32(xp.add(i));
+        let w0 = vld1q_f32(wp.add(i));
+        let x1 = vld1q_f32(xp.add(i + 4));
+        let w1 = vld1q_f32(wp.add(i + 4));
+        vst1q_f32(xp.add(i), vmulq_f32(vmulq_f32(x0, v_inv), w0));
+        vst1q_f32(xp.add(i + 4), vmulq_f32(vmulq_f32(x1, v_inv), w1));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let x0 = vld1q_f32(xp.add(i));
+        let w0 = vld1q_f32(wp.add(i));
+        vst1q_f32(xp.add(i), vmulq_f32(vmulq_f32(x0, v_inv), w0));
+        i += 4;
+    }
+    while i < n {
+        let p = xp.add(i);
+        *p = *p * inv_rms * *wp.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rms_norm_unweighted_scale_into_neon(x: &[f32], inv_rms: f32, out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = x.len().min(out.len());
+    let xp = x.as_ptr();
+    let op = out.as_mut_ptr();
+    let v_inv = vdupq_n_f32(inv_rms);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        vst1q_f32(op.add(i), vmulq_f32(vld1q_f32(xp.add(i)), v_inv));
+        vst1q_f32(op.add(i + 4), vmulq_f32(vld1q_f32(xp.add(i + 4)), v_inv));
+        i += 8;
+    }
+    while i + 4 <= n {
+        vst1q_f32(op.add(i), vmulq_f32(vld1q_f32(xp.add(i)), v_inv));
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) = *xp.add(i) * inv_rms;
+        i += 1;
+    }
+}
+
+/// Compute `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]` using FP64
+/// variance accumulation and ARM64 NEON vectorization when available.
+#[inline]
+pub fn rms_norm_into(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    if x.is_empty() {
+        return;
+    }
+    let sum_sq = sum_sq_f64(x);
+    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above.
+        unsafe {
+            rms_norm_scale_into_neon(x, weight, inv_rms, out);
+        }
+        return;
+    }
+    for ((dst, &val), &w) in out.iter_mut().zip(x.iter()).zip(weight.iter()) {
+        *dst = val * inv_rms * w;
+    }
+}
+
+/// Compute `x[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]` in-place using
+/// FP64 variance accumulation and ARM64 NEON vectorization when available.
+#[inline]
+pub fn rms_norm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
+    if x.is_empty() {
+        return;
+    }
+    let sum_sq = sum_sq_f64(x);
+    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above.
+        unsafe {
+            rms_norm_scale_inplace_neon(x, weight, inv_rms);
+        }
+        return;
+    }
+    for (val, &w) in x.iter_mut().zip(weight.iter()) {
+        *val = *val * inv_rms * w;
+    }
+}
+
+/// Compute unweighted RMSNorm `out[i] = x[i] * rsqrt(mean(x^2) + eps)` using
+/// FP64 variance accumulation and ARM64 NEON vectorization when available.
+#[inline]
+pub fn rms_norm_unweighted_into(x: &[f32], eps: f32, out: &mut [f32]) {
+    if x.is_empty() {
+        return;
+    }
+    let sum_sq = sum_sq_f64(x);
+    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above.
+        unsafe {
+            rms_norm_unweighted_scale_into_neon(x, inv_rms, out);
+        }
+        return;
+    }
+    for (dst, &val) in out.iter_mut().zip(x.iter()) {
+        *dst = val * inv_rms;
+    }
+}
+
+/// Compute unweighted RMSNorm `x[i] *= rsqrt(mean(x^2) + eps)` in-place using
+/// FP64 variance accumulation and ARM64 NEON vectorization when available.
+#[inline]
+pub fn rms_norm_unweighted_inplace(x: &mut [f32], eps: f32) {
+    if x.is_empty() {
+        return;
+    }
+    let sum_sq = sum_sq_f64(x);
+    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above.
+        unsafe {
+            scale_f32_neon(x, inv_rms);
+        }
+        return;
+    }
+    for val in x.iter_mut() {
+        *val *= inv_rms;
+    }
+}
+
+/// Fast 4-wide NEON IEEE-754 `exp(z)` via Cody-Waite range reduction
+/// (`z = n*ln(2) + r`, `|r| <= ln(2)/2`) and degree-6 Horner polynomial
+/// (`<= 2 ULP` across normal `f32` range, clamped safely to `[-87.33654, 87.33654]`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn neon_exp_f32x4(z: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let zc = vminnmq_f32(
+        vmaxnmq_f32(z, vdupq_n_f32(-87.336_54)),
+        vdupq_n_f32(87.336_54),
+    );
+    let n_f = vrndnq_f32(vmulq_f32(zc, vdupq_n_f32(std::f32::consts::LOG2_E)));
+    let n_i = vcvtq_s32_f32(n_f);
+    // Exact binary float ln(2) split: LN2_HI = 0x3f317200 = 0.693145751953125
+    let r = vfmsq_f32(
+        vfmsq_f32(zc, n_f, vdupq_n_f32(0.693_145_75)),
+        n_f,
+        vdupq_n_f32(1.428_606_8e-6),
+    );
+    let mut p = vfmaq_f32(vdupq_n_f32(1.0 / 120.0), r, vdupq_n_f32(1.0 / 720.0));
+    p = vfmaq_f32(vdupq_n_f32(1.0 / 24.0), r, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0 / 6.0), r, p);
+    p = vfmaq_f32(vdupq_n_f32(0.5), r, p);
+    let one = vdupq_n_f32(1.0);
+    p = vfmaq_f32(one, r, p);
+    p = vfmaq_f32(one, r, p);
+    let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n_i, vdupq_n_s32(127))));
+    vmulq_f32(p, pow2n)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn silu_mul_inplace_neon(gate: &mut [f32], up: &[f32]) {
+    use std::arch::aarch64::*;
+    let n = gate.len().min(up.len());
+    let gp = gate.as_mut_ptr();
+    let up_p = up.as_ptr();
+    let one = vdupq_n_f32(1.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let g0 = vld1q_f32(gp.add(i));
+        let u0 = vld1q_f32(up_p.add(i));
+        let g1 = vld1q_f32(gp.add(i + 4));
+        let u1 = vld1q_f32(up_p.add(i + 4));
+        let e0 = neon_exp_f32x4(vnegq_f32(g0));
+        let e1 = neon_exp_f32x4(vnegq_f32(g1));
+        let s0 = vdivq_f32(g0, vaddq_f32(one, e0));
+        let s1 = vdivq_f32(g1, vaddq_f32(one, e1));
+        vst1q_f32(gp.add(i), vmulq_f32(s0, u0));
+        vst1q_f32(gp.add(i + 4), vmulq_f32(s1, u1));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let g0 = vld1q_f32(gp.add(i));
+        let u0 = vld1q_f32(up_p.add(i));
+        let e0 = neon_exp_f32x4(vnegq_f32(g0));
+        let s0 = vdivq_f32(g0, vaddq_f32(one, e0));
+        vst1q_f32(gp.add(i), vmulq_f32(s0, u0));
+        i += 4;
+    }
+    while i < n {
+        let g = *gp.add(i);
+        *gp.add(i) = (g / (1.0 + (-g).exp())) * *up_p.add(i);
+        i += 1;
+    }
+}
+
+/// Fused SwiGLU activation `gate[i] = silu(gate[i]) * up[i]` accelerated with
+/// 8-wide ARM64 NEON vector `exp` when available.
+#[inline]
+pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above.
+        unsafe {
+            silu_mul_inplace_neon(gate, up);
+        }
+        return;
+    }
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        *g = (*g / (1.0 + (-*g).exp())) * u;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn geglu_tanh_mul_inplace_neon(gate: &mut [f32], up: &[f32]) {
+    use std::arch::aarch64::*;
+    const NEG_TWO_SQRT_2_OVER_PI: f32 = -2.0 * 0.797_884_6;
+    const GELU_COEF_A: f32 = 0.044_715;
+    let n = gate.len().min(up.len());
+    let gp = gate.as_mut_ptr();
+    let up_p = up.as_ptr();
+    let one = vdupq_n_f32(1.0);
+    let k_neg2_s2pi = vdupq_n_f32(NEG_TWO_SQRT_2_OVER_PI);
+    let k_a = vdupq_n_f32(GELU_COEF_A);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let g0 = vld1q_f32(gp.add(i));
+        let u0 = vld1q_f32(up_p.add(i));
+        let g1 = vld1q_f32(gp.add(i + 4));
+        let u1 = vld1q_f32(up_p.add(i + 4));
+        // Exact algebraic identity: 0.5 * (1 + tanh(y)) == 1 / (1 + exp(-2 * y))
+        let z0 = vmulq_f32(
+            vmulq_f32(k_neg2_s2pi, g0),
+            vfmaq_f32(one, k_a, vmulq_f32(g0, g0)),
+        );
+        let z1 = vmulq_f32(
+            vmulq_f32(k_neg2_s2pi, g1),
+            vfmaq_f32(one, k_a, vmulq_f32(g1, g1)),
+        );
+        let s0 = vdivq_f32(g0, vaddq_f32(one, neon_exp_f32x4(z0)));
+        let s1 = vdivq_f32(g1, vaddq_f32(one, neon_exp_f32x4(z1)));
+        vst1q_f32(gp.add(i), vmulq_f32(s0, u0));
+        vst1q_f32(gp.add(i + 4), vmulq_f32(s1, u1));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let g0 = vld1q_f32(gp.add(i));
+        let u0 = vld1q_f32(up_p.add(i));
+        let z0 = vmulq_f32(
+            vmulq_f32(k_neg2_s2pi, g0),
+            vfmaq_f32(one, k_a, vmulq_f32(g0, g0)),
+        );
+        let s0 = vdivq_f32(g0, vaddq_f32(one, neon_exp_f32x4(z0)));
+        vst1q_f32(gp.add(i), vmulq_f32(s0, u0));
+        i += 4;
+    }
+    while i < n {
+        let x = *gp.add(i);
+        let y = 0.797_884_6 * x * (1.0 + GELU_COEF_A * x * x);
+        *gp.add(i) = 0.5 * x * (1.0 + y.tanh()) * *up_p.add(i);
+        i += 1;
+    }
+}
+
+/// Fused Gemma 3 GEGLU activation `gate[i] = gelu_tanh(gate[i]) * up[i]`
+/// accelerated with 8-wide ARM64 NEON vector `exp` (`0.5*(1+tanh(y)) == 1/(1+exp(-2y))`).
+#[inline]
+pub fn geglu_tanh_mul_inplace(gate: &mut [f32], up: &[f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above.
+        unsafe {
+            geglu_tanh_mul_inplace_neon(gate, up);
+        }
+        return;
+    }
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    const GELU_COEF_A: f32 = 0.044_715;
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        let x = *g;
+        let gelu = 0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh());
+        *g = gelu * u;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_mul_into_neon(a: &[f32], b: &[f32], out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len()).min(out.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        vst1q_f32(
+            op.add(i),
+            vmulq_f32(vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i))),
+        );
+        vst1q_f32(
+            op.add(i + 4),
+            vmulq_f32(vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4))),
+        );
+        i += 8;
+    }
+    while i + 4 <= n {
+        vst1q_f32(
+            op.add(i),
+            vmulq_f32(vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i))),
+        );
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) = *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+}
+
+/// Elementwise product `out[i] = a[i] * b[i]` with 8-wide ARM64 NEON acceleration.
+#[inline]
+pub fn vec_mul_into(a: &[f32], b: &[f32], out: &mut [f32]) {
+    let n = a.len().min(b.len()).min(out.len());
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above; bounds checked by `n`.
+        unsafe {
+            vec_mul_into_neon(a, b, out);
+        }
+        return;
+    }
+    for ((dst, &av), &bv) in out[..n].iter_mut().zip(&a[..n]).zip(&b[..n]) {
+        *dst = av * bv;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_fma_inplace_neon(acc: &mut [f32], a: &[f32], b: &[f32]) {
+    use std::arch::aarch64::*;
+    let n = acc.len().min(a.len()).min(b.len());
+    let cp = acc.as_mut_ptr();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let c0 = vld1q_f32(cp.add(i));
+        let a0 = vld1q_f32(ap.add(i));
+        let b0 = vld1q_f32(bp.add(i));
+        let c1 = vld1q_f32(cp.add(i + 4));
+        let a1 = vld1q_f32(ap.add(i + 4));
+        let b1 = vld1q_f32(bp.add(i + 4));
+        vst1q_f32(cp.add(i), vfmaq_f32(c0, a0, b0));
+        vst1q_f32(cp.add(i + 4), vfmaq_f32(c1, a1, b1));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let c0 = vld1q_f32(cp.add(i));
+        let a0 = vld1q_f32(ap.add(i));
+        let b0 = vld1q_f32(bp.add(i));
+        vst1q_f32(cp.add(i), vfmaq_f32(c0, a0, b0));
+        i += 4;
+    }
+    while i < n {
+        let p = cp.add(i);
+        *p = (*ap.add(i)).mul_add(*bp.add(i), *p);
+        i += 1;
+    }
+}
+
+/// Elementwise fused multiply-accumulate `acc[i] += a[i] * b[i]` with 8-wide
+/// ARM64 NEON `vfmaq_f32` acceleration (used for ShortConv causal tap MACs).
+#[inline]
+pub fn vec_fma_inplace(acc: &mut [f32], a: &[f32], b: &[f32]) {
+    let n = acc.len().min(a.len()).min(b.len());
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above; bounds checked by `n`.
+        unsafe {
+            vec_fma_inplace_neon(acc, a, b);
+        }
+        return;
+    }
+    for ((dst, &av), &bv) in acc[..n].iter_mut().zip(&a[..n]).zip(&b[..n]) {
+        *dst = av.mul_add(bv, *dst);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_mul_inplace_neon(dst: &mut [f32], scale: &[f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len().min(scale.len());
+    let dp = dst.as_mut_ptr();
+    let sp = scale.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        vst1q_f32(
+            dp.add(i),
+            vmulq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i))),
+        );
+        vst1q_f32(
+            dp.add(i + 4),
+            vmulq_f32(vld1q_f32(dp.add(i + 4)), vld1q_f32(sp.add(i + 4))),
+        );
+        i += 8;
+    }
+    while i + 4 <= n {
+        vst1q_f32(
+            dp.add(i),
+            vmulq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i))),
+        );
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) *= *sp.add(i);
+        i += 1;
+    }
+}
+
+/// Elementwise in-place multiply `dst[i] *= scale[i]` with 8-wide ARM64 NEON acceleration.
+#[inline]
+pub fn vec_mul_inplace(dst: &mut [f32], scale: &[f32]) {
+    let n = dst.len().min(scale.len());
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above; bounds checked by `n`.
+        unsafe {
+            vec_mul_inplace_neon(dst, scale);
+        }
+        return;
+    }
+    for (d, &s) in dst[..n].iter_mut().zip(&scale[..n]) {
+        *d *= s;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_add_inplace_neon(dst: &mut [f32], delta: &[f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len().min(delta.len());
+    let dp = dst.as_mut_ptr();
+    let sp = delta.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        vst1q_f32(
+            dp.add(i),
+            vaddq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i))),
+        );
+        vst1q_f32(
+            dp.add(i + 4),
+            vaddq_f32(vld1q_f32(dp.add(i + 4)), vld1q_f32(sp.add(i + 4))),
+        );
+        i += 8;
+    }
+    while i + 4 <= n {
+        vst1q_f32(
+            dp.add(i),
+            vaddq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i))),
+        );
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) += *sp.add(i);
+        i += 1;
+    }
+}
+
+/// Elementwise in-place residual addition `dst[i] += delta[i]` with 8-wide ARM64 NEON acceleration.
+#[inline]
+pub fn vec_add_inplace(dst: &mut [f32], delta: &[f32]) {
+    let n = dst.len().min(delta.len());
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON runtime feature detected above; bounds checked by `n`.
+        unsafe {
+            vec_add_inplace_neon(dst, delta);
+        }
+        return;
+    }
+    for (d, &s) in dst[..n].iter_mut().zip(&delta[..n]) {
+        *d += s;
+    }
+}
+
+// ============================================================================
 // PrismML Sylvester Walsh-Hadamard Transform & Strata Rotated KV Quantization
 // Supports arbitrary widths divisible by block_size (including Bonsai 27B's
 // 5120, 6144, and 17408 — lifting RustingStrata's 6144 != 5120 restriction).
@@ -2543,6 +3152,7 @@ fn is_known_arm_little_core(implementer: u32, part: u32) -> bool {
                 | 0xd05 // Cortex-A55
                 | 0xd46 // Cortex-A510
                 | 0xd80 // Cortex-A520
+                | 0xd8a // Cortex-C1-Nano
         )
 }
 
@@ -2566,17 +3176,26 @@ fn is_known_mobile_big_core(implementer: u32, part: u32) -> bool {
                 | 0xd81 // Cortex-A720
                 | 0xd82 // Cortex-X4
                 | 0xd84 // Cortex-X925 / Neoverse V3
-                | 0xd85 // Cortex-X925
-                | 0xd87 // Cortex-A725
+                | 0xd85 // Cortex-X925 (Dimensity 9400+ / Galaxy Tab S11)
+                | 0xd87 // Cortex-A725 (Tensor G5 / Pixel 10 Pro)
+                | 0xd8b // Cortex-C1-Pro (Tensor G6 / Dimensity 9500 All-Big-Core)
+                | 0xd8c // Cortex-C1-Ultra (Tensor G6 / Dimensity 9500 All-Big-Core)
+                | 0xd90 // Cortex-C1-Premium (MediaTek Dimensity 9500 MT6993 / Galaxy Tab S12 Plus)
         ),
         QUALCOMM_CPU_IMPLEMENTER => matches!(
             part,
-            0x001 // Qualcomm Oryon (Snapdragon 8 Elite)
+            0x001 // Qualcomm Oryon (Snapdragon 8 Elite / Galaxy S25)
+                | 0x002 // Qualcomm Oryon v3 (Snapdragon 8 Elite Gen 5 / Galaxy S26 SM8850)
                 | 0x802 // Kryo 385 Gold
                 | 0x804 // Kryo 485 Gold
         ),
         _ => false,
     }
+}
+
+#[inline]
+fn is_tensor_g6_arm_c1_core(implementer: u32, part: u32) -> bool {
+    implementer == ARM_CPU_IMPLEMENTER && matches!(part, 0xd8b | 0xd8c)
 }
 
 #[inline]
@@ -2745,6 +3364,36 @@ fn parse_android_pcore_count_with_parsed_parts(
         // Uniform All-Little SoC (e.g. 4x Cortex-A55): fall back cleanly to
         // capacity/frequency filtering across all cores.
         return parse_android_pcore_count(cpu_capacities, thermal);
+    }
+
+    // 3-cluster Tensor G6 (`0x41` / `0xd8b` + `0xd8c`, e.g. Pixel 11 Pro 7-core
+    // `1x 4.11 GHz + 4x 3.38 GHz + 2x 2.65 GHz`): the 2 slowest cores sit at
+    // ~64.5% of max clock (above the generic 60% threshold) and may share part
+    // ID `0xd8b` with the 4 performance cores. Exclude the slowest cluster ONLY
+    // on Tensor G6 (NOT on 8-core All-Big-Core MediaTek Dimensity 9500 MT6993
+    // which includes `0xd90` C1-Premium + 4x `0xd8b` C1-Pro big cores).
+    let has_dimensity_9500_c1_premium = parts_by_cpu
+        .values()
+        .any(|&(imp, part)| imp == ARM_CPU_IMPLEMENTER && part == 0xd90);
+    let has_tensor_g6_c1 = !has_dimensity_9500_c1_premium
+        && non_little_caps.iter().any(|&(cpu_id, _)| {
+            parts_by_cpu
+                .get(&cpu_id)
+                .is_some_and(|&(imp, part)| is_tensor_g6_arm_c1_core(imp, part))
+        });
+    if has_tensor_g6_c1 {
+        let mut distinct_caps: Vec<u32> = non_little_caps.iter().map(|&(_, cap)| cap).collect();
+        distinct_caps.sort_unstable();
+        distinct_caps.dedup();
+        if distinct_caps.len() >= 3 {
+            let min_cap = distinct_caps[0];
+            non_little_caps.retain(|&(_, cap)| cap > min_cap);
+            all_remaining_known_big = non_little_caps.iter().all(|&(cpu_id, _)| {
+                parts_by_cpu
+                    .get(&cpu_id)
+                    .is_some_and(|&(imp, part)| is_known_mobile_big_core(imp, part))
+            });
+        }
     }
 
     if all_remaining_known_big {
@@ -3812,5 +4461,371 @@ mod tests {
             parse_proc_cpuinfo_parts(compact_cpuinfo),
             vec![(0, 0x41, 0xd03), (1, 0x41, 0xd87), (2, 0x51, 0x804)]
         );
+    }
+
+    #[test]
+    fn android_browserstack_fleet_s26_tab_s11_pixel10_pixel11_detection() {
+        use crate::engine::hardware_probe::MobileThermalLevel;
+
+        // 1. Samsung Galaxy S26 (SM8850 / Snapdragon 8 Elite Gen 5 / Oryon v3):
+        //    6x Qualcomm Oryon v3 Perf (0x51/0x002, 3.63 GHz) + 2x Oryon v3 Prime (0x51/0x002, 4.61 GHz)
+        //    — ALL 8 CORES ARE BIG ORYON CORES!
+        let s26_freqs = [
+            (0usize, 3_628_800u32),
+            (1, 3_628_800),
+            (2, 3_628_800),
+            (3, 3_628_800),
+            (4, 3_628_800),
+            (5, 3_628_800),
+            (6, 4_608_000),
+            (7, 4_608_000),
+        ];
+        let s26_parts: Vec<(usize, u32, u32)> = (0..8).map(|id| (id, 0x51u32, 0x002u32)).collect();
+        let s26_cpuinfo = format_arm_proc_cpuinfo(
+            &s26_parts,
+            Some("Hardware\t: Qualcomm Technologies, Inc SM8850"),
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &s26_freqs,
+                Some(&s26_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &s26_freqs,
+                Some(&s26_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            4
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &s26_freqs,
+                Some(&s26_cpuinfo),
+                MobileThermalLevel::Critical,
+            ),
+            1
+        );
+
+        // 2. Samsung Galaxy Tab S11 (MT6991 / MediaTek Dimensity 9400+):
+        //    4x Cortex-A720 (0xd81, 2.40 GHz) + 3x Cortex-X4 (0xd82, 3.30 GHz)
+        //    + 1x Cortex-X925 (0xd85, 3.73 GHz) — ALL 8 CORES ARE BIG CORES!
+        let tab_s11_freqs = [
+            (0usize, 2_400_000u32),
+            (1, 2_400_000),
+            (2, 2_400_000),
+            (3, 2_400_000),
+            (4, 3_300_000),
+            (5, 3_300_000),
+            (6, 3_300_000),
+            (7, 3_730_000),
+        ];
+        let tab_s11_parts = [
+            (0usize, 0x41u32, 0xd81u32),
+            (1, 0x41, 0xd81),
+            (2, 0x41, 0xd81),
+            (3, 0x41, 0xd81),
+            (4, 0x41, 0xd82),
+            (5, 0x41, 0xd82),
+            (6, 0x41, 0xd82),
+            (7, 0x41, 0xd85),
+        ];
+        let tab_s11_cpuinfo = format_arm_proc_cpuinfo(&tab_s11_parts, Some("Hardware\t: MT6991"));
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s11_freqs,
+                Some(&tab_s11_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            8
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s11_freqs,
+                Some(&tab_s11_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            4
+        );
+
+        // 3. Google Pixel 10 Pro (Tensor G5):
+        //    2x Cortex-A520 (0xd80, 2.25 GHz) + 5x Cortex-A725 (0xd87, 3.05 GHz)
+        //    + 1x Cortex-X4 (0xd82, 3.78 GHz) -> 6 P-cores (excludes 2x A520).
+        let pixel10_freqs = [
+            (0usize, 2_250_000u32),
+            (1, 2_250_000),
+            (2, 3_050_000),
+            (3, 3_050_000),
+            (4, 3_050_000),
+            (5, 3_050_000),
+            (6, 3_050_000),
+            (7, 3_780_000),
+        ];
+        let pixel10_parts = [
+            (0usize, 0x41u32, 0xd80u32),
+            (1, 0x41, 0xd80),
+            (2, 0x41, 0xd87),
+            (3, 0x41, 0xd87),
+            (4, 0x41, 0xd87),
+            (5, 0x41, 0xd87),
+            (6, 0x41, 0xd87),
+            (7, 0x41, 0xd82),
+        ];
+        let pixel10_cpuinfo =
+            format_arm_proc_cpuinfo(&pixel10_parts, Some("Hardware\t: Tensor G5"));
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel10_freqs,
+                Some(&pixel10_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            6
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel10_freqs,
+                Some(&pixel10_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            3
+        );
+
+        // 4. Google Pixel 11 Pro (Tensor G6):
+        //    1x 4.11 GHz (0xd8c) + 4x 3.38 GHz (0xd8b) + 2x 2.65 GHz (0xd8b small cluster at 64.5% of max).
+        //    Must exclude the slowest cluster on 3-cluster Tensor G6: 1 + 4 = 5 P-cores (NOT 6 or 7).
+        let pixel11_freqs = [
+            (0usize, 2_650_000u32),
+            (1, 2_650_000),
+            (2, 3_380_000),
+            (3, 3_380_000),
+            (4, 3_380_000),
+            (5, 3_380_000),
+            (6, 4_110_000),
+        ];
+        let pixel11_parts_shared = [
+            (0usize, 0x41u32, 0xd8bu32),
+            (1, 0x41, 0xd8b),
+            (2, 0x41, 0xd8b),
+            (3, 0x41, 0xd8b),
+            (4, 0x41, 0xd8b),
+            (5, 0x41, 0xd8b),
+            (6, 0x41, 0xd8c),
+        ];
+        let pixel11_cpuinfo =
+            format_arm_proc_cpuinfo(&pixel11_parts_shared, Some("Hardware\t: Tensor G6"));
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel11_freqs,
+                Some(&pixel11_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            5
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel11_freqs,
+                Some(&pixel11_cpuinfo),
+                MobileThermalLevel::Fair,
+            ),
+            5
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel11_freqs,
+                Some(&pixel11_cpuinfo),
+                MobileThermalLevel::Serious,
+            ),
+            2
+        );
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel11_freqs,
+                Some(&pixel11_cpuinfo),
+                MobileThermalLevel::Critical,
+            ),
+            1
+        );
+
+        // Also verify C1-Nano (0xd8a) + C1-Pro (0xd8b) + C1-Ultra (0xd8c) reporting yields 5 P-cores.
+        let pixel11_parts_nano = [
+            (0usize, 0x41u32, 0xd8au32),
+            (1, 0x41, 0xd8a),
+            (2, 0x41, 0xd8b),
+            (3, 0x41, 0xd8b),
+            (4, 0x41, 0xd8b),
+            (5, 0x41, 0xd8b),
+            (6, 0x41, 0xd8c),
+        ];
+        let pixel11_nano_cpuinfo =
+            format_arm_proc_cpuinfo(&pixel11_parts_nano, Some("Hardware\t: Tensor G6"));
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &pixel11_freqs,
+                Some(&pixel11_nano_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            5
+        );
+
+        // 5. Samsung Galaxy Tab S12 Plus (MediaTek Dimensity 9500 MT6993, 8-core All-Big-Core):
+        //    4x C1-Pro (0xd8b @ 2.40 GHz) + 3x C1-Premium (0xd90 @ 3.50 GHz) + 1x C1-Ultra (0xd8c @ 4.21 GHz).
+        //    All 8 cores are big cores (no Little cores) -> must yield 8 on Nominal, NOT drop the 4x 0xd8b cores!
+        let tab_s12_freqs = [
+            (0usize, 2_400_000u32),
+            (1, 2_400_000),
+            (2, 2_400_000),
+            (3, 2_400_000),
+            (4, 3_500_000),
+            (5, 3_500_000),
+            (6, 3_500_000),
+            (7, 4_210_000),
+        ];
+        let tab_s12_parts = [
+            (0usize, 0x41u32, 0xd8bu32),
+            (1, 0x41, 0xd8b),
+            (2, 0x41, 0xd8b),
+            (3, 0x41, 0xd8b),
+            (4, 0x41, 0xd90),
+            (5, 0x41, 0xd90),
+            (6, 0x41, 0xd90),
+            (7, 0x41, 0xd8c),
+        ];
+        let tab_s12_cpuinfo = format_arm_proc_cpuinfo(&tab_s12_parts, Some("Hardware\t: MT6993"));
+        assert_eq!(
+            parse_android_pcore_count_with_cpu_parts(
+                &tab_s12_freqs,
+                Some(&tab_s12_cpuinfo),
+                MobileThermalLevel::Nominal,
+            ),
+            8
+        );
+    }
+
+    #[test]
+    fn neon_decode_glue_matches_scalar_reference() {
+        let mut rng = Rng::new(0x5110_6E10);
+        for &n in &[0usize, 1, 3, 4, 7, 8, 15, 64, 129, 640, 2048] {
+            let x: Vec<f32> = (0..n).map(|_| rng.next_f32(-6.0, 6.0)).collect();
+            let w: Vec<f32> = (0..n).map(|_| rng.next_f32(0.5, 2.0)).collect();
+            let up: Vec<f32> = (0..n).map(|_| rng.next_f32(-3.0, 3.0)).collect();
+            let eps = 1e-5f32;
+
+            // 1. RMSNorm into & inplace
+            let mut sum_sq = 0.0f64;
+            for &v in &x {
+                sum_sq += f64::from(v) * f64::from(v);
+            }
+            let inv_rms = if n == 0 {
+                0.0
+            } else {
+                (1.0 / (sum_sq / (n as f64) + f64::from(eps)).sqrt()) as f32
+            };
+            let ref_norm: Vec<f32> = x.iter().zip(&w).map(|(&v, &wv)| v * inv_rms * wv).collect();
+            let mut out_norm = vec![0.0f32; n];
+            rms_norm_into(&x, &w, eps, &mut out_norm);
+            let mut in_norm = x.clone();
+            rms_norm_inplace(&mut in_norm, &w, eps);
+            for i in 0..n {
+                assert!(
+                    (out_norm[i] - ref_norm[i]).abs() <= 1e-6,
+                    "rms_norm_into mismatch n={n} i={i}: got={} want={}",
+                    out_norm[i],
+                    ref_norm[i]
+                );
+                assert!(
+                    (in_norm[i] - ref_norm[i]).abs() <= 1e-6,
+                    "rms_norm_inplace mismatch n={n} i={i}: got={} want={}",
+                    in_norm[i],
+                    ref_norm[i]
+                );
+            }
+
+            // Unweighted RMSNorm
+            let ref_unw: Vec<f32> = x.iter().map(|&v| v * inv_rms).collect();
+            let mut out_unw = vec![0.0f32; n];
+            rms_norm_unweighted_into(&x, eps, &mut out_unw);
+            let mut in_unw = x.clone();
+            rms_norm_unweighted_inplace(&mut in_unw, eps);
+            for i in 0..n {
+                assert!((out_unw[i] - ref_unw[i]).abs() <= 1e-6);
+                assert!((in_unw[i] - ref_unw[i]).abs() <= 1e-6);
+            }
+
+            // 2. SiLU * up
+            let ref_silu: Vec<f32> = x
+                .iter()
+                .zip(&up)
+                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                .collect();
+            let mut got_silu = x.clone();
+            silu_mul_inplace(&mut got_silu, &up);
+            for i in 0..n {
+                let tol = ref_silu[i].abs() * 2e-6 + 1e-6;
+                assert!(
+                    (got_silu[i] - ref_silu[i]).abs() <= tol,
+                    "silu_mul_inplace mismatch n={n} i={i}: got={} want={}",
+                    got_silu[i],
+                    ref_silu[i]
+                );
+            }
+
+            // 3. GEGLU tanh * up
+            let ref_geglu: Vec<f32> = x
+                .iter()
+                .zip(&up)
+                .map(|(&g, &u)| {
+                    let y = 0.797_884_6 * g * (1.0 + 0.044_715 * g * g);
+                    0.5 * g * (1.0 + y.tanh()) * u
+                })
+                .collect();
+            let mut got_geglu = x.clone();
+            geglu_tanh_mul_inplace(&mut got_geglu, &up);
+            for i in 0..n {
+                let tol = ref_geglu[i].abs() * 5e-6 + 2e-6;
+                assert!(
+                    (got_geglu[i] - ref_geglu[i]).abs() <= tol,
+                    "geglu_tanh_mul_inplace mismatch n={n} i={i}: got={} want={}",
+                    got_geglu[i],
+                    ref_geglu[i]
+                );
+            }
+
+            // 4. ShortConv elementwise mul / fma / add
+            let mut mul_out = vec![0.0f32; n];
+            vec_mul_into(&x, &w, &mut mul_out);
+            let mut fma_acc = mul_out.clone();
+            vec_fma_inplace(&mut fma_acc, &up, &w);
+            let mut mul_in = fma_acc.clone();
+            vec_mul_inplace(&mut mul_in, &x);
+            let mut add_in = mul_in.clone();
+            vec_add_inplace(&mut add_in, &up);
+            for i in 0..n {
+                let m = x[i] * w[i];
+                let f = up[i].mul_add(w[i], m);
+                let mi = f * x[i];
+                let ai = mi + up[i];
+                assert_eq!(mul_out[i].to_bits(), m.to_bits());
+                assert_eq!(fma_acc[i].to_bits(), f.to_bits());
+                assert_eq!(mul_in[i].to_bits(), mi.to_bits());
+                assert_eq!(add_in[i].to_bits(), ai.to_bits());
+            }
+        }
+
+        // Extreme range check for silu_mul_inplace & geglu_tanh_mul_inplace (no NaN/Inf).
+        let mut ext_silu = vec![-120.0f32, -88.0, -10.0, 0.0, 10.0, 88.0, 120.0, -0.0];
+        let ones = vec![1.0f32; ext_silu.len()];
+        silu_mul_inplace(&mut ext_silu, &ones);
+        assert!(ext_silu.iter().all(|v| v.is_finite()));
+        assert!(ext_silu[0].abs() < 1e-30);
+        assert!((ext_silu[6] - 120.0).abs() < 1e-5);
+
+        let mut ext_geglu = vec![-120.0f32, -10.0, -1.0, 0.0, 1.0, 10.0, 120.0, -0.0];
+        geglu_tanh_mul_inplace(&mut ext_geglu, &ones);
+        assert!(ext_geglu.iter().all(|v| v.is_finite()));
+        assert!(ext_geglu[0].abs() < 1e-30);
+        assert!((ext_geglu[6] - 120.0).abs() < 1e-5);
     }
 }

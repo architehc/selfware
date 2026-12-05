@@ -312,7 +312,10 @@ data class LoadedModelsReport(
     val error: String? = null
 ) {
     val isNeuralLiveReady: Boolean
-        get() = routerReady && builderReady
+        get() = (routerReady && builderReady) ||
+            (ok && builderReady &&
+                memoryMode.equals("single_resident_swap", ignoreCase = true) &&
+                verifiedModels.any { it.sha256Verified })
 
     /** Alias for `memoryMode` reflecting Rust's `residency_policy` (`dual_resident`, `single_resident_swap`, etc.). */
     val residency: String
@@ -334,6 +337,8 @@ data class VoiceCommandResult(
     val renderedState: RenderedAppState? = null,
     val privacyLedger: PrivacyLedger? = null,
     val timingsMs: Map<String, Double> = emptyMap(),
+    val reusedPrefixTokens: Int = 0,
+    val generatedTokens: Int = 0,
     val error: String? = null
 )
 
@@ -813,6 +818,9 @@ object SelfwareJsonParser {
         val ledger = (obj.optJSONObject("privacy_ledger") ?: obj.optJSONObject("privacyLedger") ?: obj.optJSONObject("ledger"))
             ?.let { parsePrivacyLedgerObject(obj, it) }
 
+        val routerTelemetry = obj.optJSONObject("router_telemetry")
+        val builderTelemetry = obj.optJSONObject("builder_telemetry")
+
         val timings = mutableMapOf<String, Double>()
         (obj.optJSONObject("timings_ms") ?: obj.optJSONObject("timingsMs"))?.let { tObj ->
             val keys = tObj.keys()
@@ -823,14 +831,31 @@ object SelfwareJsonParser {
             }
         }
         if (timings.isEmpty()) {
-            val routeMs = extractTelemetryElapsedMs(obj.optJSONObject("router_telemetry"))
-            val buildMs = extractTelemetryElapsedMs(obj.optJSONObject("builder_telemetry"))
+            val routeMs = extractTelemetryElapsedMs(routerTelemetry)
+            val buildMs = extractTelemetryElapsedMs(builderTelemetry)
             if (routeMs != null) timings["route_ms"] = routeMs
             if (buildMs != null) timings["build_ms"] = buildMs
+            builderTelemetry?.firstNullableDouble("prefill_ms", "prefillMs")?.let { timings["prefill_ms"] = it }
+            builderTelemetry?.firstNullableDouble("decode_ms", "decodeMs")?.let { timings["decode_ms"] = it }
+            builderTelemetry?.firstNullableDouble("decode_tps", "decodeTps")?.takeIf { it > 0.0 }?.let { timings["decode_tps"] = it }
             if (routeMs != null || buildMs != null) {
                 timings["total_ms"] = (routeMs ?: 0.0) + (buildMs ?: 0.0)
             }
         }
+
+        val telemetryReused =
+            (routerTelemetry?.firstInt("reused_prefix_tokens", "reusedPrefixTokens", defaultValue = 0) ?: 0) +
+            (builderTelemetry?.firstInt("reused_prefix_tokens", "reusedPrefixTokens", defaultValue = 0) ?: 0)
+        val reusedPrefixTokens = (
+            obj.firstNullableInt("reused_prefix_tokens", "reusedPrefixTokens") ?: telemetryReused
+        ).coerceAtLeast(0)
+
+        val telemetryGenerated =
+            (routerTelemetry?.firstInt("generated_tokens", "generatedTokens", defaultValue = 0) ?: 0) +
+            (builderTelemetry?.firstInt("generated_tokens", "generatedTokens", defaultValue = 0) ?: 0)
+        val generatedTokens = (
+            obj.firstNullableInt("generated_tokens", "generatedTokens") ?: telemetryGenerated
+        ).coerceAtLeast(0)
 
         return VoiceCommandResult(
             ok = obj.optBoolean("ok", false),
@@ -842,6 +867,8 @@ object SelfwareJsonParser {
             renderedState = renderedState,
             privacyLedger = ledger,
             timingsMs = timings,
+            reusedPrefixTokens = reusedPrefixTokens,
+            generatedTokens = generatedTokens,
             error = obj.firstNonBlankString("error")
         )
     }

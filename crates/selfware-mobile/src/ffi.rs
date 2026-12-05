@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use crate::engine::{VulkanComputeBackend, VulkanProbeStatus};
+use crate::jepa_predictor::JepaNextStepPredictor;
 use crate::micro_app::{validate_app_id, MicroAppBundle, SwlAction};
 use crate::neural::{
     neural_runtime_status_json, InferenceMode, MobileNeuralRuntime, NeuralError, NeuralTelemetry,
@@ -163,11 +165,22 @@ pub unsafe extern "C" fn sw_mobile_init(
 pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        let vulkan_gpu = match VulkanComputeBackend::probe() {
+            VulkanProbeStatus::Available(devs) => json!({
+                "available": devs.iter().any(|d| d.supports_selfware_compute(false)),
+                "devices": devs,
+            }),
+            VulkanProbeStatus::Unavailable(reason) => json!({
+                "available": false,
+                "reason": reason,
+            }),
+        };
         Ok(json!({
             "ok": true,
             "profile": state.device_profile,
             "plan": state.runtime_plan,
             "neural": neural_runtime_status_json(&state.neural),
+            "vulkan_gpu": vulkan_gpu,
             "lifecycle": LifecycleSnapshot {
                 last_event: state.last_event,
                 kv_cache_warm: state.kv_cache_warm,
@@ -870,6 +883,58 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
     }));
 
     result.unwrap_or(-1)
+}
+
+/// Predict ultra-low-latency next-step Micro-App chips and an immediate natural
+/// voice acknowledgment using the encoder-only JEPA predictor (`0` decode tokens,
+/// `< 128 KiB` weights, sub-millisecond forward pass).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `transcript_utf8` may be `NULL` or a valid NUL-terminated UTF-8 string.
+/// - `active_app_id_utf8` may be `NULL`/empty or a valid installed Micro-App ID.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_jepa_suggest_next_steps(
+    handle: *mut SwMobileHandle,
+    transcript_utf8: *const c_char,
+    active_app_id_utf8: *const c_char,
+    top_k: u32,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let transcript = if transcript_utf8.is_null() {
+            ""
+        } else {
+            read_c_str(transcript_utf8)?
+        };
+        let active_id = read_optional_c_str(active_app_id_utf8)?;
+        let mut active_bundle: Option<MicroAppBundle> = None;
+        let mut record_count: usize = 0;
+
+        if let Some(app_id) = active_id {
+            validate_app_id(app_id).map_err(|e| e.to_string())?;
+            if let Ok(bundle) = state.vault.load_bundle(app_id) {
+                active_bundle = Some(bundle);
+            }
+            if let Ok(data) = state.vault.load_data(app_id) {
+                record_count = data.records.values().map(Vec::len).sum();
+            }
+        }
+
+        let k = if top_k == 0 { 4 } else { top_k as usize };
+        let report = JepaNextStepPredictor::global().predict_for_bundle(
+            transcript,
+            active_bundle.as_ref(),
+            record_count,
+            None,
+            k,
+        );
+        Ok(json!({
+            "ok": true,
+            "report": report
+        }))
+    })
 }
 
 /// Free a UTF-8 C string previously returned by any `sw_mobile_*` JSON function.

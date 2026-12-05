@@ -33,6 +33,10 @@ pub mod k_quants;
 #[path = "../../../../src/engine/kv_cache.rs"]
 pub mod kv_cache;
 
+#[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
+#[path = "../../../../src/engine/gpu_vulkan.rs"]
+pub mod gpu_vulkan;
+
 // Includes `gguf_loader`, `quant_kernels`, `gpu_metal`, `compute_backend`,
 // `native_gemma3`, and `native_lfm3` directly from unmodified root `src/engine/`.
 include!(concat!(env!("OUT_DIR"), "/engine_mods.rs"));
@@ -51,6 +55,9 @@ pub use gguf_preflight::{inspect_gguf_file, GgmlType, GgufPreflight};
 pub use gpu_metal::{
     is_gpu_backgrounded, pause_gpu_for_background, resume_gpu_from_background, MetalComputeBackend,
     MetalLifecycleGuard,
+};
+pub use gpu_vulkan::{
+    VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanProbeStatus, VulkanVendorFamily,
 };
 pub use hardware_probe::{
     ios_available_memory_mb, mobile_recommended_context_and_kv, probe_hardware, HardwareProfile,

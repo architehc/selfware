@@ -1,6 +1,11 @@
 package design.selfware.substrate.ui
 
 import android.app.DatePickerDialog
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -33,6 +38,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -84,8 +90,10 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -171,6 +179,153 @@ typealias SubstrateActionDispatcher = (
 ) -> Unit
 
 /**
+ * Progressive "Liquid Substrate" spring-bloom entrance (`opacity 0 -> 1`, `scale 0.95 -> 1.0`,
+ * `offsetY 10dp -> 0`, capped stagger `<= 280 ms`), keyed by bundle version + node ID.
+ * Automatically disabled when [reduceMotion] or [thermalThrottled] is true.
+ */
+@Composable
+private fun LiquidMaterializeBox(
+    materializationKey: String,
+    siblingIndex: Int,
+    reduceMotion: Boolean,
+    thermalThrottled: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val calmMode = reduceMotion || thermalThrottled
+    val progress = remember(materializationKey, calmMode) {
+        Animatable(if (calmMode) 1f else 0f)
+    }
+
+    LaunchedEffect(materializationKey, calmMode) {
+        if (calmMode) {
+            progress.snapTo(1f)
+        } else {
+            val delayMs = LiquidSubstrateMotion.staggerDelayMs(
+                index = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled
+            )
+            if (delayMs > 0) {
+                delay(delayMs.toLong())
+            }
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+        }
+    }
+
+    val density = LocalDensity.current
+    val initialScale = LiquidSubstrateMotion.entranceInitialScale(reduceMotion, thermalThrottled)
+    val initialOffsetPx = with(density) {
+        LiquidSubstrateMotion.entranceOffsetYDp(reduceMotion, thermalThrottled).dp.toPx()
+    }
+    val p = progress.value.coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier.graphicsLayer {
+            alpha = if (calmMode) 1f else p
+            val s = initialScale + (1f - initialScale) * p
+            scaleX = s
+            scaleY = s
+            translationY = initialOffsetPx * (1f - p)
+        }
+    ) {
+        content()
+    }
+}
+
+/**
+ * Encrypted `RECORDS` pill with a crisp 550 ms emerald SWMV lock-shimmer border ripple
+ * whenever an encrypted vault write increments [totalRecords].
+ */
+@Composable
+private fun VaultSealRecordsBadge(
+    totalRecords: Int,
+    reduceMotion: Boolean,
+    thermalThrottled: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val calmMode = reduceMotion || thermalThrottled
+    var lastSeenCount by remember { mutableIntStateOf(totalRecords) }
+    var shimmerActive by remember { mutableStateOf(false) }
+    val shimmerSweep = remember { Animatable(0f) }
+
+    LaunchedEffect(totalRecords) {
+        val prev = lastSeenCount
+        lastSeenCount = totalRecords
+        if (totalRecords > prev) {
+            shimmerActive = true
+            val duration = LiquidSubstrateMotion.VAULT_SEAL_SHIMMER_DURATION_MS
+            if (calmMode) {
+                delay(duration.toLong())
+            } else {
+                shimmerSweep.snapTo(0f)
+                shimmerSweep.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = duration, easing = FastOutSlowInEasing)
+                )
+            }
+            shimmerActive = false
+        }
+    }
+
+    val shape = RoundedCornerShape(6.dp)
+    val baseColor = if (shimmerActive) SelfwareColors.StatusVerified else SelfwareColors.StatusInfo
+    val borderBrush = if (shimmerActive && !calmMode) {
+        val x = shimmerSweep.value * 240f
+        Brush.linearGradient(
+            colors = listOf(
+                SelfwareColors.StatusVerified.copy(alpha = 0.35f),
+                SelfwareColors.StatusVerified,
+                Color.White.copy(alpha = 0.9f),
+                SelfwareColors.StatusVerified,
+                SelfwareColors.StatusVerified.copy(alpha = 0.35f)
+            ),
+            start = Offset(x - 100f, 0f),
+            end = Offset(x + 80f, 60f)
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                baseColor.copy(alpha = if (shimmerActive) 0.92f else 0.45f),
+                baseColor.copy(alpha = if (shimmerActive) 0.92f else 0.45f)
+            )
+        )
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier
+            .background(baseColor.copy(alpha = if (shimmerActive) 0.22f else 0.14f), shape)
+            .border(BorderStroke(if (shimmerActive) 1.6.dp else 1.dp, borderBrush), shape)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .semantics { contentDescription = "Encrypted vault records: $totalRecords" }
+    ) {
+        if (shimmerActive) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = SelfwareColors.StatusVerified,
+                modifier = Modifier.size(12.dp)
+            )
+        }
+        Text(
+            text = "$totalRecords RECORDS",
+            color = baseColor,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 11.sp
+        )
+    }
+}
+
+/**
  * Native Material 3 Jetpack Compose renderer for versioned declarative `MicroAppBundle` trees.
  * Renders all 24 `UiNodeKind` primitives natively (zero WebView / zero dynamic code execution),
  * morphs accent colors via `bundle.accentHex` / `renderedState.accentHex`, and dispatches every
@@ -187,12 +342,15 @@ fun SubstrateRenderer(
     modifier: Modifier = Modifier,
     renderedState: RenderedAppState? = bundle.renderedState,
     inferenceMode: InferenceMode = InferenceMode.OFFLINE_DETERMINISTIC,
-    computeBackend: String? = null
+    computeBackend: String? = null,
+    reduceMotion: Boolean = false,
+    thermalThrottled: Boolean = false
 ) {
     val effectiveState = renderedState ?: bundle.renderedState
     val accentColor = parseHexColorOrAmber(effectiveState?.accentHex ?: bundle.accentHex)
     val searchQueries = remember(bundle.appId) { mutableStateMapOf<String, String>() }
     val activeTabs = remember(bundle.appId) { mutableStateMapOf<String, String>() }
+    val bundleVersionKey = "${bundle.appId}-v${bundle.version}"
 
     Column(
         modifier = modifier
@@ -258,7 +416,11 @@ fun SubstrateRenderer(
                         )
                         val totalRecords = effectiveState?.recordCounts?.values?.sum() ?: 0
                         if (totalRecords > 0) {
-                            HonestStatusBadge("$totalRecords RECORDS", HonestStatusLevel.INFO)
+                            VaultSealRecordsBadge(
+                                totalRecords = totalRecords,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled
+                            )
                         }
                     }
 
@@ -299,7 +461,11 @@ fun SubstrateRenderer(
             activeTabs = activeTabs,
             onStateChanged = onStateChanged,
             onDispatchAction = onDispatchAction,
-            onVoicePrompt = onVoicePrompt
+            onVoicePrompt = onVoicePrompt,
+            siblingIndex = 0,
+            bundleVersionKey = bundleVersionKey,
+            reduceMotion = reduceMotion,
+            thermalThrottled = thermalThrottled
         )
     }
 }
@@ -316,7 +482,11 @@ fun UiNodeRenderer(
     activeTabs: MutableMap<String, String>,
     onStateChanged: (String, String) -> Unit,
     onDispatchAction: SubstrateActionDispatcher,
-    onVoicePrompt: (String) -> Unit
+    onVoicePrompt: (String) -> Unit,
+    siblingIndex: Int = 0,
+    bundleVersionKey: String = "",
+    reduceMotion: Boolean = false,
+    thermalThrottled: Boolean = false
 ) {
     if (depth > MAX_RENDER_DEPTH) {
         HonestStatusBadge("MAX TREE DEPTH EXCEEDED", HonestStatusLevel.BLOCKED)
@@ -324,6 +494,7 @@ fun UiNodeRenderer(
     }
 
     val nodeAccent = if (!node.accentHex.isNullOrBlank()) parseHexColorOrAmber(node.accentHex) else accentColor
+    val nodeMaterializationKey = "$bundleVersionKey::${node.id}"
 
     fun dispatchWithContext(
         actionId: String,
@@ -342,11 +513,23 @@ fun UiNodeRenderer(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy((node.spacing ?: 12f).dp)
             ) {
-                node.children.forEach { child ->
-                    UiNodeRenderer(
-                        child, depth + 1, accentColor, renderedState, appState,
-                        searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt
-                    )
+                node.children.forEachIndexed { idx, child ->
+                    LiquidMaterializeBox(
+                        materializationKey = "$bundleVersionKey::${child.id}",
+                        siblingIndex = idx,
+                        reduceMotion = reduceMotion,
+                        thermalThrottled = thermalThrottled,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        UiNodeRenderer(
+                            child, depth + 1, accentColor, renderedState, appState,
+                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                            siblingIndex = idx,
+                            bundleVersionKey = bundleVersionKey,
+                            reduceMotion = reduceMotion,
+                            thermalThrottled = thermalThrottled
+                        )
+                    }
                 }
             }
         }
@@ -357,11 +540,15 @@ fun UiNodeRenderer(
                 horizontalArrangement = Arrangement.spacedBy((node.spacing ?: 10f).dp),
                 verticalAlignment = Alignment.Top
             ) {
-                node.children.forEach { child ->
+                node.children.forEachIndexed { idx, child ->
                     Column(modifier = Modifier.weight(1f)) {
                         UiNodeRenderer(
                             child, depth + 1, accentColor, renderedState, appState,
-                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt
+                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                            siblingIndex = idx,
+                            bundleVersionKey = bundleVersionKey,
+                            reduceMotion = reduceMotion,
+                            thermalThrottled = thermalThrottled
                         )
                     }
                 }
@@ -369,36 +556,48 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.Card -> {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                shape = RoundedCornerShape(12.dp),
+            LiquidMaterializeBox(
+                materializationKey = nodeMaterializationKey,
+                siblingIndex = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    node.title?.takeIf { it.isNotEmpty() }?.let {
-                        Text(
-                            text = it,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = SelfwareColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    node.text?.takeIf { it.isNotEmpty() }?.let {
-                        Text(
-                            text = it,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = SelfwareColors.TextSecondary
-                        )
-                    }
-                    node.children.forEach { child ->
-                        UiNodeRenderer(
-                            child, depth + 1, accentColor, renderedState, appState,
-                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt
-                        )
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        node.title?.takeIf { it.isNotEmpty() }?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = SelfwareColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        node.text?.takeIf { it.isNotEmpty() }?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        node.children.forEachIndexed { idx, child ->
+                            UiNodeRenderer(
+                                child, depth + 1, accentColor, renderedState, appState,
+                                searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                                siblingIndex = idx,
+                                bundleVersionKey = bundleVersionKey,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled
+                            )
+                        }
                     }
                 }
             }
@@ -569,49 +768,57 @@ fun UiNodeRenderer(
 
         UiNodeKind.Table -> {
             val rows = resolveTableRows(node, renderedState, searchQueries)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                node.title?.takeIf { it.isNotEmpty() }?.let {
-                    Text(
-                        text = it,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = SelfwareColors.TextPrimary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(SelfwareColors.Panel, RoundedCornerShape(10.dp))
-                        .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
-                        .horizontalScroll(rememberScrollState())
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (node.columns.isNotEmpty()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                            node.columns.forEach { col ->
-                                Text(
-                                    text = col.uppercase(),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 11.sp,
-                                    color = SelfwareColors.TextSecondary,
-                                    modifier = Modifier.width(108.dp)
-                                )
-                            }
-                        }
-                        HorizontalDivider(color = SelfwareColors.Hairline)
+            LiquidMaterializeBox(
+                materializationKey = nodeMaterializationKey,
+                siblingIndex = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    node.title?.takeIf { it.isNotEmpty() }?.let {
+                        Text(
+                            text = it,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = SelfwareColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
-                    rows.forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                            row.forEach { cell ->
-                                Text(
-                                    text = cell,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 13.sp,
-                                    color = SelfwareColors.TextPrimary,
-                                    modifier = Modifier.width(108.dp)
-                                )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SelfwareColors.Panel, RoundedCornerShape(10.dp))
+                            .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (node.columns.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                node.columns.forEach { col ->
+                                    Text(
+                                        text = col.uppercase(),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp,
+                                        color = SelfwareColors.TextSecondary,
+                                        modifier = Modifier.width(108.dp)
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = SelfwareColors.Hairline)
+                        }
+                        rows.forEach { row ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                row.forEach { cell ->
+                                    Text(
+                                        text = cell,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.sp,
+                                        color = SelfwareColors.TextPrimary,
+                                        modifier = Modifier.width(108.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -620,32 +827,44 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.Form -> {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                shape = RoundedCornerShape(12.dp),
+            LiquidMaterializeBox(
+                materializationKey = nodeMaterializationKey,
+                siblingIndex = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    node.title?.takeIf { it.isNotEmpty() }?.let {
-                        Text(it, style = MaterialTheme.typography.titleSmall, color = SelfwareColors.TextPrimary)
-                    }
-                    node.children.forEach { child ->
-                        UiNodeRenderer(
-                            child, depth + 1, accentColor, renderedState, appState,
-                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt
-                        )
-                    }
-                    node.action?.takeIf { it.isNotEmpty() }?.let { action ->
-                        Button(
-                            onClick = { dispatchWithContext(action, typedInputsMap(appState)) },
-                            colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(node.text ?: "Submit", fontWeight = FontWeight.SemiBold, color = Color.Black)
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        node.title?.takeIf { it.isNotEmpty() }?.let {
+                            Text(it, style = MaterialTheme.typography.titleSmall, color = SelfwareColors.TextPrimary)
+                        }
+                        node.children.forEachIndexed { idx, child ->
+                            UiNodeRenderer(
+                                child, depth + 1, accentColor, renderedState, appState,
+                                searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                                siblingIndex = idx,
+                                bundleVersionKey = bundleVersionKey,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled
+                            )
+                        }
+                        node.action?.takeIf { it.isNotEmpty() }?.let { action ->
+                            Button(
+                                onClick = { dispatchWithContext(action, typedInputsMap(appState)) },
+                                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(node.text ?: "Submit", fontWeight = FontWeight.SemiBold, color = Color.Black)
+                            }
                         }
                     }
                 }
@@ -828,7 +1047,11 @@ fun UiNodeRenderer(
                         activeTabs = activeTabs,
                         onStateChanged = onStateChanged,
                         onDispatchAction = onDispatchAction,
-                        onVoicePrompt = onVoicePrompt
+                        onVoicePrompt = onVoicePrompt,
+                        siblingIndex = selectedIdx,
+                        bundleVersionKey = "$bundleVersionKey::tab-${tabs[selectedIdx].id}",
+                        reduceMotion = reduceMotion,
+                        thermalThrottled = thermalThrottled
                     )
                 }
             }

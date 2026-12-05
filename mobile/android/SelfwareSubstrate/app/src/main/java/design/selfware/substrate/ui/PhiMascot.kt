@@ -3,10 +3,12 @@ package design.selfware.substrate.ui
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -33,6 +35,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -46,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.HexColor
+import design.selfware.substrate.bridge.MobileThermalLevel
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -693,11 +697,88 @@ fun PhiStatusPill(
 }
 
 /**
+ * Deterministic animation policy helpers governing Liquid-Substrate widget materialization,
+ * 16-band neural halo rendering, thermal throttling, and Reduce Motion accessibility.
+ * Pure Kotlin (no Compose runtime calls) so JVM unit tests verify exact bounds directly.
+ */
+object LiquidSubstrateMotion {
+    const val MAX_STAGGER_DELAY_MS: Int = 280
+    const val STAGGER_STEP_MS: Int = 45
+    const val VAULT_SEAL_SHIMMER_DURATION_MS: Int = 550
+    const val HALO_BAND_COUNT: Int = 16
+
+    /** Returns `true` when thermal pressure is SERIOUS or CRITICAL and animations should throttle. */
+    fun isThermalThrottled(level: MobileThermalLevel): Boolean =
+        level == MobileThermalLevel.SERIOUS || level == MobileThermalLevel.CRITICAL
+
+    /** Computes capped entrance stagger delay in milliseconds (`0..280 ms`). */
+    fun staggerDelayMs(
+        index: Int,
+        reduceMotion: Boolean,
+        thermalThrottled: Boolean = false
+    ): Int {
+        if (reduceMotion || thermalThrottled) return 0
+        val safeIdx = index.coerceAtLeast(0)
+        return min(MAX_STAGGER_DELAY_MS, safeIdx * STAGGER_STEP_MS)
+    }
+
+    /** Initial vertical offset in dp (`10f`, or `0f` when Reduce Motion or thermal throttling is active). */
+    fun entranceOffsetYDp(reduceMotion: Boolean, thermalThrottled: Boolean = false): Float =
+        if (reduceMotion || thermalThrottled) 0f else 10f
+
+    /** Initial entrance scale (`0.95f`, or `1f` when Reduce Motion or thermal throttling is active). */
+    fun entranceInitialScale(reduceMotion: Boolean, thermalThrottled: Boolean = false): Float =
+        if (reduceMotion || thermalThrottled) 1f else 0.95f
+
+    /** Returns `false` when Reduce Motion or thermal throttling disables animated particles & halos. */
+    fun particlesEnabled(reduceMotion: Boolean, thermalThrottled: Boolean): Boolean =
+        !(reduceMotion || thermalThrottled)
+
+    /** Normalizes incoming spectrum bands to exactly 16 clamped `0f..1f` values (all zeros in calm mode). */
+    fun normalizedHaloBands(
+        audioBands: List<Float>,
+        audioLevel: Float = 0f,
+        isListening: Boolean,
+        reduceMotion: Boolean,
+        thermalThrottled: Boolean
+    ): List<Float> {
+        if (!isListening || !particlesEnabled(reduceMotion, thermalThrottled)) {
+            return List(HALO_BAND_COUNT) { 0f }
+        }
+        val clampedLevel = if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f
+        if (audioBands.isNotEmpty()) {
+            return List(HALO_BAND_COUNT) { idx ->
+                val raw = audioBands.getOrElse(idx) { 0f }
+                if (raw.isFinite()) raw.coerceIn(0f, 1f) else 0f
+            }
+        }
+        return List(HALO_BAND_COUNT) { idx ->
+            val contour = 0.55f + 0.45f * sin(idx.toFloat() * 0.785f)
+            (clampedLevel * contour).coerceIn(0f, 1f)
+        }
+    }
+
+    /** Smooth decode breathing glow intensity (`0f..1f`) synced to `streamingTokenCount`. */
+    fun decodeGlowIntensity(
+        streamingTokenCount: Int,
+        isDecoding: Boolean,
+        reduceMotion: Boolean,
+        thermalThrottled: Boolean
+    ): Float {
+        if (!isDecoding && streamingTokenCount <= 0) return 0f
+        if (!particlesEnabled(reduceMotion, thermalThrottled)) return 0.35f
+        val wave = 0.5f + 0.5f * sin(streamingTokenCount.coerceAtLeast(0).toFloat() * 0.55f)
+        return (0.32f + 0.48f * wave).coerceIn(0f, 1f)
+    }
+}
+
+/**
  * Native 120 Hz parametric Jetpack Compose Canvas renderer for Selfware's mascot **Phi the Fox (Φ)**.
  *
  * Ports the canonical superellipse body, mirrored Gaussian-ear head, golden-spiral tail,
- * 12 mood expressions with accessories, thoracic breathing, Gaussian blinking, and Preston Blair
- * 10-viseme mouth articulation directly from `phi_fox.js`, `phi_expression.js`, and `phi_rig.js`.
+ * 12 mood expressions with accessories, thoracic breathing, Gaussian blinking, Preston Blair
+ * 10-viseme mouth articulation, a 16-band audio-reactive organic radial soundwave halo,
+ * rotating routing spark ring, and token-synced decode breathing glow.
  */
 @Composable
 fun PhiMascot(
@@ -705,104 +786,152 @@ fun PhiMascot(
     viseme: PhiViseme = PhiViseme.REST,
     size: PhiMascotSize = PhiMascotSize.HERO,
     isListening: Boolean = false,
+    audioLevel: Float = 0f,
+    audioBands: List<Float> = emptyList(),
+    streamingTokenCount: Int = 0,
+    reduceMotion: Boolean = false,
+    thermalThrottled: Boolean = false,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val calmMode = reduceMotion || thermalThrottled
     val spec = mood.spec
-    val accentColor = remember(spec.accentHex) { Color(HexColor.parseArgb(spec.accentHex)) }
+    val accentColor = remember(spec.accentHex, isListening) {
+        if (isListening) Color(0xFF10B981) else Color(HexColor.parseArgb(spec.accentHex))
+    }
+    val clampedAudio = if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f
 
     // Smooth expression interpolation across mood transitions.
     val animBrowAngle by animateFloatAsState(
         targetValue = spec.browAngle,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
         label = "phi_brow_angle"
     )
     val animBrowLift by animateFloatAsState(
         targetValue = spec.browLift,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
         label = "phi_brow_lift"
     )
     val animBrowAsym by animateFloatAsState(
         targetValue = spec.browAsymmetry,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
         label = "phi_brow_asym"
     )
     val animEyeOpen by animateFloatAsState(
         targetValue = spec.eyeOpen,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
         label = "phi_eye_open"
     )
     val animEyeArc by animateFloatAsState(
         targetValue = spec.eyeArc,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
         label = "phi_eye_arc"
     )
     val animPupilScale by animateFloatAsState(
         targetValue = spec.pupilScale,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
         label = "phi_pupil_scale"
     )
+    val targetEarTilt = if (isListening) {
+        (max(spec.earTilt, 4f) + clampedAudio * 8.5f).coerceIn(-20f, 14f)
+    } else {
+        (spec.earTilt + clampedAudio * 4f).coerceIn(-20f, 14f)
+    }
     val animEarTilt by animateFloatAsState(
-        targetValue = if (isListening) max(spec.earTilt, 6f) else spec.earTilt,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        targetValue = targetEarTilt,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 180, easing = FastOutSlowInEasing),
         label = "phi_ear_tilt"
     )
     val animSmile by animateFloatAsState(
         targetValue = spec.smile,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
         label = "phi_smile"
     )
     val animTailEnergy by animateFloatAsState(
         targetValue = if (isListening) max(spec.tailEnergy, 1.15f) else spec.tailEnergy,
-        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 300, easing = FastOutSlowInEasing),
         label = "phi_tail_energy"
+    )
+
+    // Spring-interpolated 16-band neural soundwave halo energies.
+    val targetHaloBands = remember(audioBands, clampedAudio, isListening, reduceMotion, thermalThrottled) {
+        LiquidSubstrateMotion.normalizedHaloBands(
+            audioBands = audioBands,
+            audioLevel = clampedAudio,
+            isListening = isListening,
+            reduceMotion = reduceMotion,
+            thermalThrottled = thermalThrottled
+        )
+    }
+    val animHaloBands = List(LiquidSubstrateMotion.HALO_BAND_COUNT) { idx ->
+        animateFloatAsState(
+            targetValue = targetHaloBands[idx],
+            animationSpec = if (calmMode) {
+                tween(durationMillis = 0)
+            } else {
+                spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
+            },
+            label = "phi_halo_band_$idx"
+        ).value
+    }
+
+    val isDecoding = mood == PhiMood.EVOLVE || mood == PhiMood.FLOW || streamingTokenCount > 0
+    val animDecodeGlow by animateFloatAsState(
+        targetValue = LiquidSubstrateMotion.decodeGlowIntensity(
+            streamingTokenCount = streamingTokenCount,
+            isDecoding = isDecoding,
+            reduceMotion = reduceMotion,
+            thermalThrottled = thermalThrottled
+        ),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
+        label = "phi_decode_glow"
     )
 
     // Fast co-articulation smoothing for Preston Blair 10-viseme mouth shapes.
     val animMouthHalfW by animateFloatAsState(
         targetValue = viseme.halfWidth,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_w"
     )
     val animMouthTopY by animateFloatAsState(
         targetValue = viseme.topY,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_top"
     )
     val animMouthBottomY by animateFloatAsState(
         targetValue = viseme.bottomY,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_bottom"
     )
     val animMouthRound by animateFloatAsState(
         targetValue = viseme.roundness,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_round"
     )
     val animTeethAlpha by animateFloatAsState(
         targetValue = viseme.teethAlpha,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_teeth"
     )
     val animTongueAlpha by animateFloatAsState(
         targetValue = viseme.tongueAlpha,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_tongue"
     )
     val animTongueY by animateFloatAsState(
         targetValue = viseme.tongueY,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_tongue_y"
     )
     val animTongueWidth by animateFloatAsState(
         targetValue = viseme.tongueWidth,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
         label = "phi_mouth_tongue_w"
     )
 
-    // Continuous 120 Hz secondary animation oscillators (breathing, tail wag, Gaussian blink, glow pulse).
+    // Continuous 120 Hz secondary animation oscillators (paused cleanly when calmMode is true).
     val infiniteTransition = rememberInfiniteTransition(label = "phi_rig_loop")
-    val breathPhase by infiniteTransition.animateFloat(
+    val rawBreathPhase by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -811,7 +940,7 @@ fun PhiMascot(
         ),
         label = "phi_breath_phase"
     )
-    val tailCycle by infiniteTransition.animateFloat(
+    val rawTailCycle by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -820,7 +949,7 @@ fun PhiMascot(
         ),
         label = "phi_tail_cycle"
     )
-    val blinkClock by infiniteTransition.animateFloat(
+    val rawBlinkClock by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 6.4f,
         animationSpec = infiniteRepeatable(
@@ -829,7 +958,7 @@ fun PhiMascot(
         ),
         label = "phi_blink_clock"
     )
-    val pulse by infiniteTransition.animateFloat(
+    val rawPulse by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -838,6 +967,21 @@ fun PhiMascot(
         ),
         label = "phi_aura_pulse"
     )
+    val rawOrbitAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 4200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "phi_routing_orbit"
+    )
+
+    val breathPhase = if (calmMode) 0f else rawBreathPhase
+    val tailCycle = if (calmMode) 0f else rawTailCycle
+    val blinkClock = if (calmMode) 0f else rawBlinkClock
+    val pulse = if (calmMode) 0f else rawPulse
+    val orbitAngle = if (calmMode) 0f else rawOrbitAngle
 
     // Pre-built static mascot paths (superellipse body, chest, muzzle, nose, haunch, toes, tail ribbon).
     val bodyPath = remember {
@@ -931,54 +1075,148 @@ fun PhiMascot(
         populateInnerEarPath(rightInnerEarPath, earPeakY, mirrorX = false)
         populateInnerEarPath(leftInnerEarPath, earPeakY, mirrorX = true)
 
-        val breathY = 1.6f * sin(breathPhase)
-        val breathScaleX = 1f + 0.010f * cos(breathPhase)
-        val breathScaleY = 1f - 0.007f * cos(breathPhase)
-        val headCounterBob = -0.9f * sin(breathPhase - 0.4f)
-        val tailSwayDeg = 4.2f * sin(tailCycle - 0.4f) * animTailEnergy +
-            1.1f * sin(2f * tailCycle - 0.8f) * (animTailEnergy - 0.5f).coerceAtLeast(0f)
-        val headTiltDeg = when (mood) {
-            PhiMood.CURIOUS -> 5.5f + 1.5f * sin(breathPhase)
-            PhiMood.THINKING -> -4.0f + 1.0f * sin(breathPhase)
-            PhiMood.SLEEP -> -6.0f
+        val breathY = if (calmMode) 0f else 1.6f * sin(breathPhase)
+        val breathScaleX = if (calmMode) 1f else 1f + 0.010f * cos(breathPhase)
+        val breathScaleY = if (calmMode) 1f else 1f - 0.007f * cos(breathPhase)
+        val headCounterBob = if (calmMode) 0f else -0.9f * sin(breathPhase - 0.4f)
+        val tailSwayDeg = if (calmMode) {
+            0f
+        } else {
+            4.2f * sin(tailCycle - 0.4f) * animTailEnergy +
+                1.1f * sin(2f * tailCycle - 0.8f) * (animTailEnergy - 0.5f).coerceAtLeast(0f)
+        }
+        val headTiltDeg = when {
+            calmMode -> 0f
+            mood == PhiMood.CURIOUS -> 5.5f + 1.5f * sin(breathPhase)
+            mood == PhiMood.THINKING -> -4.0f + 1.0f * sin(breathPhase)
+            mood == PhiMood.SLEEP -> -6.0f
             else -> 0.8f * sin(breathPhase)
         }
 
-        // Exact Gaussian blink curve from phi_rig.js (paused when sleeping).
-        val blinkProgress = if (mood == PhiMood.SLEEP) {
-            1f
-        } else {
-            val delta = blinkClock - 5.9f
-            (0.96f * exp(-(delta * delta) / 0.009f)).coerceIn(0f, 1f)
+        // Exact Gaussian blink curve from phi_rig.js (paused when sleeping or calmMode).
+        val blinkProgress = when {
+            mood == PhiMood.SLEEP -> 1f
+            calmMode -> 0f
+            else -> {
+                val delta = blinkClock - 5.9f
+                (0.96f * exp(-(delta * delta) / 0.009f)).coerceIn(0f, 1f)
+            }
         }
 
         withTransform({
             translate(left = offsetX, top = offsetY)
             scale(scaleX = viewScale, scaleY = viewScale, pivot = Offset.Zero)
         }) {
-            // 1. Subtle mood aura behind Phi (amplified during voice capture / morphing).
-            val auraAlpha = when {
+            // 1. Subtle mood aura behind Phi (amplified during voice capture & decode token stream).
+            val baseAuraAlpha = when {
                 isListening -> 0.24f + 0.14f * pulse
                 mood == PhiMood.EVOLVE || mood == PhiMood.FLOW || mood == PhiMood.SPARK -> 0.20f + 0.10f * pulse
                 mood == PhiMood.GUARD -> 0.16f + 0.08f * pulse
                 else -> 0.12f + 0.05f * pulse
             }
+            val auraAlpha = (baseAuraAlpha + animDecodeGlow * 0.22f).coerceIn(0f, 0.65f)
+            val auraRadius = if (calmMode) 94f else (94f + animDecodeGlow * 5f)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(accentColor.copy(alpha = auraAlpha), Color.Transparent),
                     center = Offset(100f, 104f),
-                    radius = 96f
+                    radius = auraRadius
                 ),
-                radius = 96f,
+                radius = auraRadius,
                 center = Offset(100f, 104f)
             )
-            if (isListening || mood == PhiMood.EVOLVE || mood == PhiMood.FLOW) {
-                drawCircle(
-                    color = accentColor.copy(alpha = 0.28f + 0.25f * pulse),
-                    radius = 86f + 4f * pulse,
-                    center = Offset(100f, 104f),
-                    style = Stroke(width = if (size == PhiMascotSize.HERO) 1.6f else 2.6f)
-                )
+
+            // 1a. 16-band organic radial soundwave halo while listening (calm static ring under calmMode).
+            if (isListening) {
+                val emerald = Color(0xFF10B981)
+                val mint = Color(0xFF34D399)
+                if (calmMode) {
+                    drawCircle(
+                        color = emerald.copy(alpha = 0.55f),
+                        radius = 84f,
+                        center = Offset(100f, 104f),
+                        style = Stroke(width = if (size == PhiMascotSize.HERO) 2.0f else 3.0f)
+                    )
+                } else {
+                    drawCircle(
+                        color = emerald.copy(alpha = 0.24f),
+                        radius = 80f,
+                        center = Offset(100f, 104f),
+                        style = Stroke(width = 1.0f)
+                    )
+                    val bandCount = LiquidSubstrateMotion.HALO_BAND_COUNT
+                    val baseR = 80.5f
+                    val maxExt = if (size == PhiMascotSize.HERO) 16.5f else 13f
+                    val barStroke = if (size == PhiMascotSize.HERO) 3.2f else 4.2f
+                    for (idx in 0 until bandCount) {
+                        val angle = ((idx.toDouble() / bandCount.toDouble()) * 2.0 * PI - PI * 0.5).toFloat()
+                        val rawBand = animHaloBands.getOrElse(idx) { 0f }
+                        val idleRipple = 0.08f + 0.05f * sin(tailCycle * 1.5f + idx * 0.65f)
+                        val energy = max(idleRipple, rawBand).coerceIn(0f, 1f)
+                        val innerR = baseR
+                        val outerR = baseR + 3.0f + energy * maxExt
+                        val start = Offset(100f + cos(angle) * innerR, 104f + sin(angle) * innerR)
+                        val end = Offset(100f + cos(angle) * outerR, 104f + sin(angle) * outerR)
+                        val barColor = when {
+                            energy > 0.62f -> spark
+                            idx % 2 == 0 -> emerald
+                            else -> mint
+                        }
+                        drawLine(
+                            color = barColor.copy(alpha = (0.42f + 0.54f * energy).coerceIn(0f, 1f)),
+                            start = start,
+                            end = end,
+                            strokeWidth = barStroke,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+            }
+
+            // 1b. Rotating golden/accent routing spark ring while thinking / evolving / streaming.
+            if (mood == PhiMood.THINKING || mood == PhiMood.EVOLVE || mood == PhiMood.FLOW) {
+                val ringColor = if (mood == PhiMood.THINKING) accentColor else spark
+                if (calmMode) {
+                    drawCircle(
+                        color = ringColor.copy(alpha = 0.45f),
+                        radius = 84f,
+                        center = Offset(100f, 104f),
+                        style = Stroke(width = 1.5f)
+                    )
+                } else {
+                    val speedScale = if (mood == PhiMood.FLOW) 1.5f else 1.0f
+                    val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f, 20f, 5f), 0f)
+                    withTransform({
+                        rotate(degrees = (orbitAngle * speedScale) % 360f, pivot = Offset(100f, 104f))
+                    }) {
+                        drawCircle(
+                            color = ringColor.copy(alpha = 0.72f + 0.22f * animDecodeGlow),
+                            radius = 84f,
+                            center = Offset(100f, 104f),
+                            style = Stroke(width = 1.6f, cap = StrokeCap.Round, pathEffect = dashEffect)
+                        )
+                        drawCircle(
+                            color = Color(PhiPalette.SAGE_ARGB).copy(alpha = 0.65f),
+                            radius = 92f,
+                            center = Offset(100f, 104f),
+                            style = Stroke(
+                                width = 1.1f,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(20f, 8f, 4f, 8f), 0f)
+                            )
+                        )
+                        // 3 luminous orbital routing sparks
+                        for (sparkIdx in 0 until 3) {
+                            val theta = ((sparkIdx.toDouble() / 3.0) * 2.0 * PI).toFloat()
+                            val sx = 100f + cos(theta) * 84f
+                            val sy = 104f + sin(theta) * 84f
+                            drawCircle(
+                                color = ringColor,
+                                radius = 2.4f + 0.8f * animDecodeGlow,
+                                center = Offset(sx, sy)
+                            )
+                        }
+                    }
+                }
             }
 
             // 2. Body + Tail Group with thoracic breathing about (100, 152).
@@ -1029,9 +1267,10 @@ fun PhiMascot(
                     drawPath(path = muzzlePath, color = cream)
                     drawPath(path = nosePath, color = ink)
 
-                    // Ear equalizer bars (reacting to active listening or speech).
+                    // Ear equalizer bars (reacting to live mic audioLevel or speech).
                     val speakingActive = viseme != PhiViseme.REST
                     val eqIntensity = when {
+                        isListening && clampedAudio > 0.02f -> (0.35f + 0.65f * clampedAudio).coerceIn(0f, 1f)
                         isListening -> 0.55f + 0.45f * pulse
                         speakingActive -> 0.85f
                         else -> 0.25f
@@ -1170,12 +1409,14 @@ fun PhiMascot(
                     }
 
                     // 4. Mood-specific accessories from phi_expression.js.
-                    drawPhiAccessory(
-                        accessory = spec.accessory,
-                        accent = accentColor,
-                        pulse = pulse,
-                        scratchPath = accessoryPath
-                    )
+                    if (!thermalThrottled || spec.accessory != "sparkles") {
+                        drawPhiAccessory(
+                            accessory = spec.accessory,
+                            accent = accentColor,
+                            pulse = pulse,
+                            scratchPath = accessoryPath
+                        )
+                    }
                 }
             }
         }

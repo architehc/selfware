@@ -40,6 +40,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var isMorphing: Bool = false
     @Published public var morphPrompt: String = ""
     @Published public var morphStreamPreview: String = ""
+    @Published public var streamedTokenCount: Int = 0
+    @Published public var lastReusedPrefixTokens: Int = 0
+    @Published public var kvReusePulseActive: Bool = false
     @Published public var ledger: PrivacyLedger
     @Published public var airGapHardLock: Bool = true
     @Published public var sovereignLanPairingEnabled: Bool = false
@@ -58,6 +61,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     private var client: (any SelfwareSubstrateManaging)?
     private var successRelaxTask: Task<Void, Never>?
+    private var kvReuseRelaxTask: Task<Void, Never>?
 
     public init(
         client: (any SelfwareSubstrateManaging)? = nil,
@@ -125,6 +129,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public var isNeuralLiveActive: Bool {
         inferenceMode == .neuralLive
+    }
+
+    public var isThermalThrottled: Bool {
+        LiquidSubstrateMotion.isThermalThrottled(thermalLevel)
+    }
+
+    /// Pulses the emerald `KV REUSE ⚡` indicator after a warm KV prefix hit, then settles gracefully.
+    public func triggerKvReusePulse(reusedTokens: Int, durationSeconds: Double = 2.6) {
+        lastReusedPrefixTokens = max(0, reusedTokens)
+        kvReuseRelaxTask?.cancel()
+        guard lastReusedPrefixTokens > 0 else {
+            kvReusePulseActive = false
+            return
+        }
+        kvReusePulseActive = true
+        let sleepMs = max(300, Int((durationSeconds * 1000.0).rounded()))
+        kvReuseRelaxTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(sleepMs))
+            guard !Task.isCancelled, let self else { return }
+            self.kvReusePulseActive = false
+        }
     }
 
     /// Derives Phi the Fox's live mood from the active tab, morph state, voice state, and recent outcomes.
@@ -344,6 +369,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         isMorphing = true
         morphPrompt = trimmed
         morphStreamPreview = ""
+        streamedTokenCount = 0
+        voiceEngine.speakSpeculativeAcknowledgment(forInstruction: trimmed)
         let currentAppId = activeApp?.appId
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -353,12 +380,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     transcript: trimmed,
                     activeAppId: currentAppId
                 ) { token in
-                    let snapshot = tokenAccumulator.append(token)
+                    let update = tokenAccumulator.append(token)
                     Task { @MainActor [weak self] in
-                        self?.morphStreamPreview = snapshot
+                        self?.morphStreamPreview = update.snapshot
+                        self?.streamedTokenCount = update.tokenCount
                         self?.voiceEngine.reportBuildingProgress(
                             instruction: trimmed,
-                            streamedTokens: snapshot
+                            streamedTokens: update.snapshot
                         )
                     }
                 }
@@ -372,6 +400,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.inferenceMode = result.inferenceMode
                     self.lastToolName = result.toolName
                     self.lastTimingsMs = result.timingsMs
+                    if result.generatedTokens > 0 {
+                        self.streamedTokenCount = max(self.streamedTokenCount, result.generatedTokens)
+                    }
+                    self.triggerKvReusePulse(reusedTokens: result.reusedPrefixTokens)
                     if let updatedLedger {
                         self.ledger = updatedLedger
                     }
@@ -528,12 +560,118 @@ public typealias SelfwareSubstrateRootView = SubstrateRootView
 private final class MorphTokenBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer: String = ""
+    private var tokenCount: Int = 0
 
-    func append(_ token: String) -> String {
+    func append(_ token: String) -> (snapshot: String, tokenCount: Int) {
         lock.lock()
         defer { lock.unlock() }
         buffer.append(token)
-        return buffer
+        tokenCount += 1
+        return (buffer, tokenCount)
+    }
+}
+
+/// Animated horizontal reading shimmer ribbon during active on-device prefill/decode.
+/// Automatically falls back to a calm static progress indicator under Reduce Motion or thermal throttling.
+private struct LivingTelemetryShimmerRibbon: View {
+    let accentColor: Color
+    let calmMode: Bool
+
+    @State private var shimmerPhase: CGFloat = -0.6
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(SelfwarePalette.hairline.opacity(0.85))
+                if calmMode {
+                    Capsule()
+                        .fill(accentColor.opacity(0.85))
+                        .frame(width: max(24, geo.size.width * 0.42))
+                } else {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    accentColor.opacity(0.0),
+                                    accentColor.opacity(0.85),
+                                    SelfwarePalette.phiGold,
+                                    accentColor.opacity(0.85),
+                                    accentColor.opacity(0.0),
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(56, geo.size.width * 0.45))
+                        .offset(x: shimmerPhase * geo.size.width)
+                }
+            }
+            .clipShape(Capsule())
+        }
+        .frame(height: 4)
+        .onAppear {
+            guard !calmMode else { return }
+            shimmerPhase = -0.55
+            withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: false)) {
+                shimmerPhase = 1.15
+            }
+        }
+    }
+}
+
+/// Emerald `KV REUSE ⚡` pulse pill rendered whenever `reusedPrefixTokens > 0`.
+private struct KvReusePulseBadge: View {
+    let reusedPrefixTokens: Int
+    let pulseActive: Bool
+    let calmMode: Bool
+
+    var body: some View {
+        let emerald = SelfwarePalette.statusVerified
+        HStack(spacing: 4) {
+            Text("KV REUSE ⚡")
+                .font(.caption2.monospaced().weight(.bold))
+            Text("\(reusedPrefixTokens) tok")
+                .font(.caption2.monospaced())
+        }
+        .foregroundStyle(emerald)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(emerald.opacity(pulseActive ? 0.24 : 0.14))
+        .overlay(
+            Capsule()
+                .strokeBorder(emerald.opacity(pulseActive ? 0.92 : 0.48), lineWidth: pulseActive ? 1.4 : 1.0)
+        )
+        .clipShape(Capsule())
+        .shadow(
+            color: (pulseActive && !calmMode) ? emerald.opacity(0.45) : .clear,
+            radius: (pulseActive && !calmMode) ? 6 : 0
+        )
+        .scaleEffect((pulseActive && !calmMode) ? 1.03 : 1.0)
+        .animation(calmMode ? nil : .easeInOut(duration: 0.25), value: pulseActive)
+        .accessibilityLabel("KV prefix reuse: \(reusedPrefixTokens) tokens")
+    }
+}
+
+/// Compact 16-band live equalizer strip displayed inside the listening dock alongside quick voice chips.
+private struct MiniSpectrumBarStrip: View {
+    let bands: [Double]
+    let calmMode: Bool
+
+    var body: some View {
+        let count = PcmSpectrumAnalyzer.bandCount
+        HStack(alignment: .center, spacing: 2.5) {
+            ForEach(0..<count, id: \.self) { idx in
+                let raw = idx < bands.count ? bands[idx] : 0.0
+                let clamped = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
+                let barHeight: CGFloat = calmMode ? 4.0 : max(3.0, CGFloat(clamped) * 16.0)
+                Capsule()
+                    .fill(clamped > 0.62 ? SelfwarePalette.phiGold : SelfwarePalette.statusVerified)
+                    .frame(width: 3, height: barHeight)
+            }
+        }
+        .frame(height: 18)
+        .accessibilityHidden(true)
     }
 }
 
@@ -548,12 +686,17 @@ public struct SubstrateRootView: View {
     @ObservedObject public var coordinator: SubstrateAppCoordinator
     @ObservedObject private var voiceEngine: VoiceGuideEngine
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isCommandFieldFocused: Bool
     @State private var selectedTab: SubstrateTab = .canvas
 
     public init(coordinator: SubstrateAppCoordinator) {
         self.coordinator = coordinator
         self._voiceEngine = ObservedObject(wrappedValue: coordinator.voiceEngine)
+    }
+
+    private var calmMode: Bool {
+        reduceMotion || coordinator.isThermalThrottled
     }
 
     private var phiMood: PhiMood {
@@ -574,6 +717,10 @@ public struct SubstrateRootView: View {
         }
         switch voiceEngine.state {
         case .listening(_, let partial):
+            if voiceEngine.isLocalPcmOnly {
+                return voiceEngine.localPcmStatusHint
+                    ?? "Mic live (16 kHz PCM) · On-device OS STT unavailable — pick a voice chip or type below"
+            }
             if partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return "Listening strictly on-device — tell me what private app to become."
             }
@@ -645,6 +792,12 @@ public struct SubstrateRootView: View {
         .onChange(of: scenePhase) { _, newPhase in
             coordinator.handleScenePhase(newPhase)
         }
+        .onChange(of: voiceEngine.shouldFocusComposer) { _, shouldFocus in
+            if shouldFocus {
+                isCommandFieldFocused = true
+                voiceEngine.shouldFocusComposer = false
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
             coordinator.handleThermalStateChange()
         }
@@ -672,6 +825,7 @@ public struct SubstrateRootView: View {
                     renderedState: coordinator.activeRenderedState,
                     inferenceMode: coordinator.isNeuralLiveActive ? .neuralLive : .offlineDeterministic,
                     computeBackend: coordinator.modelsReport?.backend,
+                    thermalThrottled: coordinator.isThermalThrottled,
                     appState: $coordinator.activeAppState,
                     onDispatchAction: { actionId, inputs, searchQuery, activeTab in
                         coordinator.handleWidgetAction(
@@ -755,18 +909,43 @@ public struct SubstrateRootView: View {
         .background(SelfwarePalette.panel)
     }
 
-    // MARK: - Live Streaming Morph Banner
+    // MARK: - Living Prefill/Decode Telemetry Ribbon
 
     private var streamingMorphBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
-                ProgressView()
-                    .tint(coordinator.dynamicAccentColor)
+                if calmMode {
+                    ProgressView()
+                        .tint(coordinator.dynamicAccentColor)
+                } else {
+                    Circle()
+                        .fill(coordinator.dynamicAccentColor)
+                        .frame(width: 8, height: 8)
+                }
                 Text("MORPHING ON-DEVICE · \(coordinator.isNeuralLiveActive ? "LFM3-1.7B GSQ-RCO" : "LOCAL SYNTHESIS")")
                     .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(coordinator.dynamicAccentColor)
+                    .lineLimit(1)
                 Spacer()
+                if coordinator.lastReusedPrefixTokens > 0 {
+                    KvReusePulseBadge(
+                        reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
+                        pulseActive: coordinator.kvReusePulseActive,
+                        calmMode: calmMode
+                    )
+                }
+                if coordinator.streamedTokenCount > 0 {
+                    Text("\(coordinator.streamedTokenCount) tok")
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(SelfwarePalette.phiGold)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(SelfwarePalette.phiGold.opacity(0.14))
+                        .clipShape(Capsule())
+                }
             }
+            LivingTelemetryShimmerRibbon(accentColor: coordinator.dynamicAccentColor, calmMode: calmMode)
             Text("\"\(coordinator.morphPrompt)\"")
                 .font(.caption)
                 .foregroundStyle(SelfwarePalette.textPrimary)
@@ -816,14 +995,25 @@ public struct SubstrateRootView: View {
                         isListening: isListening,
                         isSpeaking: isSpeaking,
                         audioLevel: voiceEngine.audioLevel,
+                        audioBands: voiceEngine.audioBands,
+                        streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
+                        thermalThrottled: coordinator.isThermalThrottled,
                         style: .hero,
                         onTap: {
                             toggleVoiceCapture()
                         }
                     )
 
+                    if isListening {
+                        quickVoiceMorphChipBar
+                    }
+
                     VStack(spacing: 4) {
-                        Text(isListening ? "Tap Phi to Stop & Morph" : "Tap Phi to Speak")
+                        Text(
+                            isListening
+                                ? (voiceEngine.isLocalPcmOnly ? "Mic Live (16 kHz PCM) · Tap Phi to Stop" : "Tap Phi to Stop & Morph")
+                                : "Tap Phi to Speak"
+                        )
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(SelfwarePalette.textPrimary)
                         Text(coordinator.honestInferenceBadgeLabel)
@@ -931,11 +1121,46 @@ public struct SubstrateRootView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
+    private var quickVoiceMorphChipBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(VoiceGuideEngine.quickVoiceMorphChips) { chip in
+                    Button {
+                        voiceEngine.selectQuickVoiceChip(chip)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "waveform")
+                                .font(.caption2)
+                            Text(chip.label)
+                                .font(.caption.monospaced().weight(.semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(SelfwarePalette.statusVerified.opacity(0.55), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Quick voice morph: \(chip.label)")
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
     // MARK: - Bottom Voice & Text Command Dock with Compact Interactive Phi
 
     private var voiceCommandDock: some View {
         VStack(alignment: .leading, spacing: 8) {
             voiceStateBanner
+
+            if isListening && coordinator.activeApp != nil {
+                quickVoiceMorphChipBar
+            }
 
             HStack(spacing: 12) {
                 dockedPhiCompanion
@@ -985,6 +1210,9 @@ public struct SubstrateRootView: View {
             isListening: isListening,
             isSpeaking: isSpeaking,
             audioLevel: voiceEngine.audioLevel,
+            audioBands: voiceEngine.audioBands,
+            streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
+            thermalThrottled: coordinator.isThermalThrottled,
             style: .compact,
             size: 46,
             onTap: {
@@ -1021,6 +1249,13 @@ public struct SubstrateRootView: View {
                         .font(.caption2.monospaced())
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
+                if coordinator.lastReusedPrefixTokens > 0 {
+                    KvReusePulseBadge(
+                        reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
+                        pulseActive: coordinator.kvReusePulseActive,
+                        calmMode: calmMode
+                    )
+                }
                 Spacer()
                 Button(coordinator.voiceEngine.captureMode.rawValue) {
                     let next: VoiceCaptureMode = coordinator.voiceEngine.captureMode == .pushToTalk ? .handsFree : .pushToTalk
@@ -1030,13 +1265,21 @@ public struct SubstrateRootView: View {
                 .foregroundStyle(coordinator.dynamicAccentColor)
             }
         case .requestingPermission:
-            Text("Requesting local microphone & on-device speech authorization...")
+            Text("Requesting local microphone authorization...")
                 .font(.caption.monospaced())
                 .foregroundStyle(SelfwarePalette.phiGold)
         case .listening(_, let partial):
-            Text(partial.isEmpty ? "Listening strictly on-device..." : partial)
+            HStack(spacing: 8) {
+                MiniSpectrumBarStrip(bands: voiceEngine.audioBands, calmMode: calmMode)
+                Text(
+                    voiceEngine.isLocalPcmOnly
+                        ? (voiceEngine.localPcmStatusHint ?? "Mic live (16 kHz PCM) · Pick a voice chip or type below")
+                        : (partial.isEmpty ? "Listening strictly on-device..." : partial)
+                )
                 .font(.caption.monospaced())
-                .foregroundStyle(coordinator.dynamicAccentColor)
+                .foregroundStyle(voiceEngine.isLocalPcmOnly ? SelfwarePalette.statusVerified : coordinator.dynamicAccentColor)
+                .lineLimit(2)
+            }
         case .routingIntent(let transcript):
             Text("Routing intent locally (FunctionGemma 270M): \"\(transcript)\"")
                 .font(.caption.monospaced())

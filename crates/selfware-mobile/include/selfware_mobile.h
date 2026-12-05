@@ -200,6 +200,23 @@ int32_t sw_mobile_on_lifecycle_event(
 );
 
 /**
+ * Predict sub-millisecond next-step Micro-App chips and an immediate natural voice
+ * acknowledgment using the encoder-only JEPA predictor (`0` decode tokens, `< 128 KiB`).
+ *
+ * @param handle              Active runtime handle.
+ * @param transcript_utf8     Optional current voice transcript (may be NULL or "").
+ * @param active_app_id_utf8  Optional active Micro-App ID (may be NULL or "").
+ * @param top_k               Number of suggestions to return (`0` defaults to `4`).
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_jepa_suggest_next_steps(
+    SwMobileHandle *handle,
+    const char *transcript_utf8,
+    const char *active_app_id_utf8,
+    uint32_t top_k
+);
+
+/**
  * Free a UTF-8 C string returned by any `sw_mobile_*` function. Safe on `NULL`.
  */
 void sw_mobile_free_string(char *ptr);

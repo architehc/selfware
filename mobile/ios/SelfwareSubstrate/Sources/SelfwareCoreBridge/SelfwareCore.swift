@@ -1532,6 +1532,21 @@ private struct RustLoadedModelsInnerReport: Decodable {
 
 private struct RustNeuralTelemetrySnippet: Decodable {
     let elapsed_ms: Double?
+    let prefill_ms: Double?
+    let decode_ms: Double?
+    let reused_prefix_tokens: Int?
+    let prompt_tokens: Int?
+    let generated_tokens: Int?
+    let prompt_tps: Double?
+    let decode_tps: Double?
+
+    var effectiveElapsedMs: Double? {
+        if let elapsed_ms { return elapsed_ms }
+        if prefill_ms != nil || decode_ms != nil {
+            return (prefill_ms ?? 0.0) + (decode_ms ?? 0.0)
+        }
+        return nil
+    }
 }
 
 private struct RustActionInnerResult: Decodable {
@@ -1577,7 +1592,11 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
     }
 
     public var isNeuralLiveReady: Bool {
-        routerReady && builderReady
+        if routerReady && builderReady { return true }
+        return ok
+            && builderReady
+            && memoryMode.caseInsensitiveCompare("single_resident_swap") == .orderedSame
+            && verifiedModels.contains(where: { $0.sha256Verified })
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1688,6 +1707,8 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
     public let renderedState: RenderedAppState?
     public let privacyLedger: PrivacyLedger?
     public let timingsMs: [String: Double]
+    public let reusedPrefixTokens: Int
+    public let generatedTokens: Int
     public let error: String?
 
     public init(
@@ -1700,6 +1721,8 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         renderedState: RenderedAppState? = nil,
         privacyLedger: PrivacyLedger? = nil,
         timingsMs: [String: Double] = [:],
+        reusedPrefixTokens: Int = 0,
+        generatedTokens: Int = 0,
         error: String? = nil
     ) {
         self.ok = ok
@@ -1711,6 +1734,8 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         self.renderedState = renderedState
         self.privacyLedger = privacyLedger
         self.timingsMs = timingsMs
+        self.reusedPrefixTokens = reusedPrefixTokens
+        self.generatedTokens = generatedTokens
         self.error = error
     }
 
@@ -1724,6 +1749,8 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         case renderedState, rendered_state
         case privacyLedger, privacy_ledger, ledger
         case timingsMs, timings_ms
+        case reusedPrefixTokens, reused_prefix_tokens
+        case generatedTokens, generated_tokens
         case router_telemetry, builder_telemetry
         case snapshot_versions
         case error
@@ -1751,6 +1778,9 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
             ?? resolvedBundle?.appId
             ?? decodedState?.appId
         self.privacyLedger = c.decodeFirst(PrivacyLedger.self, forKeys: [.privacy_ledger, .privacyLedger, .ledger])
+        let routerTel = try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .router_telemetry)
+        let builderTel = try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .builder_telemetry)
+
         if let rawTimings = c.decodeFirst([String: Double].self, forKeys: [.timings_ms, .timingsMs]) {
             self.timingsMs = rawTimings
         } else if let rawDyn = c.decodeFirst([String: JsonValue].self, forKeys: [.timings_ms, .timingsMs]) {
@@ -1763,15 +1793,29 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
             self.timingsMs = mapped
         } else {
             var measured: [String: Double] = [:]
-            let routeMs = (try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .router_telemetry))?.elapsed_ms
-            let buildMs = (try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .builder_telemetry))?.elapsed_ms
+            let routeMs = routerTel?.effectiveElapsedMs
+            let buildMs = builderTel?.effectiveElapsedMs
             if let routeMs { measured["route_ms"] = routeMs }
             if let buildMs { measured["build_ms"] = buildMs }
+            if let prefillMs = builderTel?.prefill_ms { measured["prefill_ms"] = prefillMs }
+            if let decodeMs = builderTel?.decode_ms { measured["decode_ms"] = decodeMs }
+            if let decodeTps = builderTel?.decode_tps, decodeTps > 0 { measured["decode_tps"] = decodeTps }
             if routeMs != nil || buildMs != nil {
                 measured["total_ms"] = (routeMs ?? 0.0) + (buildMs ?? 0.0)
             }
             self.timingsMs = measured
         }
+
+        let telemetryReused = (routerTel?.reused_prefix_tokens ?? 0) + (builderTel?.reused_prefix_tokens ?? 0)
+        self.reusedPrefixTokens = max(
+            0,
+            c.decodeFirst(Int.self, forKeys: [.reused_prefix_tokens, .reusedPrefixTokens]) ?? telemetryReused
+        )
+        let telemetryGenerated = (routerTel?.generated_tokens ?? 0) + (builderTel?.generated_tokens ?? 0)
+        self.generatedTokens = max(
+            0,
+            c.decodeFirst(Int.self, forKeys: [.generated_tokens, .generatedTokens]) ?? telemetryGenerated
+        )
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
     }
 
@@ -1786,6 +1830,8 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         try c.encodeIfPresent(renderedState, forKey: .rendered_state)
         try c.encodeIfPresent(privacyLedger, forKey: .privacy_ledger)
         if !timingsMs.isEmpty { try c.encode(timingsMs, forKey: .timings_ms) }
+        if reusedPrefixTokens > 0 { try c.encode(reusedPrefixTokens, forKey: .reused_prefix_tokens) }
+        if generatedTokens > 0 { try c.encode(generatedTokens, forKey: .generated_tokens) }
         try c.encodeIfPresent(error, forKey: .error)
     }
 }

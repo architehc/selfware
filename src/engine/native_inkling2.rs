@@ -42,9 +42,10 @@
 //! - Persistent `std::thread` dynamic-tiled matvec worker pool reusing a single
 //!   pre-allocated [`Q8_0Activation`] buffer across all 48 logical passes.
 
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -72,7 +73,8 @@ use super::moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{NativeCausalModel, NativeChatMessage, NativeStreamResult};
 use super::quant_kernels::{
-    detect_cpu_isa, dot_f32_slice, fwht_normalized_inplace, scale_f32_slice, CpuIsa,
+    detect_cpu_isa, dot_f32_slice, fwht_normalized_inplace, rms_norm_inplace, rms_norm_into,
+    rms_norm_unweighted_inplace, rms_norm_unweighted_into, scale_f32_slice, CpuIsa,
 };
 use super::EngineKind;
 
@@ -870,8 +872,18 @@ struct LoopLayerWeights {
 }
 
 // ============================================================================
-// Persistent Dynamic-Tiled std::thread Matvec Worker Pool (Zero Allocations)
+// Persistent Dynamic-Tiled std::thread Matvec Worker Pool (Hybrid Spin-Park)
 // ============================================================================
+
+const POOL_FAST_SPIN_ITERS: u32 = 1_024;
+const POOL_SPIN_BUDGET_MICROS: u64 = 60;
+const MAIN_WAIT_FAST_SPIN_ITERS: u32 = 2_048;
+const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 60;
+const CONTENDED_SPIN_ITERS: u32 = 256;
+const CONTENDED_BACKOFF_DISPATCHES: u32 = 64;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 #[derive(Clone, Copy)]
 struct MatvecJob {
@@ -888,20 +900,29 @@ struct MatvecJob {
     tile_rows: usize,
 }
 
-struct PoolState {
-    generation: u64,
-    shutdown: bool,
-    active_workers: usize,
-    job: Option<MatvecJob>,
+struct PoolShared {
+    generation: CachePadded<AtomicU64>,
+    active_workers: CachePadded<AtomicUsize>,
+    next_row: CachePadded<AtomicUsize>,
+    sleeping_workers: AtomicUsize,
+    contended_countdown: AtomicU32,
+    main_waiting: AtomicBool,
+    shutdown: AtomicBool,
+    had_error: AtomicBool,
+    dispatch_busy: AtomicBool,
+    job: UnsafeCell<Option<MatvecJob>>,
+    park_mu: Mutex<()>,
+    park_cv: Condvar,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
 }
 
-struct PoolShared {
-    state: Mutex<PoolState>,
-    work_cv: Condvar,
-    done_cv: Condvar,
-    next_row: AtomicUsize,
-    had_error: AtomicBool,
-}
+// SAFETY: `job` is written ONLY while holding `dispatch_busy` and
+// `active_workers == 0`, published via `generation.fetch_add(1, SeqCst)`, read
+// ONLY after `Acquire` load of `generation`, and cleared ONLY after
+// `active_workers.load(Acquire) == 0` synchronizes-with every worker's
+// `active_workers.fetch_sub(1, SeqCst)` in `WorkerFinishGuard`.
+unsafe impl Sync for PoolShared {}
 
 struct WorkerFinishGuard<'a> {
     shared: &'a PoolShared,
@@ -909,15 +930,77 @@ struct WorkerFinishGuard<'a> {
 
 impl Drop for WorkerFinishGuard<'_> {
     fn drop(&mut self) {
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.active_workers = guard.active_workers.saturating_sub(1);
-        if guard.active_workers == 0 {
+        if thread::panicking() {
+            self.shared.had_error.store(true, Ordering::Relaxed);
+        }
+        let prev = self.shared.active_workers.0.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.shared.main_waiting.load(Ordering::SeqCst) {
+            let _guard = self
+                .shared
+                .done_mu
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             self.shared.done_cv.notify_one();
         }
+    }
+}
+
+struct MainWaitGuard<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for MainWaitGuard<'_> {
+    fn drop(&mut self) {
+        let contended = self.shared.contended_countdown.load(Ordering::Relaxed) > 0;
+        let fast_limit = if contended {
+            CONTENDED_SPIN_ITERS
+        } else {
+            MAIN_WAIT_FAST_SPIN_ITERS
+        };
+        let mut spins = 0u32;
+        let mut spin_start: Option<std::time::Instant> = None;
+        let budget = std::time::Duration::from_micros(MAIN_WAIT_SPIN_BUDGET_MICROS);
+        while self.shared.active_workers.0.load(Ordering::Acquire) > 0 {
+            if spins < fast_limit {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                let should_park = if contended {
+                    true
+                } else {
+                    let start = *spin_start.get_or_insert_with(std::time::Instant::now);
+                    spins & 0x7f == 0 && start.elapsed() >= budget
+                };
+                if should_park {
+                    self.shared
+                        .contended_countdown
+                        .store(CONTENDED_BACKOFF_DISPATCHES, Ordering::Relaxed);
+                    let mut guard = self
+                        .shared
+                        .done_mu
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    self.shared.main_waiting.store(true, Ordering::SeqCst);
+                    while self.shared.active_workers.0.load(Ordering::SeqCst) > 0 {
+                        guard = self
+                            .shared
+                            .done_cv
+                            .wait(guard)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                    }
+                    self.shared.main_waiting.store(false, Ordering::Relaxed);
+                    break;
+                }
+                core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+            }
+        }
+        // SAFETY: `active_workers == 0` with `Acquire`/`SeqCst` synchronizes-with
+        // every worker's `SeqCst` decrement, so no worker can still read `job`.
+        unsafe {
+            *self.shared.job.get() = None;
+        }
+        self.shared.dispatch_busy.store(false, Ordering::Release);
     }
 }
 
@@ -927,9 +1010,9 @@ impl Drop for WorkerFinishGuard<'_> {
 /// allocations.
 ///
 /// # Safety
-/// Caller guarantees `w`, `x`, `act_q8`, and `out` remain live for the entire
-/// duration of the job (`done_cv` barrier), and `next_row` hands out strictly
-/// disjoint row intervals `[start, end)` so output sub-slices never alias.
+/// Caller holds `MainWaitGuard` ensuring `w`, `x`, `act_q8`, and `out` remain
+/// live until all workers finish, and `next_row` hands out strictly disjoint
+/// row intervals `[start, end)` so output sub-slices never alias.
 unsafe fn execute_matvec_dynamic(job: MatvecJob, next_row: &AtomicUsize) -> bool {
     let w = std::slice::from_raw_parts(job.w_ptr as *const u8, job.w_len);
     let x = std::slice::from_raw_parts(job.x_ptr as *const f32, job.x_len);
@@ -970,16 +1053,20 @@ impl MatvecPool {
     fn new(num_threads: usize) -> Self {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(PoolShared {
-            state: Mutex::new(PoolState {
-                generation: 0,
-                shutdown: false,
-                active_workers: 0,
-                job: None,
-            }),
-            work_cv: Condvar::new(),
-            done_cv: Condvar::new(),
-            next_row: AtomicUsize::new(0),
+            generation: CachePadded(AtomicU64::new(0)),
+            active_workers: CachePadded(AtomicUsize::new(0)),
+            next_row: CachePadded(AtomicUsize::new(0)),
+            sleeping_workers: AtomicUsize::new(0),
+            contended_countdown: AtomicU32::new(0),
+            main_waiting: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             had_error: AtomicBool::new(false),
+            dispatch_busy: AtomicBool::new(false),
+            job: UnsafeCell::new(None),
+            park_mu: Mutex::new(()),
+            park_cv: Condvar::new(),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
         });
 
         let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
@@ -990,29 +1077,71 @@ impl MatvecPool {
                 .spawn(move || {
                     let mut seen_gen = 0u64;
                     loop {
-                        let job = {
-                            let mut guard =
-                                s.state.lock().unwrap_or_else(|poison| poison.into_inner());
-                            while guard.generation == seen_gen && !guard.shutdown {
-                                guard = s
-                                    .work_cv
-                                    .wait(guard)
-                                    .unwrap_or_else(|poison| poison.into_inner());
+                        let contended = s.contended_countdown.load(Ordering::Relaxed) > 0;
+                        let fast_limit = if contended {
+                            CONTENDED_SPIN_ITERS
+                        } else {
+                            POOL_FAST_SPIN_ITERS
+                        };
+                        let mut spins = 0u32;
+                        let mut spin_start: Option<std::time::Instant> = None;
+                        let budget = std::time::Duration::from_micros(POOL_SPIN_BUDGET_MICROS);
+                        loop {
+                            let g = s.generation.0.load(Ordering::Acquire);
+                            if g != seen_gen {
+                                seen_gen = g;
+                                break;
                             }
-                            if guard.shutdown {
+                            if s.shutdown.load(Ordering::Acquire) {
                                 return;
                             }
-                            seen_gen = guard.generation;
-                            guard.job
-                        };
+                            spins = spins.wrapping_add(1);
+                            if spins >= fast_limit {
+                                let should_park = if contended
+                                    || s.contended_countdown.load(Ordering::Relaxed) > 0
+                                {
+                                    true
+                                } else {
+                                    let start =
+                                        *spin_start.get_or_insert_with(std::time::Instant::now);
+                                    spins & 0x7f == 0 && start.elapsed() >= budget
+                                };
+                                if should_park {
+                                    let mut guard = s
+                                        .park_mu
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner());
+                                    s.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                                    loop {
+                                        let g2 = s.generation.0.load(Ordering::SeqCst);
+                                        if g2 != seen_gen {
+                                            seen_gen = g2;
+                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        if s.shutdown.load(Ordering::SeqCst) {
+                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            return;
+                                        }
+                                        guard = s
+                                            .park_cv
+                                            .wait(guard)
+                                            .unwrap_or_else(|poison| poison.into_inner());
+                                    }
+                                    break;
+                                }
+                            }
+                            core::hint::spin_loop();
+                        }
 
+                        // SAFETY: `seen_gen` synchronizes-with main thread's `job` publication.
+                        let job = unsafe { *s.job.get() };
                         let _finish = WorkerFinishGuard { shared: &s };
                         if let Some(j) = job {
-                            // SAFETY: Caller waits on `done_cv` until all `WorkerFinishGuard`s drop.
                             // Catch unwinds so a worker never exits permanently and deadlocks future jobs.
                             let ok =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                                    execute_matvec_dynamic(j, &s.next_row)
+                                    execute_matvec_dynamic(j, &s.next_row.0)
                                 }))
                                 .unwrap_or(false);
                             if !ok {
@@ -1052,14 +1181,20 @@ impl MatvecPool {
         let w = &raw_file[mat.range.clone()];
 
         let work_ops = mat.out_rows.saturating_mul(mat.in_cols);
-        if self.num_threads <= 1 || mat.out_rows < 64 || work_ops < 524_288 {
+        if self.num_threads <= 1
+            || mat.out_rows < 64
+            || work_ops < 524_288
+            || self
+                .shared
+                .dispatch_busy
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
             return matvec_rows_q8_0(mat.qtype, w, mat.row_bytes, x, act_q8, out, isa);
         }
 
         let n_workers = self.workers.len();
         let tile_rows = ((mat.out_rows / (self.num_threads * 4)).clamp(16, 256) + 3) & !3;
-        self.shared.had_error.store(false, Ordering::Relaxed);
-        self.shared.next_row.store(0, Ordering::Relaxed);
 
         let job = MatvecJob {
             w_ptr: w.as_ptr() as usize,
@@ -1075,37 +1210,41 @@ impl MatvecPool {
             tile_rows,
         };
 
-        {
-            let mut guard = self
+        // SAFETY: We hold `dispatch_busy` and `active_workers == 0`.
+        unsafe {
+            *self.shared.job.get() = Some(job);
+        }
+        let prev_contended = self.shared.contended_countdown.load(Ordering::Relaxed);
+        if prev_contended > 0 {
+            self.shared
+                .contended_countdown
+                .store(prev_contended - 1, Ordering::Relaxed);
+        }
+        self.shared.had_error.store(false, Ordering::Relaxed);
+        self.shared.next_row.0.store(0, Ordering::Relaxed);
+        self.shared
+            .active_workers
+            .0
+            .store(n_workers, Ordering::Relaxed);
+
+        self.shared.generation.0.fetch_add(1, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _guard = self
                 .shared
-                .state
+                .park_mu
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            guard.job = Some(job);
-            guard.active_workers = n_workers;
-            guard.generation = guard.generation.wrapping_add(1);
-            self.shared.work_cv.notify_all();
+            self.shared.park_cv.notify_all();
         }
 
         // Calling thread participates in dynamic work-stealing alongside workers.
-        // SAFETY: `w`, `x`, `act_q8`, and `out` remain live until all workers finish below.
-        let main_ok = unsafe { execute_matvec_dynamic(job, &self.shared.next_row) };
-
-        {
-            let mut guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            while guard.active_workers > 0 {
-                guard = self
-                    .shared
-                    .done_cv
-                    .wait(guard)
-                    .unwrap_or_else(|poison| poison.into_inner());
-            }
-            guard.job = None;
-        }
+        // SAFETY: `MainWaitGuard` guarantees buffers stay live until all workers finish.
+        let main_ok = {
+            let _wait_guard = MainWaitGuard {
+                shared: &self.shared,
+            };
+            unsafe { execute_matvec_dynamic(job, &self.shared.next_row.0) }
+        };
 
         if !main_ok || self.shared.had_error.load(Ordering::Relaxed) {
             bail!("matvec kernel error on {:?} matrix", mat.qtype);
@@ -1116,14 +1255,14 @@ impl MatvecPool {
 
 impl Drop for MatvecPool {
     fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
         {
-            let mut guard = self
+            let _guard = self
                 .shared
-                .state
+                .park_mu
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            guard.shutdown = true;
-            self.shared.work_cv.notify_all();
+            self.shared.park_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
@@ -5724,7 +5863,7 @@ fn inkling2_flash_attention_head(
         (f32::NEG_INFINITY, 0.0f32)
     };
 
-    if kv_layer.precision() == KvPrecision::RotatedQ4_0 {
+    if kv_layer.precision().is_rotated() {
         const STACK_HEAD_CAP: usize = 512;
         let padded = kv_layer.padded_head_dim();
         let rot_block_size = kv_layer.rot_block_size();
@@ -5946,58 +6085,6 @@ fn resolve_native_thread_count(cfg: &Inkling2Config) -> usize {
             .map(usize::from)
             .unwrap_or(1)
             .clamp(1, 12)
-    }
-}
-
-#[inline]
-fn rms_norm_into(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-    let mut sum_sq = 0.0f64;
-    for &v in x {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
-    }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for ((dst, &val), &w) in out.iter_mut().zip(x.iter()).zip(weight.iter()) {
-        *dst = val * inv_rms * w;
-    }
-}
-
-#[inline]
-fn rms_norm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
-    let mut sum_sq = 0.0f64;
-    for &v in x.iter() {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
-    }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for (val, &w) in x.iter_mut().zip(weight.iter()) {
-        *val = *val * inv_rms * w;
-    }
-}
-
-#[inline]
-fn rms_norm_unweighted_into(x: &[f32], eps: f32, out: &mut [f32]) {
-    let mut sum_sq = 0.0f64;
-    for &v in x {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
-    }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for (dst, &val) in out.iter_mut().zip(x.iter()) {
-        *dst = val * inv_rms;
-    }
-}
-
-#[inline]
-fn rms_norm_unweighted_inplace(x: &mut [f32], eps: f32) {
-    let mut sum_sq = 0.0f64;
-    for &v in x.iter() {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
-    }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for val in x.iter_mut() {
-        *val *= inv_rms;
     }
 }
 
