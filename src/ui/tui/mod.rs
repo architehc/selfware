@@ -4179,8 +4179,8 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                 // Agent-bridged slash commands handled in run_live_agent_tui
                                 "/doctor" | "/model" | "/endpoint" | "/undo" | "/redo"
                                 | "/resume" | "/review" | "/analyze" | "/explain" | "/scan"
-                                | "/mcp" | "/permissions" | "/bug" | "/journal" | "/memory"
-                                | "/tools" => {
+                                | "/mcp" | "/mobile" | "/permissions" | "/bug" | "/journal"
+                                | "/memory" | "/tools" => {
                                     if cmd == "/endpoint"
                                         && matches!(
                                             arg.trim().to_ascii_lowercase().as_str(),
@@ -4496,6 +4496,7 @@ pub(crate) fn is_known_tui_slash_command(
             | "/explain"
             | "/scan"
             | "/mcp"
+            | "/mobile"
             | "/permissions"
             | "/bug"
             | "/agents"

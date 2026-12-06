@@ -2077,6 +2077,109 @@ pub(crate) fn build_native_alignment_bundle(
     }))
 }
 
+/// Render inline `/mobile [probe|fleet|prompt [slug]|align]` output inside `selfware chat`.
+pub async fn mobile_slash_text(arg: &str) -> String {
+    let runner = SystemAdbRunner;
+    let trimmed = arg.trim();
+    let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((s, r)) => (s.trim(), r.trim()),
+        None => (trimmed, ""),
+    };
+    match sub {
+        "" | "status" | "probe" => {
+            let serial_opt = (!rest.is_empty()).then_some(rest);
+            let live = probe_android_device_via_adb(serial_opt, &runner).await;
+            let fleet = default_mobile_fleet();
+            let mut out = String::new();
+            if let Some(ref prof) = live.profile {
+                out.push_str(&format!(
+                    "/mobile: LIVE ADB device {} (serial={}, slug={}, seeker={})\n  OS: {} | SoC: {} | GPU: {} | RAM: {} MiB | tier: {}\n  Solana SMS 2.0: seed_vault_tee={}, mwa2={}, pkgs={:?}\n",
+                    prof.display_name,
+                    live.serial.as_deref().unwrap_or("?"),
+                    prof.slug,
+                    live.is_solana_seeker,
+                    prof.os_version,
+                    prof.soc,
+                    prof.gpu_backend,
+                    prof.ram_mib,
+                    prof.recommended_model_tier,
+                    prof.solana.seed_vault_tee,
+                    prof.solana.mobile_wallet_adapter_2,
+                    live.solana_packages,
+                ));
+            } else {
+                out.push_str(&format!(
+                    "/mobile: no authorized USB ADB device detected ({}: {})\n",
+                    live.measurement_source,
+                    live.error.as_deref().unwrap_or("connect device with USB debugging")
+                ));
+            }
+            out.push_str(&format!(
+                "  Fleet profiles: {} devices ready (`mobile_capability_matrix` & `mobile_app_compat_audit` tools active in chat)\n  Subcommands: `/mobile probe [serial]` | `/mobile fleet` | `/mobile prompt [slug]` | `/mobile align`",
+                fleet.len()
+            ));
+            out
+        }
+        "fleet" | "matrix" => {
+            let fleet = default_mobile_fleet();
+            let mut lines = Vec::with_capacity(fleet.len() + 1);
+            lines.push(format!(
+                "Mobile capability fleet ({} profiles):",
+                fleet.len()
+            ));
+            for p in &fleet {
+                let (w, h) = p.web.viewport_logical_px;
+                lines.push(format!(
+                    "  - {:<24} {:<7} {:>4}x{:<4} {:>5} MiB  seed_vault={:<14} ({})",
+                    p.slug,
+                    p.platform,
+                    w,
+                    h,
+                    p.ram_mib,
+                    p.solana.seed_vault_tee,
+                    p.display_name
+                ));
+            }
+            lines.join("\n")
+        }
+        "prompt" => {
+            let fleet = default_mobile_fleet();
+            let slugs: Vec<String> = if rest.is_empty() {
+                Vec::new()
+            } else {
+                rest.split_whitespace().map(str::to_string).collect()
+            };
+            match render_mobile_agent_prompt(&fleet, &slugs, Some(2048)) {
+                Ok(rendered) => format!(
+                    "Measured mobile capability prompt ({} tokens):\n{}",
+                    rendered.measured_tokens,
+                    rendered.prompt.unwrap_or_default()
+                ),
+                Err(e) => format!("/mobile prompt error: {e}"),
+            }
+        }
+        "align" => match build_native_alignment_bundle(8787, 7777, None) {
+            Ok(b) => format!(
+                "/mobile align (zero-middleware stack):\n  1. Engine : {}\n  2. Tunnel : {}\n  3. Profile: {}\n  4. Pair   : {}",
+                b["commands"]["1_host_native_gguf_server"]
+                    .as_str()
+                    .unwrap_or(""),
+                b["commands"]["3_seeker_usb_reverse_tunnel"]
+                    .as_str()
+                    .unwrap_or(""),
+                b["commands"]["2_cli_mobile_profile_run"]
+                    .as_str()
+                    .unwrap_or(""),
+                b["commands"]["4_seeker_on_device_pair_call"]
+                    .as_str()
+                    .unwrap_or(""),
+            ),
+            Err(e) => format!("/mobile align error: {e}"),
+        },
+        _ => "Usage: `/mobile [probe [serial] | fleet | prompt [slug...] | align]`".to_string(),
+    }
+}
+
 /// Entrypoint for `selfware mobile <SUBCOMMAND>`.
 pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
     let runner = SystemAdbRunner;

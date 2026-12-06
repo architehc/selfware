@@ -24,6 +24,17 @@ use crate::boot::model::{
     BONSAI_27B_MODEL_ID, INKLING_2_MINI_MODEL_ID,
 };
 
+/// Cross-platform mobile thermal pressure classification mapping Apple
+/// `NSProcessInfoThermalState` and Android `PowerManager.THERMAL_STATUS_*`
+/// into four uniform tiers for context-window and P-core throttling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MobileThermalLevel {
+    #[default]
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
 /// Hardware accelerator backend targeted by local inference engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AcceleratorBackend {
@@ -307,9 +318,14 @@ impl HardwareProfile {
     /// Avoids selecting `AmdRocmHip` (or tiny iGPU Vulkan) when `vram_total_mb < 2_048`
     /// (e.g. 512 MiB Ryzen desktop iGPU carveouts `gfx1036` or 0-FB KFD nodes).
     pub fn preferred_backend(&self) -> AcceleratorBackend {
+        if self.os == "ios" && self.arch == "aarch64" {
+            return AcceleratorBackend::AppleMetal;
+        }
         if let Some(gpu) = self.primary_gpu() {
             match gpu.vendor {
-                GpuVendor::Apple if self.os == "macos" && self.arch == "aarch64" => {
+                GpuVendor::Apple
+                    if (self.os == "macos" || self.os == "ios") && self.arch == "aarch64" =>
+                {
                     return AcceleratorBackend::AppleMetal;
                 }
                 GpuVendor::Nvidia if gpu.vram_total_mb > 0 || gpu.unified_memory => {
@@ -668,7 +684,7 @@ pub fn probe_hardware() -> HardwareProfile {
         .map(|cg| (cg.total_memory, cg.free_memory, cg.rss))
         .unwrap_or((0, 0, 0));
 
-    let (ram_total_mb, ram_available_mb, ram_available_measured) = clamp_memory_to_cgroup(
+    let (ram_total_mb, mut ram_available_mb, mut ram_available_measured) = clamp_memory_to_cgroup(
         sys.total_memory(),
         sys.available_memory(),
         sys.used_memory(),
@@ -676,6 +692,14 @@ pub fn probe_hardware() -> HardwareProfile {
         cg_free,
         cg_rss,
     );
+    if let Some(jetsam_avail_mb) = ios_available_memory_mb() {
+        ram_available_mb = if ram_available_measured {
+            ram_available_mb.min(jetsam_avail_mb)
+        } else {
+            jetsam_avail_mb
+        };
+        ram_available_measured = true;
+    }
 
     let cpu_cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -799,6 +823,92 @@ pub fn recommend_pc_kv_precision(
     }
 
     KvPrecision::Q8_0
+}
+
+/// Query live iOS Jetsam per-process available memory headroom in MiB via
+/// Apple's `<os/proc.h>` `os_proc_available_memory()` (iOS 13+).
+///
+/// Returns `None` on non-iOS targets or if the runtime reports `0` bytes.
+pub fn ios_available_memory_mb() -> Option<u64> {
+    #[cfg(target_os = "ios")]
+    {
+        extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        // SAFETY: `os_proc_available_memory()` is a thread-safe libSystem C query
+        // available on iOS 13+ returning remaining bytes before Jetsam termination.
+        let bytes = unsafe { os_proc_available_memory() };
+        if bytes == 0 {
+            None
+        } else {
+            Some((bytes as u64) / (1024 * 1024))
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
+/// Recommend a safe mobile `(context_length, KvPrecision)` pair given measured
+/// available memory (e.g. iOS Jetsam headroom or Android available RAM in MiB),
+/// target `model_id`, and live [`MobileThermalLevel`]:
+/// - Always prefers 4-bit [`KvPrecision::RotatedQ4_0`] on mobile memory budgets
+///   (`<= 16_384 MiB`) and whenever thermally throttled (`Serious` / `Critical`).
+/// - Caps context safely by available RAM tier:
+///   - `<= 2_048 MiB` -> `4_096`
+///   - `<= 4_096 MiB` -> `8_192`
+///   - `<= 8_192 MiB` -> `16_384`
+///   - `> 8_192 MiB` -> `32_768`
+/// - Steps context down one tier (`base / 2`, minimum `2_048`) under
+///   [`MobileThermalLevel::Serious`] or [`MobileThermalLevel::Critical`] thermal
+///   pressure.
+pub fn mobile_recommended_context_and_kv(
+    available_ram_mb: u64,
+    model_id: &str,
+    thermal: MobileThermalLevel,
+) -> (usize, KvPrecision) {
+    let spec_weight_mb = find_boot_model_spec(model_id)
+        .map(|s| s.size_bytes.div_ceil(1024 * 1024))
+        .unwrap_or(0);
+
+    let mut base_ctx = if available_ram_mb <= 2_048 {
+        4_096
+    } else if available_ram_mb <= 4_096 {
+        8_192
+    } else if available_ram_mb <= 8_192 {
+        16_384
+    } else {
+        32_768
+    };
+
+    if spec_weight_mb > 0 && spec_weight_mb >= available_ram_mb {
+        base_ctx = base_ctx.min(4_096);
+    }
+
+    let ctx = match thermal {
+        MobileThermalLevel::Nominal | MobileThermalLevel::Fair => base_ctx,
+        MobileThermalLevel::Serious | MobileThermalLevel::Critical => (base_ctx / 2).max(2_048),
+    };
+
+    let kv = if available_ram_mb <= 16_384
+        || matches!(
+            thermal,
+            MobileThermalLevel::Serious | MobileThermalLevel::Critical
+        ) {
+        KvPrecision::RotatedQ4_0
+    } else {
+        let headroom_mb = available_ram_mb.saturating_sub(spec_weight_mb);
+        if available_ram_mb >= 24_576 && headroom_mb >= 8_192 {
+            KvPrecision::F16
+        } else if headroom_mb >= 2_048 {
+            KvPrecision::Q8_0
+        } else {
+            KvPrecision::RotatedQ4_0
+        }
+    };
+
+    (ctx, kv)
 }
 
 /// Synthesize deterministic pure-Rust [`ComputeBackendReport`] entries for an
@@ -1495,6 +1605,31 @@ fn probe_apple_silicon(
             unified_memory: true,
             arch_tag: Some(tag),
         });
+    } else if std::env::consts::OS == "ios" && std::env::consts::ARCH == "aarch64" {
+        let jetsam_limit = ios_available_memory_mb().map(|m| {
+            if ram_total_mb > 0 {
+                m.min(ram_total_mb)
+            } else {
+                m
+            }
+        });
+        *metal_working_set_mb = jetsam_limit;
+        let working_set = jetsam_limit.unwrap_or_else(|| ram_total_mb.saturating_mul(3) / 4);
+        let free_mb = if ram_available_measured {
+            working_set.min(ram_available_mb)
+        } else {
+            0
+        };
+        let tag = cpu_brand.to_ascii_lowercase().replace(' ', "-");
+        gpus.push(GpuDevice {
+            vendor: GpuVendor::Apple,
+            name: format!("{cpu_brand} (Apple Metal iOS)"),
+            vram_total_mb: ram_total_mb,
+            vram_free_mb: free_mb,
+            vram_free_measured: ram_available_measured,
+            unified_memory: true,
+            arch_tag: Some(tag),
+        });
     }
 }
 
@@ -1837,5 +1972,193 @@ mod tests {
         assert_eq!(omitted_flags.effective_accelerator_memory_mb(), 0);
         assert!(!omitted_flags.can_offload_gpu_memory(3_072));
         assert!(!omitted_flags.can_fit_cohort_model(INKLING_2_MINI_MODEL_ID, 32_768));
+    }
+
+    #[test]
+    fn ios_metal_backend_selection_and_jetsam_planner_tiers() {
+        // 1. iOS arm64 selects AppleMetal both with an Apple GPU descriptor and
+        //    with a minimal iOS profile whose GPU list has not yet been populated.
+        let iphone_8gb = HardwareProfile::from_json_str(
+            r#"{"os":"ios","arch":"aarch64","cpu_brand":"Apple A18 Pro","cpu_cores":6,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":8192,"ram_available_mb":5120,"ram_available_measured":true,"metal_working_set_mb":5120,"gpus":[{"vendor":"Apple","name":"Apple A18 Pro (Apple Metal iOS)","vram_total_mb":8192,"vram_free_mb":5120,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-a18-pro"}]}"#,
+        )
+        .expect("parse simulated iPhone 8GB profile");
+        assert_eq!(
+            iphone_8gb.preferred_backend(),
+            AcceleratorBackend::AppleMetal
+        );
+        let ios_rep = PcCapabilityReport::from_hardware_profile(iphone_8gb);
+        assert_eq!(
+            ios_rep.selected_compute_backend,
+            ComputeBackendKind::AppleMetal
+        );
+        assert_eq!(ios_rep.recommended_kv_precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(ios_rep.recommended_model_id, "lfm3-1.7b-gsq-1gb");
+
+        let iphone_minimal = HardwareProfile::from_json_str(
+            r#"{"os":"ios","arch":"aarch64","cpu_brand":"Apple A16 Bionic","cpu_cores":6,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":6144,"ram_available_mb":3200,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .expect("parse minimal iOS profile");
+        assert_eq!(
+            iphone_minimal.preferred_backend(),
+            AcceleratorBackend::AppleMetal
+        );
+
+        // macOS-only M5 quirk MUST never fire on iOS.
+        assert!(!is_m5_metal_quirk_target(
+            "ios",
+            "aarch64",
+            "Apple M5",
+            Some("26.2")
+        ));
+
+        // On non-iOS hosts, `ios_available_memory_mb()` honestly returns `None`.
+        #[cfg(not(target_os = "ios"))]
+        assert_eq!(ios_available_memory_mb(), None);
+
+        // 2. Mobile resource planner across 2 GB Jetsam / 4 GB / 6 GB / 8 GB / 12 GB / 16 GB+
+        //    and all 4 MobileThermalLevel states.
+        // <= 2_048 MiB Jetsam headroom (e.g. 4 GB iPhone)
+        assert_eq!(
+            mobile_recommended_context_and_kv(1_800, "boot-assistant", MobileThermalLevel::Nominal),
+            (4_096, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(2_048, "lfm3-1.7b-gsq-1gb", MobileThermalLevel::Fair),
+            (4_096, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                2_048,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Serious
+            ),
+            (2_048, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                2_048,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Critical
+            ),
+            (2_048, KvPrecision::RotatedQ4_0)
+        );
+
+        // 4 GB available tier (<= 4_096 MiB, e.g. 6 GB iPhone / Android headroom)
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                4_096,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Nominal
+            ),
+            (8_192, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                4_096,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Serious
+            ),
+            (4_096, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                4_096,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Critical
+            ),
+            (4_096, KvPrecision::RotatedQ4_0)
+        );
+
+        // 6 GB & 8 GB available tiers (4_097..=8_192 MiB)
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                6_144,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Nominal
+            ),
+            (16_384, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                6_144,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Serious
+            ),
+            (8_192, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                8_192,
+                "lfm3-1.7b-gsq-slq",
+                MobileThermalLevel::Nominal
+            ),
+            (16_384, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                8_192,
+                "lfm3-1.7b-gsq-slq",
+                MobileThermalLevel::Critical
+            ),
+            (8_192, KvPrecision::RotatedQ4_0)
+        );
+
+        // > 8_192 MiB and <= 16_384 MiB mobile flagship / iPad Pro -> 32k + RotatedQ4_0
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                12_288,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Nominal
+            ),
+            (32_768, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                16_384,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Fair
+            ),
+            (32_768, KvPrecision::RotatedQ4_0)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                16_384,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Serious
+            ),
+            (16_384, KvPrecision::RotatedQ4_0)
+        );
+
+        // Above 16 GiB (e.g. 24 GiB tablet) stays RotatedQ4_0 under thermal throttling,
+        // and permits F16/Q8_0 when cool.
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                24_576,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Nominal
+            ),
+            (32_768, KvPrecision::F16)
+        );
+        assert_eq!(
+            mobile_recommended_context_and_kv(
+                24_576,
+                "lfm3-1.7b-gsq-1gb",
+                MobileThermalLevel::Critical
+            ),
+            (16_384, KvPrecision::RotatedQ4_0)
+        );
+
+        // MobileThermalLevel serde round-trip
+        for lvl in [
+            MobileThermalLevel::Nominal,
+            MobileThermalLevel::Fair,
+            MobileThermalLevel::Serious,
+            MobileThermalLevel::Critical,
+        ] {
+            let encoded = serde_json::to_string(&lvl).expect("serialize thermal level");
+            let decoded: MobileThermalLevel =
+                serde_json::from_str(&encoded).expect("deserialize thermal level");
+            assert_eq!(decoded, lvl);
+        }
     }
 }

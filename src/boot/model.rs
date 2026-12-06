@@ -304,8 +304,14 @@ pub const SERVER_ALIAS: &str = "boot-assistant";
 /// vLLM/LM Studio/Ollama ports so it never collides with a user's server.
 pub const SERVER_PORT: u16 = 8787;
 
-/// `~/.local/share/selfware/boot` (platform data dir).
+/// `~/.local/share/selfware/boot` (platform data dir), or `$SELFWARE_BOOT_DIR`
+/// when explicitly set to a non-empty path.
 pub fn boot_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SELFWARE_BOOT_DIR") {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("selfware")

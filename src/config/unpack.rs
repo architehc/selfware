@@ -376,23 +376,9 @@ fn safe_detect_specs() -> Option<SystemSpecs> {
 
 /// Pick a good default model for Ollama based on hardware.
 fn pick_ollama_model_for_hardware() -> &'static str {
-    let specs = safe_detect_specs().unwrap_or_else(|| SystemSpecs {
-        total_ram_gb: 16.0,
-        available_ram_gb: 8.0,
-        total_cpu_cores: 4,
-        cpu_name: "unknown".to_string(),
-        has_gpu: false,
-        gpu_vram_gb: None,
-        total_gpu_vram_gb: None,
-        gpu_name: None,
-        gpu_count: 0,
-        unified_memory: false,
-        backend: llmfit_core::hardware::GpuBackend::CpuX86,
-        gpus: vec![],
-        gpu_available_gb: None,
-        cluster_mode: false,
-        cluster_node_count: 0,
-    });
+    let Some(specs) = safe_detect_specs() else {
+        return "qwen3.5:7b";
+    };
 
     if specs.has_gpu {
         if specs.gpu_vram_gb.unwrap_or(0.0) >= 24.0 {

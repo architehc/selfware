@@ -1,7 +1,7 @@
 [package]
 name = "selfware"
 default-run = "selfware"
-version = "0.9.15"
+version = "0.9.16"
 edition = "2021"
 license = "MIT"
 description = "Your personal AI workshop — software you own, software that lasts"
@@ -37,6 +37,8 @@ exclude = [
     "benchmarks/",
     "tests/",
     "design/",
+    "crates/",
+    "mobile/",
     "src/evolve/web/vendor/monaco/",
 ]
 
@@ -354,3 +356,8 @@ opt-level = 3
 inherits = "release"
 lto = false
 codegen-units = 16
+
+[workspace]
+members = [".", "crates/selfware-mobile"]
+default-members = ["."]
+resolver = "2"

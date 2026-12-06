@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.16] - 2026-12-06
+
+### Added
+- **Mobile Substrate CLI, ADB Bridge, Multi-Device Capability Matrix & MCP Tools (`selfware mobile`, `crates/selfware-mobile`).**
+  Added `selfware mobile <probe|bridge|matrix|prompt|check-app|ingest-browserstack|align>`,
+  `--profile mobile`, native read-only agent tools (`mobile_capability_matrix`,
+  `mobile_app_compat_audit`), MCP `prompts/get` (`mobile_substrate_capabilities`), and
+  the `selfware-mobile` pure-Rust micro-app substrate + animated Phi Fox packaging for
+  Android (including Solana Seeker / Seed Vault & MWA detection) and iOS.
+- **Native Engine Performance & Constrained Decoding (`src/engine/`).**
+  Added `RotatedQ2_0` / `RotatedQ4K2V` KV quantization and FlashAttention, ARM64 `i8mm`/`sdot`
+  prefill kernels, hybrid spin-park `MatvecPool` multi-matrix dispatch, Vulkan SPIR-V
+  compute support, incremental GGUF boundary tokenization, cached RoPE/sampling scratch
+  buffers, and schema-guided constrained JSON decoding for LFM3.
+- **Graduated Sandbox, Unattended Autonomy & Full-Tree Security/Honesty Hardening.**
+  Remediated 147 full-tree audit findings across sandbox command/env scrubbing, O_NOFOLLOW
+  and TOCTOU-safe persistence, honest measured RAM/VRAM/cgroup accounting without
+  fabricated floors, and UTF-8/token-measured context budgeting.
+
 ## [0.9.15] - 2026-11-30
 
 0.9.15 consolidates the `0.9.10`–`0.9.15` release train: it ships a zero-key

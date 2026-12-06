@@ -462,6 +462,10 @@ selfware --tui
 
 ---
 
+## What's New in 0.9.16
+
+0.9.16 ships native mobile substrate tooling (`selfware mobile`, `--profile mobile`, MCP `mobile_substrate_capabilities`, and `mobile_capability_matrix` / `mobile_app_compat_audit` tools calibrated across Solana Seeker Android 16, flagship Android, and iPhone profiles), pure-Rust inference speedups (`RotatedQ2_0` KV + FlashAttention, ARM64 `i8mm`/`sdot` prefill kernels, Vulkan SPIR-V, incremental GGUF tokenization, schema-guided LFM3 JSON decoding), and full-tree graduated-sandbox & measured-memory hardening.
+
 ## What's New in 0.9.15
 
 0.9.15 consolidates the `0.9.10`–`0.9.15` release train: it ships a zero-key

@@ -222,6 +222,11 @@ pub static COMMANDS: &[CommandEntry] = &[
         category: CommandCategory::Tools,
     },
     CommandEntry {
+        name: "/mobile",
+        description: "Probe ADB/Seeker devices, mobile capability fleet, prompt, or USB align",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
         name: "/analyze",
         description: "Analyze the current codebase",
         category: CommandCategory::Tools,

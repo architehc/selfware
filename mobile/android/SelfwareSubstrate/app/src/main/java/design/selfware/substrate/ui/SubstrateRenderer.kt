@@ -1,0 +1,2099 @@
+package design.selfware.substrate.ui
+
+import android.app.DatePickerDialog
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AddCircle
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.RemoveCircle
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Widgets
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.InferenceMode
+import design.selfware.substrate.bridge.MicroAppBundle
+import design.selfware.substrate.bridge.RenderedAppState
+import design.selfware.substrate.bridge.UiChartPoint
+import design.selfware.substrate.bridge.UiListItem
+import design.selfware.substrate.bridge.UiNode
+import design.selfware.substrate.bridge.UiNodeKind
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+private const val MAX_RENDER_DEPTH = 24
+
+private val SUPPRESSED_UNIT_TOKENS = setOf("none", "null", "n/a", "unitless")
+private val PREFIX_CURRENCY_UNITS = setOf("$", "€", "£")
+private val COMPACT_UNIT_PREFIXES = setOf('%', '°', '/', '×')
+
+/**
+ * Returns a trimmed displayable unit string, or `null` when [unit] is blank or a placeholder
+ * sentinel (`"none"`, `"null"`, `"n/a"`, `"unitless"`, case-insensitive).
+ */
+fun cleanDisplayUnit(unit: String?): String? {
+    val trimmed = unit?.trim() ?: return null
+    if (trimmed.isEmpty() || trimmed.lowercase(Locale.US) in SUPPRESSED_UNIT_TOKENS) {
+        return null
+    }
+    return trimmed
+}
+
+/** Returns `true` when [unit] is a standalone leading currency symbol (`$`, `€`, `£`). */
+fun isPrefixCurrencyUnit(unit: String?): Boolean {
+    val cleaned = cleanDisplayUnit(unit) ?: return false
+    return cleaned in PREFIX_CURRENCY_UNITS
+}
+
+/**
+ * Cleanly formats a numeric [value] together with an optional model-emitted [unit] across
+ * sliders, steppers, progress bars, metrics, and charts.
+ */
+fun formatNumericValueWithUnit(value: String, unit: String?): String {
+    val trimmedValue = value.trim()
+    val cleaned = cleanDisplayUnit(unit) ?: return trimmedValue
+    if (cleaned in PREFIX_CURRENCY_UNITS) {
+        return when {
+            trimmedValue.startsWith(cleaned) -> trimmedValue
+            trimmedValue.startsWith("-") -> "-$cleaned${trimmedValue.drop(1)}"
+            else -> "$cleaned$trimmedValue"
+        }
+    }
+    val first = cleaned[0]
+    val isCompactX = (first == 'x' || first == 'X') &&
+        (cleaned.length == 1 || !cleaned[1].isLetter())
+    if (first in COMPACT_UNIT_PREFIXES || isCompactX) {
+        return "$trimmedValue$cleaned"
+    }
+    return "$trimmedValue $cleaned"
+}
+
+typealias SubstrateActionDispatcher = (
+    actionId: String,
+    inputs: Map<String, Any?>,
+    searchQuery: String?,
+    activeTab: String?
+) -> Unit
+
+/**
+ * Progressive "Liquid Substrate" spring-bloom entrance (`opacity 0 -> 1`, `scale 0.95 -> 1.0`,
+ * `offsetY 10dp -> 0`, capped stagger `<= 280 ms`), keyed by bundle version + node ID.
+ * Automatically disabled when [reduceMotion] or [thermalThrottled] is true.
+ */
+@Composable
+private fun LiquidMaterializeBox(
+    materializationKey: String,
+    siblingIndex: Int,
+    reduceMotion: Boolean,
+    thermalThrottled: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val calmMode = reduceMotion || thermalThrottled
+    val progress = remember(materializationKey, calmMode) {
+        Animatable(if (calmMode) 1f else 0f)
+    }
+
+    LaunchedEffect(materializationKey, calmMode) {
+        if (calmMode) {
+            progress.snapTo(1f)
+        } else {
+            val delayMs = LiquidSubstrateMotion.staggerDelayMs(
+                index = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled
+            )
+            if (delayMs > 0) {
+                delay(delayMs.toLong())
+            }
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+        }
+    }
+
+    val density = LocalDensity.current
+    val initialScale = LiquidSubstrateMotion.entranceInitialScale(reduceMotion, thermalThrottled)
+    val initialOffsetPx = with(density) {
+        LiquidSubstrateMotion.entranceOffsetYDp(reduceMotion, thermalThrottled).dp.toPx()
+    }
+    val p = progress.value.coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier.graphicsLayer {
+            alpha = if (calmMode) 1f else p
+            val s = initialScale + (1f - initialScale) * p
+            scaleX = s
+            scaleY = s
+            translationY = initialOffsetPx * (1f - p)
+        }
+    ) {
+        content()
+    }
+}
+
+/**
+ * Encrypted `RECORDS` pill with a crisp 550 ms emerald SWMV lock-shimmer border ripple
+ * whenever an encrypted vault write increments [totalRecords].
+ */
+@Composable
+private fun VaultSealRecordsBadge(
+    totalRecords: Int,
+    reduceMotion: Boolean,
+    thermalThrottled: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val calmMode = reduceMotion || thermalThrottled
+    var lastSeenCount by remember { mutableIntStateOf(totalRecords) }
+    var shimmerActive by remember { mutableStateOf(false) }
+    val shimmerSweep = remember { Animatable(0f) }
+
+    LaunchedEffect(totalRecords) {
+        val prev = lastSeenCount
+        lastSeenCount = totalRecords
+        if (totalRecords > prev) {
+            shimmerActive = true
+            val duration = LiquidSubstrateMotion.VAULT_SEAL_SHIMMER_DURATION_MS
+            if (calmMode) {
+                delay(duration.toLong())
+            } else {
+                shimmerSweep.snapTo(0f)
+                shimmerSweep.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = duration, easing = FastOutSlowInEasing)
+                )
+            }
+            shimmerActive = false
+        }
+    }
+
+    val shape = RoundedCornerShape(6.dp)
+    val baseColor = if (shimmerActive) SelfwareColors.StatusVerified else SelfwareColors.StatusInfo
+    val borderBrush = if (shimmerActive && !calmMode) {
+        val x = shimmerSweep.value * 240f
+        Brush.linearGradient(
+            colors = listOf(
+                SelfwareColors.StatusVerified.copy(alpha = 0.35f),
+                SelfwareColors.StatusVerified,
+                Color.White.copy(alpha = 0.9f),
+                SelfwareColors.StatusVerified,
+                SelfwareColors.StatusVerified.copy(alpha = 0.35f)
+            ),
+            start = Offset(x - 100f, 0f),
+            end = Offset(x + 80f, 60f)
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                baseColor.copy(alpha = if (shimmerActive) 0.92f else 0.45f),
+                baseColor.copy(alpha = if (shimmerActive) 0.92f else 0.45f)
+            )
+        )
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier
+            .background(baseColor.copy(alpha = if (shimmerActive) 0.22f else 0.14f), shape)
+            .border(BorderStroke(if (shimmerActive) 1.6.dp else 1.dp, borderBrush), shape)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .semantics { contentDescription = "Encrypted vault records: $totalRecords" }
+    ) {
+        if (shimmerActive) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = SelfwareColors.StatusVerified,
+                modifier = Modifier.size(12.dp)
+            )
+        }
+        Text(
+            text = "$totalRecords RECORDS",
+            color = baseColor,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 11.sp
+        )
+    }
+}
+
+/**
+ * Native Material 3 Jetpack Compose renderer for versioned declarative `MicroAppBundle` trees.
+ * Renders all 24 `UiNodeKind` primitives natively (zero WebView / zero dynamic code execution),
+ * morphs accent colors via `bundle.accentHex` / `renderedState.accentHex`, and dispatches every
+ * interactive control through `sw_mobile_dispatch_action`.
+ */
+@Composable
+fun SubstrateRenderer(
+    bundle: MicroAppBundle,
+    appState: Map<String, String>,
+    onStateChanged: (String, String) -> Unit,
+    onDispatchAction: SubstrateActionDispatcher,
+    onVoicePrompt: (String) -> Unit,
+    onRollback: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    renderedState: RenderedAppState? = bundle.renderedState,
+    inferenceMode: InferenceMode = InferenceMode.OFFLINE_DETERMINISTIC,
+    computeBackend: String? = null,
+    reduceMotion: Boolean = false,
+    thermalThrottled: Boolean = false
+) {
+    val effectiveState = renderedState ?: bundle.renderedState
+    val accentColor = parseHexColorOrAmber(effectiveState?.accentHex ?: bundle.accentHex)
+    val searchQueries = remember(bundle.appId) { mutableStateMapOf<String, String>() }
+    val activeTabs = remember(bundle.appId) { mutableStateMapOf<String, String>() }
+    val bundleVersionKey = "${bundle.appId}-v${bundle.version}"
+
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Header banner with dynamic accent indicator, honest inference badge & atomic rollback
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .background(accentColor, CircleShape)
+                        )
+                        Text(
+                            text = bundle.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SelfwareColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    HonestStatusBadge("v${bundle.version}", HonestStatusLevel.INFO)
+                }
+
+                if (bundle.summary.isNotEmpty()) {
+                    Text(
+                        text = bundle.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HonestStatusBadge(
+                            label = InferenceMode.formatComputeBadge(inferenceMode, computeBackend),
+                            level = if (inferenceMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                        )
+                        val totalRecords = effectiveState?.recordCounts?.values?.sum() ?: 0
+                        if (totalRecords > 0) {
+                            VaultSealRecordsBadge(
+                                totalRecords = totalRecords,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled
+                            )
+                        }
+                    }
+
+                    if (bundle.canRollback) {
+                        val prevVersion = bundle.previousVersions.lastOrNull() ?: max(1, bundle.version - 1)
+                        TextButton(
+                            onClick = { onRollback(bundle.appId) },
+                            modifier = Modifier.semantics {
+                                contentDescription = "Undo or rollback ${bundle.name} to version $prevVersion"
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Undo,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Undo v$prevVersion",
+                                color = accentColor,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeRenderer(
+            node = bundle.ui,
+            depth = 0,
+            accentColor = accentColor,
+            renderedState = effectiveState,
+            appState = appState,
+            searchQueries = searchQueries,
+            activeTabs = activeTabs,
+            onStateChanged = onStateChanged,
+            onDispatchAction = onDispatchAction,
+            onVoicePrompt = onVoicePrompt,
+            siblingIndex = 0,
+            bundleVersionKey = bundleVersionKey,
+            reduceMotion = reduceMotion,
+            thermalThrottled = thermalThrottled
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun UiNodeRenderer(
+    node: UiNode,
+    depth: Int,
+    accentColor: Color,
+    renderedState: RenderedAppState?,
+    appState: Map<String, String>,
+    searchQueries: MutableMap<String, String>,
+    activeTabs: MutableMap<String, String>,
+    onStateChanged: (String, String) -> Unit,
+    onDispatchAction: SubstrateActionDispatcher,
+    onVoicePrompt: (String) -> Unit,
+    siblingIndex: Int = 0,
+    bundleVersionKey: String = "",
+    reduceMotion: Boolean = false,
+    thermalThrottled: Boolean = false
+) {
+    if (depth > MAX_RENDER_DEPTH) {
+        HonestStatusBadge("MAX TREE DEPTH EXCEEDED", HonestStatusLevel.BLOCKED)
+        return
+    }
+
+    val nodeAccent = if (!node.accentHex.isNullOrBlank()) parseHexColorOrAmber(node.accentHex) else accentColor
+    val nodeMaterializationKey = "$bundleVersionKey::${node.id}"
+
+    fun dispatchWithContext(
+        actionId: String,
+        inputs: Map<String, Any?>,
+        searchQueryOverride: String? = null,
+        activeTabOverride: String? = null
+    ) {
+        val currentQuery = searchQueryOverride ?: searchQueries.values.firstOrNull { it.isNotEmpty() }
+        val currentTab = activeTabOverride ?: activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+        onDispatchAction(actionId, inputs, currentQuery, currentTab)
+    }
+
+    when (node.kind) {
+        UiNodeKind.VStack -> {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy((node.spacing ?: 12f).dp)
+            ) {
+                node.children.forEachIndexed { idx, child ->
+                    LiquidMaterializeBox(
+                        materializationKey = "$bundleVersionKey::${child.id}",
+                        siblingIndex = idx,
+                        reduceMotion = reduceMotion,
+                        thermalThrottled = thermalThrottled,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        UiNodeRenderer(
+                            child, depth + 1, accentColor, renderedState, appState,
+                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                            siblingIndex = idx,
+                            bundleVersionKey = bundleVersionKey,
+                            reduceMotion = reduceMotion,
+                            thermalThrottled = thermalThrottled
+                        )
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.HStack -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy((node.spacing ?: 10f).dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                node.children.forEachIndexed { idx, child ->
+                    Column(modifier = Modifier.weight(1f)) {
+                        UiNodeRenderer(
+                            child, depth + 1, accentColor, renderedState, appState,
+                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                            siblingIndex = idx,
+                            bundleVersionKey = bundleVersionKey,
+                            reduceMotion = reduceMotion,
+                            thermalThrottled = thermalThrottled
+                        )
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.Card -> {
+            LiquidMaterializeBox(
+                materializationKey = nodeMaterializationKey,
+                siblingIndex = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        node.title?.takeIf { it.isNotEmpty() }?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = SelfwareColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        node.text?.takeIf { it.isNotEmpty() }?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        node.children.forEachIndexed { idx, child ->
+                            UiNodeRenderer(
+                                child, depth + 1, accentColor, renderedState, appState,
+                                searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                                siblingIndex = idx,
+                                bundleVersionKey = bundleVersionKey,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.Text -> {
+            Text(
+                text = node.text ?: node.title.orEmpty(),
+                style = MaterialTheme.typography.bodyMedium,
+                color = SelfwareColors.TextPrimary,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        UiNodeKind.Markdown -> {
+            val annotated = remember(node.text, accentColor) { parseInlineMarkdown(node.text.orEmpty(), accentColor) }
+            Text(
+                text = annotated,
+                style = MaterialTheme.typography.bodyMedium,
+                color = SelfwareColors.TextPrimary,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        UiNodeKind.Metric -> {
+            val resolvedValue = resolveMetricValue(node, renderedState, appState)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                    .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                node.title?.let {
+                    Text(
+                        text = it.uppercase(),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = SelfwareColors.TextMuted
+                    )
+                }
+                val cleanUnit = cleanDisplayUnit(node.unit)
+                Row(verticalAlignment = Alignment.Bottom) {
+                    if (cleanUnit != null && isPrefixCurrencyUnit(cleanUnit) && resolvedValue != "—" && !resolvedValue.startsWith(cleanUnit)) {
+                        Text(
+                            text = formatNumericValueWithUnit(resolvedValue, cleanUnit),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 22.sp,
+                            color = SelfwareColors.TextPrimary
+                        )
+                    } else {
+                        Text(
+                            text = resolvedValue,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 22.sp,
+                            color = SelfwareColors.TextPrimary
+                        )
+                        if (cleanUnit != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = cleanUnit,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                color = accentColor
+                            )
+                        }
+                    }
+                }
+                node.delta?.takeIf { it.isNotEmpty() }?.let { rawDelta ->
+                    val resolvedDelta = renderedState?.metrics?.get(rawDelta) ?: rawDelta
+                    Text(
+                        text = resolvedDelta,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = if (resolvedDelta.startsWith("-")) SelfwareColors.StatusBlocked else SelfwareColors.StatusVerified
+                    )
+                }
+            }
+        }
+
+        UiNodeKind.LineChart -> {
+            val points = resolveChartPoints(node, renderedState, searchQueries, maxCount = null)
+            SubstrateLineChart(
+                title = node.title,
+                unit = node.unit,
+                points = points,
+                accentColor = nodeAccent
+            )
+        }
+
+        UiNodeKind.BarChart -> {
+            val points = resolveChartPoints(node, renderedState, searchQueries, maxCount = node.maxBars ?: 14)
+            SubstrateBarChart(
+                title = node.title,
+                unit = node.unit,
+                points = points,
+                accentColor = nodeAccent
+            )
+        }
+
+        UiNodeKind.List -> {
+            val items = resolveListItems(node, renderedState, searchQueries)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                node.title?.takeIf { it.isNotEmpty() }?.let {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = it,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = SelfwareColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${items.size}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = SelfwareColors.TextMuted
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SelfwareColors.Panel, RoundedCornerShape(10.dp))
+                        .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                ) {
+                    if (items.isEmpty()) {
+                        Text(
+                            text = "No entries yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SelfwareColors.TextMuted,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    } else {
+                        items.forEachIndexed { idx, item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.title, color = SelfwareColors.TextPrimary, style = MaterialTheme.typography.bodyMedium)
+                                    item.subtitle?.takeIf { it.isNotEmpty() }?.let {
+                                        Text(it, color = SelfwareColors.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                                item.badge?.takeIf { it.isNotEmpty() }?.let { badge ->
+                                    Spacer(Modifier.width(8.dp))
+                                    HonestStatusBadge(badge, HonestStatusLevel.INFO)
+                                }
+                            }
+                            if (idx < items.lastIndex) {
+                                HorizontalDivider(color = SelfwareColors.Hairline)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.Table -> {
+            val rows = resolveTableRows(node, renderedState, searchQueries)
+            LiquidMaterializeBox(
+                materializationKey = nodeMaterializationKey,
+                siblingIndex = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    node.title?.takeIf { it.isNotEmpty() }?.let {
+                        Text(
+                            text = it,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = SelfwareColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SelfwareColors.Panel, RoundedCornerShape(10.dp))
+                            .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (node.columns.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                node.columns.forEach { col ->
+                                    Text(
+                                        text = col.uppercase(),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp,
+                                        color = SelfwareColors.TextSecondary,
+                                        modifier = Modifier.width(108.dp)
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = SelfwareColors.Hairline)
+                        }
+                        rows.forEach { row ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                row.forEach { cell ->
+                                    Text(
+                                        text = cell,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.sp,
+                                        color = SelfwareColors.TextPrimary,
+                                        modifier = Modifier.width(108.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.Form -> {
+            LiquidMaterializeBox(
+                materializationKey = nodeMaterializationKey,
+                siblingIndex = siblingIndex,
+                reduceMotion = reduceMotion,
+                thermalThrottled = thermalThrottled,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        node.title?.takeIf { it.isNotEmpty() }?.let {
+                            Text(it, style = MaterialTheme.typography.titleSmall, color = SelfwareColors.TextPrimary)
+                        }
+                        node.children.forEachIndexed { idx, child ->
+                            UiNodeRenderer(
+                                child, depth + 1, accentColor, renderedState, appState,
+                                searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                                siblingIndex = idx,
+                                bundleVersionKey = bundleVersionKey,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled
+                            )
+                        }
+                        node.action?.takeIf { it.isNotEmpty() }?.let { action ->
+                            Button(
+                                onClick = { dispatchWithContext(action, typedInputsMap(appState)) },
+                                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(node.text ?: "Submit", fontWeight = FontWeight.SemiBold, color = Color.Black)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.TextInput -> {
+            val key = node.stateKey ?: node.id
+            val currentValue = appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value.orEmpty()
+            val placeholderText = node.placeholder
+            val placeholderSlot: (@Composable () -> Unit)? = if (placeholderText != null) {
+                { Text(placeholderText) }
+            } else {
+                null
+            }
+            OutlinedTextField(
+                value = currentValue,
+                onValueChange = { onStateChanged(key, it) },
+                label = { Text(node.title ?: node.placeholder ?: "Input") },
+                placeholder = placeholderSlot,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+        }
+
+        UiNodeKind.Toggle -> {
+            val key = node.stateKey ?: node.id
+            val raw = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value ?: "false").lowercase()
+            val checked = raw == "true" || raw == "1" || raw == "yes"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SelfwareColors.PanelAlt, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = node.title ?: node.text ?: "Toggle",
+                    color = SelfwareColors.TextPrimary,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Switch(
+                    checked = checked,
+                    onCheckedChange = { next ->
+                        onStateChanged(key, if (next) "true" else "false")
+                        node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                            val inputs = typedInputsMap(appState).toMutableMap()
+                            inputs[key] = next
+                            onDispatchAction(act, inputs, null, null)
+                        }
+                    },
+                    colors = SwitchDefaults.colors(checkedThumbColor = accentColor)
+                )
+            }
+        }
+
+        UiNodeKind.Button -> {
+            Button(
+                onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
+                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = Color.Black)
+            }
+        }
+
+        UiNodeKind.Timer -> {
+            SubstrateTimerWidget(
+                title = node.title ?: "Timer",
+                initialSeconds = max(1, node.durationSeconds ?: 60),
+                actionId = node.action,
+                accentColor = accentColor,
+                onSaveSession = { actionId, elapsedSeconds, completed ->
+                    dispatchWithContext(
+                        actionId,
+                        mapOf(
+                            "duration_seconds" to elapsedSeconds,
+                            "elapsed_seconds" to elapsedSeconds,
+                            "completed" to completed
+                        )
+                    )
+                }
+            )
+        }
+
+        UiNodeKind.VoicePromptButton -> {
+            val prompt = node.prompt ?: node.text ?: node.title ?: "Edit this micro-app"
+            OutlinedButton(
+                onClick = { onVoicePrompt(prompt) },
+                border = BorderStroke(1.dp, accentColor),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                    .semantics { contentDescription = "On-device voice prompt: $prompt" }
+            ) {
+                Icon(Icons.Default.GraphicEq, contentDescription = null, tint = accentColor)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = node.title ?: "Speak to Modify",
+                        color = SelfwareColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = prompt,
+                        color = SelfwareColors.TextSecondary,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        }
+
+        // MARK: - Phase 4 Interactive 9 Widgets
+
+        UiNodeKind.TabGroup -> {
+            val tabs = node.tabs
+            if (tabs.isNotEmpty()) {
+                val activeId = activeTabs[node.id]
+                    ?: renderedState?.activeTabId
+                    ?: node.activeTabId
+                    ?: tabs.first().id
+                val selectedIdx = tabs.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
+
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ScrollableTabRow(
+                        selectedTabIndex = selectedIdx,
+                        containerColor = SelfwareColors.Panel,
+                        contentColor = accentColor,
+                        edgePadding = 4.dp
+                    ) {
+                        tabs.forEachIndexed { idx, tab ->
+                            val iconName = tab.icon
+                            val tabIconSlot: (@Composable () -> Unit)? = if (iconName != null) {
+                                {
+                                    Icon(
+                                        imageVector = mapTabIcon(iconName),
+                                        contentDescription = tab.title,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                null
+                            }
+                            Tab(
+                                selected = idx == selectedIdx,
+                                onClick = {
+                                    activeTabs[node.id] = tab.id
+                                    node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                                        dispatchWithContext(
+                                            act,
+                                            mapOf("tab_id" to tab.id),
+                                            activeTabOverride = tab.id
+                                        )
+                                    }
+                                },
+                                icon = tabIconSlot,
+                                text = {
+                                    Text(
+                                        text = tab.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = if (idx == selectedIdx) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                },
+                                selectedContentColor = accentColor,
+                                unselectedContentColor = SelfwareColors.TextSecondary
+                            )
+                        }
+                    }
+
+                    UiNodeRenderer(
+                        node = tabs[selectedIdx].content,
+                        depth = depth + 1,
+                        accentColor = accentColor,
+                        renderedState = renderedState,
+                        appState = appState,
+                        searchQueries = searchQueries,
+                        activeTabs = activeTabs,
+                        onStateChanged = onStateChanged,
+                        onDispatchAction = onDispatchAction,
+                        onVoicePrompt = onVoicePrompt,
+                        siblingIndex = selectedIdx,
+                        bundleVersionKey = "$bundleVersionKey::tab-${tabs[selectedIdx].id}",
+                        reduceMotion = reduceMotion,
+                        thermalThrottled = thermalThrottled
+                    )
+                }
+            }
+        }
+
+        UiNodeKind.Slider -> {
+            val key = node.stateKey ?: node.id
+            val minVal = (node.minValue ?: 0.0).toFloat()
+            val maxVal = max((node.maxValue ?: 10.0).toFloat(), minVal + 1f)
+            val stepVal = max((node.stepValue ?: 1.0).toFloat(), 0.01f)
+            val rawInit = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value)
+                ?.toFloatOrNull()
+                ?: minVal
+            var sliderValue by remember(key, rawInit) { mutableFloatStateOf(rawInit.coerceIn(minVal, maxVal)) }
+            val stepCount = if (stepVal > 0f && (maxVal - minVal) / stepVal <= 100f) {
+                (((maxVal - minVal) / stepVal).roundToInt() - 1).coerceAtLeast(0)
+            } else {
+                0
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                    .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = node.title ?: "Slider",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    val formatted = formatCompactDouble(sliderValue.toDouble())
+                    Text(
+                        text = formatNumericValueWithUnit(formatted, node.unit),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = accentColor
+                    )
+                }
+                Slider(
+                    value = sliderValue,
+                    onValueChange = { next ->
+                        sliderValue = next
+                        onStateChanged(key, formatCompactDouble(next.toDouble()))
+                    },
+                    onValueChangeFinished = {
+                        node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
+                            val inputs = typedInputsMap(appState).toMutableMap()
+                            inputs[key] = sliderValue.toDouble()
+                            onDispatchAction(actionId, inputs, null, null)
+                        }
+                    },
+                    valueRange = minVal..maxVal,
+                    steps = stepCount,
+                    colors = SliderDefaults.colors(
+                        thumbColor = accentColor,
+                        activeTrackColor = accentColor
+                    )
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(formatCompactDouble(minVal.toDouble()), fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = SelfwareColors.TextMuted)
+                    Text(formatCompactDouble(maxVal.toDouble()), fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = SelfwareColors.TextMuted)
+                }
+            }
+        }
+
+        UiNodeKind.ProgressBar -> {
+            val key = node.valueKey ?: node.stateKey ?: node.id
+            val goal = max(node.goal ?: 100.0, 1e-6)
+            val ratio = resolveProgressRatio(node.id, key, node.value, goal, renderedState, appState)
+            val cleanUnit = cleanDisplayUnit(node.unit)
+            val detail = if (cleanUnit != null && cleanUnit != "%") {
+                val achievedText = formatCompactDouble(ratio * goal)
+                val goalText = formatCompactDouble(goal)
+                if (isPrefixCurrencyUnit(cleanUnit)) {
+                    "${formatNumericValueWithUnit(achievedText, cleanUnit)} / ${formatNumericValueWithUnit(goalText, cleanUnit)}"
+                } else {
+                    "$achievedText / ${formatNumericValueWithUnit(goalText, cleanUnit)}"
+                }
+            } else {
+                "${(ratio * 100.0).roundToInt()}%"
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                    .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = node.title ?: "Progress",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextSecondary
+                    )
+                    Text(
+                        text = detail,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = nodeAccent
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { ratio.toFloat().coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp),
+                    color = nodeAccent,
+                    trackColor = SelfwareColors.Hairline
+                )
+            }
+        }
+
+        UiNodeKind.Checklist -> {
+            val records = filteredCollectionRecords(node, renderedState, searchQueries)
+            SubstrateChecklistWidget(
+                title = node.title,
+                records = records,
+                fallbackItems = node.items,
+                labelField = node.labelField ?: "label",
+                checkedField = node.checkedField ?: "checked",
+                canQuickAdd = !node.addActionId.isNullOrEmpty(),
+                accentColor = accentColor,
+                onToggle = { itemId, nextChecked ->
+                    val actionId = node.toggleActionId ?: node.action ?: "toggle_item"
+                    val checkedKey = node.checkedField ?: "checked"
+                    dispatchWithContext(
+                        actionId,
+                        mapOf(
+                            "id" to itemId,
+                            "item_id" to itemId,
+                            checkedKey to nextChecked
+                        )
+                    )
+                },
+                onAdd = { text ->
+                    val actionId = node.addActionId?.takeIf { it.isNotEmpty() } ?: return@SubstrateChecklistWidget
+                    val labelKey = node.labelField ?: "label"
+                    val checkedKey = node.checkedField ?: "checked"
+                    dispatchWithContext(
+                        actionId,
+                        mapOf(
+                            labelKey to text,
+                            checkedKey to false
+                        )
+                    )
+                }
+            )
+        }
+
+        UiNodeKind.NumberInput -> {
+            val key = node.stateKey ?: node.id
+            val minVal = node.minValue ?: 0.0
+            val maxVal = max(node.maxValue ?: 9999.0, minVal)
+            val stepVal = max(node.stepValue ?: 1.0, 0.01)
+            val currentText = appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value.orEmpty()
+
+            fun nudge(delta: Double) {
+                val base = currentText.toDoubleOrNull() ?: minVal
+                val next = (base + delta).coerceIn(minVal, maxVal)
+                onStateChanged(key, formatCompactDouble(next))
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                node.title?.takeIf { it.isNotEmpty() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary, fontWeight = FontWeight.SemiBold)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = { nudge(-stepVal) }) {
+                        Icon(Icons.Default.RemoveCircle, contentDescription = "Decrease", tint = accentColor)
+                    }
+                    val numberPlaceholder = node.placeholder
+                    val numberPlaceholderSlot: (@Composable () -> Unit)? = if (numberPlaceholder != null) {
+                        { Text(numberPlaceholder) }
+                    } else {
+                        null
+                    }
+                    val numberUnit = cleanDisplayUnit(node.unit)
+                    val numberSuffixSlot: (@Composable () -> Unit)? = if (numberUnit != null) {
+                        { Text(numberUnit, fontFamily = FontFamily.Monospace) }
+                    } else {
+                        null
+                    }
+                    OutlinedTextField(
+                        value = currentText,
+                        onValueChange = { onStateChanged(key, it) },
+                        placeholder = numberPlaceholderSlot,
+                        suffix = numberSuffixSlot,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = { nudge(stepVal) }) {
+                        Icon(Icons.Default.AddCircle, contentDescription = "Increase", tint = accentColor)
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.SegmentedControl -> {
+            val key = node.stateKey ?: node.id
+            val choices = node.options.ifEmpty { listOf("Low", "Med", "High") }
+            val fallback = node.selected ?: choices.first()
+            val selectedValue = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: fallback)
+                .takeIf { it in choices } ?: fallback
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                node.title?.takeIf { it.isNotEmpty() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary, fontWeight = FontWeight.SemiBold)
+                }
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    choices.forEachIndexed { idx, option ->
+                        SegmentedButton(
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = choices.size),
+                            selected = option == selectedValue,
+                            onClick = {
+                                onStateChanged(key, option)
+                                node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
+                                    val inputs = typedInputsMap(appState).toMutableMap()
+                                    inputs[key] = option
+                                    onDispatchAction(actionId, inputs, null, null)
+                                }
+                            },
+                            colors = SegmentedButtonDefaults.colors(
+                                activeContainerColor = accentColor,
+                                activeContentColor = Color.Black,
+                                inactiveContainerColor = SelfwareColors.PanelAlt,
+                                inactiveContentColor = SelfwareColors.TextPrimary
+                            )
+                        ) {
+                            Text(option, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.DatePicker -> {
+            val context = LocalContext.current
+            val key = node.stateKey ?: node.id
+            val includeTime = node.includeTime ?: true
+            val currentIso = appState[key]
+                ?: renderedState?.stringStateValues?.get(key)
+                ?: formatIsoDate(Date(), includeTime)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                    .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = node.title ?: "Date",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SelfwareColors.TextSecondary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = currentIso,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            color = SelfwareColors.TextPrimary
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(
+                            onClick = {
+                                val nowStr = formatIsoDate(Date(), includeTime)
+                                onStateChanged(key, nowStr)
+                                node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                                    val inputs = typedInputsMap(appState).toMutableMap()
+                                    inputs[key] = nowStr
+                                    onDispatchAction(act, inputs, null, null)
+                                }
+                            }
+                        ) {
+                            Text("Now", color = accentColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        }
+                        IconButton(
+                            onClick = {
+                                val cal = Calendar.getInstance()
+                                DatePickerDialog(
+                                    context,
+                                    { _, y, m, d ->
+                                        cal.set(y, m, d)
+                                        val picked = formatIsoDate(cal.time, includeTime)
+                                        onStateChanged(key, picked)
+                                        node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                                            val inputs = typedInputsMap(appState).toMutableMap()
+                                            inputs[key] = picked
+                                            onDispatchAction(act, inputs, null, null)
+                                        }
+                                    },
+                                    cal.get(Calendar.YEAR),
+                                    cal.get(Calendar.MONTH),
+                                    cal.get(Calendar.DAY_OF_MONTH)
+                                ).show()
+                            }
+                        ) {
+                            Icon(Icons.Default.CalendarToday, contentDescription = "Pick date", tint = accentColor)
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.SearchBar -> {
+            val targetKey = node.collection ?: node.stateKey ?: "*"
+            val currentQuery = searchQueries[targetKey].orEmpty()
+            OutlinedTextField(
+                value = currentQuery,
+                onValueChange = { next ->
+                    searchQueries[targetKey] = next
+                },
+                placeholder = { Text(node.placeholder ?: "Search...") },
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = null, tint = SelfwareColors.TextMuted)
+                },
+                trailingIcon = {
+                    if (currentQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                searchQueries[targetKey] = ""
+                                node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                                    dispatchWithContext(
+                                        act,
+                                        mapOf("query" to "", "collection" to targetKey),
+                                        searchQueryOverride = ""
+                                    )
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = SelfwareColors.TextMuted)
+                        }
+                    }
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                            dispatchWithContext(
+                                act,
+                                mapOf("query" to currentQuery, "collection" to targetKey),
+                                searchQueryOverride = currentQuery
+                            )
+                        }
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+// MARK: - Live State & Collection Resolution Helpers
+
+private fun typedInputsMap(appState: Map<String, String>): Map<String, Any?> =
+    appState.mapValues { (_, raw) ->
+        val trimmed = raw.trim()
+        when {
+            trimmed.equals("true", ignoreCase = true) -> true
+            trimmed.equals("false", ignoreCase = true) -> false
+            trimmed.toLongOrNull() != null -> trimmed.toLong()
+            trimmed.toDoubleOrNull() != null -> trimmed.toDouble()
+            else -> raw
+        }
+    }
+
+private fun resolveMetricValue(
+    node: UiNode,
+    renderedState: RenderedAppState?,
+    appState: Map<String, String>
+): String {
+    val vk = node.valueKey
+    if (!vk.isNullOrEmpty()) {
+        renderedState?.metrics?.get(vk)?.takeIf { it.isNotEmpty() }?.let { return it }
+        renderedState?.stringStateValues?.get(vk)?.takeIf { it.isNotEmpty() }?.let { return it }
+        appState[vk]?.takeIf { it.isNotEmpty() }?.let { return it }
+    }
+    return node.value ?: "—"
+}
+
+private fun resolveProgressRatio(
+    nodeId: String,
+    key: String,
+    literalValue: String?,
+    goal: Double,
+    renderedState: RenderedAppState?,
+    appState: Map<String, String>
+): Double {
+    // `crates/selfware-mobile/src/runtime.rs` keys `RenderedAppState.progress` by ProgressBar node `id`,
+    // while external snapshots may also key by `value_key`. Support both deterministically.
+    (renderedState?.progress?.get(nodeId) ?: renderedState?.progress?.get(key))?.let { p ->
+        return (if (p > 1.0 && goal > 1.0) p / goal else p).coerceIn(0.0, 1.0)
+    }
+    renderedState?.metrics?.get(key)?.toDoubleOrNull()?.let { m ->
+        return (m / goal).coerceIn(0.0, 1.0)
+    }
+    appState[key]?.toDoubleOrNull()?.let { s ->
+        return (s / goal).coerceIn(0.0, 1.0)
+    }
+    literalValue?.toDoubleOrNull()?.let { lit ->
+        return (if (lit <= 1.0) lit else lit / goal).coerceIn(0.0, 1.0)
+    }
+    return 0.0
+}
+
+private fun filteredCollectionRecords(
+    node: UiNode,
+    renderedState: RenderedAppState?,
+    searchQueries: Map<String, String>
+): List<Map<String, Any?>> {
+    val colKey = node.collection ?: node.stateKey ?: return emptyList()
+    val records = renderedState?.collections?.get(colKey) ?: return emptyList()
+    val query = (searchQueries[colKey] ?: searchQueries["*"]).orEmpty().trim().lowercase()
+    if (query.isEmpty()) return records
+    return records.filter { rec ->
+        if (node.filterFields.isNotEmpty()) {
+            node.filterFields.any { field -> rec[field]?.toString()?.lowercase()?.contains(query) == true }
+        } else {
+            rec.values.any { it?.toString()?.lowercase()?.contains(query) == true }
+        }
+    }
+}
+
+private fun resolveChartPoints(
+    node: UiNode,
+    renderedState: RenderedAppState?,
+    searchQueries: Map<String, String>,
+    maxCount: Int?
+): List<UiChartPoint> {
+    if (node.points.isNotEmpty()) {
+        return if (maxCount != null && maxCount > 0 && node.points.size > maxCount) {
+            node.points.takeLast(maxCount)
+        } else {
+            node.points
+        }
+    }
+    val records = filteredCollectionRecords(node, renderedState, searchQueries)
+    if (records.isEmpty()) return emptyList()
+    val xKey = node.xField ?: "label"
+    val yKey = node.yField ?: "value"
+    val mapped = records.mapIndexedNotNull { idx, rec ->
+        val label = (rec[xKey] ?: rec["date"] ?: rec["day"] ?: rec["time"] ?: rec["title"] ?: "#${idx + 1}").toString()
+        val rawY = rec[yKey] ?: rec["value"] ?: rec["severity"] ?: rec["amount"] ?: rec["count"] ?: rec["ml"]
+        val yVal = when (rawY) {
+            is Number -> rawY.toDouble()
+            is String -> rawY.toDoubleOrNull()
+            else -> null
+        } ?: return@mapIndexedNotNull null
+        UiChartPoint(id = rec["id"]?.toString() ?: "$label-$idx", label = label, value = yVal)
+    }
+    return if (maxCount != null && maxCount > 0 && mapped.size > maxCount) mapped.takeLast(maxCount) else mapped
+}
+
+private fun resolveListItems(
+    node: UiNode,
+    renderedState: RenderedAppState?,
+    searchQueries: Map<String, String>
+): List<UiListItem> {
+    val records = filteredCollectionRecords(node, renderedState, searchQueries)
+    if (records.isNotEmpty()) {
+        return records.mapIndexed { idx, rec ->
+            val id = rec["id"]?.toString() ?: "${node.id}-rec-$idx"
+            val title = (rec["title"] ?: rec["label"] ?: rec["name"] ?: rec["trigger"] ?: rec["category"] ?: rec["notes"] ?: "Entry ${idx + 1}").toString()
+            val badge = rec["badge"]?.toString()
+                ?: rec["severity"]?.let { "$it/10" }
+                ?: rec["amount"]?.let { "\$$it" }
+                ?: rec["status"]?.toString()
+            val subtitle = rec.entries
+                .filter { (k, _) -> k !in setOf("id", "title", "label", "name", "badge") }
+                .sortedBy { it.key }
+                .take(3)
+                .joinToString(" · ") { (k, v) -> "$k: ${v ?: ""}" }
+                .ifEmpty { null }
+            UiListItem(id = id, title = title, subtitle = subtitle, badge = badge)
+        }
+    }
+    val colKey = node.collection ?: node.stateKey ?: ""
+    val query = (searchQueries[colKey] ?: searchQueries["*"]).orEmpty().trim().lowercase()
+    if (query.isEmpty()) return node.items
+    return node.items.filter { item ->
+        item.title.lowercase().contains(query) ||
+            (item.subtitle?.lowercase()?.contains(query) == true) ||
+            (item.badge?.lowercase()?.contains(query) == true)
+    }
+}
+
+private fun resolveTableRows(
+    node: UiNode,
+    renderedState: RenderedAppState?,
+    searchQueries: Map<String, String>
+): List<List<String>> {
+    val records = filteredCollectionRecords(node, renderedState, searchQueries)
+    if (records.isNotEmpty()) {
+        val keys = node.columnKeys.ifEmpty { records.first().keys.sorted() }
+        return records.map { rec ->
+            keys.map { k -> (rec[k] ?: rec[k.lowercase()] ?: "—").toString() }
+        }
+    }
+    return node.rows
+}
+
+private fun formatCompactDouble(value: Double): String =
+    if (value % 1.0 == 0.0 && abs(value) < 1e12) value.toLong().toString()
+    else String.format(Locale.US, "%.1f", value)
+
+private fun formatIsoDate(date: Date, includeTime: Boolean): String {
+    val pattern = if (includeTime) "yyyy-MM-dd'T'HH:mm" else "yyyy-MM-dd"
+    return SimpleDateFormat(pattern, Locale.US).format(date)
+}
+
+private fun mapTabIcon(name: String): ImageVector = when (name.lowercase()) {
+    "overview", "home", "dashboard", "house" -> Icons.Default.Dashboard
+    "chart", "charts", "stats", "analytics", "bar", "trends" -> Icons.Default.BarChart
+    "history", "list", "entries", "records" -> Icons.Default.History
+    "timer", "clock", "focus", "pomodoro" -> Icons.Default.Timer
+    "check", "checklist", "habits", "tasks" -> Icons.Default.Checklist
+    "settings", "gear", "config" -> Icons.Default.Settings
+    "calendar", "date", "schedule" -> Icons.Default.CalendarToday
+    else -> Icons.Default.Widgets
+}
+
+// MARK: - Native Canvas Charts, Checklist & Countdown Timer
+
+@Composable
+private fun SubstrateLineChart(
+    title: String?,
+    unit: String?,
+    points: List<UiChartPoint>,
+    accentColor: Color
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title ?: "Line Chart",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = SelfwareColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                points.lastOrNull()?.let { last ->
+                    Text(
+                        text = formatNumericValueWithUnit(String.format(Locale.US, "%.1f", last.value), unit),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = accentColor
+                    )
+                }
+            }
+
+            if (points.size < 2) {
+                Text(
+                    text = "Need at least 2 points to plot series.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SelfwareColors.TextMuted
+                )
+            } else {
+                val minVal = points.minOf { it.value }
+                val maxVal = points.maxOf { it.value }
+                val span = max(maxVal - minVal, 1e-6)
+
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(150.dp)
+                ) {
+                    val inset = 12.dp.toPx()
+                    val plotHeight = size.height - inset * 2
+                    val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+
+                    for (step in 0..3) {
+                        val y = inset + plotHeight * step / 3f
+                        drawLine(
+                            color = SelfwareColors.Hairline,
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = dash
+                        )
+                    }
+
+                    val linePath = Path()
+                    val coords = points.mapIndexed { idx, pt ->
+                        val x = size.width * idx / max(points.lastIndex, 1).toFloat()
+                        val norm = ((pt.value - minVal) / span).toFloat()
+                        val y = (size.height - inset) - norm * plotHeight
+                        Offset(x, y)
+                    }
+
+                    coords.forEachIndexed { idx, offset ->
+                        if (idx == 0) linePath.moveTo(offset.x, offset.y) else linePath.lineTo(offset.x, offset.y)
+                    }
+
+                    drawPath(
+                        path = linePath,
+                        color = accentColor,
+                        style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+
+                    coords.forEach { offset ->
+                        drawCircle(color = SelfwareColors.PhiGold, radius = 3.5.dp.toPx(), center = offset)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(points.first().label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextMuted)
+                    Text(
+                        text = String.format(Locale.US, "Min %.1f · Max %.1f", minVal, maxVal),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = SelfwareColors.TextMuted
+                    )
+                    Text(points.last().label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextMuted)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubstrateBarChart(
+    title: String?,
+    unit: String?,
+    points: List<UiChartPoint>,
+    accentColor: Color
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title ?: "Bar Chart",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = SelfwareColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                points.maxByOrNull { it.value }?.let { peak ->
+                    Text(
+                        text = "Peak ${formatNumericValueWithUnit(String.format(Locale.US, "%.1f", peak.value), unit)}",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = accentColor
+                    )
+                }
+            }
+
+            if (points.isEmpty()) {
+                Text(
+                    text = "Log entries to populate bar chart.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SelfwareColors.TextMuted
+                )
+            } else {
+                val maxVal = max(points.maxOf { it.value }, 1e-6)
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(148.dp)
+                ) {
+                    val gap = 6.dp.toPx()
+                    val count = points.size.coerceAtLeast(1)
+                    val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(8f)
+                    val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                    val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+
+                    for (step in 0..2) {
+                        val y = size.height * step / 2f
+                        drawLine(
+                            color = SelfwareColors.Hairline,
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = dash
+                        )
+                    }
+
+                    val brush = Brush.verticalGradient(
+                        colors = listOf(accentColor, accentColor.copy(alpha = 0.5f))
+                    )
+                    points.forEachIndexed { idx, pt ->
+                        val ratio = (pt.value / maxVal).toFloat().coerceIn(0.05f, 1f)
+                        val h = size.height * ratio
+                        val left = idx * (barWidth + gap)
+                        drawRoundRect(
+                            brush = brush,
+                            topLeft = Offset(left, size.height - h),
+                            size = Size(barWidth, h),
+                            cornerRadius = corner
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    points.forEach { pt ->
+                        Text(
+                            text = pt.label.take(4),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            color = SelfwareColors.TextMuted,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubstrateChecklistWidget(
+    title: String?,
+    records: List<Map<String, Any?>>,
+    fallbackItems: List<UiListItem>,
+    labelField: String,
+    checkedField: String,
+    canQuickAdd: Boolean,
+    accentColor: Color,
+    onToggle: (itemId: String, nextChecked: Boolean) -> Unit,
+    onAdd: (text: String) -> Unit
+) {
+    var quickAdd by remember { mutableStateOf("") }
+    val localOverrides = remember { mutableStateMapOf<String, Boolean>() }
+
+    val entries: List<Triple<String, String, Boolean>> = if (records.isNotEmpty()) {
+        records.mapIndexed { idx, rec ->
+            val id = rec["id"]?.toString() ?: "chk-$idx"
+            val label = (rec[labelField] ?: rec["label"] ?: rec["title"] ?: "Item ${idx + 1}").toString()
+            val remote = when (val raw = rec[checkedField] ?: rec["checked"]) {
+                is Boolean -> raw
+                is Number -> raw.toInt() != 0
+                is String -> raw.equals("true", ignoreCase = true) || raw == "1"
+                else -> false
+            }
+            Triple(id, label, localOverrides[id] ?: remote)
+        }
+    } else {
+        fallbackItems.map { item ->
+            val init = item.badge?.equals("done", ignoreCase = true) == true
+            Triple(item.id, item.title, localOverrides[item.id] ?: init)
+        }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (!title.isNullOrEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = SelfwareColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    val doneCount = entries.count { it.third }
+                    Text(
+                        text = "$doneCount/${entries.size}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accentColor
+                    )
+                }
+            }
+
+            if (entries.isEmpty()) {
+                Text(
+                    text = "No checklist items yet. Add one below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SelfwareColors.TextMuted
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                ) {
+                    entries.forEachIndexed { idx, (itemId, label, checked) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val next = !checked
+                                    localOverrides[itemId] = next
+                                    onToggle(itemId, next)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { next ->
+                                    localOverrides[itemId] = next
+                                    onToggle(itemId, next)
+                                },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = accentColor,
+                                    checkmarkColor = Color.Black
+                                )
+                            )
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (checked) SelfwareColors.TextMuted else SelfwareColors.TextPrimary,
+                                textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None
+                            )
+                        }
+                        if (idx < entries.lastIndex) {
+                            HorizontalDivider(color = SelfwareColors.Hairline)
+                        }
+                    }
+                }
+            }
+
+            if (canQuickAdd) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = quickAdd,
+                        onValueChange = { quickAdd = it },
+                        placeholder = { Text("Quick add item...") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = {
+                            val trimmed = quickAdd.trim()
+                            if (trimmed.isNotEmpty()) {
+                                quickAdd = ""
+                                onAdd(trimmed)
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.AddCircle, contentDescription = "Add item", tint = accentColor)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubstrateTimerWidget(
+    title: String,
+    initialSeconds: Int,
+    actionId: String?,
+    accentColor: Color,
+    onSaveSession: (actionId: String, elapsedSeconds: Int, completed: Boolean) -> Unit
+) {
+    var remaining by remember(initialSeconds) { mutableIntStateOf(initialSeconds) }
+    var running by remember { mutableStateOf(false) }
+
+    LaunchedEffect(running, remaining) {
+        if (running && remaining > 0) {
+            delay(1000L)
+            remaining -= 1
+            if (remaining == 0) {
+                running = false
+                if (!actionId.isNullOrEmpty()) {
+                    onSaveSession(actionId, initialSeconds, true)
+                }
+            }
+        }
+    }
+
+    val elapsed = (initialSeconds - remaining).coerceAtLeast(0)
+    val formatted = String.format(Locale.US, "%02d:%02d", remaining / 60, remaining % 60)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SelfwareColors.Panel, RoundedCornerShape(10.dp))
+            .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(title, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextSecondary)
+                Text(
+                    text = formatted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 26.sp,
+                    color = if (remaining == 0) SelfwareColors.StatusVerified else SelfwareColors.TextPrimary
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        if (remaining == 0) remaining = initialSeconds
+                        running = !running
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor)
+                ) {
+                    Text(if (running) "Pause" else "Start", color = Color.Black, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = {
+                        running = false
+                        remaining = initialSeconds
+                    }
+                ) {
+                    Text("Reset")
+                }
+            }
+        }
+        if (!actionId.isNullOrEmpty() && (elapsed > 0 || remaining == 0)) {
+            OutlinedButton(
+                onClick = {
+                    running = false
+                    onSaveSession(actionId, max(1, elapsed), remaining == 0)
+                },
+                border = BorderStroke(1.dp, accentColor),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Save Session (${max(1, elapsed)}s)", color = accentColor, fontFamily = FontFamily.Monospace)
+            }
+        }
+    }
+}
+
+/** Lightweight inline markdown formatter supporting **bold**, *italic*, and `code` spans safely. */
+private fun parseInlineMarkdown(source: String, accentColor: Color) = buildAnnotatedString {
+    var idx = 0
+    while (idx < source.length) {
+        when {
+            source.startsWith("**", idx) -> {
+                val end = source.indexOf("**", idx + 2)
+                if (end > idx + 2) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        append(source.substring(idx + 2, end))
+                    }
+                    idx = end + 2
+                } else {
+                    append(source[idx++])
+                }
+            }
+            source[idx] == '`' -> {
+                val end = source.indexOf('`', idx + 1)
+                if (end > idx + 1) {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, color = accentColor)) {
+                        append(source.substring(idx + 1, end))
+                    }
+                    idx = end + 1
+                } else {
+                    append(source[idx++])
+                }
+            }
+            source[idx] == '*' -> {
+                val end = source.indexOf('*', idx + 1)
+                if (end > idx + 1) {
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                        append(source.substring(idx + 1, end))
+                    }
+                    idx = end + 1
+                } else {
+                    append(source[idx++])
+                }
+            }
+            else -> append(source[idx++])
+        }
+    }
+}

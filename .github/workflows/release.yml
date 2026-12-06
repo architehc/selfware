@@ -177,6 +177,14 @@ jobs:
             ./dist/selfware models list --json >/dev/null
             ./dist/selfware models fit --json >/dev/null
             ./dist/bin/llama-server --version
+            BENCH_BOOT_DIR="$(mktemp -d)"
+            cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
+            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
+              cat "${{ matrix.name }}.boot-bench.json" || true
+              exit 1
+            fi
+            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("Linux x86_64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
+            rm -rf "${BENCH_BOOT_DIR}"
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz"
             LLAMA_SHA="648f6f3b93323196db82eacd9739a323e85663f97fb5989d004589da1003477a"
@@ -219,6 +227,14 @@ jobs:
             ./dist/selfware models list --json >/dev/null
             ./dist/selfware models fit --json >/dev/null
             ./dist/bin/llama-server --version
+            BENCH_BOOT_DIR="$(mktemp -d)"
+            cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
+            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
+              cat "${{ matrix.name }}.boot-bench.json" || true
+              exit 1
+            fi
+            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("macOS aarch64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
+            rm -rf "${BENCH_BOOT_DIR}"
           fi
           cd dist
           zip -ry ../${{ matrix.name }}.zip *
@@ -377,11 +393,37 @@ jobs:
             throw "Model SHA256 mismatch: expected $modelSha, got $actualModelSha"
           }
 
-          # End-to-end Windows smoke test: spawn llama-server.exe from selfware.exe, verify /health, round-trip chat, and llm-doctor
+          # End-to-end Windows smoke test: pure-Rust boot --check + live 4-axis boot --bench
           & .\dist\selfware.exe --config dist\selfware.toml.example boot --check
           if ($LASTEXITCODE -ne 0) {
-            throw "End-to-end Windows boot --check (llama-server.exe spawn + FunctionGemma 270M round-trip) failed"
+            throw "End-to-end Windows boot --check (FunctionGemma 270M round-trip) failed"
           }
+          $benchBootDir = Join-Path $env:RUNNER_TEMP "selfware-bench-boot"
+          New-Item -ItemType Directory -Force -Path $benchBootDir | Out-Null
+          Copy-Item -Path $modelDest -Destination (Join-Path $benchBootDir "functiongemma-270m-it-UD-Q6_K_XL.gguf") -Force
+          $prevBootDir = $env:SELFWARE_BOOT_DIR
+          $env:SELFWARE_BOOT_DIR = $benchBootDir
+          try {
+            & .\dist\selfware.exe boot --bench --json | Out-File -FilePath "${{ matrix.name }}.boot-bench.json" -Encoding utf8
+            if ($LASTEXITCODE -ne 0) {
+              if (Test-Path "${{ matrix.name }}.boot-bench.json") {
+                Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | Write-Host
+              }
+              throw "Windows boot --bench --json failed"
+            }
+          } finally {
+            if ($null -eq $prevBootDir) {
+              Remove-Item Env:SELFWARE_BOOT_DIR -ErrorAction SilentlyContinue
+            } else {
+              $env:SELFWARE_BOOT_DIR = $prevBootDir
+            }
+            Remove-Item -Recurse -Force $benchBootDir -ErrorAction SilentlyContinue
+          }
+          $benchReport = Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | ConvertFrom-Json
+          if ($benchReport.axis1_passed -ne 12 -or $benchReport.axis2_passed -ne 16 -or $benchReport.zero_fabrication_passed -ne 8 -or $benchReport.required_tool_routing_passed -lt 7 -or $benchReport.axis4_perf_status -ne "Pass" -or $benchReport.perf_matrix.Count -lt 2) {
+            throw "Windows boot --bench regression: axis1=$($benchReport.axis1_passed)/12 axis2=$($benchReport.axis2_passed)/16 req=$($benchReport.required_tool_routing_passed)/8 axis4=$($benchReport.axis4_perf_status)"
+          }
+          Write-Host "Windows x86_64 boot --bench PASS: $($benchReport.axis3_note) | $($benchReport.axis4_note)"
 
           Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.name }}.zip" -Force
 
@@ -389,7 +431,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ matrix.name }}*.${{ matrix.archive }}
+          path: |
+            ${{ matrix.name }}*.${{ matrix.archive }}
+            ${{ matrix.name }}.boot-bench.json
+          if-no-files-found: ignore
           retention-days: 30
 
   sbom:
@@ -471,11 +516,14 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/selfware-linux-x86_64/selfware-linux-x86_64.tar.gz
+            artifacts/selfware-linux-x86_64/selfware-linux-x86_64.boot-bench.json
             artifacts/selfware-linux-aarch64/selfware-linux-aarch64.tar.gz
             artifacts/selfware-macos-aarch64/selfware-macos-aarch64.zip
+            artifacts/selfware-macos-aarch64/selfware-macos-aarch64.boot-bench.json
             artifacts/selfware-macos-x86_64/selfware-macos-x86_64.zip
             artifacts/selfware-windows-x86_64/selfware-windows-x86_64.zip
             artifacts/selfware-windows-x86_64/selfware-windows-x86_64-hotpatch.zip
+            artifacts/selfware-windows-x86_64/selfware-windows-x86_64.boot-bench.json
             artifacts/sbom/selfware-linux-x86_64.sbom.cdx.json
             artifacts/sbom/selfware-linux-aarch64.sbom.cdx.json
             artifacts/sbom/selfware-macos-aarch64.sbom.cdx.json
@@ -505,11 +553,14 @@ jobs:
           set -euo pipefail
           assets=(
             selfware-linux-x86_64.tar.gz
+            selfware-linux-x86_64.boot-bench.json
             selfware-linux-aarch64.tar.gz
             selfware-macos-aarch64.zip
+            selfware-macos-aarch64.boot-bench.json
             selfware-macos-x86_64.zip
             selfware-windows-x86_64.zip
             selfware-windows-x86_64-hotpatch.zip
+            selfware-windows-x86_64.boot-bench.json
             selfware-linux-x86_64.sbom.cdx.json
             selfware-linux-aarch64.sbom.cdx.json
             selfware-macos-aarch64.sbom.cdx.json

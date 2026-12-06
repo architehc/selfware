@@ -24,7 +24,7 @@
 //! - Unified GPU projection offload ([`GpuComputeExecutor`]: Apple Metal with
 //!   fused single-command-buffer SwiGLU & multi-token GEMM, NVIDIA CUDA, AMD
 //!   ROCm/HIP) with runtime-dispatched CPU SIMD ([`matvec_parallel`] /
-//!   [`matvec_batch_q8_0`]) fallback
+//!   [`matvec_batch_q8_0_with_acts`]) fallback
 //! - Multi-turn KV prefix-cache reuse with bit-exact SWA checkpointing
 
 use std::ops::Range;
@@ -47,7 +47,10 @@ use super::gguf_loader::{
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
-use super::k_quants::{dequantize_row, matvec_batch_q8_0, matvec_parallel, row_byte_size};
+use super::k_quants::{
+    dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_parallel, row_byte_size,
+    uses_q8_0_activation, Q8_0Activation,
+};
 use super::kv_cache::{
     measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
     KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
@@ -385,8 +388,8 @@ struct LlamaLayerWeights {
 // ============================================================================
 
 /// Default CPU micro-batch size for multi-token prompt prefill via
-/// [`matvec_batch_q8_0`].
-const CPU_PREFILL_BATCH_SIZE: usize = 8;
+/// [`matvec_batch_q8_0_with_acts`].
+const CPU_PREFILL_BATCH_SIZE: usize = 16;
 
 /// Default Apple Metal micro-batch size for multi-token prompt prefill via
 /// `MetalBatchEncoder::encode_matvec_multi_token`.
@@ -447,6 +450,7 @@ struct PrefillBatchScratch {
     batch_cap: usize,
     xs: Vec<f32>,
     normed: Vec<f32>,
+    acts_q8: Vec<Q8_0Activation>,
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -464,6 +468,7 @@ impl PrefillBatchScratch {
             batch_cap: 0,
             xs: Vec::new(),
             normed: Vec::new(),
+            acts_q8: Vec::new(),
             q: Vec::new(),
             k: Vec::new(),
             v: Vec::new(),
@@ -483,6 +488,9 @@ impl PrefillBatchScratch {
         let half_rope = cfg.rope_dim / 2;
         self.xs.resize(batch * cfg.n_embd, 0.0);
         self.normed.resize(batch * cfg.n_embd, 0.0);
+        if self.acts_q8.len() < batch {
+            self.acts_q8.resize_with(batch, Q8_0Activation::new);
+        }
         self.q.resize(batch * cfg.n_head * cfg.head_dim_k, 0.0);
         self.k.resize(batch * cfg.n_head_kv * cfg.head_dim_k, 0.0);
         self.v.resize(batch * cfg.n_head_kv * cfg.head_dim_v, 0.0);
@@ -1064,11 +1072,32 @@ fn cpu_matvec_single(
     )
 }
 
-fn cpu_matvec_batch(
+fn quantize_batch_q8_into(
+    acts_q8: &mut Vec<Q8_0Activation>,
+    batch_size: usize,
+    in_cols: usize,
+    x_flat: &[f32],
+) -> Result<()> {
+    let x_used = &x_flat[..batch_size * in_cols];
+    if acts_q8.len() < batch_size {
+        acts_q8.resize_with(batch_size, Q8_0Activation::new);
+    }
+    for (act, x_tok) in acts_q8[..batch_size]
+        .iter_mut()
+        .zip(x_used.chunks_exact(in_cols))
+    {
+        act.quantize_into(x_tok)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_matvec_batch_with_acts(
     raw_file: &[u8],
     mat: &MatrixRef,
     batch_size: usize,
     x_flat: &[f32],
+    acts_q8: &[Q8_0Activation],
     out_flat: &mut [f32],
     isa: CpuIsa,
     num_threads: usize,
@@ -1104,16 +1133,54 @@ fn cpu_matvec_batch(
     }
     let xs: Vec<&[f32]> = x_used.chunks_exact(mat.in_cols).collect();
     let mut outs: Vec<&mut [f32]> = out_used.chunks_exact_mut(mat.out_rows).collect();
-    matvec_batch_q8_0(
+    matvec_batch_q8_0_with_acts(
         mat.qtype,
         w,
         mat.out_rows,
         mat.in_cols,
         &xs,
+        acts_q8,
         &mut outs,
         isa,
         num_threads,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_matvec_batch(
+    raw_file: &[u8],
+    mat: &MatrixRef,
+    batch_size: usize,
+    x_flat: &[f32],
+    acts_q8: &mut Vec<Q8_0Activation>,
+    out_flat: &mut [f32],
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    if uses_q8_0_activation(mat.qtype) {
+        quantize_batch_q8_into(acts_q8, batch_size, mat.in_cols, x_flat)?;
+        cpu_matvec_batch_with_acts(
+            raw_file,
+            mat,
+            batch_size,
+            x_flat,
+            &acts_q8[..batch_size],
+            out_flat,
+            isa,
+            num_threads,
+        )
+    } else {
+        cpu_matvec_batch_with_acts(
+            raw_file,
+            mat,
+            batch_size,
+            x_flat,
+            &[],
+            out_flat,
+            isa,
+            num_threads,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2069,6 +2136,20 @@ impl NativeLlamaEngine {
         self.reset_kv();
     }
 
+    /// Advise the OS kernel (`MADV_DONTNEED` on Unix) to release clean pages of
+    /// the underlying file-backed `mmap` weight slab so mobile hot-swaps
+    /// immediately return resident memory to iOS Jetsam / Android LMKD.
+    ///
+    /// Safe no-op returning `false` when weights are in-memory (`!is_mmap()`)
+    /// or on Windows.
+    pub fn advise_release_weight_pages(&self) -> bool {
+        if !self.gguf.is_mmap() {
+            return false;
+        }
+        let raw = self.gguf.raw_bytes();
+        super::k_quants::advise_weight_region_dontneed(raw.as_ptr(), raw.len())
+    }
+
     /// Recognized end-of-generation stop token IDs (`eos_id`, `<|eot_id|>`,
     /// `<|im_end|>`, `</s>`, etc.).
     pub fn stop_token_ids(&self) -> &[u32] {
@@ -2608,29 +2689,48 @@ impl NativeLlamaEngine {
                 }
             }
             if !qkv_done {
-                cpu_matvec_batch(
+                let any_qkv_q8 = uses_q8_0_activation(layer.attn_q.qtype)
+                    || uses_q8_0_activation(layer.attn_k.qtype)
+                    || uses_q8_0_activation(layer.attn_v.qtype);
+                if any_qkv_q8 {
+                    quantize_batch_q8_into(
+                        &mut self.prefill_scratch.acts_q8,
+                        batch_size,
+                        n_embd,
+                        &self.prefill_scratch.normed,
+                    )?;
+                }
+                let acts_sub: &[Q8_0Activation] = if any_qkv_q8 {
+                    &self.prefill_scratch.acts_q8[..batch_size]
+                } else {
+                    &[]
+                };
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_q,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.q,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_k,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.k,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_v,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.v,
                     isa,
                     num_threads,
@@ -2736,6 +2836,7 @@ impl NativeLlamaEngine {
                     &layer.attn_output,
                     batch_size,
                     &self.prefill_scratch.attn_ctx,
+                    &mut self.prefill_scratch.acts_q8,
                     &mut self.prefill_scratch.proj,
                     isa,
                     num_threads,
@@ -2797,20 +2898,37 @@ impl NativeLlamaEngine {
                 }
             }
             if !ffn_done {
-                cpu_matvec_batch(
+                let any_ffn_q8 = uses_q8_0_activation(layer.ffn_gate.qtype)
+                    || uses_q8_0_activation(layer.ffn_up.qtype);
+                if any_ffn_q8 {
+                    quantize_batch_q8_into(
+                        &mut self.prefill_scratch.acts_q8,
+                        batch_size,
+                        n_embd,
+                        &self.prefill_scratch.normed,
+                    )?;
+                }
+                let acts_sub: &[Q8_0Activation] = if any_ffn_q8 {
+                    &self.prefill_scratch.acts_q8[..batch_size]
+                } else {
+                    &[]
+                };
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.ffn_gate,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.gate,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.ffn_up,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.up,
                     isa,
                     num_threads,
@@ -2827,6 +2945,7 @@ impl NativeLlamaEngine {
                     &layer.ffn_down,
                     batch_size,
                     &self.prefill_scratch.gate,
+                    &mut self.prefill_scratch.acts_q8,
                     &mut self.prefill_scratch.proj,
                     isa,
                     num_threads,
@@ -3309,10 +3428,19 @@ fn resolve_native_thread_count(cfg: &LlamaConfig) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 12)
+    #[cfg(target_os = "android")]
+    {
+        super::k_quants::detect_mobile_pcore_threads(
+            super::hardware_probe::MobileThermalLevel::Nominal,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 12)
+    }
 }
 
 #[inline]
@@ -4450,7 +4578,7 @@ mod tests {
             .unwrap();
             assert_eq!(cpu.compute_backend(), ComputeBackendKind::CpuSimd);
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             {
                 match NativeLlamaEngine::from_gguf_with_kv_and_device(
                     GgufModelFile::from_bytes(bytes).unwrap(),
@@ -4528,7 +4656,7 @@ mod tests {
                 }
             }
 
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
                 let _ = (max_tol, min_cos);
                 cpu.forward_prefill_batch(&seq, 0, true).unwrap();

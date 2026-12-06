@@ -1549,6 +1549,20 @@ pub async fn diagnose_endpoint_live(
             let latency_ms = Some(started.elapsed().as_millis() as u64);
             let chain = format_error_chain(&e);
             let lower = chain.to_ascii_lowercase();
+            let io_conn_refused = {
+                let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+                let mut found = false;
+                while let Some(err) = cur {
+                    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                        if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                            found = true;
+                            break;
+                        }
+                    }
+                    cur = err.source();
+                }
+                found
+            };
             let (failure_class, mut detail, mut remediation) = if lower.contains("certificate")
                 || lower.contains("tls")
                 || lower.contains("ssl")
@@ -1562,9 +1576,11 @@ pub async fn diagnose_endpoint_live(
                     format!("TLS/certificate handshake failed: {chain}"),
                     "Check `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` or corporate proxy CA certificates, or switch to local pure-Rust inference (`selfware boot --auto`).".to_string(),
                 )
-            } else if lower.contains("connection refused")
+            } else if io_conn_refused
+                || lower.contains("connection refused")
                 || lower.contains("econnrefused")
                 || lower.contains("actively refused")
+                || lower.contains("os error 10061")
             {
                 (
                     EndpointFailureClass::ConnectionRefused,

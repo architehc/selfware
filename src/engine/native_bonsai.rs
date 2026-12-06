@@ -657,7 +657,7 @@ pub fn permute_gdn_v_tiled_to_grouped_into(
 // ============================================================================
 
 /// CPU prompt-prefill micro-batch width for `k_quants::matvec_batch_q8_0`.
-const CPU_PREFILL_BATCH_SIZE: usize = 8;
+const CPU_PREFILL_BATCH_SIZE: usize = 16;
 
 /// Metal prompt-prefill micro-batch width for `encode_matvec_multi_token`
 /// (matches `matmul_mt_ptq1_0`'s 16-token cooperative SRAM tile).
@@ -1173,7 +1173,9 @@ enum BonsaiMetalKvPrecision {
 impl BonsaiMetalKvPrecision {
     fn from_kv_precision(precision: KvPrecision) -> Self {
         match precision {
-            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
+                Self::RotatedQ4_0
+            }
             KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
         }
     }
@@ -2462,6 +2464,20 @@ impl NativeBonsaiEngine {
     /// Alias for [`Self::reset_kv`].
     pub fn reset_kv_cache(&mut self) {
         self.reset_kv();
+    }
+
+    /// Advise the OS kernel that clean mmap-backed weight pages are not needed
+    /// right now (`madvise(MADV_DONTNEED)` on Unix), returning resident memory
+    /// to iOS Jetsam / Android LMKD during background transitions.
+    ///
+    /// Safe no-op returning `false` when weights are in-memory (`!is_mmap()`)
+    /// or on Windows.
+    pub fn advise_release_weight_pages(&self) -> bool {
+        if !self.gguf.is_mmap() {
+            return false;
+        }
+        let raw = self.gguf.raw_bytes();
+        super::k_quants::advise_weight_region_dontneed(raw.as_ptr(), raw.len())
     }
 
     /// Run one autoregressive forward step for `token_id` at sequence position
@@ -5938,10 +5954,19 @@ fn resolve_bonsai_thread_count(cfg: &BonsaiConfig) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd <= 256 {
         return 1;
     }
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 12)
+    #[cfg(target_os = "android")]
+    {
+        super::k_quants::detect_mobile_pcore_threads(
+            super::hardware_probe::MobileThermalLevel::Nominal,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 12)
+    }
 }
 
 #[inline]

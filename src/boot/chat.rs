@@ -1058,9 +1058,8 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                 ),
                 format!("     /endpoint upgrade {short}"),
                 "     (All tiers: `/endpoint upgrade gemma`, `lfm3`, `lfm3-256k`, `slq`, `bonsai`, `inkling`)".to_string(),
-                format!(
-                    "  3. Pure-Rust KV precision tuning (4-bit `RotatedQ4_0` supported) & hardware diagnostics:"
-                ),
+                "  3. Pure-Rust KV precision tuning (4-bit `RotatedQ4_0` supported) & hardware diagnostics:"
+                    .to_string(),
                 format!("     SELFWARE_KV_PRECISION={kv_precision} selfware"),
                 "     selfware engine probe".to_string(),
                 "     selfware models fit".to_string(),

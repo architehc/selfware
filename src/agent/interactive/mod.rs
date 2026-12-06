@@ -939,6 +939,12 @@ impl Agent {
                     continue;
                 }
 
+                if input == "/mobile" || input.starts_with("/mobile ") {
+                    let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
+                    println!("{}", crate::cli::mobile_cmd::mobile_slash_text(sub).await);
+                    continue;
+                }
+
                 if input == "/agents" {
                     println!(
                         "{}",
@@ -3498,6 +3504,12 @@ impl Agent {
                 }
                 if input == "/mcp" {
                     println!("{}", crate::cli::mcp_servers_text(self.config()));
+                    continue;
+                }
+
+                if input == "/mobile" || input.starts_with("/mobile ") {
+                    let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
+                    println!("{}", crate::cli::mobile_cmd::mobile_slash_text(sub).await);
                     continue;
                 }
                 if input == "/permissions" {

@@ -2847,6 +2847,11 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                         log_line(mcp_servers_text(agent.config()));
                         continue;
                     }
+                    if input == "/mobile" || input.starts_with("/mobile ") {
+                        let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
+                        log_line(mobile_cmd::mobile_slash_text(sub).await);
+                        continue;
+                    }
                     // ── Round E2 handlers (classic ↔ TUI parity + power features)
                     if input == "/undo" {
                         log_line(agent.undo_last_edit().await);
@@ -5328,6 +5333,7 @@ pub(crate) fn slash_help_text() -> String {
         "  /sandbox [mode]  — toggle safe container isolation (`on|off|status|run <cmd>`) (Ctrl+K in TUI)",
         "  /doctor          — run environment diagnostics inline",
         "  /mcp             — list configured MCP servers",
+        "  /mobile [cmd]    — live ADB/Seeker probe, 9-device capability fleet, prompt, or USB align",
         "  /clear           — reset the conversation",
         "  /plan            — enter plan mode (propose without executing)",
         "  /execute         — approve and run the current plan",

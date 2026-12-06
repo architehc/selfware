@@ -19,9 +19,10 @@
 //!   fallback) across `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q4_0`, `Q3_K`, `Q2_K`,
 //!   `Q2_0`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `PTQ1_0`, `F32`, `F16`, and `BF16`.
 
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -42,7 +43,8 @@ use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{kv_q4_rot_head_bytes, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0, uses_q8_0_activation, vec_dot_row_q8_0, Q8_0Activation,
+    dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_rows_q8_0,
+    uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
     measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
@@ -51,7 +53,10 @@ use super::kv_cache::{
 use super::native_server::{
     format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
 };
-use super::quant_kernels::{detect_cpu_isa, CpuIsa};
+use super::quant_kernels::{
+    detect_cpu_isa, geglu_tanh_mul_inplace, rms_norm_inplace, rms_norm_into, vec_add_inplace,
+    CpuIsa,
+};
 use super::EngineKind;
 
 /// Architectural hyperparameters parsed from a Gemma 3 GGUF header.
@@ -440,37 +445,78 @@ struct Gemma3LayerWeights {
 }
 
 // ============================================================================
-// Persistent zero-dependency std::thread Matvec Worker Pool
+// Persistent Dynamic-Tiled zero-dependency std::thread Matvec Worker Pool
 // ============================================================================
 
+const POOL_FAST_SPIN_ITERS: u32 = 1_024;
+const POOL_SPIN_BUDGET_MICROS: u64 = 60;
+const MAIN_WAIT_FAST_SPIN_ITERS: u32 = 2_048;
+const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 60;
+const CONTENDED_SPIN_ITERS: u32 = 256;
+const CONTENDED_BACKOFF_DISPATCHES: u32 = 64;
+const MAX_MULTI_MATRICES: usize = 3;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 #[derive(Clone, Copy)]
-struct MatvecJob {
+struct MatvecTarget {
     w_ptr: usize,
     w_len: usize,
-    x_ptr: usize,
-    x_len: usize,
-    act_q8_ptr: usize,
     out_ptr: usize,
     row_bytes: usize,
     qtype: GgmlType,
-    isa: CpuIsa,
-    total_rows: usize,
-    num_chunks: usize,
+    rows: usize,
+    row_offset: usize,
 }
 
-struct PoolState {
-    generation: u64,
-    shutdown: bool,
-    active_workers: usize,
-    job: Option<MatvecJob>,
+impl MatvecTarget {
+    const EMPTY: Self = Self {
+        w_ptr: 0,
+        w_len: 0,
+        out_ptr: 0,
+        row_bytes: 0,
+        qtype: GgmlType::F32,
+        rows: 0,
+        row_offset: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct MatvecJob {
+    targets: [MatvecTarget; MAX_MULTI_MATRICES],
+    num_targets: usize,
+    x_ptr: usize,
+    x_len: usize,
+    act_q8_ptr: usize,
+    isa: CpuIsa,
+    total_rows: usize,
+    tile_rows: usize,
 }
 
 struct PoolShared {
-    state: Mutex<PoolState>,
-    work_cv: Condvar,
-    done_cv: Condvar,
+    generation: CachePadded<AtomicU64>,
+    active_workers: CachePadded<AtomicUsize>,
+    next_row: CachePadded<AtomicUsize>,
+    sleeping_workers: AtomicUsize,
+    contended_countdown: AtomicU32,
+    main_waiting: AtomicBool,
+    shutdown: AtomicBool,
     had_error: AtomicBool,
+    dispatch_busy: AtomicBool,
+    job: UnsafeCell<Option<MatvecJob>>,
+    park_mu: Mutex<()>,
+    park_cv: Condvar,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
 }
+
+// SAFETY: `job` is written ONLY while holding `dispatch_busy` and
+// `active_workers == 0`, published via `generation.fetch_add(1, SeqCst)`, read
+// ONLY after `Acquire` load of `generation`, and cleared ONLY after
+// `active_workers.load(Acquire) == 0` synchronizes-with every worker's
+// `active_workers.fetch_sub(1, SeqCst)` in `WorkerFinishGuard`.
+unsafe impl Sync for PoolShared {}
 
 struct WorkerFinishGuard<'a> {
     shared: &'a PoolShared,
@@ -478,57 +524,143 @@ struct WorkerFinishGuard<'a> {
 
 impl Drop for WorkerFinishGuard<'_> {
     fn drop(&mut self) {
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.active_workers = guard.active_workers.saturating_sub(1);
-        if guard.active_workers == 0 {
+        if thread::panicking() {
+            self.shared.had_error.store(true, Ordering::Relaxed);
+        }
+        let prev = self.shared.active_workers.0.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.shared.main_waiting.load(Ordering::SeqCst) {
+            let _guard = self
+                .shared
+                .done_mu
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             self.shared.done_cv.notify_one();
         }
     }
 }
 
-/// Compute row range `[start, end)` assigned to chunk `chunk_idx` out of `num_chunks`.
-#[inline]
-fn chunk_row_range(total_rows: usize, num_chunks: usize, chunk_idx: usize) -> (usize, usize) {
-    let base = total_rows / num_chunks;
-    let rem = total_rows % num_chunks;
-    let start = chunk_idx * base + chunk_idx.min(rem);
-    let len = base + usize::from(chunk_idx < rem);
-    (start, start + len)
+struct MainWaitGuard<'a> {
+    shared: &'a PoolShared,
 }
 
-/// Execute one disjoint row chunk of a `MatvecJob`.
+impl Drop for MainWaitGuard<'_> {
+    fn drop(&mut self) {
+        let contended = self.shared.contended_countdown.load(Ordering::Relaxed) > 0;
+        let fast_limit = if contended {
+            CONTENDED_SPIN_ITERS
+        } else {
+            MAIN_WAIT_FAST_SPIN_ITERS
+        };
+        let mut spins = 0u32;
+        let mut spin_start: Option<std::time::Instant> = None;
+        let budget = std::time::Duration::from_micros(MAIN_WAIT_SPIN_BUDGET_MICROS);
+        while self.shared.active_workers.0.load(Ordering::Acquire) > 0 {
+            if spins < fast_limit {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                let should_park = if contended {
+                    true
+                } else {
+                    let start = *spin_start.get_or_insert_with(std::time::Instant::now);
+                    spins & 0x7f == 0 && start.elapsed() >= budget
+                };
+                if should_park {
+                    self.shared
+                        .contended_countdown
+                        .store(CONTENDED_BACKOFF_DISPATCHES, Ordering::Relaxed);
+                    let mut guard = self
+                        .shared
+                        .done_mu
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    self.shared.main_waiting.store(true, Ordering::SeqCst);
+                    while self.shared.active_workers.0.load(Ordering::SeqCst) > 0 {
+                        guard = self
+                            .shared
+                            .done_cv
+                            .wait(guard)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                    }
+                    self.shared.main_waiting.store(false, Ordering::Relaxed);
+                    break;
+                }
+                core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+            }
+        }
+        // SAFETY: `active_workers == 0` with `Acquire`/`SeqCst` synchronizes-with
+        // every worker's `SeqCst` decrement, so no worker can still read `job`.
+        unsafe {
+            *self.shared.job.get() = None;
+        }
+        self.shared.dispatch_busy.store(false, Ordering::Release);
+    }
+}
+
+/// Dynamically claim disjoint 4-row-aligned virtual row tiles via `next_row`
+/// across 1..=3 matrices sharing `(x, act_q8)` and run 4-row shared-activation
+/// quantized dot products (`matvec_rows_q8_0`) so heterogeneous big.LITTLE
+/// mobile cores stay load-balanced.
 ///
 /// # Safety
-/// Caller guarantees `w`, `x`, `act_q8`, and `out` remain live for the entire
-/// job, `chunk_idx < job.num_chunks`, and each active thread runs a distinct
-/// `chunk_idx` so output sub-slices never alias.
-unsafe fn execute_matvec_chunk(job: MatvecJob, chunk_idx: usize) -> bool {
-    let (start_row, end_row) = chunk_row_range(job.total_rows, job.num_chunks, chunk_idx);
-    if start_row >= end_row {
-        return true;
-    }
-    let w = std::slice::from_raw_parts(job.w_ptr as *const u8, job.w_len);
+/// Caller holds `MainWaitGuard` ensuring all referenced slices remain live
+/// until every worker completes, and `next_row` hands out strictly disjoint
+/// virtual row intervals `[v_start, v_end)` so output sub-slices never alias.
+unsafe fn execute_matvec_dynamic(job: MatvecJob, next_row: &AtomicUsize) -> bool {
     let x = std::slice::from_raw_parts(job.x_ptr as *const f32, job.x_len);
     let act_q8 = &*(job.act_q8_ptr as *const Q8_0Activation);
-    let out_chunk = std::slice::from_raw_parts_mut(
-        (job.out_ptr as *mut f32).add(start_row),
-        end_row - start_row,
-    );
 
-    for (local_i, slot) in out_chunk.iter_mut().enumerate() {
-        let row = start_row + local_i;
-        let row_off = row * job.row_bytes;
-        let row_slice = &w[row_off..row_off + job.row_bytes];
-        match vec_dot_row_q8_0(job.qtype, row_slice, x, act_q8, job.isa) {
-            Ok(val) => *slot = val,
-            Err(_) => return false,
+    if job.num_targets == 1 {
+        let t = &job.targets[0];
+        let w = std::slice::from_raw_parts(t.w_ptr as *const u8, t.w_len);
+        loop {
+            let start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+            if start >= job.total_rows {
+                return true;
+            }
+            let end = (start + job.tile_rows).min(job.total_rows);
+            let out_chunk =
+                std::slice::from_raw_parts_mut((t.out_ptr as *mut f32).add(start), end - start);
+            let w_chunk = &w[start * t.row_bytes..end * t.row_bytes];
+            if matvec_rows_q8_0(t.qtype, w_chunk, t.row_bytes, x, act_q8, out_chunk, job.isa)
+                .is_err()
+            {
+                return false;
+            }
         }
     }
-    true
+
+    loop {
+        let v_start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+        if v_start >= job.total_rows {
+            return true;
+        }
+        let v_end = (v_start + job.tile_rows).min(job.total_rows);
+        let mut cur = v_start;
+        while cur < v_end {
+            let mut t_idx = 0usize;
+            while t_idx + 1 < job.num_targets && cur >= job.targets[t_idx + 1].row_offset {
+                t_idx += 1;
+            }
+            let t = &job.targets[t_idx];
+            let seg_end = v_end.min(t.row_offset + t.rows);
+            let local_start = cur - t.row_offset;
+            let local_end = seg_end - t.row_offset;
+            let w = std::slice::from_raw_parts(t.w_ptr as *const u8, t.w_len);
+            let out_chunk = std::slice::from_raw_parts_mut(
+                (t.out_ptr as *mut f32).add(local_start),
+                local_end - local_start,
+            );
+            let w_chunk = &w[local_start * t.row_bytes..local_end * t.row_bytes];
+            if matvec_rows_q8_0(t.qtype, w_chunk, t.row_bytes, x, act_q8, out_chunk, job.isa)
+                .is_err()
+            {
+                return false;
+            }
+            cur = seg_end;
+        }
+    }
 }
 
 struct MatvecPool {
@@ -541,15 +673,20 @@ impl MatvecPool {
     fn new(num_threads: usize) -> Self {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(PoolShared {
-            state: Mutex::new(PoolState {
-                generation: 0,
-                shutdown: false,
-                active_workers: 0,
-                job: None,
-            }),
-            work_cv: Condvar::new(),
-            done_cv: Condvar::new(),
+            generation: CachePadded(AtomicU64::new(0)),
+            active_workers: CachePadded(AtomicUsize::new(0)),
+            next_row: CachePadded(AtomicUsize::new(0)),
+            sleeping_workers: AtomicUsize::new(0),
+            contended_countdown: AtomicU32::new(0),
+            main_waiting: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             had_error: AtomicBool::new(false),
+            dispatch_busy: AtomicBool::new(false),
+            job: UnsafeCell::new(None),
+            park_mu: Mutex::new(()),
+            park_cv: Condvar::new(),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
         });
 
         let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
@@ -560,26 +697,73 @@ impl MatvecPool {
                 .spawn(move || {
                     let mut seen_gen = 0u64;
                     loop {
-                        let job = {
-                            let mut guard =
-                                s.state.lock().unwrap_or_else(|poison| poison.into_inner());
-                            while guard.generation == seen_gen && !guard.shutdown {
-                                guard = s
-                                    .work_cv
-                                    .wait(guard)
-                                    .unwrap_or_else(|poison| poison.into_inner());
+                        let contended = s.contended_countdown.load(Ordering::Relaxed) > 0;
+                        let fast_limit = if contended {
+                            CONTENDED_SPIN_ITERS
+                        } else {
+                            POOL_FAST_SPIN_ITERS
+                        };
+                        let mut spins = 0u32;
+                        let mut spin_start: Option<std::time::Instant> = None;
+                        let budget = std::time::Duration::from_micros(POOL_SPIN_BUDGET_MICROS);
+                        loop {
+                            let g = s.generation.0.load(Ordering::Acquire);
+                            if g != seen_gen {
+                                seen_gen = g;
+                                break;
                             }
-                            if guard.shutdown {
+                            if s.shutdown.load(Ordering::Acquire) {
                                 return;
                             }
-                            seen_gen = guard.generation;
-                            guard.job
-                        };
+                            spins = spins.wrapping_add(1);
+                            if spins >= fast_limit {
+                                let should_park = if contended
+                                    || s.contended_countdown.load(Ordering::Relaxed) > 0
+                                {
+                                    true
+                                } else {
+                                    let start =
+                                        *spin_start.get_or_insert_with(std::time::Instant::now);
+                                    spins & 0x7f == 0 && start.elapsed() >= budget
+                                };
+                                if should_park {
+                                    let mut guard = s
+                                        .park_mu
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner());
+                                    s.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                                    loop {
+                                        let g2 = s.generation.0.load(Ordering::SeqCst);
+                                        if g2 != seen_gen {
+                                            seen_gen = g2;
+                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        if s.shutdown.load(Ordering::SeqCst) {
+                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            return;
+                                        }
+                                        guard = s
+                                            .park_cv
+                                            .wait(guard)
+                                            .unwrap_or_else(|poison| poison.into_inner());
+                                    }
+                                    break;
+                                }
+                            }
+                            core::hint::spin_loop();
+                        }
 
+                        // SAFETY: `seen_gen` synchronizes-with main thread's `job` publication.
+                        let job = unsafe { *s.job.get() };
                         let _finish = WorkerFinishGuard { shared: &s };
                         if let Some(j) = job {
-                            // SAFETY: Caller waits on `done_cv` until all `WorkerFinishGuard`s drop.
-                            let ok = unsafe { execute_matvec_chunk(j, worker_idx) };
+                            // Catch unwinds so a worker never exits permanently and deadlocks future jobs.
+                            let ok =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                                    execute_matvec_dynamic(j, &s.next_row.0)
+                                }))
+                                .unwrap_or(false);
                             if !ok {
                                 s.had_error.store(true, Ordering::Relaxed);
                             }
@@ -612,6 +796,131 @@ impl MatvecPool {
         self.matvec_prequant(raw_file, mat, x, act_q8, out, isa)
     }
 
+    fn matvec_multi_with_act(
+        &self,
+        raw_file: &[u8],
+        items: &mut [(&MatrixRef, &mut [f32])],
+        x: &[f32],
+        act_q8: &Q8_0Activation,
+        isa: CpuIsa,
+    ) -> Result<()> {
+        ensure!(
+            !items.is_empty() && items.len() <= MAX_MULTI_MATRICES,
+            "matvec_multi_with_act expects 1..={MAX_MULTI_MATRICES} matrices, got {}",
+            items.len()
+        );
+        let mut total_rows = 0usize;
+        let mut total_ops = 0usize;
+        for (mat, out) in items.iter() {
+            ensure!(
+                x.len() == mat.in_cols && out.len() == mat.out_rows,
+                "matvec dimension mismatch: mat=[{}, {}], x={}, out={}",
+                mat.in_cols,
+                mat.out_rows,
+                x.len(),
+                out.len()
+            );
+            total_rows = total_rows.saturating_add(mat.out_rows);
+            total_ops = total_ops.saturating_add(mat.out_rows.saturating_mul(mat.in_cols));
+        }
+
+        // Small projections run inline without thread wake overhead.
+        if self.num_threads <= 1
+            || total_rows < 64
+            || total_ops < 262_144
+            || self
+                .shared
+                .dispatch_busy
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            for (mat, out) in items.iter_mut() {
+                let w = &raw_file[mat.range.clone()];
+                matvec_rows_q8_0(mat.qtype, w, mat.row_bytes, x, act_q8, out, isa)?;
+            }
+            return Ok(());
+        }
+
+        let mut targets = [MatvecTarget::EMPTY; MAX_MULTI_MATRICES];
+        let mut row_offset = 0usize;
+        let mut num_targets = 0usize;
+        for (mat, out) in items.iter_mut() {
+            if mat.out_rows == 0 {
+                continue;
+            }
+            let w = &raw_file[mat.range.clone()];
+            targets[num_targets] = MatvecTarget {
+                w_ptr: w.as_ptr() as usize,
+                w_len: w.len(),
+                out_ptr: out.as_mut_ptr() as usize,
+                row_bytes: mat.row_bytes,
+                qtype: mat.qtype,
+                rows: mat.out_rows,
+                row_offset,
+            };
+            row_offset += mat.out_rows;
+            num_targets += 1;
+        }
+        if num_targets == 0 {
+            self.shared.dispatch_busy.store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        let n_workers = self.workers.len();
+        let tile_rows = ((total_rows / (self.num_threads * 4)).clamp(16, 256) + 3) & !3;
+        let job = MatvecJob {
+            targets,
+            num_targets,
+            x_ptr: x.as_ptr() as usize,
+            x_len: x.len(),
+            act_q8_ptr: (act_q8 as *const Q8_0Activation) as usize,
+            isa,
+            total_rows,
+            tile_rows,
+        };
+
+        // SAFETY: We hold `dispatch_busy` and `active_workers == 0`.
+        unsafe {
+            *self.shared.job.get() = Some(job);
+        }
+        let prev_contended = self.shared.contended_countdown.load(Ordering::Relaxed);
+        if prev_contended > 0 {
+            self.shared
+                .contended_countdown
+                .store(prev_contended - 1, Ordering::Relaxed);
+        }
+        self.shared.had_error.store(false, Ordering::Relaxed);
+        self.shared.next_row.0.store(0, Ordering::Relaxed);
+        self.shared
+            .active_workers
+            .0
+            .store(n_workers, Ordering::Relaxed);
+
+        self.shared.generation.0.fetch_add(1, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .shared
+                .park_mu
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.shared.park_cv.notify_all();
+        }
+
+        // Calling thread participates in dynamic work-stealing alongside workers.
+        // SAFETY: `MainWaitGuard` guarantees every slice remains live until all workers finish.
+        let main_ok = {
+            let _wait_guard = MainWaitGuard {
+                shared: &self.shared,
+            };
+            unsafe { execute_matvec_dynamic(job, &self.shared.next_row.0) }
+        };
+
+        if !main_ok || self.shared.had_error.load(Ordering::Relaxed) {
+            bail!("matvec kernel error on {:?} matrix", items[0].0.qtype);
+        }
+        Ok(())
+    }
+
     fn matvec_prequant(
         &self,
         raw_file: &[u8],
@@ -621,97 +930,55 @@ impl MatvecPool {
         out: &mut [f32],
         isa: CpuIsa,
     ) -> Result<()> {
-        ensure!(
-            x.len() == mat.in_cols && out.len() == mat.out_rows,
-            "matvec dimension mismatch: mat=[{}, {}], x={}, out={}",
-            mat.in_cols,
-            mat.out_rows,
-            x.len(),
-            out.len()
-        );
-        let w = &raw_file[mat.range.clone()];
+        let mut items = [(mat, out)];
+        self.matvec_multi_with_act(raw_file, &mut items, x, act_q8, isa)
+    }
 
-        // Small projections run inline without thread wake overhead.
-        let work_ops = mat.out_rows.saturating_mul(mat.in_cols);
-        if self.num_threads <= 1 || mat.out_rows < 64 || work_ops < 262_144 {
-            for (row, slot) in out.iter_mut().enumerate() {
-                let row_off = row * mat.row_bytes;
-                *slot = vec_dot_row_q8_0(
-                    mat.qtype,
-                    &w[row_off..row_off + mat.row_bytes],
-                    x,
-                    act_q8,
-                    isa,
-                )?;
-            }
-            return Ok(());
-        }
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_pair_with_act(
+        &self,
+        raw_file: &[u8],
+        mat0: &MatrixRef,
+        out0: &mut [f32],
+        mat1: &MatrixRef,
+        out1: &mut [f32],
+        x: &[f32],
+        act_q8: &Q8_0Activation,
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let mut items = [(mat0, out0), (mat1, out1)];
+        self.matvec_multi_with_act(raw_file, &mut items, x, act_q8, isa)
+    }
 
-        let n_workers = self.workers.len();
-        self.shared.had_error.store(false, Ordering::Relaxed);
-        let job = MatvecJob {
-            w_ptr: w.as_ptr() as usize,
-            w_len: w.len(),
-            x_ptr: x.as_ptr() as usize,
-            x_len: x.len(),
-            act_q8_ptr: (act_q8 as *const Q8_0Activation) as usize,
-            out_ptr: out.as_mut_ptr() as usize,
-            row_bytes: mat.row_bytes,
-            qtype: mat.qtype,
-            isa,
-            total_rows: mat.out_rows,
-            num_chunks: self.num_threads,
-        };
-
-        {
-            let mut guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            guard.job = Some(job);
-            guard.active_workers = n_workers;
-            guard.generation = guard.generation.wrapping_add(1);
-            self.shared.work_cv.notify_all();
-        }
-
-        // Calling thread computes chunk 0 concurrently with worker chunks 1..num_threads.
-        // SAFETY: `w`, `x`, `act_q8`, and `out` remain live until all workers finish below.
-        let main_ok = unsafe { execute_matvec_chunk(job, 0) };
-
-        {
-            let mut guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            while guard.active_workers > 0 {
-                guard = self
-                    .shared
-                    .done_cv
-                    .wait(guard)
-                    .unwrap_or_else(|poison| poison.into_inner());
-            }
-            guard.job = None;
-        }
-
-        if !main_ok || self.shared.had_error.load(Ordering::Relaxed) {
-            bail!("matvec kernel error on {:?} matrix", mat.qtype);
-        }
-        Ok(())
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_triple_with_act(
+        &self,
+        raw_file: &[u8],
+        mat0: &MatrixRef,
+        out0: &mut [f32],
+        mat1: &MatrixRef,
+        out1: &mut [f32],
+        mat2: &MatrixRef,
+        out2: &mut [f32],
+        x: &[f32],
+        act_q8: &Q8_0Activation,
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let mut items = [(mat0, out0), (mat1, out1), (mat2, out2)];
+        self.matvec_multi_with_act(raw_file, &mut items, x, act_q8, isa)
     }
 }
 
 impl Drop for MatvecPool {
     fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
         {
-            let mut guard = self
+            let _guard = self
                 .shared
-                .state
+                .park_mu
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            guard.shutdown = true;
-            self.shared.work_cv.notify_all();
+            self.shared.park_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
@@ -777,8 +1044,8 @@ impl ScratchBuffers {
 // ============================================================================
 
 /// Default CPU micro-batch size for multi-token prompt prefill via
-/// [`matvec_batch_q8_0`].
-const CPU_PREFILL_BATCH_SIZE: usize = 8;
+/// [`matvec_batch_q8_0_with_acts`].
+const CPU_PREFILL_BATCH_SIZE: usize = 16;
 
 /// Default Apple Metal micro-batch size for multi-token prompt prefill via
 /// [`MetalComputeBackend::matvec_quant_multi_token`] /
@@ -789,6 +1056,7 @@ struct PrefillBatchScratch {
     batch_cap: usize,
     xs: Vec<f32>,
     normed: Vec<f32>,
+    acts_q8: Vec<Q8_0Activation>,
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -808,6 +1076,7 @@ impl PrefillBatchScratch {
             batch_cap: 0,
             xs: Vec::new(),
             normed: Vec::new(),
+            acts_q8: Vec::new(),
             q: Vec::new(),
             k: Vec::new(),
             v: Vec::new(),
@@ -829,6 +1098,9 @@ impl PrefillBatchScratch {
         let half_rope = cfg.rope_dim / 2;
         self.xs.resize(batch * cfg.n_embd, 0.0);
         self.normed.resize(batch * cfg.n_embd, 0.0);
+        if self.acts_q8.len() < batch {
+            self.acts_q8.resize_with(batch, Q8_0Activation::new);
+        }
         self.q.resize(batch * cfg.n_head * cfg.head_dim_k, 0.0);
         self.k.resize(batch * cfg.n_head_kv * cfg.head_dim_k, 0.0);
         self.v.resize(batch * cfg.n_head_kv * cfg.head_dim_v, 0.0);
@@ -1455,11 +1727,32 @@ fn record_gpu_fallback(
     }
 }
 
-fn cpu_matvec_batch(
+fn quantize_batch_q8_into(
+    acts_q8: &mut Vec<Q8_0Activation>,
+    batch_size: usize,
+    in_cols: usize,
+    x_flat: &[f32],
+) -> Result<()> {
+    let x_used = &x_flat[..batch_size * in_cols];
+    if acts_q8.len() < batch_size {
+        acts_q8.resize_with(batch_size, Q8_0Activation::new);
+    }
+    for (act, x_tok) in acts_q8[..batch_size]
+        .iter_mut()
+        .zip(x_used.chunks_exact(in_cols))
+    {
+        act.quantize_into(x_tok)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_matvec_batch_with_acts(
     raw_file: &[u8],
     mat: &MatrixRef,
     batch_size: usize,
     x_flat: &[f32],
+    acts_q8: &[Q8_0Activation],
     out_flat: &mut [f32],
     isa: CpuIsa,
     num_threads: usize,
@@ -1495,16 +1788,54 @@ fn cpu_matvec_batch(
     }
     let xs: Vec<&[f32]> = x_used.chunks_exact(mat.in_cols).collect();
     let mut outs: Vec<&mut [f32]> = out_used.chunks_exact_mut(mat.out_rows).collect();
-    matvec_batch_q8_0(
+    matvec_batch_q8_0_with_acts(
         mat.qtype,
         w,
         mat.out_rows,
         mat.in_cols,
         &xs,
+        acts_q8,
         &mut outs,
         isa,
         num_threads,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_matvec_batch(
+    raw_file: &[u8],
+    mat: &MatrixRef,
+    batch_size: usize,
+    x_flat: &[f32],
+    acts_q8: &mut Vec<Q8_0Activation>,
+    out_flat: &mut [f32],
+    isa: CpuIsa,
+    num_threads: usize,
+) -> Result<()> {
+    if uses_q8_0_activation(mat.qtype) {
+        quantize_batch_q8_into(acts_q8, batch_size, mat.in_cols, x_flat)?;
+        cpu_matvec_batch_with_acts(
+            raw_file,
+            mat,
+            batch_size,
+            x_flat,
+            &acts_q8[..batch_size],
+            out_flat,
+            isa,
+            num_threads,
+        )
+    } else {
+        cpu_matvec_batch_with_acts(
+            raw_file,
+            mat,
+            batch_size,
+            x_flat,
+            &[],
+            out_flat,
+            isa,
+            num_threads,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1617,9 +1948,7 @@ fn gpu_geglu_ffn_single(
         },
     ];
     gpu.matvec_quant_batch(&mut jobs)?;
-    for (g, &u) in gate_scratch.iter_mut().zip(up_scratch.iter()) {
-        *g = gelu_tanh(*g) * u;
-    }
+    geglu_tanh_mul_inplace(gate_scratch, up_scratch);
     gpu.matvec_quant(
         layer.ffn_down.qtype,
         layer.ffn_down.range.start,
@@ -1830,9 +2159,7 @@ fn gpu_geglu_ffn_batch(
             x_used,
             &mut up_b[..ffn_elems],
         )?;
-        for (g, &u) in gate_b[..ffn_elems].iter_mut().zip(up_b[..ffn_elems].iter()) {
-            *g = gelu_tanh(*g) * u;
-        }
+        geglu_tanh_mul_inplace(&mut gate_b[..ffn_elems], &up_b[..ffn_elems]);
         return backend.matvec_quant_multi_token(
             layer.ffn_down.qtype,
             weights,
@@ -1867,9 +2194,7 @@ fn gpu_geglu_ffn_batch(
             },
         ];
         gpu.matvec_quant_batch(&mut jobs)?;
-        for (g, &u) in g_t.iter_mut().zip(u_t.iter()) {
-            *g = gelu_tanh(*g) * u;
-        }
+        geglu_tanh_mul_inplace(g_t, u_t);
         gpu.matvec_quant(
             layer.ffn_down.qtype,
             layer.ffn_down.range.start,
@@ -1990,7 +2315,9 @@ impl Gemma3MetalKvPrecision {
     #[inline]
     fn from_kv_precision(precision: KvPrecision) -> Self {
         match precision {
-            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
+                Self::RotatedQ4_0
+            }
             KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
         }
     }
@@ -3202,6 +3529,20 @@ impl NativeGemma3Engine {
         self.reset_kv();
     }
 
+    /// Advise the OS kernel (`MADV_DONTNEED` on Unix) to release clean pages of
+    /// the underlying file-backed `mmap` weight slab so mobile hot-swaps
+    /// immediately return resident memory to iOS Jetsam / Android LMKD.
+    ///
+    /// Safe no-op returning `false` when weights are in-memory (`!is_mmap()`)
+    /// or on Windows.
+    pub fn advise_release_weight_pages(&self) -> bool {
+        if !self.gguf.is_mmap() {
+            return false;
+        }
+        let raw = self.gguf.raw_bytes();
+        super::k_quants::advise_weight_region_dontneed(raw.as_ptr(), raw.len())
+    }
+
     fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
         if let Some(md) = &self.metal_decode {
             md.can_truncate_prefix_losslessly(target_seq_len)
@@ -3479,28 +3820,16 @@ impl NativeGemma3Engine {
                 {
                     self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
                 }
-                self.pool.matvec_prequant(
+                self.pool.matvec_triple_with_act(
                     raw_file,
                     &layer.attn_q,
-                    &self.scratch.normed,
-                    &self.scratch.act_q8,
                     &mut self.scratch.q,
-                    isa,
-                )?;
-                self.pool.matvec_prequant(
-                    raw_file,
                     &layer.attn_k,
-                    &self.scratch.normed,
-                    &self.scratch.act_q8,
                     &mut self.scratch.k,
-                    isa,
-                )?;
-                self.pool.matvec_prequant(
-                    raw_file,
                     &layer.attn_v,
+                    &mut self.scratch.v,
                     &self.scratch.normed,
                     &self.scratch.act_q8,
-                    &mut self.scratch.v,
                     isa,
                 )?;
             }
@@ -3597,9 +3926,7 @@ impl NativeGemma3Engine {
                     &mut self.scratch.normed,
                 );
             }
-            for (dst, &delta) in self.scratch.x.iter_mut().zip(self.scratch.normed.iter()) {
-                *dst += delta;
-            }
+            vec_add_inplace(&mut self.scratch.x, &self.scratch.normed);
 
             // 2e. Pre-FFN RMSNorm + GEGLU FFN + post-FFN RMSNorm + residual add.
             let ffn_on_gpu = self.gpu_dispatches_any
@@ -3652,25 +3979,17 @@ impl NativeGemma3Engine {
                 {
                     self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
                 }
-                self.pool.matvec_prequant(
+                self.pool.matvec_pair_with_act(
                     raw_file,
                     &layer.ffn_gate,
-                    &self.scratch.normed,
-                    &self.scratch.act_q8,
                     &mut self.scratch.gate,
-                    isa,
-                )?;
-                self.pool.matvec_prequant(
-                    raw_file,
                     &layer.ffn_up,
+                    &mut self.scratch.up,
                     &self.scratch.normed,
                     &self.scratch.act_q8,
-                    &mut self.scratch.up,
                     isa,
                 )?;
-                for (g, &u) in self.scratch.gate.iter_mut().zip(self.scratch.up.iter()) {
-                    *g = gelu_tanh(*g) * u;
-                }
+                geglu_tanh_mul_inplace(&mut self.scratch.gate, &self.scratch.up);
                 self.pool.matvec(
                     raw_file,
                     &layer.ffn_down,
@@ -3686,9 +4005,7 @@ impl NativeGemma3Engine {
                     &mut self.scratch.normed,
                 );
             }
-            for (dst, &delta) in self.scratch.x.iter_mut().zip(self.scratch.normed.iter()) {
-                *dst += delta;
-            }
+            vec_add_inplace(&mut self.scratch.x, &self.scratch.normed);
         }
 
         // 3. Final RMSNorm + tied vocabulary projection (skipped on non-final prefill tokens).
@@ -4533,7 +4850,7 @@ impl NativeGemma3Engine {
     /// positions `start_pos .. start_pos + token_ids.len()`.
     ///
     /// Batches Q/K/V, output projection, and GEGLU FFN across all `B` tokens
-    /// simultaneously (using [`matvec_batch_q8_0`] on CPU and
+    /// simultaneously (using [`matvec_batch_q8_0_with_acts`] on CPU and
     /// `encode_matvec_multi_token` / `matvec_quant_multi_token` on Metal),
     /// while running RoPE + KV append + causal SWA/Full attention strictly
     /// per-token in causal order so outputs match token-by-token prefill.
@@ -4719,29 +5036,48 @@ impl NativeGemma3Engine {
                 }
             }
             if !qkv_done {
-                cpu_matvec_batch(
+                let any_qkv_q8 = uses_q8_0_activation(layer.attn_q.qtype)
+                    || uses_q8_0_activation(layer.attn_k.qtype)
+                    || uses_q8_0_activation(layer.attn_v.qtype);
+                if any_qkv_q8 {
+                    quantize_batch_q8_into(
+                        &mut self.prefill_scratch.acts_q8,
+                        batch_size,
+                        n_embd,
+                        &self.prefill_scratch.normed,
+                    )?;
+                }
+                let acts_sub: &[Q8_0Activation] = if any_qkv_q8 {
+                    &self.prefill_scratch.acts_q8[..batch_size]
+                } else {
+                    &[]
+                };
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_q,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.q,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_k,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.k,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.attn_v,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.v,
                     isa,
                     num_threads,
@@ -4841,6 +5177,7 @@ impl NativeGemma3Engine {
                     &layer.attn_output,
                     batch_size,
                     &self.prefill_scratch.attn_ctx,
+                    &mut self.prefill_scratch.acts_q8,
                     &mut self.prefill_scratch.proj,
                     isa,
                     num_threads,
@@ -4851,9 +5188,7 @@ impl NativeGemma3Engine {
                 let norm_t = &mut self.prefill_scratch.normed[t * n_embd..(t + 1) * n_embd];
                 rms_norm_into(proj_t, &layer.post_attention_norm, rms_eps, norm_t);
                 let x_t = &mut self.prefill_scratch.xs[t * n_embd..(t + 1) * n_embd];
-                for (dst, &delta) in x_t.iter_mut().zip(norm_t.iter()) {
-                    *dst += delta;
-                }
+                vec_add_inplace(x_t, norm_t);
             }
 
             // 2e. Pre-FFN RMSNorm + batched GEGLU FFN + post-FFN RMSNorm + residual add.
@@ -4901,36 +5236,54 @@ impl NativeGemma3Engine {
                 }
             }
             if !ffn_done {
-                cpu_matvec_batch(
+                let any_ffn_q8 = uses_q8_0_activation(layer.ffn_gate.qtype)
+                    || uses_q8_0_activation(layer.ffn_up.qtype);
+                if any_ffn_q8 {
+                    quantize_batch_q8_into(
+                        &mut self.prefill_scratch.acts_q8,
+                        batch_size,
+                        n_embd,
+                        &self.prefill_scratch.normed,
+                    )?;
+                }
+                let acts_sub: &[Q8_0Activation] = if any_ffn_q8 {
+                    &self.prefill_scratch.acts_q8[..batch_size]
+                } else {
+                    &[]
+                };
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.ffn_gate,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.gate,
                     isa,
                     num_threads,
                 )?;
-                cpu_matvec_batch(
+                cpu_matvec_batch_with_acts(
                     raw_file,
                     &layer.ffn_up,
                     batch_size,
                     &self.prefill_scratch.normed,
+                    acts_sub,
                     &mut self.prefill_scratch.up,
                     isa,
                     num_threads,
                 )?;
-                let ffn_elems = batch_size * n_ff;
-                for (g, &u) in self.prefill_scratch.gate[..ffn_elems]
-                    .iter_mut()
-                    .zip(self.prefill_scratch.up[..ffn_elems].iter())
-                {
-                    *g = gelu_tanh(*g) * u;
+                for t in 0..batch_size {
+                    let off = t * n_ff;
+                    geglu_tanh_mul_inplace(
+                        &mut self.prefill_scratch.gate[off..off + n_ff],
+                        &self.prefill_scratch.up[off..off + n_ff],
+                    );
                 }
                 cpu_matvec_batch(
                     raw_file,
                     &layer.ffn_down,
                     batch_size,
                     &self.prefill_scratch.gate,
+                    &mut self.prefill_scratch.acts_q8,
                     &mut self.prefill_scratch.proj,
                     isa,
                     num_threads,
@@ -4941,9 +5294,7 @@ impl NativeGemma3Engine {
                 let norm_t = &mut self.prefill_scratch.normed[t * n_embd..(t + 1) * n_embd];
                 rms_norm_into(proj_t, &layer.post_ffw_norm, rms_eps, norm_t);
                 let x_t = &mut self.prefill_scratch.xs[t * n_embd..(t + 1) * n_embd];
-                for (dst, &delta) in x_t.iter_mut().zip(norm_t.iter()) {
-                    *dst += delta;
-                }
+                vec_add_inplace(x_t, norm_t);
             }
         }
 
@@ -4959,8 +5310,8 @@ impl NativeGemma3Engine {
         Ok(())
     }
 
-    /// Prefill `token_ids` starting at `start_pos` in micro-batches (`B <= 8` on
-    /// CPU, `B <= 16` on Apple Metal), computing logits only on the final token
+    /// Prefill `token_ids` starting at `start_pos` in micro-batches (`B <= 16`
+    /// on CPU and Apple Metal), computing logits only on the final token
     /// when `compute_last_logits` is `true`.
     #[cfg(test)]
     fn prefill_tokens(
@@ -5528,35 +5879,18 @@ fn resolve_native_thread_count(cfg: &Gemma3Config) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 12)
-}
-
-#[inline]
-fn rms_norm_into(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-    let mut sum_sq = 0.0f64;
-    for &v in x {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
+    #[cfg(target_os = "android")]
+    {
+        super::k_quants::detect_mobile_pcore_threads(
+            super::hardware_probe::MobileThermalLevel::Nominal,
+        )
     }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for ((dst, &val), &w) in out.iter_mut().zip(x.iter()).zip(weight.iter()) {
-        *dst = val * inv_rms * w;
-    }
-}
-
-#[inline]
-fn rms_norm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
-    let mut sum_sq = 0.0f64;
-    for &v in x.iter() {
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
-    }
-    let inv_rms = (1.0 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
-    for (val, &w) in x.iter_mut().zip(weight.iter()) {
-        *val = *val * inv_rms * w;
+    #[cfg(not(target_os = "android"))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 12)
     }
 }
 
@@ -5577,14 +5911,6 @@ fn apply_rope_neox_inplace(head: &mut [f32], cos: &[f32], sin: &[f32]) {
         *x0 = a * c - b * s;
         *x1 = a * s + b * c;
     }
-}
-
-/// Exact tanh-approximation GELU matching `ggml_gelu` / Gemma 3 GEGLU.
-#[inline]
-fn gelu_tanh(x: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    const GELU_COEF_A: f32 = 0.044_715;
-    0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh())
 }
 
 #[cfg(test)]
@@ -6000,14 +6326,14 @@ mod tests {
                 NativeCausalModel::compute_backend(&metal_engine),
                 ComputeBackendKind::AppleMetal
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             assert!(
                 metal_engine
                     .gpu
                     .as_ref()
                     .expect("gpu executor")
                     .is_zero_copy(),
-                "mmap GGUF should register zero-copy UMA weight region on macOS"
+                "mmap GGUF should register zero-copy UMA weight region on macOS/iOS"
             );
 
             let metal_gen = metal_engine.generate("abc", &opts).expect("Metal generate");
@@ -6129,10 +6455,10 @@ mod tests {
             ..NativeGenOptions::default()
         };
 
-        // Prompts spanning > CPU_PREFILL_BATCH_SIZE (8), > sliding_window (8),
+        // Prompts spanning > CPU_PREFILL_BATCH_SIZE (16), > sliding_window (8),
         // and > METAL_PREFILL_BATCH_SIZE (16) to exercise multi-chunk batching
         // and in-batch SWA wrap-around.
-        let prompts = ["abcdefghijklm", "abcdefghijklmnopqr"];
+        let prompts = ["abcdefghijklmnopq", "abcdefghijklmnopqrstu"];
 
         let mut cpu_engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
             GgufModelFile::open(tmp.path()).expect("open cpu gguf"),
@@ -7184,5 +7510,82 @@ mod tests {
         let cold_t2 = cold.generate(p2, &opts).expect("cold turn 2");
         assert_eq!(warm_t2.token_ids, cold_t2.token_ids);
         assert_eq!(warm_t2.text, cold_t2.text);
+    }
+
+    #[test]
+    fn gemma3_matvec_pool_multi_matrix_and_spin_park_stress() {
+        use super::super::k_quants::row_byte_size;
+        use super::super::quant_kernels::f32_to_f16;
+
+        let isa = detect_cpu_isa();
+        let in_cols = 640usize;
+        let mut rng = SplitMix64::new(0x6E33_A300_7777);
+        let x: Vec<f32> = (0..in_cols).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let act_q8 = Q8_0Activation::quantize(&x).unwrap();
+
+        let row_bytes = row_byte_size(GgmlType::Q8_0, in_cols).unwrap();
+        let mut raw = Vec::new();
+        let mut make_q8_mat = |rows: usize| -> MatrixRef {
+            let start = raw.len();
+            let total = rows * row_bytes;
+            raw.resize(start + total, 0);
+            for byte in &mut raw[start..start + total] {
+                *byte = (rng.next_u64() & 0xff) as u8;
+            }
+            for b in 0..(rows * (in_cols / 32)) {
+                let s = f32_to_f16((rng.next_f32() - 0.5) * 0.25).to_le_bytes();
+                raw[start + b * 34] = s[0];
+                raw[start + b * 34 + 1] = s[1];
+            }
+            MatrixRef {
+                range: start..start + total,
+                qtype: GgmlType::Q8_0,
+                in_cols,
+                out_rows: rows,
+                row_bytes,
+            }
+        };
+
+        // FunctionGemma-like Q/K/V shapes (1024 / 256 / 256)
+        let m_q = make_q8_mat(1024);
+        let m_k = make_q8_mat(256);
+        let m_v = make_q8_mat(256);
+
+        let mut ref_q = vec![0.0f32; 1024];
+        let mut ref_k = vec![0.0f32; 256];
+        let mut ref_v = vec![0.0f32; 256];
+        let pool1 = MatvecPool::new(1);
+        pool1
+            .matvec_prequant(&raw, &m_q, &x, &act_q8, &mut ref_q, isa)
+            .unwrap();
+        pool1
+            .matvec_prequant(&raw, &m_k, &x, &act_q8, &mut ref_k, isa)
+            .unwrap();
+        pool1
+            .matvec_prequant(&raw, &m_v, &x, &act_q8, &mut ref_v, isa)
+            .unwrap();
+
+        let pool4 = MatvecPool::new(4);
+        let mut q = vec![0.0f32; 1024];
+        let mut k = vec![0.0f32; 256];
+        let mut v = vec![0.0f32; 256];
+        for iter in 0..80 {
+            if iter == 40 {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            pool4
+                .matvec_triple_with_act(
+                    &raw, &m_q, &mut q, &m_k, &mut k, &m_v, &mut v, &x, &act_q8, isa,
+                )
+                .unwrap();
+            assert_eq!(q, ref_q);
+            assert_eq!(k, ref_k);
+            assert_eq!(v, ref_v);
+        }
+        pool4
+            .matvec_pair_with_act(&raw, &m_q, &mut q, &m_k, &mut k, &x, &act_q8, isa)
+            .unwrap();
+        assert_eq!(q, ref_q);
+        assert_eq!(k, ref_k);
     }
 }

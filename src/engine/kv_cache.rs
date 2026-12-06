@@ -35,18 +35,28 @@ use crate::engine::quant_kernels::{
     axpby_f32_slice, axpy_f32_slice, axpy_q4_0_f32, axpy_q8_0_f32, dequantize_q4_0_block,
     dequantize_q8_0_block, dot_f32_slice, f16_to_f32, f32_to_f16, fwht_normalized_inplace,
     quantize_q4_0_block, quantize_q8_0_block, scale_f32_slice, vec_dot_q4_0_f32, vec_dot_q8_0_f32,
-    CpuIsa, BYTES_Q4_0, BYTES_Q8_0, QK_Q4_0, QK_Q8_0,
+    CpuIsa, BYTES_Q2_0, BYTES_Q4_0, BYTES_Q8_0, QK_Q2_0, QK_Q4_0, QK_Q8_0,
 };
 
 /// Default number of token slots allocated per lazy KV-cache page.
 pub const DEFAULT_KV_PAGE_TOKENS: usize = 64;
+
+/// Optimal 2-bit Gaussian Lloyd-Max quantization centroids for `N(0, 1)`
+/// coordinates produced by normalized Sylvester FWHT rotation.
+pub const LLOYD_MAX_Q2_CENTROIDS: [f32; 4] =
+    [-1.510_417_6, -0.452_780_04, 0.452_780_04, 1.510_417_6];
+
+/// Positive decision boundary `(0.45278004 + 1.5104176) / 2` for optimal
+/// 2-bit Gaussian Lloyd-Max quantization (`-0.9815988, 0.0, +0.9815988`).
+pub const LLOYD_MAX_Q2_BOUNDARY: f32 = 0.981_598_8;
 
 /// Maximum padded head dimension handled on the stack during zero-allocation
 /// FWHT rotation or partial-block quantization (`512 * 4 = 2 KiB`).
 const STACK_HEAD_SCRATCH_CAP: usize = 512;
 
 /// Maximum normalized Sylvester FWHT rotation block size applied to a head
-/// vector in [`KvPrecision::RotatedQ4_0`].
+/// vector in rotated KV precisions ([`KvPrecision::RotatedQ4_0`],
+/// [`KvPrecision::RotatedQ4K2V`], [`KvPrecision::RotatedQ2_0`]).
 const MAX_ROTATION_BLOCK_SIZE: usize = 256;
 
 /// Minimum OS + runtime compute scratchpad headroom reserved by
@@ -72,9 +82,19 @@ pub enum KvPrecision {
     /// `3.76x` smaller than `F32`).
     Q8_0,
     /// Strata-style Sylvester FWHT-rotated `Q4_0` (`18 B / 32 elems = 0.5625 B/elem`;
-    /// `7.11x` smaller than `F32`) that spreads channel outliers uniformly
-    /// before 4-bit quantization.
+    /// `3.56x` smaller than `F16`, `7.11x` smaller than `F32`) that spreads
+    /// channel outliers uniformly before 4-bit quantization.
     RotatedQ4_0,
+    /// Asymmetric TurboQuant/FWHT mixed precision: 4-bit Sylvester FWHT-rotated
+    /// `Q4_0` Keys (`18 B / 32 elems = 0.5625 B/elem`) paired with 2-bit
+    /// Gaussian Lloyd-Max `Q2_0` Values (`18 B / 64 elems = 0.28125 B/elem`),
+    /// averaging `0.421875 B/elem` (`4.74x` smaller than `F16`, `9.48x` smaller
+    /// than `F32`) while preserving full 4-bit attention-score fidelity on keys.
+    RotatedQ4K2V,
+    /// Symmetric 2-bit TurboQuant/FWHT Gaussian Lloyd-Max `Q2_0`
+    /// (`18 B / 64 elems = 0.28125 B/elem = 2.25 bpw`; `7.11x` smaller than
+    /// `F16`, `14.22x` smaller than `F32`, up to `28.4x` total on hybrid LFM3).
+    RotatedQ2_0,
 }
 
 impl KvPrecision {
@@ -85,13 +105,17 @@ impl KvPrecision {
             Self::F16 => "f16",
             Self::Q8_0 => "q8_0",
             Self::RotatedQ4_0 => "rotated_q4_0",
+            Self::RotatedQ4K2V => "rotated_q4k2v",
+            Self::RotatedQ2_0 => "rotated_q2_0",
         }
     }
 
     /// Parse a user-supplied CLI or config string into a [`KvPrecision`].
     ///
-    /// Accepts `"f32"`, `"f16"`, `"q8_0"`, `"q4_0"`, `"q4_rot"`, and
-    /// `"rotated_q4"` (case-insensitive, surrounding whitespace ignored).
+    /// Accepts `"f32"`, `"f16"`, `"q8_0"`, `"q4_0"`, `"q4_rot"`,
+    /// `"rotated_q4"`, `"rotated_q4k2v"` / `"k4v2"`, and `"rotated_q2_0"` /
+    /// `"q2_rot"` / `"q2_0"` / `"turboquant2"` (case-insensitive, surrounding
+    /// whitespace ignored).
     pub fn from_cli_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "f32" | "fp32" => Some(Self::F32),
@@ -99,8 +123,38 @@ impl KvPrecision {
             "q8_0" | "q8" => Some(Self::Q8_0),
             "q4_0" | "q4" | "q4_rot" | "rotated_q4" | "rotated_q4_0" | "rotated-q4"
             | "rotated-q4-0" => Some(Self::RotatedQ4_0),
+            "rotated_q4k2v" | "rotated-q4k2v" | "q4k2v" | "k4v2" | "k4_v2" | "k4-v2"
+            | "turboquant_k4v2" | "turboquant42" => Some(Self::RotatedQ4K2V),
+            "rotated_q2_0" | "rotated-q2-0" | "rotated_q2" | "rotated-q2" | "q2_rot" | "q2-rot"
+            | "q2_0" | "q2" | "turboquant2" | "turboquant_2" => Some(Self::RotatedQ2_0),
             _ => None,
         }
+    }
+
+    /// Average storage footprint in bytes per logical KV element (averaged
+    /// across Keys and Values for asymmetric precisions like
+    /// [`Self::RotatedQ4K2V`]).
+    pub fn bytes_per_element(self) -> f32 {
+        match self {
+            Self::F32 => 4.0,
+            Self::F16 => 2.0,
+            Self::Q8_0 => (BYTES_Q8_0 as f32) / (QK_Q8_0 as f32),
+            Self::RotatedQ4_0 => (BYTES_Q4_0 as f32) / (QK_Q4_0 as f32),
+            Self::RotatedQ4K2V => {
+                0.5 * ((BYTES_Q4_0 as f32) / (QK_Q4_0 as f32)
+                    + (BYTES_Q2_0 as f32) / (QK_Q2_0 as f32))
+            }
+            Self::RotatedQ2_0 => (BYTES_Q2_0 as f32) / (QK_Q2_0 as f32),
+        }
+    }
+
+    /// Returns `true` for Sylvester FWHT-rotated precisions
+    /// ([`Self::RotatedQ4_0`], [`Self::RotatedQ4K2V`], [`Self::RotatedQ2_0`]).
+    pub fn is_rotated(self) -> bool {
+        matches!(
+            self,
+            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::RotatedQ2_0
+        )
     }
 
     /// Number of scalar elements allocated internally per head vector after
@@ -110,12 +164,14 @@ impl KvPrecision {
             Self::F32 | Self::F16 => head_dim,
             Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(QK_Q8_0),
             Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(QK_Q4_0),
+            Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+                head_dim.div_ceil(QK_Q2_0).saturating_mul(QK_Q2_0)
+            }
         }
     }
 
-    /// Exact encoded byte size of a single K or V head vector of length
-    /// `head_dim`.
-    pub fn bytes_per_head_vec(&self, head_dim: usize) -> usize {
+    /// Exact encoded byte size of a single Key head vector of length `head_dim`.
+    pub fn k_bytes_per_head_vec(&self, head_dim: usize) -> usize {
         if head_dim == 0 {
             return 0;
         }
@@ -124,17 +180,57 @@ impl KvPrecision {
             Self::F16 => head_dim.saturating_mul(2),
             Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(BYTES_Q8_0),
             Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(BYTES_Q4_0),
+            Self::RotatedQ4K2V => {
+                (self.padded_head_dim(head_dim) / QK_Q4_0).saturating_mul(BYTES_Q4_0)
+            }
+            Self::RotatedQ2_0 => head_dim.div_ceil(QK_Q2_0).saturating_mul(BYTES_Q2_0),
         }
     }
 
-    /// Compression ratio relative to uncompressed `F32` storage for a head
-    /// vector of dimension `head_dim`. Returns `1.0` when `head_dim == 0`.
+    /// Exact encoded byte size of a single Value head vector of length `head_dim`.
+    pub fn v_bytes_per_head_vec(&self, head_dim: usize) -> usize {
+        if head_dim == 0 {
+            return 0;
+        }
+        match self {
+            Self::F32 => head_dim.saturating_mul(4),
+            Self::F16 => head_dim.saturating_mul(2),
+            Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(BYTES_Q8_0),
+            Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(BYTES_Q4_0),
+            Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+                head_dim.div_ceil(QK_Q2_0).saturating_mul(BYTES_Q2_0)
+            }
+        }
+    }
+
+    /// Exact combined encoded byte size of one Key + one Value head vector pair
+    /// of length `head_dim`.
+    pub fn bytes_per_kv_head_pair(&self, head_dim: usize) -> usize {
+        self.k_bytes_per_head_vec(head_dim)
+            .saturating_add(self.v_bytes_per_head_vec(head_dim))
+    }
+
+    /// Exact encoded byte size of a single K or V head vector of length
+    /// `head_dim` (for asymmetric [`Self::RotatedQ4K2V`], returns the exact
+    /// average `(k_bytes + v_bytes) / 2`).
+    pub fn bytes_per_head_vec(&self, head_dim: usize) -> usize {
+        if head_dim == 0 {
+            return 0;
+        }
+        match self {
+            Self::RotatedQ4K2V => self.bytes_per_kv_head_pair(head_dim) / 2,
+            _ => self.k_bytes_per_head_vec(head_dim),
+        }
+    }
+
+    /// Compression ratio relative to uncompressed `F32` storage for a K/V head
+    /// pair of dimension `head_dim`. Returns `1.0` when `head_dim == 0`.
     pub fn compression_vs_f32(&self, head_dim: usize) -> f32 {
         if head_dim == 0 {
             return 1.0;
         }
-        let f32_bytes = (head_dim as f64) * 4.0;
-        let encoded_bytes = self.bytes_per_head_vec(head_dim) as f64;
+        let f32_bytes = (head_dim as f64) * 8.0;
+        let encoded_bytes = self.bytes_per_kv_head_pair(head_dim) as f64;
         if encoded_bytes == 0.0 {
             1.0
         } else {
@@ -142,11 +238,26 @@ impl KvPrecision {
         }
     }
 
+    /// Compression ratio relative to IEEE-754 `F16` storage for a K/V head
+    /// pair of dimension `head_dim`. Returns `1.0` when `head_dim == 0`.
+    pub fn compression_vs_f16(&self, head_dim: usize) -> f32 {
+        if head_dim == 0 {
+            return 1.0;
+        }
+        let f16_bytes = (head_dim as f64) * 4.0;
+        let encoded_bytes = self.bytes_per_kv_head_pair(head_dim) as f64;
+        if encoded_bytes == 0.0 {
+            1.0
+        } else {
+            (f16_bytes / encoded_bytes) as f32
+        }
+    }
+
     /// Normalized Sylvester FWHT block size used by [`Self::RotatedQ4_0`] for
     /// a given `head_dim`.
     ///
     /// Always returns a power of two in `[32, 256]` that evenly divides
-    /// `self.padded_head_dim(head_dim)` (for any `head_dim > 0`).
+    /// `Self::RotatedQ4_0.padded_head_dim(head_dim)` (for any `head_dim > 0`).
     pub fn rotation_block_size(head_dim: usize) -> usize {
         let padded = Self::RotatedQ4_0.padded_head_dim(head_dim);
         if padded == 0 {
@@ -154,6 +265,25 @@ impl KvPrecision {
         }
         let max_pow2_divisor = 1usize << padded.trailing_zeros();
         max_pow2_divisor.clamp(QK_Q4_0, MAX_ROTATION_BLOCK_SIZE)
+    }
+
+    /// Precision-aware normalized Sylvester FWHT block size for `head_dim`.
+    ///
+    /// Guarantees a power of two in `[32, 256]` (for `RotatedQ4_0`) or
+    /// `[64, 256]` (for `RotatedQ4K2V` / `RotatedQ2_0`) that evenly divides
+    /// `self.padded_head_dim(head_dim)`.
+    pub fn rotation_block_size_for(self, head_dim: usize) -> usize {
+        match self {
+            Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+                let padded = self.padded_head_dim(head_dim);
+                if padded == 0 {
+                    return QK_Q2_0;
+                }
+                let max_pow2_divisor = 1usize << padded.trailing_zeros();
+                max_pow2_divisor.clamp(QK_Q2_0, MAX_ROTATION_BLOCK_SIZE)
+            }
+            _ => Self::rotation_block_size(head_dim),
+        }
     }
 
     /// Minimum `f32` scratch slice length needed for zero-allocation decode
@@ -169,7 +299,9 @@ impl KvPrecision {
                     self.padded_head_dim(head_dim)
                 }
             }
-            Self::RotatedQ4_0 => self.padded_head_dim(head_dim),
+            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+                self.padded_head_dim(head_dim)
+            }
         }
     }
 }
@@ -379,8 +511,7 @@ impl KvLayerSpec {
 
 #[inline]
 fn kv_token_bytes_u64(n_kv_heads: usize, head_dim: usize, precision: KvPrecision) -> u64 {
-    2u64.saturating_mul(n_kv_heads as u64)
-        .saturating_mul(precision.bytes_per_head_vec(head_dim) as u64)
+    (n_kv_heads as u64).saturating_mul(precision.bytes_per_kv_head_pair(head_dim) as u64)
 }
 
 // ============================================================================
@@ -635,7 +766,8 @@ enum KvPageData {
 pub struct KvPage {
     token_capacity: usize,
     n_kv_heads: usize,
-    head_stride: usize,
+    k_head_stride: usize,
+    v_head_stride: usize,
     data: KvPageData,
 }
 
@@ -650,12 +782,13 @@ impl KvPage {
         let slots = token_capacity
             .checked_mul(n_kv_heads)
             .ok_or_else(|| anyhow::anyhow!("KvPage token_capacity * n_kv_heads overflow"))?;
-        let (head_stride, data) = match precision {
+        let (k_head_stride, v_head_stride, data) = match precision {
             KvPrecision::F32 => {
                 let total = slots
                     .checked_mul(head_dim)
                     .ok_or_else(|| anyhow::anyhow!("KvPage F32 allocation size overflow"))?;
                 (
+                    head_dim,
                     head_dim,
                     KvPageData::F32 {
                         k: vec![0.0f32; total],
@@ -669,22 +802,31 @@ impl KvPage {
                     .ok_or_else(|| anyhow::anyhow!("KvPage F16 allocation size overflow"))?;
                 (
                     head_dim,
+                    head_dim,
                     KvPageData::F16 {
                         k: vec![0u16; total],
                         v: vec![0u16; total],
                     },
                 )
             }
-            KvPrecision::Q8_0 | KvPrecision::RotatedQ4_0 => {
-                let bph = precision.bytes_per_head_vec(head_dim);
-                let total = slots
-                    .checked_mul(bph)
-                    .ok_or_else(|| anyhow::anyhow!("KvPage quantized allocation size overflow"))?;
+            KvPrecision::Q8_0
+            | KvPrecision::RotatedQ4_0
+            | KvPrecision::RotatedQ4K2V
+            | KvPrecision::RotatedQ2_0 => {
+                let k_bph = precision.k_bytes_per_head_vec(head_dim);
+                let v_bph = precision.v_bytes_per_head_vec(head_dim);
+                let k_total = slots.checked_mul(k_bph).ok_or_else(|| {
+                    anyhow::anyhow!("KvPage quantized K allocation size overflow")
+                })?;
+                let v_total = slots.checked_mul(v_bph).ok_or_else(|| {
+                    anyhow::anyhow!("KvPage quantized V allocation size overflow")
+                })?;
                 (
-                    bph,
+                    k_bph,
+                    v_bph,
                     KvPageData::Bytes {
-                        k: vec![0u8; total],
-                        v: vec![0u8; total],
+                        k: vec![0u8; k_total],
+                        v: vec![0u8; v_total],
                     },
                 )
             }
@@ -692,7 +834,8 @@ impl KvPage {
         Ok(Self {
             token_capacity,
             n_kv_heads,
-            head_stride,
+            k_head_stride,
+            v_head_stride,
             data,
         })
     }
@@ -718,15 +861,22 @@ impl KvPage {
     }
 
     #[inline]
-    fn head_range(&self, token_in_page: usize, kv_head: usize) -> Range<usize> {
-        let start = (token_in_page * self.n_kv_heads + kv_head) * self.head_stride;
-        start..start + self.head_stride
+    fn k_head_range(&self, token_in_page: usize, kv_head: usize) -> Range<usize> {
+        let start = (token_in_page * self.n_kv_heads + kv_head) * self.k_head_stride;
+        start..start + self.k_head_stride
+    }
+
+    #[inline]
+    fn v_head_range(&self, token_in_page: usize, kv_head: usize) -> Range<usize> {
+        let start = (token_in_page * self.n_kv_heads + kv_head) * self.v_head_stride;
+        start..start + self.v_head_stride
     }
 
     fn copy_from(&mut self, src: &Self) -> bool {
         if self.token_capacity != src.token_capacity
             || self.n_kv_heads != src.n_kv_heads
-            || self.head_stride != src.head_stride
+            || self.k_head_stride != src.k_head_stride
+            || self.v_head_stride != src.v_head_stride
         {
             return false;
         }
@@ -806,9 +956,9 @@ impl PagedKvLayer {
             None => max_context,
         };
         let padded_head_dim = precision.padded_head_dim(head_dim);
-        let rot_block_size = KvPrecision::rotation_block_size(head_dim);
+        let rot_block_size = precision.rotation_block_size_for(head_dim);
         let large_encode_scratch =
-            if precision == KvPrecision::RotatedQ4_0 && padded_head_dim > STACK_HEAD_SCRATCH_CAP {
+            if precision.is_rotated() && padded_head_dim > STACK_HEAD_SCRATCH_CAP {
                 vec![0.0f32; padded_head_dim]
             } else {
                 Vec::new()
@@ -951,25 +1101,26 @@ impl PagedKvLayer {
         for h in 0..self.n_kv_heads {
             let src_k = &k_heads[h * head_dim..(h + 1) * head_dim];
             let src_v = &v_heads[h * head_dim..(h + 1) * head_dim];
-            let range = page.head_range(tok_in_page, h);
+            let k_range = page.k_head_range(tok_in_page, h);
+            let v_range = page.v_head_range(tok_in_page, h);
 
             match &mut page.data {
                 KvPageData::F32 { k, v } => {
-                    k[range.clone()].copy_from_slice(src_k);
-                    v[range].copy_from_slice(src_v);
+                    k[k_range].copy_from_slice(src_k);
+                    v[v_range].copy_from_slice(src_v);
                 }
                 KvPageData::F16 { k, v } => {
-                    for (dst, &val) in k[range.clone()].iter_mut().zip(src_k.iter()) {
+                    for (dst, &val) in k[k_range].iter_mut().zip(src_k.iter()) {
                         *dst = f32_to_f16(val);
                     }
-                    for (dst, &val) in v[range].iter_mut().zip(src_v.iter()) {
+                    for (dst, &val) in v[v_range].iter_mut().zip(src_v.iter()) {
                         *dst = f32_to_f16(val);
                     }
                 }
                 KvPageData::Bytes { k, v } => match precision {
                     KvPrecision::Q8_0 => {
-                        encode_q8_0_into(src_k, &mut k[range.clone()]);
-                        encode_q8_0_into(src_v, &mut v[range]);
+                        encode_q8_0_into(src_k, &mut k[k_range]);
+                        encode_q8_0_into(src_v, &mut v[v_range]);
                     }
                     KvPrecision::RotatedQ4_0 => {
                         encode_rotated_q4_0_into(
@@ -977,14 +1128,46 @@ impl PagedKvLayer {
                             padded_dim,
                             rot_block,
                             &mut self.large_encode_scratch,
-                            &mut k[range.clone()],
+                            &mut k[k_range],
                         )?;
                         encode_rotated_q4_0_into(
                             src_v,
                             padded_dim,
                             rot_block,
                             &mut self.large_encode_scratch,
-                            &mut v[range],
+                            &mut v[v_range],
+                        )?;
+                    }
+                    KvPrecision::RotatedQ4K2V => {
+                        encode_rotated_q4_0_into(
+                            src_k,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut k[k_range],
+                        )?;
+                        encode_rotated_q2_0_into(
+                            src_v,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut v[v_range],
+                        )?;
+                    }
+                    KvPrecision::RotatedQ2_0 => {
+                        encode_rotated_q2_0_into(
+                            src_k,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut k[k_range],
+                        )?;
+                        encode_rotated_q2_0_into(
+                            src_v,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut v[v_range],
                         )?;
                     }
                     KvPrecision::F32 | KvPrecision::F16 => {
@@ -1039,7 +1222,7 @@ impl PagedKvLayer {
             q_head.len(),
             self.head_dim
         );
-        let (page, range) = self.locate_head(pos, kv_head)?;
+        let (page, range) = self.locate_head(pos, kv_head, true)?;
 
         match &page.data {
             KvPageData::F32 { k, .. } => Ok(dot_f32_slice(q_head, &k[range], isa)),
@@ -1079,7 +1262,7 @@ impl PagedKvLayer {
                         );
                     }
                 }
-                KvPrecision::RotatedQ4_0 => {
+                KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V => {
                     let packed = &k[range];
                     if scratch.len() >= self.padded_head_dim {
                         let buf = &mut scratch[..self.padded_head_dim];
@@ -1094,7 +1277,29 @@ impl PagedKvLayer {
                         Ok(dot_f32_slice(q_head, &buf[..self.head_dim], isa))
                     } else {
                         bail!(
-                            "scratch length {} is smaller than padded_head_dim {} for RotatedQ4_0 dot_q_k_head",
+                            "scratch length {} is smaller than padded_head_dim {} for {} dot_q_k_head",
+                            scratch.len(),
+                            self.padded_head_dim,
+                            self.precision
+                        );
+                    }
+                }
+                KvPrecision::RotatedQ2_0 => {
+                    let packed = &k[range];
+                    if scratch.len() >= self.padded_head_dim {
+                        let buf = &mut scratch[..self.padded_head_dim];
+                        decode_rotated_q2_0_padded(packed, self.rot_block_size, buf)?;
+                        Ok(dot_f32_slice(q_head, &buf[..self.head_dim], isa))
+                    } else if scratch.len() >= self.head_dim
+                        && self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP
+                    {
+                        let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                        let buf = &mut stack[..self.padded_head_dim];
+                        decode_rotated_q2_0_padded(packed, self.rot_block_size, buf)?;
+                        Ok(dot_f32_slice(q_head, &buf[..self.head_dim], isa))
+                    } else {
+                        bail!(
+                            "scratch length {} is smaller than padded_head_dim {} for RotatedQ2_0 dot_q_k_head",
                             scratch.len(),
                             self.padded_head_dim
                         );
@@ -1123,7 +1328,7 @@ impl PagedKvLayer {
             out.len(),
             self.head_dim
         );
-        let (page, range) = self.locate_head(pos, kv_head)?;
+        let (page, range) = self.locate_head(pos, kv_head, false)?;
         if weight == 0.0 {
             return Ok(());
         }
@@ -1184,6 +1389,32 @@ impl PagedKvLayer {
                         );
                     }
                 }
+                KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
+                    let packed = &v[range];
+                    if scratch.len() >= self.padded_head_dim {
+                        let buf = &mut scratch[..self.padded_head_dim];
+                        decode_rotated_q2_0_padded(packed, self.rot_block_size, buf)?;
+                        for (o, &val) in out.iter_mut().zip(buf[..self.head_dim].iter()) {
+                            *o += weight * val;
+                        }
+                        Ok(())
+                    } else if self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP {
+                        let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                        let buf = &mut stack[..self.padded_head_dim];
+                        decode_rotated_q2_0_padded(packed, self.rot_block_size, buf)?;
+                        for (o, &val) in out.iter_mut().zip(buf[..self.head_dim].iter()) {
+                            *o += weight * val;
+                        }
+                        Ok(())
+                    } else {
+                        bail!(
+                            "scratch length {} is smaller than padded_head_dim {} for {} axpy_v_head",
+                            scratch.len(),
+                            self.padded_head_dim,
+                            self.precision
+                        );
+                    }
+                }
                 KvPrecision::F32 | KvPrecision::F16 => {
                     unreachable!("typed page storage matches precision")
                 }
@@ -1191,10 +1422,10 @@ impl PagedKvLayer {
         }
     }
 
-    /// Direct rotated-domain dot product `<q_rot, k_rot>` for
-    /// [`KvPrecision::RotatedQ4_0`], executed directly on packed `Q4_0` bytes
-    /// via [`vec_dot_q4_0_f32`] with zero inverse FWHT and zero intermediate
-    /// dequantization buffer.
+    /// Direct rotated-domain dot product `<q_rot, k_rot>` for rotated KV
+    /// precisions ([`KvPrecision::RotatedQ4_0`], [`KvPrecision::RotatedQ4K2V`],
+    /// [`KvPrecision::RotatedQ2_0`]), executed directly on packed quantized
+    /// bytes with zero inverse FWHT and zero intermediate dequantization buffer.
     ///
     /// Callers must zero-pad `q_head` to [`Self::padded_head_dim`] and apply
     /// [`fwht_normalized_inplace`] once with [`Self::rot_block_size`] before
@@ -1207,8 +1438,8 @@ impl PagedKvLayer {
         isa: CpuIsa,
     ) -> Result<f32> {
         ensure!(
-            self.precision == KvPrecision::RotatedQ4_0,
-            "dot_q_k_rotated_head requires KvPrecision::RotatedQ4_0, got {}",
+            self.precision.is_rotated(),
+            "dot_q_k_rotated_head requires a rotated KvPrecision, got {}",
             self.precision
         );
         ensure!(
@@ -1217,19 +1448,23 @@ impl PagedKvLayer {
             q_rot_padded.len(),
             self.padded_head_dim
         );
-        let (page, range) = self.locate_head(pos, kv_head)?;
-        match &page.data {
-            KvPageData::Bytes { k, .. } => vec_dot_q4_0_f32(&k[range], q_rot_padded, isa),
-            KvPageData::F32 { .. } | KvPageData::F16 { .. } => {
-                unreachable!("typed page storage matches precision")
+        let (page, range) = self.locate_head(pos, kv_head, true)?;
+        match (&page.data, self.precision) {
+            (KvPageData::Bytes { k, .. }, KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V) => {
+                vec_dot_q4_0_f32(&k[range], q_rot_padded, isa)
             }
+            (KvPageData::Bytes { k, .. }, KvPrecision::RotatedQ2_0) => {
+                vec_dot_q2_0_lloyd_f32(&k[range], q_rot_padded, isa)
+            }
+            _ => unreachable!("typed page storage matches precision"),
         }
     }
 
     /// Direct rotated-domain weighted Value accumulation
-    /// (`out_rot_padded[i] += weight * v_rot[i]`) for
-    /// [`KvPrecision::RotatedQ4_0`], executed directly from packed `Q4_0` bytes
-    /// via [`axpy_q4_0_f32`] with zero per-token inverse FWHT.
+    /// (`out_rot_padded[i] += weight * v_rot[i]`) for rotated KV precisions
+    /// ([`KvPrecision::RotatedQ4_0`], [`KvPrecision::RotatedQ4K2V`],
+    /// [`KvPrecision::RotatedQ2_0`]), executed directly from packed quantized
+    /// bytes with zero per-token inverse FWHT.
     pub fn axpy_v_rotated_head(
         &self,
         pos: usize,
@@ -1239,8 +1474,8 @@ impl PagedKvLayer {
         isa: CpuIsa,
     ) -> Result<()> {
         ensure!(
-            self.precision == KvPrecision::RotatedQ4_0,
-            "axpy_v_rotated_head requires KvPrecision::RotatedQ4_0, got {}",
+            self.precision.is_rotated(),
+            "axpy_v_rotated_head requires a rotated KvPrecision, got {}",
             self.precision
         );
         ensure!(
@@ -1249,15 +1484,18 @@ impl PagedKvLayer {
             out_rot_padded.len(),
             self.padded_head_dim
         );
-        let (page, range) = self.locate_head(pos, kv_head)?;
+        let (page, range) = self.locate_head(pos, kv_head, false)?;
         if weight == 0.0 {
             return Ok(());
         }
-        match &page.data {
-            KvPageData::Bytes { v, .. } => axpy_q4_0_f32(&v[range], weight, out_rot_padded, isa),
-            KvPageData::F32 { .. } | KvPageData::F16 { .. } => {
-                unreachable!("typed page storage matches precision")
+        match (&page.data, self.precision) {
+            (KvPageData::Bytes { v, .. }, KvPrecision::RotatedQ4_0) => {
+                axpy_q4_0_f32(&v[range], weight, out_rot_padded, isa)
             }
+            (KvPageData::Bytes { v, .. }, KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0) => {
+                axpy_q2_0_lloyd_f32(&v[range], weight, out_rot_padded, isa)
+            }
+            _ => unreachable!("typed page storage matches precision"),
         }
     }
 
@@ -1358,7 +1596,157 @@ impl PagedKvLayer {
                 scratch,
                 isa,
             ),
+            KvPrecision::RotatedQ4K2V => self.flash_attention_rotated_q4k2v(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                scratch,
+                isa,
+            ),
+            KvPrecision::RotatedQ2_0 => self.flash_attention_rotated_q2_0(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                scratch,
+                isa,
+            ),
         }
+    }
+
+    /// Head-parallel GQA FlashAttention-2 across all `n_q_heads` query heads
+    /// sharing this layer's `n_kv_heads` cached KV heads.
+    ///
+    /// Uses zero-dependency `std::thread::scope` fan-out grouped by `kv_head`
+    /// so query heads sharing a KV head hit the same L1/L2 cache lines. Falls
+    /// back to zero-overhead sequential execution for short contexts
+    /// (`valid_range.len() < 128`) or when `num_threads <= 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_heads(
+        &self,
+        valid_range: Range<usize>,
+        n_q_heads: usize,
+        q_heads: &[f32],
+        scale: f32,
+        attn_logit_softcap: Option<f32>,
+        out_heads: &mut [f32],
+        isa: CpuIsa,
+        num_threads: usize,
+    ) -> Result<()> {
+        ensure!(n_q_heads > 0, "n_q_heads must be > 0");
+        ensure!(
+            n_q_heads.is_multiple_of(self.n_kv_heads),
+            "n_q_heads ({n_q_heads}) must be a multiple of n_kv_heads ({})",
+            self.n_kv_heads
+        );
+        let expected = n_q_heads * self.head_dim;
+        ensure!(
+            q_heads.len() == expected,
+            "q_heads length {} does not match n_q_heads * head_dim ({expected})",
+            q_heads.len()
+        );
+        ensure!(
+            out_heads.len() == expected,
+            "out_heads length {} does not match n_q_heads * head_dim ({expected})",
+            out_heads.len()
+        );
+        if valid_range.is_empty() {
+            out_heads.fill(0.0);
+            return Ok(());
+        }
+        let cached_valid = self.valid_range(self.tokens_written);
+        ensure!(
+            valid_range.start >= cached_valid.start && valid_range.end <= cached_valid.end,
+            "flash_attention_heads range {}..{} outside valid range {}..{}",
+            valid_range.start,
+            valid_range.end,
+            cached_valid.start,
+            cached_valid.end
+        );
+
+        let head_dim = self.head_dim;
+        let gqa_group = n_q_heads / self.n_kv_heads;
+        let workers = num_threads.max(1).min(n_q_heads);
+
+        if workers == 1 || valid_range.len() < 128 {
+            let mut scratch = if self.padded_head_dim > STACK_HEAD_SCRATCH_CAP {
+                vec![0.0f32; 2 * self.padded_head_dim]
+            } else {
+                Vec::new()
+            };
+            for qh in 0..n_q_heads {
+                let kv_h = qh / gqa_group;
+                let q_slice = &q_heads[qh * head_dim..(qh + 1) * head_dim];
+                let o_slice = &mut out_heads[qh * head_dim..(qh + 1) * head_dim];
+                self.flash_attention_head(
+                    valid_range.clone(),
+                    kv_h,
+                    q_slice,
+                    scale,
+                    attn_logit_softcap,
+                    o_slice,
+                    &mut scratch,
+                    isa,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Partition query heads contiguously across `workers` threads so each
+        // worker tends to keep the same KV-head pages hot in L1/L2 cache.
+        let heads_per_worker = n_q_heads.div_ceil(workers);
+        let chunk_elems = heads_per_worker * head_dim;
+        let mut results: Vec<Result<()>> = Vec::with_capacity(workers);
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for (chunk_idx, out_chunk) in out_heads.chunks_mut(chunk_elems).enumerate() {
+                let q_start_head = chunk_idx * heads_per_worker;
+                let q_count = out_chunk.len() / head_dim;
+                let q_chunk =
+                    &q_heads[q_start_head * head_dim..(q_start_head + q_count) * head_dim];
+                let vr = valid_range.clone();
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let mut scratch = if self.padded_head_dim > STACK_HEAD_SCRATCH_CAP {
+                        vec![0.0f32; 2 * self.padded_head_dim]
+                    } else {
+                        Vec::new()
+                    };
+                    for local_h in 0..q_count {
+                        let global_qh = q_start_head + local_h;
+                        let kv_h = global_qh / gqa_group;
+                        let q_slice = &q_chunk[local_h * head_dim..(local_h + 1) * head_dim];
+                        let o_slice = &mut out_chunk[local_h * head_dim..(local_h + 1) * head_dim];
+                        self.flash_attention_head(
+                            vr.clone(),
+                            kv_h,
+                            q_slice,
+                            scale,
+                            attn_logit_softcap,
+                            o_slice,
+                            &mut scratch,
+                            isa,
+                        )?;
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                results.push(handle.join().unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!("head-parallel attention worker panicked"))
+                }));
+            }
+        });
+
+        for res in results {
+            res?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1383,7 +1771,7 @@ impl PagedKvLayer {
             let KvPageData::F32 { k, v } = &page.data else {
                 unreachable!("typed page storage matches precision");
             };
-            let head_stride = page.head_stride;
+            let head_stride = page.k_head_stride;
             let tok_stride = page.n_kv_heads * head_stride;
             let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
 
@@ -1447,7 +1835,7 @@ impl PagedKvLayer {
             let KvPageData::F16 { k, v } = &page.data else {
                 unreachable!("typed page storage matches precision");
             };
-            let head_stride = page.head_stride;
+            let head_stride = page.k_head_stride;
             let tok_stride = page.n_kv_heads * head_stride;
             let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
 
@@ -1600,7 +1988,7 @@ impl PagedKvLayer {
             let KvPageData::Bytes { k, v } = &page.data else {
                 unreachable!("typed page storage matches precision");
             };
-            let head_stride = page.head_stride;
+            let head_stride = page.k_head_stride;
             let tok_stride = page.n_kv_heads * head_stride;
             let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
 
@@ -1714,19 +2102,143 @@ impl PagedKvLayer {
     ) -> Result<()> {
         // Rotate padded query ONCE before the sequence loop (O(1) FWHT).
         q_rot[..self.head_dim].copy_from_slice(q_head);
-        fwht_normalized_inplace(q_rot, self.rot_block_size)?;
+        q_rot[self.head_dim..].fill(0.0);
+        out_rot.fill(0.0);
+        fwht_normalized_inplace_simd(q_rot, self.rot_block_size, isa)?;
 
         let mut m_max = f32::NEG_INFINITY;
         let mut l_sum = 0.0f32;
         let mut cur = valid_range.start;
         let end = valid_range.end;
 
+        #[cfg(target_arch = "aarch64")]
+        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod");
+
+        #[cfg(target_arch = "aarch64")]
+        if use_neon_sdot {
+            // Quantize rotated query ONCE per head outside the token loop into
+            // a tiny stack-allocated split-i8 (Q15) buffer for exact NEON sdot.
+            let q_quant = QueryQ15Block32::from_f32_slice(q_rot);
+            let n_blocks = q_quant.n_blocks;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let k_head_stride = page.k_head_stride;
+                let v_head_stride = page.v_head_stride;
+                let k_tok_stride = page.n_kv_heads * k_head_stride;
+                let v_tok_stride = page.n_kv_heads * v_head_stride;
+                let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+                let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    // SAFETY: `t + 4 <= run_len <= page.token_capacity() - tok_in_page`,
+                    // `kv_head < page.n_kv_heads`, and `k_head_stride == n_blocks * BYTES_Q4_0`.
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf_k = k_off + 4 * k_tok_stride;
+                            prefetch_l1(k_base.add(pf_k));
+                            prefetch_l1(k_base.add(pf_k + k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 2 * k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 3 * k_tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(k_off),
+                            k_base.add(k_off + k_tok_stride),
+                            k_base.add(k_off + 2 * k_tok_stride),
+                            k_base.add(k_off + 3 * k_tok_stride),
+                        ];
+                        dot4_q4_0_q15_neon_dotprod(k_ptrs, &q_quant)
+                    };
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        // SAFETY: `v_off + 3 * v_tok_stride + v_head_stride <= v.len()` and
+                        // `out_rot.len() == n_blocks * QK_Q4_0`.
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf_v = v_off + 4 * v_tok_stride;
+                                prefetch_l1(v_base.add(pf_v));
+                                prefetch_l1(v_base.add(pf_v + v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 2 * v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 3 * v_tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(v_off),
+                                v_base.add(v_off + v_tok_stride),
+                                v_base.add(v_off + 2 * v_tok_stride),
+                                v_base.add(v_off + 3 * v_tok_stride),
+                            ];
+                            axpy4_q4_0_f32_neon(v_ptrs, alpha, w, out_rot, n_blocks);
+                        }
+                    }
+
+                    k_off += 4 * k_tok_stride;
+                    v_off += 4 * v_tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    // SAFETY: `t < run_len` implies `k_off + k_head_stride <= k.len()`.
+                    let dot = unsafe { dot1_q4_0_q15_neon_dotprod(k_base.add(k_off), &q_quant) };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q4_0_f32(&v[v_off..v_off + v_head_stride], 1.0, out_rot, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q4_0_f32(&v[v_off..v_off + v_head_stride], w, out_rot, isa)?;
+                        }
+                    }
+                    k_off += k_tok_stride;
+                    v_off += v_tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                out_head.copy_from_slice(&out_rot[..self.head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
         while cur < end {
             let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
             let KvPageData::Bytes { k, v } = &page.data else {
                 unreachable!("typed page storage matches precision");
             };
-            let head_stride = page.head_stride;
+            let head_stride = page.k_head_stride;
             let tok_stride = page.n_kv_heads * head_stride;
             let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
 
@@ -1762,7 +2274,513 @@ impl PagedKvLayer {
         if l_sum > 0.0 {
             scale_f32_slice(out_rot, 1.0 / l_sum, isa);
             // Apply ONE single inverse FWHT after normalizing the accumulated rotated output.
-            fwht_normalized_inplace(out_rot, self.rot_block_size)?;
+            fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+            out_head.copy_from_slice(&out_rot[..self.head_dim]);
+        } else {
+            out_head.fill(0.0);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_rotated_q4k2v(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let padded = self.padded_head_dim;
+        if padded <= STACK_HEAD_SCRATCH_CAP {
+            let mut q_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut o_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            self.flash_attention_rotated_q4k2v_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                &mut q_stack[..padded],
+                &mut o_stack[..padded],
+                isa,
+            )
+        } else if scratch.len() >= 2 * padded {
+            let (q_rot, rest) = scratch.split_at_mut(padded);
+            let out_rot = &mut rest[..padded];
+            q_rot[self.head_dim..].fill(0.0);
+            out_rot.fill(0.0);
+            self.flash_attention_rotated_q4k2v_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q_rot,
+                out_rot,
+                isa,
+            )
+        } else {
+            let mut heap = vec![0.0f32; 2 * padded];
+            let (q_rot, out_rot) = heap.split_at_mut(padded);
+            self.flash_attention_rotated_q4k2v_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q_rot,
+                out_rot,
+                isa,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_rotated_q4k2v_with_bufs(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        q_rot: &mut [f32],
+        out_rot: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        // Rotate padded query ONCE before the sequence loop (O(1) FWHT).
+        q_rot[..self.head_dim].copy_from_slice(q_head);
+        q_rot[self.head_dim..].fill(0.0);
+        out_rot.fill(0.0);
+        fwht_normalized_inplace_simd(q_rot, self.rot_block_size, isa)?;
+
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        #[cfg(target_arch = "aarch64")]
+        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod");
+
+        #[cfg(target_arch = "aarch64")]
+        if use_neon_sdot {
+            let q_quant = QueryQ15Block32::from_f32_slice(q_rot);
+            let n_v_blocks = q_rot.len() / QK_Q2_0;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let k_head_stride = page.k_head_stride;
+                let v_head_stride = page.v_head_stride;
+                let k_tok_stride = page.n_kv_heads * k_head_stride;
+                let v_tok_stride = page.n_kv_heads * v_head_stride;
+                let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+                let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    // SAFETY: bounds verified by `locate_page_run` and `t + 4 <= run_len`.
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf_k = k_off + 4 * k_tok_stride;
+                            prefetch_l1(k_base.add(pf_k));
+                            prefetch_l1(k_base.add(pf_k + k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 2 * k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 3 * k_tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(k_off),
+                            k_base.add(k_off + k_tok_stride),
+                            k_base.add(k_off + 2 * k_tok_stride),
+                            k_base.add(k_off + 3 * k_tok_stride),
+                        ];
+                        dot4_q4_0_q15_neon_dotprod(k_ptrs, &q_quant)
+                    };
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        // SAFETY: `v_off + 3 * v_tok_stride + v_head_stride <= v.len()` and
+                        // `out_rot.len() == n_v_blocks * QK_Q2_0`.
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf_v = v_off + 4 * v_tok_stride;
+                                prefetch_l1(v_base.add(pf_v));
+                                prefetch_l1(v_base.add(pf_v + v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 2 * v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 3 * v_tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(v_off),
+                                v_base.add(v_off + v_tok_stride),
+                                v_base.add(v_off + 2 * v_tok_stride),
+                                v_base.add(v_off + 3 * v_tok_stride),
+                            ];
+                            axpy4_q2_0_lloyd_f32_neon(v_ptrs, alpha, w, out_rot, n_v_blocks);
+                        }
+                    }
+
+                    k_off += 4 * k_tok_stride;
+                    v_off += 4 * v_tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    // SAFETY: `t < run_len` implies `k_off + k_head_stride <= k.len()`.
+                    let dot = unsafe { dot1_q4_0_q15_neon_dotprod(k_base.add(k_off), &q_quant) };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], 1.0, out_rot, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], w, out_rot, isa)?;
+                        }
+                    }
+                    k_off += k_tok_stride;
+                    v_off += v_tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                out_head.copy_from_slice(&out_rot[..self.head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::Bytes { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let k_head_stride = page.k_head_stride;
+            let v_head_stride = page.v_head_stride;
+            let k_tok_stride = page.n_kv_heads * k_head_stride;
+            let v_tok_stride = page.n_kv_heads * v_head_stride;
+            let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+            let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+
+            for _ in 0..run_len {
+                let dot = vec_dot_q4_0_f32(&k[k_off..k_off + k_head_stride], q_rot, isa)?;
+                let s = apply_logit_softcap(dot * scale, softcap);
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_rot.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_rot, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], 1.0, out_rot, isa)?;
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], w, out_rot, isa)?;
+                    }
+                }
+                k_off += k_tok_stride;
+                v_off += v_tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+            fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+            out_head.copy_from_slice(&out_rot[..self.head_dim]);
+        } else {
+            out_head.fill(0.0);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_rotated_q2_0(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let padded = self.padded_head_dim;
+        if padded <= STACK_HEAD_SCRATCH_CAP {
+            let mut q_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut o_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            self.flash_attention_rotated_q2_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                &mut q_stack[..padded],
+                &mut o_stack[..padded],
+                isa,
+            )
+        } else if scratch.len() >= 2 * padded {
+            let (q_rot, rest) = scratch.split_at_mut(padded);
+            let out_rot = &mut rest[..padded];
+            q_rot[self.head_dim..].fill(0.0);
+            out_rot.fill(0.0);
+            self.flash_attention_rotated_q2_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q_rot,
+                out_rot,
+                isa,
+            )
+        } else {
+            let mut heap = vec![0.0f32; 2 * padded];
+            let (q_rot, out_rot) = heap.split_at_mut(padded);
+            self.flash_attention_rotated_q2_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q_rot,
+                out_rot,
+                isa,
+            )
+        }
+    }
+
+    /// `O(1)`-FWHT streaming FlashAttention-2 directly in rotated 2-bit
+    /// Gaussian Lloyd-Max space: 1 forward FWHT on `Q`, online-softmax
+    /// attention over packed 2-bit `K/V` blocks (with ARM64 NEON `sdot` Q·K
+    /// and `vqtbl1q_u8` LUT V-AXPY), and 1 inverse FWHT on normalized output.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_rotated_q2_0_with_bufs(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        q_rot: &mut [f32],
+        out_rot: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        // Rotate padded query ONCE before the sequence loop (O(1) FWHT).
+        q_rot[..self.head_dim].copy_from_slice(q_head);
+        q_rot[self.head_dim..].fill(0.0);
+        out_rot.fill(0.0);
+        fwht_normalized_inplace_simd(q_rot, self.rot_block_size, isa)?;
+
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        #[cfg(target_arch = "aarch64")]
+        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod");
+
+        #[cfg(target_arch = "aarch64")]
+        if use_neon_sdot {
+            let q_quant = QueryQ15Block64::from_f32_slice(q_rot);
+            let n_blocks = q_quant.n_blocks;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let head_stride = page.k_head_stride;
+                let tok_stride = page.n_kv_heads * head_stride;
+                let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    // SAFETY: bounds verified by `locate_page_run` and `t + 4 <= run_len`.
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf = off + 4 * tok_stride;
+                            prefetch_l1(k_base.add(pf));
+                            prefetch_l1(k_base.add(pf + tok_stride));
+                            prefetch_l1(k_base.add(pf + 2 * tok_stride));
+                            prefetch_l1(k_base.add(pf + 3 * tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(off),
+                            k_base.add(off + tok_stride),
+                            k_base.add(off + 2 * tok_stride),
+                            k_base.add(off + 3 * tok_stride),
+                        ];
+                        dot4_q2_0_lloyd_q15_neon_dotprod(k_ptrs, &q_quant)
+                    };
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        // SAFETY: `off + 3 * tok_stride + head_stride <= v.len()` and
+                        // `out_rot.len() == n_blocks * QK_Q2_0`.
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf = off + 4 * tok_stride;
+                                prefetch_l1(v_base.add(pf));
+                                prefetch_l1(v_base.add(pf + tok_stride));
+                                prefetch_l1(v_base.add(pf + 2 * tok_stride));
+                                prefetch_l1(v_base.add(pf + 3 * tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(off),
+                                v_base.add(off + tok_stride),
+                                v_base.add(off + 2 * tok_stride),
+                                v_base.add(off + 3 * tok_stride),
+                            ];
+                            axpy4_q2_0_lloyd_f32_neon(v_ptrs, alpha, w, out_rot, n_blocks);
+                        }
+                    }
+
+                    off += 4 * tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    // SAFETY: `t < run_len` implies `off + head_stride <= k.len()`.
+                    let dot =
+                        unsafe { dot1_q2_0_lloyd_q15_neon_dotprod(k_base.add(off), &q_quant) };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q2_0_lloyd_f32(&v[off..off + head_stride], 1.0, out_rot, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q2_0_lloyd_f32(&v[off..off + head_stride], w, out_rot, isa)?;
+                        }
+                    }
+                    off += tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                out_head.copy_from_slice(&out_rot[..self.head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::Bytes { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let head_stride = page.k_head_stride;
+            let tok_stride = page.n_kv_heads * head_stride;
+            let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+
+            for _ in 0..run_len {
+                let dot = vec_dot_q2_0_lloyd_f32(&k[off..off + head_stride], q_rot, isa)?;
+                let s = apply_logit_softcap(dot * scale, softcap);
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_rot.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_rot, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    axpy_q2_0_lloyd_f32(&v[off..off + head_stride], 1.0, out_rot, isa)?;
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        axpy_q2_0_lloyd_f32(&v[off..off + head_stride], w, out_rot, isa)?;
+                    }
+                }
+                off += tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+            fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
             out_head.copy_from_slice(&out_rot[..self.head_dim]);
         } else {
             out_head.fill(0.0);
@@ -1871,7 +2889,12 @@ impl PagedKvLayer {
         Ok(())
     }
 
-    fn locate_head(&self, pos: usize, kv_head: usize) -> Result<(&KvPage, Range<usize>)> {
+    fn locate_head(
+        &self,
+        pos: usize,
+        kv_head: usize,
+        is_key: bool,
+    ) -> Result<(&KvPage, Range<usize>)> {
         ensure!(
             kv_head < self.n_kv_heads,
             "kv_head {kv_head} out of bounds (n_kv_heads = {})",
@@ -1895,7 +2918,12 @@ impl PagedKvLayer {
             "token offset {tok_in_page} exceeds page capacity {}",
             page.token_capacity()
         );
-        Ok((page, page.head_range(tok_in_page, kv_head)))
+        let range = if is_key {
+            page.k_head_range(tok_in_page, kv_head)
+        } else {
+            page.v_head_range(tok_in_page, kv_head)
+        };
+        Ok((page, range))
     }
 
     fn read_head(&self, pos: usize, kv_head: usize, is_key: bool, dst: &mut [f32]) -> Result<()> {
@@ -1905,7 +2933,7 @@ impl PagedKvLayer {
             dst.len(),
             self.head_dim
         );
-        let (page, range) = self.locate_head(pos, kv_head)?;
+        let (page, range) = self.locate_head(pos, kv_head, is_key)?;
         match &page.data {
             KvPageData::F32 { k, v } => {
                 let src = if is_key { &k[range] } else { &v[range] };
@@ -1942,6 +2970,50 @@ impl PagedKvLayer {
                             Ok(())
                         }
                     }
+                    KvPrecision::RotatedQ4K2V => {
+                        if self.head_dim == self.padded_head_dim {
+                            if is_key {
+                                decode_rotated_q4_0_padded(src, self.rot_block_size, dst)
+                            } else {
+                                decode_rotated_q2_0_padded(src, self.rot_block_size, dst)
+                            }
+                        } else if self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP {
+                            let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                            let buf = &mut stack[..self.padded_head_dim];
+                            if is_key {
+                                decode_rotated_q4_0_padded(src, self.rot_block_size, buf)?;
+                            } else {
+                                decode_rotated_q2_0_padded(src, self.rot_block_size, buf)?;
+                            }
+                            dst.copy_from_slice(&buf[..self.head_dim]);
+                            Ok(())
+                        } else {
+                            let mut tmp = vec![0.0f32; self.padded_head_dim];
+                            if is_key {
+                                decode_rotated_q4_0_padded(src, self.rot_block_size, &mut tmp)?;
+                            } else {
+                                decode_rotated_q2_0_padded(src, self.rot_block_size, &mut tmp)?;
+                            }
+                            dst.copy_from_slice(&tmp[..self.head_dim]);
+                            Ok(())
+                        }
+                    }
+                    KvPrecision::RotatedQ2_0 => {
+                        if self.head_dim == self.padded_head_dim {
+                            decode_rotated_q2_0_padded(src, self.rot_block_size, dst)
+                        } else if self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP {
+                            let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                            let buf = &mut stack[..self.padded_head_dim];
+                            decode_rotated_q2_0_padded(src, self.rot_block_size, buf)?;
+                            dst.copy_from_slice(&buf[..self.head_dim]);
+                            Ok(())
+                        } else {
+                            let mut tmp = vec![0.0f32; self.padded_head_dim];
+                            decode_rotated_q2_0_padded(src, self.rot_block_size, &mut tmp)?;
+                            dst.copy_from_slice(&tmp[..self.head_dim]);
+                            Ok(())
+                        }
+                    }
                     KvPrecision::F32 | KvPrecision::F16 => {
                         unreachable!("typed page storage matches precision")
                     }
@@ -1963,9 +3035,8 @@ impl PagedKvLayer {
             Some(window) => {
                 let evicted = seq_len.saturating_sub(window.min(self.max_context));
                 evicted
-                    .saturating_mul(2)
                     .saturating_mul(self.n_kv_heads)
-                    .saturating_mul(self.precision.bytes_per_head_vec(self.head_dim))
+                    .saturating_mul(self.precision.bytes_per_kv_head_pair(self.head_dim))
             }
             None => 0,
         }
@@ -1977,6 +3048,1219 @@ fn apply_logit_softcap(score: f32, softcap: Option<f32>) -> f32 {
     match softcap {
         Some(cap) => (score / cap).tanh() * cap,
         None => score,
+    }
+}
+
+/// Update online-softmax state `(m_max, l_sum)` for a 4-token tile of logits
+/// `s`, returning `Some((alpha, [w0, w1, w2, w3]))` when the output accumulator
+/// needs rescaling or non-zero value accumulation, or `None` when the tile can
+/// be skipped cleanly without touching `V` memory.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn online_softmax_step4(s: [f32; 4], m_max: &mut f32, l_sum: &mut f32) -> Option<(f32, [f32; 4])> {
+    let mut m_tile = f32::NEG_INFINITY;
+    for &si in &s {
+        if si > m_tile {
+            m_tile = si;
+        }
+    }
+    if !m_tile.is_finite() && !m_max.is_finite() {
+        return None;
+    }
+    let m_new = if m_tile > *m_max { m_tile } else { *m_max };
+    let alpha = if *l_sum == 0.0 {
+        0.0
+    } else if m_new > *m_max {
+        (*m_max - m_new).exp()
+    } else {
+        1.0
+    };
+    let mut w = [0.0f32; 4];
+    let mut w_sum = 0.0f32;
+    for i in 0..4 {
+        if s[i].is_finite() || m_new.is_finite() {
+            let wi = (s[i] - m_new).exp();
+            w[i] = wi;
+            w_sum += wi;
+        }
+    }
+    *l_sum = *l_sum * alpha + w_sum;
+    *m_max = m_new;
+    if alpha == 1.0 && w_sum == 0.0 {
+        None
+    } else {
+        Some((alpha, w))
+    }
+}
+
+// ============================================================================
+// NEON-Accelerated Sylvester FWHT Butterfly
+// ============================================================================
+
+/// Apply normalized in-place Sylvester Fast Walsh-Hadamard Transform
+/// (`H * x / sqrt(block_size)`) over every contiguous `block_size` chunk,
+/// dispatching to ARM64 NEON register-fused butterflies when `isa` supports
+/// NEON and falling back to scalar [`fwht_normalized_inplace`] otherwise.
+pub fn fwht_normalized_inplace_simd(
+    data: &mut [f32],
+    block_size: usize,
+    isa: CpuIsa,
+) -> Result<()> {
+    if block_size < 2 || !block_size.is_power_of_two() {
+        bail!("FWHT block_size must be a power of two >= 2, got {block_size}");
+    }
+    if !data.len().is_multiple_of(block_size) {
+        bail!(
+            "FWHT vector length {} is not divisible by block_size {block_size}",
+            data.len()
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && block_size >= 16
+            && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON detected above and `block_size >= 16` power-of-two dividing `data.len()`.
+            unsafe { fwht_normalized_inplace_neon(data, block_size) };
+            return Ok(());
+        }
+    }
+    let _ = isa;
+    fwht_normalized_inplace(data, block_size)
+}
+
+#[inline]
+fn fwht_normalized_inplace_auto(data: &mut [f32], block_size: usize) -> Result<()> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if block_size >= 16
+            && block_size.is_power_of_two()
+            && data.len().is_multiple_of(block_size)
+            && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON detected above and `block_size >= 16` power-of-two dividing `data.len()`.
+            unsafe { fwht_normalized_inplace_neon(data, block_size) };
+            return Ok(());
+        }
+    }
+    fwht_normalized_inplace(data, block_size)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn fwht8_pair_neon(
+    v0: std::arch::aarch64::float32x4_t,
+    v1: std::arch::aarch64::float32x4_t,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    // Stage h = 1
+    let even = vuzp1q_f32(v0, v1);
+    let odd = vuzp2q_f32(v0, v1);
+    let s = vaddq_f32(even, odd);
+    let d = vsubq_f32(even, odd);
+    // Stage h = 2
+    let t0 = vzip1q_f32(s, d);
+    let t1 = vzip2q_f32(s, d);
+    let lo0 = vget_low_f32(t0);
+    let hi0 = vget_high_f32(t0);
+    let lo1 = vget_low_f32(t1);
+    let hi1 = vget_high_f32(t1);
+    let a0 = vcombine_f32(vadd_f32(lo0, hi0), vsub_f32(lo0, hi0));
+    let a1 = vcombine_f32(vadd_f32(lo1, hi1), vsub_f32(lo1, hi1));
+    // Stage h = 4
+    (vaddq_f32(a0, a1), vsubq_f32(a0, a1))
+}
+
+/// Complete 64-element unnormalized Sylvester FWHT in 16 NEON registers
+/// (`v0..v15`), eliminating all intermediate memory traffic for stages
+/// `h = 1, 2, 4, 8, 16, 32`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn fwht64_in_regs_neon(ptr: *mut f32, vscale: Option<std::arch::aarch64::float32x4_t>) {
+    use std::arch::aarch64::*;
+    let mut v = [vdupq_n_f32(0.0); 16];
+    for i in 0..8 {
+        let a = vld1q_f32(ptr.add(i * 8));
+        let b = vld1q_f32(ptr.add(i * 8 + 4));
+        let (r0, r1) = fwht8_pair_neon(a, b);
+        v[i * 2] = r0;
+        v[i * 2 + 1] = r1;
+    }
+    // Stage h = 8 (stride = 2 vectors)
+    for g in (0..16).step_by(4) {
+        for j in 0..2 {
+            let a = v[g + j];
+            let b = v[g + j + 2];
+            v[g + j] = vaddq_f32(a, b);
+            v[g + j + 2] = vsubq_f32(a, b);
+        }
+    }
+    // Stage h = 16 (stride = 4 vectors)
+    for g in (0..16).step_by(8) {
+        for j in 0..4 {
+            let a = v[g + j];
+            let b = v[g + j + 4];
+            v[g + j] = vaddq_f32(a, b);
+            v[g + j + 4] = vsubq_f32(a, b);
+        }
+    }
+    // Stage h = 32 (stride = 8 vectors) + optional fused scale
+    match vscale {
+        Some(sc) => {
+            for j in 0..8 {
+                let a = v[j];
+                let b = v[j + 8];
+                vst1q_f32(ptr.add(j * 4), vmulq_f32(vaddq_f32(a, b), sc));
+                vst1q_f32(ptr.add((j + 8) * 4), vmulq_f32(vsubq_f32(a, b), sc));
+            }
+        }
+        None => {
+            for j in 0..8 {
+                let a = v[j];
+                let b = v[j + 8];
+                vst1q_f32(ptr.add(j * 4), vaddq_f32(a, b));
+                vst1q_f32(ptr.add((j + 8) * 4), vsubq_f32(a, b));
+            }
+        }
+    }
+}
+
+/// ARM64 NEON-vectorized normalized Sylvester FWHT over contiguous `block_size`
+/// chunks (specialized register-resident paths for `block_size = 64, 128, 256`
+/// and vectorized fallback for all other powers of two `>= 16`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fwht_normalized_inplace_neon(data: &mut [f32], block_size: usize) {
+    use std::arch::aarch64::*;
+    let scale = 1.0f32 / (block_size as f32).sqrt();
+    let vscale = vdupq_n_f32(scale);
+
+    for chunk in data.chunks_exact_mut(block_size) {
+        let ptr = chunk.as_mut_ptr();
+        match block_size {
+            64 => {
+                fwht64_in_regs_neon(ptr, Some(vscale));
+            }
+            128 => {
+                fwht64_in_regs_neon(ptr, None);
+                fwht64_in_regs_neon(ptr.add(64), None);
+                // Final stage h = 64 with fused normalization scale
+                let mut j = 0usize;
+                while j < 64 {
+                    let a = vld1q_f32(ptr.add(j));
+                    let b = vld1q_f32(ptr.add(j + 64));
+                    vst1q_f32(ptr.add(j), vmulq_f32(vaddq_f32(a, b), vscale));
+                    vst1q_f32(ptr.add(j + 64), vmulq_f32(vsubq_f32(a, b), vscale));
+                    j += 4;
+                }
+            }
+            256 => {
+                fwht64_in_regs_neon(ptr, None);
+                fwht64_in_regs_neon(ptr.add(64), None);
+                fwht64_in_regs_neon(ptr.add(128), None);
+                fwht64_in_regs_neon(ptr.add(192), None);
+                // Stage h = 64
+                for base in [0usize, 128usize] {
+                    let mut j = 0usize;
+                    while j < 64 {
+                        let a = vld1q_f32(ptr.add(base + j));
+                        let b = vld1q_f32(ptr.add(base + j + 64));
+                        vst1q_f32(ptr.add(base + j), vaddq_f32(a, b));
+                        vst1q_f32(ptr.add(base + j + 64), vsubq_f32(a, b));
+                        j += 4;
+                    }
+                }
+                // Final stage h = 128 with fused normalization scale
+                let mut j = 0usize;
+                while j < 128 {
+                    let a = vld1q_f32(ptr.add(j));
+                    let b = vld1q_f32(ptr.add(j + 128));
+                    vst1q_f32(ptr.add(j), vmulq_f32(vaddq_f32(a, b), vscale));
+                    vst1q_f32(ptr.add(j + 128), vmulq_f32(vsubq_f32(a, b), vscale));
+                    j += 4;
+                }
+            }
+            _ => {
+                // Fused stages h = 1, 2, 4, 8 on 16-element quads
+                let mut base = 0usize;
+                while base < block_size {
+                    let (a0, a1) =
+                        fwht8_pair_neon(vld1q_f32(ptr.add(base)), vld1q_f32(ptr.add(base + 4)));
+                    let (a2, a3) = fwht8_pair_neon(
+                        vld1q_f32(ptr.add(base + 8)),
+                        vld1q_f32(ptr.add(base + 12)),
+                    );
+                    if block_size == 16 {
+                        vst1q_f32(ptr.add(base), vmulq_f32(vaddq_f32(a0, a2), vscale));
+                        vst1q_f32(ptr.add(base + 4), vmulq_f32(vaddq_f32(a1, a3), vscale));
+                        vst1q_f32(ptr.add(base + 8), vmulq_f32(vsubq_f32(a0, a2), vscale));
+                        vst1q_f32(ptr.add(base + 12), vmulq_f32(vsubq_f32(a1, a3), vscale));
+                    } else {
+                        vst1q_f32(ptr.add(base), vaddq_f32(a0, a2));
+                        vst1q_f32(ptr.add(base + 4), vaddq_f32(a1, a3));
+                        vst1q_f32(ptr.add(base + 8), vsubq_f32(a0, a2));
+                        vst1q_f32(ptr.add(base + 12), vsubq_f32(a1, a3));
+                    }
+                    base += 16;
+                }
+                let mut h = 16usize;
+                while h < block_size {
+                    let step = h * 2;
+                    let is_last = step == block_size;
+                    let mut b = 0usize;
+                    while b < block_size {
+                        let mut j = 0usize;
+                        if is_last {
+                            while j < h {
+                                let u = vld1q_f32(ptr.add(b + j));
+                                let w = vld1q_f32(ptr.add(b + j + h));
+                                vst1q_f32(ptr.add(b + j), vmulq_f32(vaddq_f32(u, w), vscale));
+                                vst1q_f32(ptr.add(b + j + h), vmulq_f32(vsubq_f32(u, w), vscale));
+                                j += 4;
+                            }
+                        } else {
+                            while j < h {
+                                let u = vld1q_f32(ptr.add(b + j));
+                                let w = vld1q_f32(ptr.add(b + j + h));
+                                vst1q_f32(ptr.add(b + j), vaddq_f32(u, w));
+                                vst1q_f32(ptr.add(b + j + h), vsubq_f32(u, w));
+                                j += 4;
+                            }
+                        }
+                        b += step;
+                    }
+                    h = step;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// RotatedQ2_0 Gaussian Lloyd-Max 2-Bit Codec & NEON Kernels (18 B / 64 elems)
+// ============================================================================
+
+/// Quantize 64 FWHT-rotated `f32` coordinates into an 18-byte Gaussian
+/// Lloyd-Max `Q2_0` block (`2 B` `f16` block RMS `sigma` + `16 B` split-plane
+/// 2-bit codes targeting [`LLOYD_MAX_Q2_CENTROIDS`]).
+///
+/// Split-plane bit packing (`qs[0..16]`):
+/// - `qs[j] & 0x03` -> element `j` (`0..16`)
+/// - `(qs[j] >> 2) & 0x03` -> element `j + 16` (`16..32`)
+/// - `(qs[j] >> 4) & 0x03` -> element `j + 32` (`32..48`)
+/// - `qs[j] >> 6` -> element `j + 48` (`48..64`)
+pub fn quantize_rotated_q2_0_block(src: &[f32; QK_Q2_0]) -> [u8; BYTES_Q2_0] {
+    let mut sum_sq = 0.0f32;
+    for &v in src {
+        sum_sq += v * v;
+    }
+    let sigma = (sum_sq / (QK_Q2_0 as f32)).sqrt();
+    if sigma == 0.0 || !sigma.is_finite() {
+        return [0u8; BYTES_Q2_0];
+    }
+    let d_f16 = f32_to_f16(sigma);
+    let d = f16_to_f32(d_f16);
+    if d == 0.0 || !d.is_finite() {
+        return [0u8; BYTES_Q2_0];
+    }
+
+    let mut block = [0u8; BYTES_Q2_0];
+    let d_bytes = d_f16.to_le_bytes();
+    block[0] = d_bytes[0];
+    block[1] = d_bytes[1];
+
+    let t_hi = d * LLOYD_MAX_Q2_BOUNDARY;
+    let t_lo = -t_hi;
+    #[inline]
+    fn code_for(x: f32, t_lo: f32, t_hi: f32) -> u8 {
+        if x < t_lo {
+            0
+        } else if x < 0.0 {
+            1
+        } else if x < t_hi {
+            2
+        } else {
+            3
+        }
+    }
+
+    for j in 0..16 {
+        let c0 = code_for(src[j], t_lo, t_hi);
+        let c1 = code_for(src[j + 16], t_lo, t_hi);
+        let c2 = code_for(src[j + 32], t_lo, t_hi);
+        let c3 = code_for(src[j + 48], t_lo, t_hi);
+        block[2 + j] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+    }
+    block
+}
+
+/// Dequantize an 18-byte Gaussian Lloyd-Max `Q2_0` block into 64 `f32`
+/// rotated-domain coordinates.
+pub fn dequantize_rotated_q2_0_block(block: &[u8; BYTES_Q2_0], out: &mut [f32; QK_Q2_0]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let lut = [
+        d * LLOYD_MAX_Q2_CENTROIDS[0],
+        d * LLOYD_MAX_Q2_CENTROIDS[1],
+        d * LLOYD_MAX_Q2_CENTROIDS[2],
+        d * LLOYD_MAX_Q2_CENTROIDS[3],
+    ];
+    for j in 0..16 {
+        let byte = block[2 + j];
+        out[j] = lut[(byte & 0x03) as usize];
+        out[j + 16] = lut[((byte >> 2) & 0x03) as usize];
+        out[j + 32] = lut[((byte >> 4) & 0x03) as usize];
+        out[j + 48] = lut[(byte >> 6) as usize];
+    }
+}
+
+/// Dot product between a packed rotated Lloyd-Max `Q2_0` buffer
+/// (`n_blocks * 18` bytes) and an `f32` vector `x` (`n_blocks * 64` elements)
+/// with runtime-dispatched ARM64 NEON `vqtbl1q_u8` LUT acceleration.
+pub fn vec_dot_q2_0_lloyd_f32(q2_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
+    ensure!(
+        q2_bytes.len().is_multiple_of(BYTES_Q2_0),
+        "RotatedQ2_0 buffer length {} is not a multiple of {BYTES_Q2_0}",
+        q2_bytes.len()
+    );
+    let n_blocks = q2_bytes.len() / BYTES_Q2_0;
+    ensure!(
+        x.len() == n_blocks * QK_Q2_0,
+        "activation length {} does not match {} RotatedQ2_0 blocks ({})",
+        x.len(),
+        n_blocks,
+        n_blocks * QK_Q2_0
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked above and slice lengths verified for `n_blocks`.
+            return Ok(unsafe { vec_dot_q2_0_lloyd_f32_neon(q2_bytes, x, n_blocks) });
+        }
+    }
+    let _ = isa;
+    Ok(vec_dot_q2_0_lloyd_f32_scalar(q2_bytes, x, n_blocks))
+}
+
+#[inline]
+fn vec_dot_q2_0_lloyd_f32_scalar(q2_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    let mut total = 0.0f32;
+    for b in 0..n_blocks {
+        let blk = &q2_bytes[b * BYTES_Q2_0..(b + 1) * BYTES_Q2_0];
+        let act = &x[b * QK_Q2_0..(b + 1) * QK_Q2_0];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let mut block_sum = 0.0f32;
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            block_sum += LLOYD_MAX_Q2_CENTROIDS[(byte & 0x03) as usize] * act[j]
+                + LLOYD_MAX_Q2_CENTROIDS[((byte >> 2) & 0x03) as usize] * act[j + 16]
+                + LLOYD_MAX_Q2_CENTROIDS[((byte >> 4) & 0x03) as usize] * act[j + 32]
+                + LLOYD_MAX_Q2_CENTROIDS[(byte >> 6) as usize] * act[j + 48];
+        }
+        total += block_sum * d;
+    }
+    total
+}
+
+/// Fused weighted accumulation (`out[i] += weight * deq_q2_lloyd[i]`) directly
+/// from packed Gaussian Lloyd-Max `Q2_0` bytes with ARM64 NEON `vqtbl1q_u8`
+/// 16-byte `f32` LUT acceleration.
+pub fn axpy_q2_0_lloyd_f32(
+    q2_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    isa: CpuIsa,
+) -> Result<()> {
+    ensure!(
+        q2_bytes.len().is_multiple_of(BYTES_Q2_0),
+        "RotatedQ2_0 buffer length {} is not a multiple of {BYTES_Q2_0}",
+        q2_bytes.len()
+    );
+    let n_blocks = q2_bytes.len() / BYTES_Q2_0;
+    let capacity = n_blocks * QK_Q2_0;
+    ensure!(
+        out.len() <= capacity,
+        "axpy_q2_0_lloyd_f32 output length {} exceeds {} RotatedQ2_0 block capacity ({capacity})",
+        out.len(),
+        n_blocks
+    );
+    if out.is_empty() || weight == 0.0 {
+        return Ok(());
+    }
+
+    let full_blocks = out.len() / QK_Q2_0;
+    let tail_offset = full_blocks * QK_Q2_0;
+    let tail_len = out.len() - tail_offset;
+
+    if full_blocks > 0 {
+        #[cfg(target_arch = "aarch64")]
+        let used_neon = if matches!(
+            isa,
+            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked above and `full_blocks` bounds verified.
+            unsafe { axpy_q2_0_lloyd_f32_neon(q2_bytes, weight, out, full_blocks) };
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let used_neon = {
+            let _ = isa;
+            false
+        };
+        if !used_neon {
+            axpy_q2_0_lloyd_f32_scalar(q2_bytes, weight, out, full_blocks);
+        }
+    }
+
+    if tail_len > 0 {
+        let blk: &[u8; BYTES_Q2_0] = q2_bytes
+            [full_blocks * BYTES_Q2_0..(full_blocks + 1) * BYTES_Q2_0]
+            .try_into()
+            .expect("exact Q2_0 tail block");
+        let mut deq = [0.0f32; QK_Q2_0];
+        dequantize_rotated_q2_0_block(blk, &mut deq);
+        for (o, &val) in out[tail_offset..].iter_mut().zip(deq[..tail_len].iter()) {
+            *o += weight * val;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn axpy_q2_0_lloyd_f32_scalar(q2_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
+    for b in 0..full_blocks {
+        let blk = &q2_bytes[b * BYTES_Q2_0..(b + 1) * BYTES_Q2_0];
+        let dst = &mut out[b * QK_Q2_0..(b + 1) * QK_Q2_0];
+        let wd = weight * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let lut = [
+            wd * LLOYD_MAX_Q2_CENTROIDS[0],
+            wd * LLOYD_MAX_Q2_CENTROIDS[1],
+            wd * LLOYD_MAX_Q2_CENTROIDS[2],
+            wd * LLOYD_MAX_Q2_CENTROIDS[3],
+        ];
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            dst[j] += lut[(byte & 0x03) as usize];
+            dst[j + 16] += lut[((byte >> 2) & 0x03) as usize];
+            dst[j + 32] += lut[((byte >> 4) & 0x03) as usize];
+            dst[j + 48] += lut[(byte >> 6) as usize];
+        }
+    }
+}
+
+// ============================================================================
+// Self-Contained ARM64 NEON `sdot` & `vqtbl1q_u8` LUT Kernels
+// ============================================================================
+
+#[cfg(target_arch = "aarch64")]
+const DUP4_IDX_0: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+#[cfg(target_arch = "aarch64")]
+const DUP4_IDX_1: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
+#[cfg(target_arch = "aarch64")]
+const DUP4_IDX_2: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11];
+#[cfg(target_arch = "aarch64")]
+const DUP4_IDX_3: [u8; 16] = [
+    12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+];
+#[cfg(target_arch = "aarch64")]
+const F32_LANE_OFF: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn neon_f16x4_to_f32x4(bits: [u16; 4]) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let h: uint16x4_t = vld1_u16(bits.as_ptr());
+    let out: float32x4_t;
+    core::arch::asm!(
+        "fcvtl {out:v}.4s, {inp:v}.4h",
+        inp = in(vreg) h,
+        out = lateout(vreg) out,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn neon_f16_to_f32(bits: u16) -> f32 {
+    let out: f32;
+    core::arch::asm!(
+        "fmov {out:s}, {inp:w}",
+        "fcvt {out:s}, {out:h}",
+        inp = in(reg) u32::from(bits),
+        out = lateout(vreg) out,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_q2_0_lloyd_f32_neon(q2_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let centroids = vld1q_f32(LLOYD_MAX_Q2_CENTROIDS.as_ptr());
+    let lut_u8 = vreinterpretq_u8_f32(centroids);
+    let d0 = vld1q_u8(DUP4_IDX_0.as_ptr());
+    let d1 = vld1q_u8(DUP4_IDX_1.as_ptr());
+    let d2 = vld1q_u8(DUP4_IDX_2.as_ptr());
+    let d3 = vld1q_u8(DUP4_IDX_3.as_ptr());
+    let lane_off = vld1q_u8(F32_LANE_OFF.as_ptr());
+    let mask_03 = vdupq_n_u8(0x03);
+
+    let mut vtotal = vdupq_n_f32(0.0);
+    let mut w_ptr = q2_bytes.as_ptr();
+    let mut a_ptr = x.as_ptr();
+
+    for _ in 0..n_blocks {
+        let d = neon_f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let raw = vld1q_u8(w_ptr.add(2));
+        let planes = [
+            vshlq_n_u8::<2>(vandq_u8(raw, mask_03)),
+            vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<2>(raw), mask_03)),
+            vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<4>(raw), mask_03)),
+            vshlq_n_u8::<2>(vshrq_n_u8::<6>(raw)),
+        ];
+
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut acc2 = vdupq_n_f32(0.0);
+        let mut acc3 = vdupq_n_f32(0.0);
+
+        for (p, &c_x4) in planes.iter().enumerate() {
+            let ap = a_ptr.add(p * 16);
+            let f0 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d0), lane_off)));
+            let f1 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d1), lane_off)));
+            let f2 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d2), lane_off)));
+            let f3 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d3), lane_off)));
+            acc0 = vfmaq_f32(acc0, f0, vld1q_f32(ap));
+            acc1 = vfmaq_f32(acc1, f1, vld1q_f32(ap.add(4)));
+            acc2 = vfmaq_f32(acc2, f2, vld1q_f32(ap.add(8)));
+            acc3 = vfmaq_f32(acc3, f3, vld1q_f32(ap.add(12)));
+        }
+
+        let sum_vec = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+        vtotal = vfmaq_f32(vtotal, sum_vec, vdupq_n_f32(d));
+        w_ptr = w_ptr.add(BYTES_Q2_0);
+        a_ptr = a_ptr.add(QK_Q2_0);
+    }
+    vaddvq_f32(vtotal)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_q2_0_lloyd_f32_neon(
+    q2_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+) {
+    use std::arch::aarch64::*;
+    let centroids = vld1q_f32(LLOYD_MAX_Q2_CENTROIDS.as_ptr());
+    let d0 = vld1q_u8(DUP4_IDX_0.as_ptr());
+    let d1 = vld1q_u8(DUP4_IDX_1.as_ptr());
+    let d2 = vld1q_u8(DUP4_IDX_2.as_ptr());
+    let d3 = vld1q_u8(DUP4_IDX_3.as_ptr());
+    let lane_off = vld1q_u8(F32_LANE_OFF.as_ptr());
+    let mask_03 = vdupq_n_u8(0x03);
+
+    let mut w_ptr = q2_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+
+    for _ in 0..full_blocks {
+        let wd = weight * neon_f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let lut_u8 = vreinterpretq_u8_f32(vmulq_n_f32(centroids, wd));
+        let raw = vld1q_u8(w_ptr.add(2));
+        let planes = [
+            vshlq_n_u8::<2>(vandq_u8(raw, mask_03)),
+            vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<2>(raw), mask_03)),
+            vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<4>(raw), mask_03)),
+            vshlq_n_u8::<2>(vshrq_n_u8::<6>(raw)),
+        ];
+
+        for (p, &c_x4) in planes.iter().enumerate() {
+            let op = o_ptr.add(p * 16);
+            let f0 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d0), lane_off)));
+            let f1 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d1), lane_off)));
+            let f2 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d2), lane_off)));
+            let f3 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d3), lane_off)));
+            vst1q_f32(op, vaddq_f32(vld1q_f32(op), f0));
+            vst1q_f32(op.add(4), vaddq_f32(vld1q_f32(op.add(4)), f1));
+            vst1q_f32(op.add(8), vaddq_f32(vld1q_f32(op.add(8)), f2));
+            vst1q_f32(op.add(12), vaddq_f32(vld1q_f32(op.add(12)), f3));
+        }
+
+        w_ptr = w_ptr.add(BYTES_Q2_0);
+        o_ptr = o_ptr.add(QK_Q2_0);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+unsafe fn neon_sdot_s32(
+    mut acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    core::arch::asm!(
+        "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+        acc = inout(vreg) acc,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn neon_hsum_4x_s32(
+    a0: std::arch::aarch64::int32x4_t,
+    a1: std::arch::aarch64::int32x4_t,
+    a2: std::arch::aarch64::int32x4_t,
+    a3: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn prefetch_l1(ptr: *const u8) {
+    core::arch::asm!(
+        "prfm pldl1keep, [{ptr}]",
+        ptr = in(reg) ptr,
+        options(nostack, preserves_flags, readonly),
+    );
+}
+
+/// Stack-allocated split-`i8` (`Q8_0` high byte + residual `i8` low byte =
+/// 15-bit precision) rotated query buffer for 32-element `Q4_0` NEON `sdot`
+/// FlashAttention (`< 5e-6` parity with `f32` dot products).
+#[cfg(target_arch = "aarch64")]
+struct QueryQ15Block32 {
+    q_hi: [i8; STACK_HEAD_SCRATCH_CAP],
+    q_lo: [i8; STACK_HEAD_SCRATCH_CAP],
+    scales_lo: [f32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0],
+    n_blocks: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl QueryQ15Block32 {
+    #[inline]
+    fn from_f32_slice(q_rot: &[f32]) -> Self {
+        let n_blocks = q_rot.len() / QK_Q4_0;
+        let mut q_hi = [0i8; STACK_HEAD_SCRATCH_CAP];
+        let mut q_lo = [0i8; STACK_HEAD_SCRATCH_CAP];
+        let mut scales_lo = [0.0f32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0];
+
+        for (b, scale_slot) in scales_lo.iter_mut().enumerate().take(n_blocks) {
+            let base = b * QK_Q4_0;
+            let src = &q_rot[base..base + QK_Q4_0];
+            let amax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            if amax == 0.0 || !amax.is_finite() {
+                continue;
+            }
+            let d_hi = amax / 127.0;
+            let inv_d_hi = 1.0 / d_hi;
+            let d_lo = d_hi * (1.0 / 256.0);
+            let inv_d_lo = 1.0 / d_lo;
+            *scale_slot = d_lo;
+            for i in 0..QK_Q4_0 {
+                let v = src[i];
+                let hi = (v * inv_d_hi).round().clamp(-127.0, 127.0) as i8;
+                let rem = v - f32::from(hi) * d_hi;
+                let lo = (rem * inv_d_lo).round().clamp(-127.0, 127.0) as i8;
+                q_hi[base + i] = hi;
+                q_lo[base + i] = lo;
+            }
+        }
+
+        Self {
+            q_hi,
+            q_lo,
+            scales_lo,
+            n_blocks,
+        }
+    }
+}
+
+/// 4-token-unrolled ARM64 NEON `sdot` Q·K kernel for packed `Q4_0` keys
+/// against a pre-quantized split-`i8` query vector.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot4_q4_0_q15_neon_dotprod(k_ptrs: [*const u8; 4], q: &QueryQ15Block32) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight = vdupq_n_s8(8);
+    let zero = vdupq_n_s32(0);
+    let mut vtotal = vdupq_n_f32(0.0);
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q4_0;
+        let xh0 = vld1q_s8(qh_base.add(q_off));
+        let xh1 = vld1q_s8(qh_base.add(q_off + 16));
+        let xl0 = vld1q_s8(ql_base.add(q_off));
+        let xl1 = vld1q_s8(ql_base.add(q_off + 16));
+
+        let boff = b * BYTES_Q4_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut ahi = [zero; 4];
+        let mut alo = [zero; 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let raw = vld1q_u8(kp.add(2));
+            let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), eight);
+            let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+            ahi[t] = neon_sdot_s32(neon_sdot_s32(zero, lo, xh0), hi, xh1);
+            alo[t] = neon_sdot_s32(neon_sdot_s32(zero, lo, xl0), hi, xl1);
+        }
+
+        let sums_hi = neon_hsum_4x_s32(ahi[0], ahi[1], ahi[2], ahi[3]);
+        let sums_lo = neon_hsum_4x_s32(alo[0], alo[1], alo[2], alo[3]);
+        let sums = vaddq_s32(vshlq_n_s32::<8>(sums_hi), sums_lo);
+        let vd_k = neon_f16x4_to_f32x4(d_k_bits);
+        let vscale = vmulq_n_f32(vd_k, *q.scales_lo.get_unchecked(b));
+        vtotal = vfmaq_f32(vtotal, vcvtq_f32_s32(sums), vscale);
+    }
+
+    let mut out = [0.0f32; 4];
+    vst1q_f32(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot1_q4_0_q15_neon_dotprod(k_ptr: *const u8, q: &QueryQ15Block32) -> f32 {
+    use std::arch::aarch64::*;
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight = vdupq_n_s8(8);
+    let zero = vdupq_n_s32(0);
+    let mut total = 0.0f32;
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q4_0;
+        let xh0 = vld1q_s8(qh_base.add(q_off));
+        let xh1 = vld1q_s8(qh_base.add(q_off + 16));
+        let xl0 = vld1q_s8(ql_base.add(q_off));
+        let xl1 = vld1q_s8(ql_base.add(q_off + 16));
+
+        let kp = k_ptr.add(b * BYTES_Q4_0);
+        let d_k = neon_f16_to_f32(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let raw = vld1q_u8(kp.add(2));
+        let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), eight);
+        let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+
+        let sum_hi = vaddvq_s32(neon_sdot_s32(neon_sdot_s32(zero, lo, xh0), hi, xh1));
+        let sum_lo = vaddvq_s32(neon_sdot_s32(neon_sdot_s32(zero, lo, xl0), hi, xl1));
+        let sum = (sum_hi << 8) + sum_lo;
+        total += (sum as f32) * (d_k * *q.scales_lo.get_unchecked(b));
+    }
+    total
+}
+
+/// Stack-allocated split-`i8` (15-bit precision) rotated query buffer for
+/// 64-element Gaussian Lloyd-Max `Q2_0` NEON `sdot` FlashAttention.
+#[cfg(target_arch = "aarch64")]
+struct QueryQ15Block64 {
+    q_hi: [i8; STACK_HEAD_SCRATCH_CAP],
+    q_lo: [i8; STACK_HEAD_SCRATCH_CAP],
+    scales_lo: [f32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0],
+    n_blocks: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl QueryQ15Block64 {
+    #[inline]
+    fn from_f32_slice(q_rot: &[f32]) -> Self {
+        let n_blocks = q_rot.len() / QK_Q2_0;
+        let mut q_hi = [0i8; STACK_HEAD_SCRATCH_CAP];
+        let mut q_lo = [0i8; STACK_HEAD_SCRATCH_CAP];
+        let mut scales_lo = [0.0f32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0];
+
+        for (b, scale_slot) in scales_lo.iter_mut().enumerate().take(n_blocks) {
+            let base = b * QK_Q2_0;
+            let src = &q_rot[base..base + QK_Q2_0];
+            let amax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            if amax == 0.0 || !amax.is_finite() {
+                continue;
+            }
+            let d_hi = amax / 127.0;
+            let inv_d_hi = 1.0 / d_hi;
+            let d_lo = d_hi * (1.0 / 256.0);
+            let inv_d_lo = 1.0 / d_lo;
+            *scale_slot = d_lo;
+            for i in 0..QK_Q2_0 {
+                let v = src[i];
+                let hi = (v * inv_d_hi).round().clamp(-127.0, 127.0) as i8;
+                let rem = v - f32::from(hi) * d_hi;
+                let lo = (rem * inv_d_lo).round().clamp(-127.0, 127.0) as i8;
+                q_hi[base + i] = hi;
+                q_lo[base + i] = lo;
+            }
+        }
+
+        Self {
+            q_hi,
+            q_lo,
+            scales_lo,
+            n_blocks,
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const LLOYD_HI_SIGN_LUT: [i8; 16] = [-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+#[cfg(target_arch = "aarch64")]
+const LLOYD_LO_SIGN_LUT: [i8; 16] = [0, -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// 4-token-unrolled ARM64 NEON `sdot` Q·K kernel for packed Gaussian Lloyd-Max
+/// `Q2_0` keys (`C = c_hi * [-1,0,0,+1] + c_lo * [0,-1,+1,0]`, zero centroid
+/// approximation error).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot4_q2_0_lloyd_q15_neon_dotprod(
+    k_ptrs: [*const u8; 4],
+    q: &QueryQ15Block64,
+) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let mask_03 = vdupq_n_u8(0x03);
+    let lut_hi = vld1q_s8(LLOYD_HI_SIGN_LUT.as_ptr());
+    let lut_lo = vld1q_s8(LLOYD_LO_SIGN_LUT.as_ptr());
+    let zero = vdupq_n_s32(0);
+    let c_hi = vdupq_n_f32(LLOYD_MAX_Q2_CENTROIDS[3]);
+    let c_lo = vdupq_n_f32(LLOYD_MAX_Q2_CENTROIDS[2]);
+    let mut vtotal = vdupq_n_f32(0.0);
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let xh = [
+            vld1q_s8(qh_base.add(q_off)),
+            vld1q_s8(qh_base.add(q_off + 16)),
+            vld1q_s8(qh_base.add(q_off + 32)),
+            vld1q_s8(qh_base.add(q_off + 48)),
+        ];
+        let xl = [
+            vld1q_s8(ql_base.add(q_off)),
+            vld1q_s8(ql_base.add(q_off + 16)),
+            vld1q_s8(ql_base.add(q_off + 32)),
+            vld1q_s8(ql_base.add(q_off + 48)),
+        ];
+
+        let boff = b * BYTES_Q2_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut acc_h_qh = [zero; 4];
+        let mut acc_h_ql = [zero; 4];
+        let mut acc_l_qh = [zero; 4];
+        let mut acc_l_ql = [zero; 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let raw = vld1q_u8(kp.add(2));
+            let c0 = vandq_u8(raw, mask_03);
+            let c1 = vandq_u8(vshrq_n_u8::<2>(raw), mask_03);
+            let c2 = vandq_u8(vshrq_n_u8::<4>(raw), mask_03);
+            let c3 = vshrq_n_u8::<6>(raw);
+            let planes = [c0, c1, c2, c3];
+
+            let mut ah_qh = zero;
+            let mut ah_ql = zero;
+            let mut al_qh = zero;
+            let mut al_ql = zero;
+            for p in 0..4 {
+                let wh = vqtbl1q_s8(lut_hi, planes[p]);
+                let wl = vqtbl1q_s8(lut_lo, planes[p]);
+                ah_qh = neon_sdot_s32(ah_qh, wh, xh[p]);
+                ah_ql = neon_sdot_s32(ah_ql, wh, xl[p]);
+                al_qh = neon_sdot_s32(al_qh, wl, xh[p]);
+                al_ql = neon_sdot_s32(al_ql, wl, xl[p]);
+            }
+            acc_h_qh[t] = ah_qh;
+            acc_h_ql[t] = ah_ql;
+            acc_l_qh[t] = al_qh;
+            acc_l_ql[t] = al_ql;
+        }
+
+        let sh_qh = neon_hsum_4x_s32(acc_h_qh[0], acc_h_qh[1], acc_h_qh[2], acc_h_qh[3]);
+        let sh_ql = neon_hsum_4x_s32(acc_h_ql[0], acc_h_ql[1], acc_h_ql[2], acc_h_ql[3]);
+        let sl_qh = neon_hsum_4x_s32(acc_l_qh[0], acc_l_qh[1], acc_l_qh[2], acc_l_qh[3]);
+        let sl_ql = neon_hsum_4x_s32(acc_l_ql[0], acc_l_ql[1], acc_l_ql[2], acc_l_ql[3]);
+
+        let sum_h = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sh_qh), sh_ql));
+        let sum_l = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sl_qh), sl_ql));
+        let block_dot = vfmaq_f32(vmulq_f32(sum_h, c_hi), sum_l, c_lo);
+        let vd_k = neon_f16x4_to_f32x4(d_k_bits);
+        let vscale = vmulq_n_f32(vd_k, *q.scales_lo.get_unchecked(b));
+        vtotal = vfmaq_f32(vtotal, block_dot, vscale);
+    }
+
+    let mut out = [0.0f32; 4];
+    vst1q_f32(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot1_q2_0_lloyd_q15_neon_dotprod(k_ptr: *const u8, q: &QueryQ15Block64) -> f32 {
+    use std::arch::aarch64::*;
+    let mask_03 = vdupq_n_u8(0x03);
+    let lut_hi = vld1q_s8(LLOYD_HI_SIGN_LUT.as_ptr());
+    let lut_lo = vld1q_s8(LLOYD_LO_SIGN_LUT.as_ptr());
+    let zero = vdupq_n_s32(0);
+    let c_hi = LLOYD_MAX_Q2_CENTROIDS[3];
+    let c_lo = LLOYD_MAX_Q2_CENTROIDS[2];
+    let mut total = 0.0f32;
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let kp = k_ptr.add(b * BYTES_Q2_0);
+        let d_k = neon_f16_to_f32(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let raw = vld1q_u8(kp.add(2));
+        let planes = [
+            vandq_u8(raw, mask_03),
+            vandq_u8(vshrq_n_u8::<2>(raw), mask_03),
+            vandq_u8(vshrq_n_u8::<4>(raw), mask_03),
+            vshrq_n_u8::<6>(raw),
+        ];
+
+        let mut ah_qh = zero;
+        let mut ah_ql = zero;
+        let mut al_qh = zero;
+        let mut al_ql = zero;
+        for (p, &cp) in planes.iter().enumerate() {
+            let xh = vld1q_s8(qh_base.add(q_off + p * 16));
+            let xl = vld1q_s8(ql_base.add(q_off + p * 16));
+            let wh = vqtbl1q_s8(lut_hi, cp);
+            let wl = vqtbl1q_s8(lut_lo, cp);
+            ah_qh = neon_sdot_s32(ah_qh, wh, xh);
+            ah_ql = neon_sdot_s32(ah_ql, wh, xl);
+            al_qh = neon_sdot_s32(al_qh, wl, xh);
+            al_ql = neon_sdot_s32(al_ql, wl, xl);
+        }
+        let sum_h = ((vaddvq_s32(ah_qh) << 8) + vaddvq_s32(ah_ql)) as f32;
+        let sum_l = ((vaddvq_s32(al_qh) << 8) + vaddvq_s32(al_ql)) as f32;
+        total += (sum_h * c_hi + sum_l * c_lo) * (d_k * *q.scales_lo.get_unchecked(b));
+    }
+    total
+}
+
+/// Fused softmax output rescaling (`out *= alpha`) plus 4-token `Q4_0` Value
+/// accumulation in NEON registers (1 load + 1 store of `out_rot` per 4 tokens).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy4_q4_0_f32_neon(
+    v_ptrs: [*const u8; 4],
+    alpha: f32,
+    weights: [f32; 4],
+    out_rot: &mut [f32],
+    n_blocks: usize,
+) {
+    use std::arch::aarch64::*;
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight = vdupq_n_s8(8);
+    let o_base = out_rot.as_mut_ptr();
+
+    for b in 0..n_blocks {
+        let op = o_base.add(b * QK_Q4_0);
+        let (mut o0, mut o1, mut o2, mut o3, mut o4, mut o5, mut o6, mut o7) = if alpha == 0.0 {
+            let z = vdupq_n_f32(0.0);
+            (z, z, z, z, z, z, z, z)
+        } else if alpha == 1.0 {
+            (
+                vld1q_f32(op),
+                vld1q_f32(op.add(4)),
+                vld1q_f32(op.add(8)),
+                vld1q_f32(op.add(12)),
+                vld1q_f32(op.add(16)),
+                vld1q_f32(op.add(20)),
+                vld1q_f32(op.add(24)),
+                vld1q_f32(op.add(28)),
+            )
+        } else {
+            let va = vdupq_n_f32(alpha);
+            (
+                vmulq_f32(vld1q_f32(op), va),
+                vmulq_f32(vld1q_f32(op.add(4)), va),
+                vmulq_f32(vld1q_f32(op.add(8)), va),
+                vmulq_f32(vld1q_f32(op.add(12)), va),
+                vmulq_f32(vld1q_f32(op.add(16)), va),
+                vmulq_f32(vld1q_f32(op.add(20)), va),
+                vmulq_f32(vld1q_f32(op.add(24)), va),
+                vmulq_f32(vld1q_f32(op.add(28)), va),
+            )
+        };
+
+        let boff = b * BYTES_Q4_0;
+        for t in 0..4 {
+            let wt = weights[t];
+            if wt <= 0.0 {
+                continue;
+            }
+            let vp = v_ptrs[t].add(boff);
+            let wd = vdupq_n_f32(wt * neon_f16_to_f32(u16::from_le_bytes([*vp, *vp.add(1)])));
+            let raw = vld1q_u8(vp.add(2));
+            let lo_s8 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), eight);
+            let hi_s8 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+
+            let lo_01 = vmovl_s8(vget_low_s8(lo_s8));
+            let lo_23 = vmovl_s8(vget_high_s8(lo_s8));
+            let hi_01 = vmovl_s8(vget_low_s8(hi_s8));
+            let hi_23 = vmovl_s8(vget_high_s8(hi_s8));
+
+            o0 = vfmaq_f32(o0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_01))), wd);
+            o1 = vfmaq_f32(o1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_01))), wd);
+            o2 = vfmaq_f32(o2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_23))), wd);
+            o3 = vfmaq_f32(o3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_23))), wd);
+            o4 = vfmaq_f32(o4, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_01))), wd);
+            o5 = vfmaq_f32(o5, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_01))), wd);
+            o6 = vfmaq_f32(o6, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_23))), wd);
+            o7 = vfmaq_f32(o7, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_23))), wd);
+        }
+
+        vst1q_f32(op, o0);
+        vst1q_f32(op.add(4), o1);
+        vst1q_f32(op.add(8), o2);
+        vst1q_f32(op.add(12), o3);
+        vst1q_f32(op.add(16), o4);
+        vst1q_f32(op.add(20), o5);
+        vst1q_f32(op.add(24), o6);
+        vst1q_f32(op.add(28), o7);
+    }
+}
+
+/// Fused softmax output rescaling (`out *= alpha`) plus 4-token Gaussian
+/// Lloyd-Max `Q2_0` Value accumulation in NEON registers using `vqtbl1q_u8`
+/// 16-byte `f32` LUTs (zero widening ops, zero per-element multiplies).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy4_q2_0_lloyd_f32_neon(
+    v_ptrs: [*const u8; 4],
+    alpha: f32,
+    weights: [f32; 4],
+    out_rot: &mut [f32],
+    n_blocks: usize,
+) {
+    use std::arch::aarch64::*;
+    let centroids = vld1q_f32(LLOYD_MAX_Q2_CENTROIDS.as_ptr());
+    let d0 = vld1q_u8(DUP4_IDX_0.as_ptr());
+    let d1 = vld1q_u8(DUP4_IDX_1.as_ptr());
+    let d2 = vld1q_u8(DUP4_IDX_2.as_ptr());
+    let d3 = vld1q_u8(DUP4_IDX_3.as_ptr());
+    let lane_off = vld1q_u8(F32_LANE_OFF.as_ptr());
+    let mask_03 = vdupq_n_u8(0x03);
+    let o_base = out_rot.as_mut_ptr();
+
+    for b in 0..n_blocks {
+        let boff = b * BYTES_Q2_0;
+        let mut raws = [vdupq_n_u8(0); 4];
+        let mut luts = [vdupq_n_u8(0); 4];
+        for t in 0..4 {
+            if weights[t] > 0.0 {
+                let vp = v_ptrs[t].add(boff);
+                let wd = weights[t] * neon_f16_to_f32(u16::from_le_bytes([*vp, *vp.add(1)]));
+                luts[t] = vreinterpretq_u8_f32(vmulq_n_f32(centroids, wd));
+                raws[t] = vld1q_u8(vp.add(2));
+            }
+        }
+
+        let b_out = o_base.add(b * QK_Q2_0);
+        for p in 0..4 {
+            let op = b_out.add(p * 16);
+            let (mut o0, mut o1, mut o2, mut o3) = if alpha == 0.0 {
+                let z = vdupq_n_f32(0.0);
+                (z, z, z, z)
+            } else if alpha == 1.0 {
+                (
+                    vld1q_f32(op),
+                    vld1q_f32(op.add(4)),
+                    vld1q_f32(op.add(8)),
+                    vld1q_f32(op.add(12)),
+                )
+            } else {
+                let va = vdupq_n_f32(alpha);
+                (
+                    vmulq_f32(vld1q_f32(op), va),
+                    vmulq_f32(vld1q_f32(op.add(4)), va),
+                    vmulq_f32(vld1q_f32(op.add(8)), va),
+                    vmulq_f32(vld1q_f32(op.add(12)), va),
+                )
+            };
+
+            for t in 0..4 {
+                if weights[t] <= 0.0 {
+                    continue;
+                }
+                let raw = raws[t];
+                let c_x4 = match p {
+                    0 => vshlq_n_u8::<2>(vandq_u8(raw, mask_03)),
+                    1 => vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<2>(raw), mask_03)),
+                    2 => vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<4>(raw), mask_03)),
+                    _ => vshlq_n_u8::<2>(vshrq_n_u8::<6>(raw)),
+                };
+                let lut = luts[t];
+                o0 = vaddq_f32(
+                    o0,
+                    vreinterpretq_f32_u8(vqtbl1q_u8(lut, vorrq_u8(vqtbl1q_u8(c_x4, d0), lane_off))),
+                );
+                o1 = vaddq_f32(
+                    o1,
+                    vreinterpretq_f32_u8(vqtbl1q_u8(lut, vorrq_u8(vqtbl1q_u8(c_x4, d1), lane_off))),
+                );
+                o2 = vaddq_f32(
+                    o2,
+                    vreinterpretq_f32_u8(vqtbl1q_u8(lut, vorrq_u8(vqtbl1q_u8(c_x4, d2), lane_off))),
+                );
+                o3 = vaddq_f32(
+                    o3,
+                    vreinterpretq_f32_u8(vqtbl1q_u8(lut, vorrq_u8(vqtbl1q_u8(c_x4, d3), lane_off))),
+                );
+            }
+
+            vst1q_f32(op, o0);
+            vst1q_f32(op.add(4), o1);
+            vst1q_f32(op.add(8), o2);
+            vst1q_f32(op.add(12), o3);
+        }
     }
 }
 
@@ -2043,7 +4327,7 @@ fn encode_rotated_q4_0_into(
 
     buf[..src.len()].copy_from_slice(src);
     buf[src.len()..].fill(0.0);
-    fwht_normalized_inplace(buf, rot_block_size)?;
+    fwht_normalized_inplace_auto(buf, rot_block_size)?;
 
     let n_blocks = padded_dim / QK_Q4_0;
     for b in 0..n_blocks {
@@ -2078,7 +4362,66 @@ fn decode_rotated_q4_0_padded(
             .expect("exact Q4_0 output chunk");
         dequantize_q4_0_block(blk, chunk);
     }
-    fwht_normalized_inplace(out_padded, rot_block_size)
+    fwht_normalized_inplace_auto(out_padded, rot_block_size)
+}
+
+fn encode_rotated_q2_0_into(
+    src: &[f32],
+    padded_dim: usize,
+    rot_block_size: usize,
+    large_scratch: &mut [f32],
+    dst: &mut [u8],
+) -> Result<()> {
+    let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+    let buf: &mut [f32] = if padded_dim <= STACK_HEAD_SCRATCH_CAP {
+        &mut stack[..padded_dim]
+    } else {
+        ensure!(
+            large_scratch.len() >= padded_dim,
+            "internal RotatedQ2_0 encode scratch ({}) smaller than padded_dim ({padded_dim})",
+            large_scratch.len()
+        );
+        &mut large_scratch[..padded_dim]
+    };
+
+    buf[..src.len()].copy_from_slice(src);
+    buf[src.len()..].fill(0.0);
+    fwht_normalized_inplace_auto(buf, rot_block_size)?;
+
+    let n_blocks = padded_dim / QK_Q2_0;
+    for b in 0..n_blocks {
+        let chunk: &[f32; QK_Q2_0] = buf[b * QK_Q2_0..(b + 1) * QK_Q2_0]
+            .try_into()
+            .expect("exact Q2_0 rotated chunk");
+        let blk = quantize_rotated_q2_0_block(chunk);
+        dst[b * BYTES_Q2_0..(b + 1) * BYTES_Q2_0].copy_from_slice(&blk);
+    }
+    Ok(())
+}
+
+fn decode_rotated_q2_0_padded(
+    packed: &[u8],
+    rot_block_size: usize,
+    out_padded: &mut [f32],
+) -> Result<()> {
+    let n_blocks = packed.len() / BYTES_Q2_0;
+    ensure!(
+        out_padded.len() == n_blocks * QK_Q2_0,
+        "RotatedQ2_0 decode buffer length {} does not match {} blocks ({})",
+        out_padded.len(),
+        n_blocks,
+        n_blocks * QK_Q2_0
+    );
+    for b in 0..n_blocks {
+        let blk: &[u8; BYTES_Q2_0] = packed[b * BYTES_Q2_0..(b + 1) * BYTES_Q2_0]
+            .try_into()
+            .expect("exact Q2_0 block");
+        let chunk: &mut [f32; QK_Q2_0] = (&mut out_padded[b * QK_Q2_0..(b + 1) * QK_Q2_0])
+            .try_into()
+            .expect("exact Q2_0 output chunk");
+        dequantize_rotated_q2_0_block(blk, chunk);
+    }
+    fwht_normalized_inplace_auto(out_padded, rot_block_size)
 }
 
 // ============================================================================
@@ -2363,7 +4706,9 @@ impl KvCache {
 
     /// True FlashAttention-2 streaming online-softmax attention for one query
     /// head on attention `layer_idx` across `valid_range` with `O(1)` working
-    /// memory and `O(1)` FWHT rotations for [`KvPrecision::RotatedQ4_0`].
+    /// memory and `O(1)` FWHT rotations for rotated precisions
+    /// ([`KvPrecision::RotatedQ4_0`], [`KvPrecision::RotatedQ4K2V`],
+    /// [`KvPrecision::RotatedQ2_0`]).
     #[allow(clippy::too_many_arguments)]
     pub fn flash_attention_head(
         &self,
@@ -2386,6 +4731,33 @@ impl KvCache {
             out_head,
             scratch,
             isa,
+        )
+    }
+
+    /// Head-parallel GQA FlashAttention-2 across all `n_q_heads` query heads
+    /// on attention `layer_idx` across `valid_range`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_heads(
+        &self,
+        layer_idx: usize,
+        valid_range: Range<usize>,
+        n_q_heads: usize,
+        q_heads: &[f32],
+        scale: f32,
+        attn_logit_softcap: Option<f32>,
+        out_heads: &mut [f32],
+        isa: CpuIsa,
+        num_threads: usize,
+    ) -> Result<()> {
+        self.attention_layer(layer_idx)?.flash_attention_heads(
+            valid_range,
+            n_q_heads,
+            q_heads,
+            scale,
+            attn_logit_softcap,
+            out_heads,
+            isa,
+            num_threads,
         )
     }
 
@@ -3014,6 +5386,14 @@ pub struct KvCacheBudgetPlan {
     /// Exact worst-case KV bytes at `requested_context` in
     /// [`KvPrecision::RotatedQ4_0`].
     pub rotated_q4_0_kv_bytes: u64,
+    /// Exact worst-case KV bytes at `requested_context` in
+    /// [`KvPrecision::RotatedQ4K2V`].
+    #[serde(default)]
+    pub rotated_q4k2v_kv_bytes: u64,
+    /// Exact worst-case KV bytes at `requested_context` in
+    /// [`KvPrecision::RotatedQ2_0`].
+    #[serde(default)]
+    pub rotated_q2_0_kv_bytes: u64,
     /// Exact worst-case KV bytes at `(recommended_precision, effective_context)`.
     pub planned_kv_bytes: u64,
     /// Human-readable explanation of the selected precision and any context
@@ -3050,8 +5430,13 @@ pub fn measure_recurrent_state_bytes(layer_specs: &[KvLayerSpec]) -> u64 {
 /// 1. [`KvPrecision::F16`] if `weights + recurrent + f16_kv <= usable_ram`.
 /// 2. [`KvPrecision::Q8_0`] if `weights + recurrent + q8_0_kv <= usable_ram`.
 /// 3. [`KvPrecision::RotatedQ4_0`] if `weights + recurrent + q4_rot_kv <= usable_ram`.
-/// 4. Otherwise selects [`KvPrecision::RotatedQ4_0`] and solves for the largest
-///    safe `effective_context <= requested_ctx` that fits without OOM.
+/// 4. [`KvPrecision::RotatedQ4K2V`] if `weights + recurrent + q4k2v_kv <= usable_ram`
+///    (preserves full `requested_ctx` with 4-bit key fidelity and 2-bit values).
+/// 5. [`KvPrecision::RotatedQ2_0`] if `weights + recurrent + q2_rot_kv <= usable_ram`
+///    (preserves ultra-long `requested_ctx` on tight 4 GB mobile budgets).
+/// 6. Otherwise solves for the largest safe `effective_context <= requested_ctx`
+///    that fits without OOM (preferring `RotatedQ4_0` when at least one page
+///    fits, stepping down to `RotatedQ4K2V` / `RotatedQ2_0` on extreme budgets).
 pub fn recommend_kv_precision(
     available_ram_mb: u64,
     weight_bytes: u64,
@@ -3074,6 +5459,10 @@ pub fn recommend_kv_precision(
     let q8_0_kv_bytes = measure_kv_bytes(layer_specs, KvPrecision::Q8_0, requested_ctx);
     let rotated_q4_0_kv_bytes =
         measure_kv_bytes(layer_specs, KvPrecision::RotatedQ4_0, requested_ctx);
+    let rotated_q4k2v_kv_bytes =
+        measure_kv_bytes(layer_specs, KvPrecision::RotatedQ4K2V, requested_ctx);
+    let rotated_q2_0_kv_bytes =
+        measure_kv_bytes(layer_specs, KvPrecision::RotatedQ2_0, requested_ctx);
 
     let fits_precision = |kv_bytes: u64| -> bool {
         recurrent_state_bytes.saturating_add(kv_bytes) <= kv_budget_bytes
@@ -3095,6 +5484,8 @@ pub fn recommend_kv_precision(
             f16_kv_bytes,
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
+            rotated_q4k2v_kv_bytes,
+            rotated_q2_0_kv_bytes,
             planned_kv_bytes: f16_kv_bytes,
             reason: format!(
                 "F16 KV ({} MiB) + recurrent ({} MiB) fits comfortably within {} MiB KV budget at ctx={requested_ctx}",
@@ -3120,6 +5511,8 @@ pub fn recommend_kv_precision(
             f16_kv_bytes,
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
+            rotated_q4k2v_kv_bytes,
+            rotated_q2_0_kv_bytes,
             planned_kv_bytes: q8_0_kv_bytes,
             reason: format!(
                 "Selected Q8_0 KV ({} MiB vs {} MiB F16) to fit within {} MiB KV budget at ctx={requested_ctx}",
@@ -3145,6 +5538,8 @@ pub fn recommend_kv_precision(
             f16_kv_bytes,
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
+            rotated_q4k2v_kv_bytes,
+            rotated_q2_0_kv_bytes,
             planned_kv_bytes: rotated_q4_0_kv_bytes,
             reason: format!(
                 "Selected RotatedQ4_0 KV ({} MiB vs {} MiB Q8_0 / {} MiB F16) to preserve full ctx={requested_ctx} on constrained RAM",
@@ -3155,7 +5550,61 @@ pub fn recommend_kv_precision(
         };
     }
 
-    // Even RotatedQ4_0 at requested_ctx exceeds usable RAM. Check if weights +
+    if fits_precision(rotated_q4k2v_kv_bytes) {
+        return KvCacheBudgetPlan {
+            recommended_precision: KvPrecision::RotatedQ4K2V,
+            requested_context: requested_ctx,
+            effective_context: requested_ctx,
+            context_capped: false,
+            fits_in_ram: true,
+            available_ram_bytes,
+            os_headroom_bytes,
+            weight_bytes,
+            recurrent_state_bytes,
+            kv_budget_bytes,
+            f16_kv_bytes,
+            q8_0_kv_bytes,
+            rotated_q4_0_kv_bytes,
+            rotated_q4k2v_kv_bytes,
+            rotated_q2_0_kv_bytes,
+            planned_kv_bytes: rotated_q4k2v_kv_bytes,
+            reason: format!(
+                "Selected RotatedQ4K2V KV ({} MiB vs {} MiB RotatedQ4_0 / {} MiB F16) to preserve full ctx={requested_ctx} with 4-bit key fidelity",
+                bytes_to_mib_ceil(rotated_q4k2v_kv_bytes),
+                bytes_to_mib_ceil(rotated_q4_0_kv_bytes),
+                bytes_to_mib_ceil(f16_kv_bytes),
+            ),
+        };
+    }
+
+    if fits_precision(rotated_q2_0_kv_bytes) {
+        return KvCacheBudgetPlan {
+            recommended_precision: KvPrecision::RotatedQ2_0,
+            requested_context: requested_ctx,
+            effective_context: requested_ctx,
+            context_capped: false,
+            fits_in_ram: true,
+            available_ram_bytes,
+            os_headroom_bytes,
+            weight_bytes,
+            recurrent_state_bytes,
+            kv_budget_bytes,
+            f16_kv_bytes,
+            q8_0_kv_bytes,
+            rotated_q4_0_kv_bytes,
+            rotated_q4k2v_kv_bytes,
+            rotated_q2_0_kv_bytes,
+            planned_kv_bytes: rotated_q2_0_kv_bytes,
+            reason: format!(
+                "Selected RotatedQ2_0 TurboQuant KV ({} MiB vs {} MiB RotatedQ4_0 / {} MiB F16) to preserve ultra-long ctx={requested_ctx} on constrained RAM",
+                bytes_to_mib_ceil(rotated_q2_0_kv_bytes),
+                bytes_to_mib_ceil(rotated_q4_0_kv_bytes),
+                bytes_to_mib_ceil(f16_kv_bytes),
+            ),
+        };
+    }
+
+    // Even RotatedQ2_0 at requested_ctx exceeds usable RAM. Check if weights +
     // fixed recurrent states fit at all before solving for max safe context.
     if weight_bytes > usable_ram_bytes || recurrent_state_bytes > kv_budget_bytes {
         return KvCacheBudgetPlan {
@@ -3172,6 +5621,8 @@ pub fn recommend_kv_precision(
             f16_kv_bytes,
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
+            rotated_q4k2v_kv_bytes,
+            rotated_q2_0_kv_bytes,
             planned_kv_bytes: 0,
             reason: format!(
                 "Model weights ({} MiB) + fixed recurrent states ({} MiB) exceed usable RAM ({} MiB after {} MiB OS headroom)",
@@ -3184,30 +5635,52 @@ pub fn recommend_kv_precision(
     }
 
     // Binary search for the largest context length in 0..=requested_ctx where
-    // RotatedQ4_0 KV + fixed recurrent state fits inside kv_budget_bytes.
+    // KV + fixed recurrent state fits inside kv_budget_bytes. Prefer
+    // RotatedQ4_0 when at least one page fits; step down to RotatedQ4K2V /
+    // RotatedQ2_0 when memory is too tight for even a single RotatedQ4_0 page.
     let kv_only_budget = kv_budget_bytes.saturating_sub(recurrent_state_bytes);
-    let mut lo = 0usize;
-    let mut hi = requested_ctx;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let bytes = measure_kv_bytes(layer_specs, KvPrecision::RotatedQ4_0, mid);
-        if bytes <= kv_only_budget {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    let max_ctx_for = |prec: KvPrecision| -> usize {
+        let mut lo = 0usize;
+        let mut hi = requested_ctx;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let bytes = measure_kv_bytes(layer_specs, prec, mid);
+            if bytes <= kv_only_budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
         }
-    }
-    let effective_context = if lo >= DEFAULT_KV_PAGE_TOKENS && lo < requested_ctx {
-        (lo / DEFAULT_KV_PAGE_TOKENS) * DEFAULT_KV_PAGE_TOKENS
-    } else {
-        lo
+        if lo >= DEFAULT_KV_PAGE_TOKENS && lo < requested_ctx {
+            (lo / DEFAULT_KV_PAGE_TOKENS) * DEFAULT_KV_PAGE_TOKENS
+        } else {
+            lo
+        }
     };
-    let planned_kv_bytes =
-        measure_kv_bytes(layer_specs, KvPrecision::RotatedQ4_0, effective_context);
+
+    let (capped_precision, effective_context) = {
+        let q4_ctx = max_ctx_for(KvPrecision::RotatedQ4_0);
+        if q4_ctx >= DEFAULT_KV_PAGE_TOKENS || q4_ctx == requested_ctx {
+            (KvPrecision::RotatedQ4_0, q4_ctx)
+        } else {
+            let q4k2v_ctx = max_ctx_for(KvPrecision::RotatedQ4K2V);
+            if q4k2v_ctx >= DEFAULT_KV_PAGE_TOKENS {
+                (KvPrecision::RotatedQ4K2V, q4k2v_ctx)
+            } else {
+                let q2_ctx = max_ctx_for(KvPrecision::RotatedQ2_0);
+                if q2_ctx > q4_ctx {
+                    (KvPrecision::RotatedQ2_0, q2_ctx)
+                } else {
+                    (KvPrecision::RotatedQ4_0, q4_ctx)
+                }
+            }
+        }
+    };
+    let planned_kv_bytes = measure_kv_bytes(layer_specs, capped_precision, effective_context);
     let fits_in_ram = effective_context > 0 || requested_ctx == 0;
 
     KvCacheBudgetPlan {
-        recommended_precision: KvPrecision::RotatedQ4_0,
+        recommended_precision: capped_precision,
         requested_context: requested_ctx,
         effective_context,
         context_capped: effective_context < requested_ctx,
@@ -3220,9 +5693,11 @@ pub fn recommend_kv_precision(
         f16_kv_bytes,
         q8_0_kv_bytes,
         rotated_q4_0_kv_bytes,
+        rotated_q4k2v_kv_bytes,
+        rotated_q2_0_kv_bytes,
         planned_kv_bytes,
         reason: format!(
-            "Capped context from {requested_ctx} to {effective_context} with RotatedQ4_0 KV ({} MiB) to stay within {} MiB KV budget without OOM",
+            "Capped context from {requested_ctx} to {effective_context} with {capped_precision} KV ({} MiB) to stay within {} MiB KV budget without OOM",
             bytes_to_mib_ceil(planned_kv_bytes),
             bytes_to_mib_ceil(kv_budget_bytes),
         ),
@@ -3240,14 +5715,16 @@ fn bytes_to_mib_ceil(bytes: u64) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoKvSelection {
     /// Selected KV storage precision (`Q8_0` when RAM is ample, `RotatedQ4_0`
-    /// under tight RAM or demand-paged mmap streaming).
+    /// under tight RAM or demand-paged mmap streaming, stepping down to
+    /// `RotatedQ4K2V` / `RotatedQ2_0` on ultra-long contexts or tight 4 GB
+    /// mobile budgets).
     pub precision: KvPrecision,
     /// Effective context limit (`<= requested_ctx`), safely capped to prevent
     /// OOM.
     pub effective_context: usize,
     /// `true` when total model weight bytes exceeded immediately available host
     /// RAM and the engine fell back to read-only OS demand-paged `mmap`
-    /// streaming with `RotatedQ4_0` KV compression.
+    /// streaming with rotated KV compression.
     pub mmap_streaming_fallback: bool,
     /// Human-readable rationale for the chosen precision and context bound.
     pub reason: String,
@@ -3290,6 +5767,8 @@ pub fn resolve_auto_kv_plan(
         let precision = match plan.recommended_precision {
             KvPrecision::F16 | KvPrecision::Q8_0 | KvPrecision::F32 => KvPrecision::Q8_0,
             KvPrecision::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
         };
         return Ok(AutoKvSelection {
             precision,
@@ -3307,7 +5786,7 @@ pub fn resolve_auto_kv_plan(
     }
 
     // Weights are read-only OS-mapped (demand-paged via Unix mmap or Windows
-    // MapViewOfFile). Budget dirty memory (fixed recurrent state + RotatedQ4_0
+    // MapViewOfFile). Budget dirty memory (fixed recurrent state + rotated
     // KV pages) inside half of available RAM so the OS retains page-cache
     // headroom for weight streaming.
     let dirty_budget_mb = available_ram_mb / 2;
@@ -3318,16 +5797,22 @@ pub fn resolve_auto_kv_plan(
     let streaming_plan = recommend_kv_precision(dirty_budget_mb, 0, layer_specs, requested_ctx);
     ensure!(
         streaming_plan.fits_in_ram && (streaming_plan.effective_context > 0 || requested_ctx == 0),
-        "insufficient RAM even for demand-paged mmap streaming + RotatedQ4_0 KV: {}",
+        "insufficient RAM even for demand-paged mmap streaming + rotated KV: {}",
         streaming_plan.reason
     );
 
+    let precision = match streaming_plan.recommended_precision {
+        KvPrecision::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
+        KvPrecision::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+        _ => KvPrecision::RotatedQ4_0,
+    };
+
     Ok(AutoKvSelection {
-        precision: KvPrecision::RotatedQ4_0,
+        precision,
         effective_context: streaming_plan.effective_context,
         mmap_streaming_fallback: true,
         reason: format!(
-            "Weights ({} MiB) exceed immediately free RAM ({available_ram_mb} MiB); using read-only mmap demand paging + RotatedQ4_0 KV at ctx={} (dirty budget {dirty_budget_mb} MiB)",
+            "Weights ({} MiB) exceed immediately free RAM ({available_ram_mb} MiB); using read-only mmap demand paging + {precision} KV at ctx={} (dirty budget {dirty_budget_mb} MiB)",
             bytes_to_mib_ceil(weight_bytes),
             streaming_plan.effective_context,
         ),
@@ -4886,5 +7371,140 @@ mod tests {
             resolve_auto_kv_plan(0, 1024 * 1024, true, &specs, 512).is_err(),
             "measured 0 MiB must never invent a 1 MiB dirty budget"
         );
+    }
+
+    #[test]
+    #[ignore = "Release-mode KV compression + cosine fidelity + NEON sdot FlashAttention benchmark"]
+    fn bench_kv_compression_and_flash_attention_matrix() {
+        let head_dim = 64usize; // LFM3-1.7B head_dim
+        let n_kv_heads = 8usize;
+        let isa = detect_cpu_isa();
+        let precisions = [
+            KvPrecision::F16,
+            KvPrecision::Q8_0,
+            KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0,
+        ];
+
+        for &seq_len in &[512usize, 2048, 4096] {
+            // Deterministic LFM3-like Q, K, V vectors with slight outlier channels
+            let specs = vec![KvLayerSpec::full_attention(0, n_kv_heads, head_dim)];
+            let mut ref_cache =
+                KvCache::new(specs.clone(), seq_len + 16, KvPrecision::F32).unwrap();
+            let q_head: Vec<f32> = (0..head_dim)
+                .map(|j| ((j as f32 * 0.31).sin() + if j == 3 { 2.4 } else { 0.0 }) * 0.6)
+                .collect();
+            let mut ks = Vec::with_capacity(seq_len);
+            let mut vs = Vec::with_capacity(seq_len);
+            for t in 0..seq_len {
+                let k: Vec<f32> = (0..n_kv_heads * head_dim)
+                    .map(|j| {
+                        let base = ((t as f32 * 0.13 + j as f32 * 0.29).cos()) * 0.7;
+                        if j % head_dim == 7 {
+                            base * 4.5
+                        } else {
+                            base
+                        }
+                    })
+                    .collect();
+                let v: Vec<f32> = (0..n_kv_heads * head_dim)
+                    .map(|j| ((t as f32 * 0.17 - j as f32 * 0.23).sin()) * 0.8)
+                    .collect();
+                ref_cache.append_kv(0, t, &k, &v).unwrap();
+                ks.push(k);
+                vs.push(v);
+            }
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let mut ref_scratch = vec![0.0f32; ref_cache.required_scratch_len()];
+            let mut ref_out = vec![0.0f32; head_dim];
+            ref_cache
+                .attention_layer(0)
+                .unwrap()
+                .flash_attention_head(
+                    0..seq_len,
+                    0,
+                    &q_head,
+                    scale,
+                    None,
+                    &mut ref_out,
+                    &mut ref_scratch,
+                    isa,
+                )
+                .unwrap();
+
+            eprintln!(
+                "=== KV BENCH seq_len={seq_len} head_dim={head_dim} n_kv_heads={n_kv_heads} isa={} ===",
+                isa.label()
+            );
+            for prec in precisions {
+                let mut cache = KvCache::new(specs.clone(), seq_len + 16, prec).unwrap();
+                for t in 0..seq_len {
+                    cache.append_kv(0, t, &ks[t], &vs[t]).unwrap();
+                }
+                let layer = cache.attention_layer(0).unwrap();
+                let mut scratch = vec![0.0f32; cache.required_scratch_len()];
+                let mut out = vec![0.0f32; head_dim];
+                // Warmup + cosine parity vs F32
+                layer
+                    .flash_attention_head(
+                        0..seq_len,
+                        0,
+                        &q_head,
+                        scale,
+                        None,
+                        &mut out,
+                        &mut scratch,
+                        isa,
+                    )
+                    .unwrap();
+                let dot: f64 = out
+                    .iter()
+                    .zip(ref_out.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum();
+                let n1: f64 = out
+                    .iter()
+                    .map(|&a| (a as f64) * (a as f64))
+                    .sum::<f64>()
+                    .sqrt();
+                let n2: f64 = ref_out
+                    .iter()
+                    .map(|&b| (b as f64) * (b as f64))
+                    .sum::<f64>()
+                    .sqrt();
+                let cosine = dot / (n1 * n2).max(1e-12);
+
+                let iters = 64usize;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    layer
+                        .flash_attention_head(
+                            0..seq_len,
+                            0,
+                            &q_head,
+                            scale,
+                            None,
+                            &mut out,
+                            &mut scratch,
+                            isa,
+                        )
+                        .unwrap();
+                }
+                let us_per_head = t0.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+                let stats = cache.stats();
+                let ratio_vs_f16 =
+                    (stats.logical_f32_bytes as f64 / 2.0) / stats.allocated_bytes.max(1) as f64;
+                eprintln!(
+                    "  {:14} | alloc={:9} B | ratio_vs_f16={:5.2}x | ratio_vs_f32={:5.2}x | cosine_vs_f32={:.5} | flash_attn={:7.1} us/head",
+                    format!("{prec}"),
+                    stats.allocated_bytes,
+                    ratio_vs_f16,
+                    stats.compression_ratio,
+                    cosine,
+                    us_per_head,
+                );
+            }
+        }
     }
 }

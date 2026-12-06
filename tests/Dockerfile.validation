@@ -28,11 +28,14 @@ WORKDIR /app
 
 # Copy manifests and the package build script first for dependency caching
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates/selfware-mobile/Cargo.toml ./crates/selfware-mobile/Cargo.toml
 
 # Create dummy source tree so cargo can resolve and cache deps
-RUN mkdir -p src/bin system_tests experiments/context_select experiments/tool_verify benches tests/unit tests/integration && \
+RUN mkdir -p src/bin crates/selfware-mobile/src system_tests experiments/context_select experiments/tool_verify benches tests/unit tests/integration && \
     echo "fn main() {}" > src/main.rs && \
     echo "// dummy lib" > src/lib.rs && \
+    echo "fn main() {}" > crates/selfware-mobile/build.rs && \
+    echo "// dummy mobile lib" > crates/selfware-mobile/src/lib.rs && \
     echo "fn main() {}" > src/bin/vlm_gen_fixtures.rs && \
     echo "fn main() {}" > src/bin/vlm_bench_run.rs && \
     echo "fn main() {}" > system_tests/computer_control_test.rs && \
@@ -48,10 +51,11 @@ RUN mkdir -p src/bin system_tests experiments/context_select experiments/tool_ve
     echo "" > tests/integration/mod.rs
 
 # Build deps only (layer cache)
-RUN cargo build --release && rm -rf src benches tests system_tests experiments
+RUN cargo build --release && rm -rf src benches tests system_tests experiments crates
 
 # Copy real source
 COPY src ./src
+COPY crates ./crates
 # Compile-time includes used by page_controller and project templates.
 COPY scripts ./scripts
 COPY tests ./tests

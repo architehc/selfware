@@ -1616,7 +1616,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn gpu_compute_executor_metal_copied_matvec_and_batch_match_cpu() {
         use super::super::k_quants::{matvec_parallel, vec_dot_row_f32};
@@ -1748,7 +1748,7 @@ mod tests {
         assert_eq!(batch_b, gpu_b);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn gpu_compute_executor_metal_zero_copy_mmap_gguf() {
         use super::super::gguf_loader::GgufModelFile;
