@@ -945,8 +945,8 @@ fn test_safe_detect_specs_returns_option() {
     let result = safe_detect_specs();
     if let Some(specs) = &result {
         // Basic sanity checks
-        assert!(specs.total_cpu_cores > 0, "should have at least 1 CPU core");
-        assert!(specs.total_ram_gb > 0.0, "should have positive RAM");
+        assert!(specs.cpu_cores > 0, "should have at least 1 CPU core");
+        assert!(specs.ram_total_mb > 0, "should have positive RAM");
     }
     // None is also acceptable in restricted environments
 }

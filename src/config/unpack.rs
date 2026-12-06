@@ -1,4 +1,4 @@
-//! Unpack — zero-touch local LLM auto-calibration via llmfit.
+//! Unpack — zero-touch local LLM auto-calibration via native hardware probing.
 //!
 //! When selfware starts without a valid config or reachable endpoint,
 //! `auto_calibrate()` does everything possible to get the user running:
@@ -7,19 +7,14 @@
 //!   3. If a backend is running but empty, auto-pull a hardware-matched model
 //!   4. Detect capabilities (context length, tool calling, multimodal, template)
 //!   5. Generate and optionally persist a matching Config
-//!   6. Fall back to llmfit hardware recommendations with actionable next steps
+//!   6. Fall back to measured hardware recommendations with actionable next steps
 
 use anyhow::Result;
 use colored::Colorize;
-use llmfit_core::{
-    fit::{rank_models_by_fit, FitLevel, ModelFit},
-    hardware::SystemSpecs,
-    models::{Capability, ModelDatabase, UseCase},
-    providers::{LmStudioProvider, ModelProvider, OllamaProvider},
-};
 use tracing::warn;
 
 use crate::config::{auto_config::AutoConfigurator, default_denied_paths_toml, Config};
+use crate::engine::hardware_probe::{probe_hardware, HardwareProfile};
 
 /// Information about a discovered local model endpoint.
 #[derive(Debug, Clone)]
@@ -51,18 +46,11 @@ pub async fn scan_local_endpoints() -> Vec<DiscoveredEndpoint> {
 }
 
 async fn probe_lmstudio() -> Option<DiscoveredEndpoint> {
-    let provider = LmStudioProvider::new();
-    let (available, models, _count) = provider.detect_with_installed();
-    if !available || models.is_empty() {
-        return None;
-    }
-
     let endpoint = "http://127.0.0.1:1234/v1".to_string();
-    let model = models.iter().next().cloned()?;
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(3))
         .build()
         .ok()?;
 
@@ -80,17 +68,13 @@ async fn probe_lmstudio() -> Option<DiscoveredEndpoint> {
         return None;
     }
 
-    let model_info = body
-        .get("data")
-        .and_then(|d| d.as_array())
-        .and_then(|arr| {
-            arr.iter().find(|m| {
-                m.get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_lowercase() == model)
-                    .unwrap_or(false)
-            })
-        })?;
+    let model_info = body.get("data")?.as_array()?.first()?;
+    let model = model_info
+        .get("id")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
 
     let context_length = model_info
         .get("max_model_len")
@@ -110,15 +94,51 @@ async fn probe_lmstudio() -> Option<DiscoveredEndpoint> {
     })
 }
 
+async fn is_ollama_api_reachable() -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await else {
+        return false;
+    };
+    resp.status().is_success()
+}
+
 async fn probe_ollama() -> Option<DiscoveredEndpoint> {
-    let mut provider = OllamaProvider::new();
-    let (available, models, _count) = provider.detect_with_installed();
-    if !available || models.is_empty() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .ok()?;
+
+    let body = client
+        .get("http://127.0.0.1:11434/api/tags")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    if crate::boot::model::is_stub_json_value(&body) {
         return None;
     }
 
+    let first = body.get("models")?.as_array()?.first()?;
+    let model = first
+        .get("name")
+        .or_else(|| first.get("model"))?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
     let endpoint = "http://localhost:11434/v1".to_string();
-    let model = models.iter().next().cloned()?;
     let context_length = infer_context_length(&model) as usize;
     let multimodal = is_multimodal_by_name(&model);
 
@@ -326,8 +346,7 @@ async fn try_start_ollama() -> bool {
     // Wait up to 10s for Ollama to come online
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let provider = OllamaProvider::new();
-        if provider.is_available() {
+        if is_ollama_api_reachable().await {
             println!("  {} Ollama is now online!", "✓".green());
             return true;
         }
@@ -362,37 +381,49 @@ async fn ollama_pull(model: &str) -> Result<bool> {
     }
 }
 
-/// Safely detect system specs, catching any panics from sysinfo/hardware probes.
-fn safe_detect_specs() -> Option<SystemSpecs> {
+/// Safely detect system specs via native hardware probe, catching any panics.
+fn safe_detect_specs() -> Option<HardwareProfile> {
     use std::panic::AssertUnwindSafe;
-    match std::panic::catch_unwind(AssertUnwindSafe(SystemSpecs::detect)) {
+    match std::panic::catch_unwind(AssertUnwindSafe(probe_hardware)) {
         Ok(specs) => Some(specs),
         Err(_) => {
-            warn!("SystemSpecs::detect() panicked — hardware detection unavailable");
+            warn!("probe_hardware() panicked — hardware detection unavailable");
             None
         }
     }
 }
 
-/// Pick a good default model for Ollama based on hardware.
+/// Pick a good default model for Ollama based on measured hardware.
 fn pick_ollama_model_for_hardware() -> &'static str {
-    let Some(specs) = safe_detect_specs() else {
+    let Some(hw) = safe_detect_specs() else {
         return "qwen3.5:7b";
     };
 
-    if specs.has_gpu {
-        if specs.gpu_vram_gb.unwrap_or(0.0) >= 24.0 {
-            "qwen3.5:32b"
-        } else if specs.gpu_vram_gb.unwrap_or(0.0) >= 12.0 {
-            "qwen3.5:14b"
-        } else if specs.gpu_vram_gb.unwrap_or(0.0) >= 8.0 {
-            "qwen3.5:7b"
-        } else {
-            "qwen3.5:4b"
-        }
-    } else if specs.total_ram_gb >= 24.0 {
+    let discrete_vram_mb = hw
+        .gpus
+        .iter()
+        .filter(|g| !g.unified_memory)
+        .map(|g| {
+            if g.vram_free_measured {
+                g.vram_free_mb
+            } else {
+                g.vram_total_mb
+            }
+        })
+        .max()
+        .unwrap_or(0);
+
+    if discrete_vram_mb >= 24 * 1024 {
+        "qwen3.5:32b"
+    } else if discrete_vram_mb >= 12 * 1024 {
         "qwen3.5:14b"
-    } else if specs.total_ram_gb >= 16.0 {
+    } else if discrete_vram_mb >= 8 * 1024 {
+        "qwen3.5:7b"
+    } else if discrete_vram_mb > 0 {
+        "qwen3.5:4b"
+    } else if hw.ram_total_mb >= 24 * 1024 {
+        "qwen3.5:14b"
+    } else if hw.ram_total_mb >= 16 * 1024 {
         "qwen3.5:7b"
     } else {
         "qwen3.5:4b"
@@ -482,13 +513,10 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
     }
 
     // ── Step 3: if Ollama is running but empty, auto-pull a model ───────────
-    if !scan_only && endpoints.is_empty() {
-        let provider = OllamaProvider::new();
-        if provider.is_available() {
-            let model = pick_ollama_model_for_hardware();
-            if ollama_pull(model).await.unwrap_or(false) {
-                endpoints = scan_local_endpoints().await;
-            }
+    if !scan_only && endpoints.is_empty() && is_ollama_api_reachable().await {
+        let model = pick_ollama_model_for_hardware();
+        if ollama_pull(model).await.unwrap_or(false) {
+            endpoints = scan_local_endpoints().await;
         }
     }
 
@@ -672,10 +700,10 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
         return Ok(true);
     }
 
-    // ── Step 5: nothing is running — llmfit hardware analysis ───────────────
+    // ── Step 5: nothing is running — native measured hardware analysis ──────
     warn!("No local LLM server found during auto-calibration");
 
-    let specs = match safe_detect_specs() {
+    let hw = match safe_detect_specs() {
         Some(s) => s,
         None => {
             println!(
@@ -689,64 +717,116 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
         "  {} No local server found. Analysing your hardware...",
         "!".yellow()
     );
+    let primary_gpu = hw.gpus.first();
+    let vram_str = primary_gpu
+        .map(|g| format!("{:.1}", g.vram_total_mb as f64 / 1024.0))
+        .unwrap_or_else(|| "N/A".to_string());
     println!(
         "     CPU: {} | RAM: {:.1} GB | GPU: {} | VRAM: {} GB",
-        specs.cpu_name.dimmed(),
-        specs.total_ram_gb,
-        specs.gpu_name.as_deref().unwrap_or("none").dimmed(),
-        specs
-            .gpu_vram_gb
-            .map(|v| format!("{:.1}", v))
-            .unwrap_or_else(|| "N/A".to_string())
+        hw.cpu_brand.dimmed(),
+        hw.ram_total_mb as f64 / 1024.0,
+        primary_gpu
+            .map(|g| g.name.as_str())
+            .unwrap_or("none")
+            .dimmed(),
+        vram_str
     );
 
-    let db = ModelDatabase::new();
-    let fits: Vec<ModelFit> = db
-        .get_all_models()
-        .iter()
-        .map(|m| ModelFit::analyze(m, &specs))
-        .collect();
+    struct RecommendedCodingModel {
+        name: &'static str,
+        context_length: usize,
+        quantization: &'static str,
+        required_mb: u64,
+        vision: bool,
+    }
 
-    let ranked = rank_models_by_fit(fits);
-    let coding_models: Vec<&ModelFit> = ranked
-        .iter()
-        .filter(|f| {
-            f.fit_level != FitLevel::TooTight
-                && (f.use_case == UseCase::Coding || f.use_case == UseCase::General)
-        })
-        .take(5)
-        .collect();
+    const CODING_CANDIDATES: &[RecommendedCodingModel] = &[
+        RecommendedCodingModel {
+            name: "qwen3.5:32b",
+            context_length: 131072,
+            quantization: "Q4_K_M",
+            required_mb: 22 * 1024,
+            vision: true,
+        },
+        RecommendedCodingModel {
+            name: "qwen3-coder:30b",
+            context_length: 131072,
+            quantization: "Q4_K_M",
+            required_mb: 19 * 1024,
+            vision: false,
+        },
+        RecommendedCodingModel {
+            name: "qwen3.5:14b",
+            context_length: 131072,
+            quantization: "Q4_K_M",
+            required_mb: 10 * 1024,
+            vision: true,
+        },
+        RecommendedCodingModel {
+            name: "qwen3.5:7b",
+            context_length: 131072,
+            quantization: "Q4_K_M",
+            required_mb: 5_632,
+            vision: true,
+        },
+        RecommendedCodingModel {
+            name: "qwen3.5:4b",
+            context_length: 32768,
+            quantization: "Q4_K_M",
+            required_mb: 3_200,
+            vision: false,
+        },
+        RecommendedCodingModel {
+            name: "qwen2.5-coder:1.5b",
+            context_length: 32768,
+            quantization: "Q4_K_M",
+            required_mb: 1_400,
+            vision: false,
+        },
+    ];
 
-    if !coding_models.is_empty() {
+    let budget_mb = hw.effective_accelerator_memory_mb();
+    let coding_models: Vec<(&RecommendedCodingModel, f64)> = if budget_mb > 0 {
+        CODING_CANDIDATES
+            .iter()
+            .filter(|m| m.required_mb <= budget_mb)
+            .take(5)
+            .map(|m| {
+                let util_pct = ((m.required_mb as f64 / budget_mb as f64) * 100.0).min(100.0);
+                (m, util_pct)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if let Some((top, _)) = coding_models.first().copied() {
         println!(
             "\n  {} Top recommended models for your hardware:\n",
             "★".yellow()
         );
-        for (i, fit) in coding_models.iter().enumerate() {
-            let caps = Capability::infer(&fit.model);
-            let vision = if caps.contains(&Capability::Vision) {
+        for (i, (m, util_pct)) in coding_models.iter().enumerate() {
+            let modality = if m.vision {
                 "vision".green()
             } else {
                 "text".dimmed()
             };
             println!(
-                "     {}. {} — {} tokens | {} | {:.0}% fit | {:.1} tok/s",
+                "     {}. {} — {} tokens | {} | {:.0}% memory fit",
                 i + 1,
-                fit.model.name.bright_white(),
-                fit.model.context_length.to_string().dimmed(),
-                vision,
-                fit.utilization_pct,
-                fit.estimated_tps
+                m.name.bright_white(),
+                m.context_length.to_string().dimmed(),
+                modality,
+                util_pct
             );
         }
 
-        let top = coding_models.first().unwrap();
-        config.model = top.model.name.clone();
+        config.model = top.name.to_string();
         config
             .sources
             .set("model", super::provenance::ConfigSource::AutoConfig);
         if !provenance_is_user_set(config, "context_length") {
-            config.context_length = top.model.context_length as usize;
+            config.context_length = top.context_length;
             config.sources.set(
                 "context_length",
                 super::provenance::ConfigSource::AutoConfig,
@@ -777,9 +857,8 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
                 .set("endpoint", super::provenance::ConfigSource::AutoConfig);
         }
 
-        let caps = Capability::infer(&top.model);
         let mut modalities = vec!["text".to_string()];
-        if caps.contains(&Capability::Vision) {
+        if top.vision {
             modalities.push("vision".to_string());
         }
 
@@ -788,15 +867,15 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
             profile.model = config.model.clone();
             profile.max_tokens = config.max_tokens;
             profile.context_length = config.context_length;
-            profile.modalities = modalities.clone();
+            profile.modalities = modalities;
         }
 
         println!(
             "\n  {} Best pick: {} (context: {}, quant: {})",
             "→".cyan(),
-            top.model.name.bright_white().bold(),
-            top.model.context_length,
-            top.model.quantization.dimmed()
+            top.name.bright_white().bold(),
+            top.context_length,
+            top.quantization.dimmed()
         );
     }
 
@@ -845,9 +924,9 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
     }
 
     println!(
-        "     {} For more options, run: {}\n",
+        "     {} For local GGUF fit & hardware diagnostics, run: {}\n",
         "●".yellow(),
-        "llmfit recommend --use-case coding".bright_white()
+        "selfware models fit".bright_white()
     );
 
     Ok(true)

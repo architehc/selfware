@@ -17,7 +17,6 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use xcap::image;
 
 use super::Tool;
 
@@ -422,34 +421,41 @@ impl Tool for ScreenCapture {
     }
 }
 
-/// Capture the primary monitor, with OS CLI fallbacks if `xcap` fails.
+/// Capture the primary monitor, with OS CLI fallbacks if `xcap` fails or is disabled.
 fn capture_screen() -> Result<image::RgbaImage> {
-    let xcap_attempt = (|| -> Result<image::RgbaImage> {
-        let monitors = xcap::Monitor::all().context("Failed to enumerate monitors")?;
-        let monitor = monitors
-            .into_iter()
-            .find(|m| m.is_primary())
-            .or_else(|| xcap::Monitor::all().ok().and_then(|m| m.into_iter().next()))
-            .context("No monitors found")?;
-        let img = monitor
-            .capture_image()
-            .context("Failed to capture screen image")?;
-        validate_captured_image_dimensions(img.width(), img.height())?;
-        Ok(img)
-    })();
-    match xcap_attempt {
-        Ok(img) => Ok(img),
-        Err(xcap_err) => capture_screen_cli_fallback().map_err(|fallback_err| {
-            anyhow::anyhow!(
-                "Failed to capture screen via xcap ({xcap_err}) and OS CLI fallback ({fallback_err})"
-            )
-        }),
+    #[cfg(feature = "screen-capture")]
+    {
+        let xcap_attempt = (|| -> Result<image::RgbaImage> {
+            let monitors = xcap::Monitor::all().context("Failed to enumerate monitors")?;
+            let monitor = monitors
+                .into_iter()
+                .find(|m| m.is_primary())
+                .or_else(|| xcap::Monitor::all().ok().and_then(|m| m.into_iter().next()))
+                .context("No monitors found")?;
+            let img = monitor
+                .capture_image()
+                .context("Failed to capture screen image")?;
+            validate_captured_image_dimensions(img.width(), img.height())?;
+            Ok(img)
+        })();
+        match xcap_attempt {
+            Ok(img) => Ok(img),
+            Err(xcap_err) => capture_screen_cli_fallback().map_err(|fallback_err| {
+                anyhow::anyhow!(
+                    "Failed to capture screen via xcap ({xcap_err}) and OS CLI fallback ({fallback_err})"
+                )
+            }),
+        }
+    }
+    #[cfg(not(feature = "screen-capture"))]
+    {
+        capture_screen_cli_fallback()
     }
 }
 
-/// OS CLI fallback when `xcap` cannot access the display server directly
+/// OS CLI fallback when `xcap` is disabled or cannot access the display server directly
 /// (e.g. macOS `screencapture`, Linux `grim`/`scrot`/`import`, Windows PowerShell).
-fn capture_screen_cli_fallback() -> Result<image::RgbaImage> {
+pub(crate) fn capture_screen_cli_fallback() -> Result<image::RgbaImage> {
     let tmp = tempfile::Builder::new()
         .prefix("selfware-cap-")
         .suffix(".png")
@@ -541,17 +547,27 @@ fn capture_screen_cli_fallback() -> Result<image::RgbaImage> {
 
 /// Capture a window whose title contains `name_substr`.
 fn capture_window(name_substr: &str) -> Result<image::RgbaImage> {
-    let windows = xcap::Window::all().context("Failed to enumerate windows")?;
-    let needle = name_substr.to_lowercase();
-    let window = windows
-        .into_iter()
-        .find(|w| w.title().to_lowercase().contains(&needle))
-        .with_context(|| format!("No window found matching '{}'", name_substr))?;
-    let img = window
-        .capture_image()
-        .context("Failed to capture window image")?;
-    validate_captured_image_dimensions(img.width(), img.height())?;
-    Ok(img)
+    #[cfg(feature = "screen-capture")]
+    {
+        let windows = xcap::Window::all().context("Failed to enumerate windows")?;
+        let needle = name_substr.to_lowercase();
+        let window = windows
+            .into_iter()
+            .find(|w| w.title().to_lowercase().contains(&needle))
+            .with_context(|| format!("No window found matching '{}'", name_substr))?;
+        let img = window
+            .capture_image()
+            .context("Failed to capture window image")?;
+        validate_captured_image_dimensions(img.width(), img.height())?;
+        Ok(img)
+    }
+    #[cfg(not(feature = "screen-capture"))]
+    {
+        let _ = name_substr;
+        anyhow::bail!(
+            "Window-title capture requires selfware built with `--features screen-capture`; use `target: \"screen\"` or `target: \"region\"`"
+        )
+    }
 }
 
 fn crop_region_from_image(

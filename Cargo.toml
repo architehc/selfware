@@ -43,7 +43,7 @@ exclude = [
 ]
 
 [dependencies]
-tokio = { version = "1.51", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "signal", "net"] }
+tokio = { version = "1.51", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "process", "signal", "net"] }
 anyhow = "1.0"
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -101,11 +101,7 @@ zeroize = "1.8.2"
 parking_lot = "0.12.5"
 libloading = "0.9.0"
 sysinfo = "0.38.3"
-# crates.io llmfit-core (ported from pinned git rev f216779 in 217aa2d7 — the
-# crates.io API differs slightly: mut provider binding, gpu_available_gb field).
-# selfware IS published to crates.io; this dependency must stay versioned.
-llmfit-core = { version = "1.1" }
-xcap = "0.3"
+xcap = { version = "0.3", optional = true }
 nvml-wrapper = "0.12.1"
 zstd = "0.13.3"
 openssl = { version = "0.10", features = ["vendored"], optional = true }  # For cross-compilation in release builds
@@ -116,12 +112,12 @@ tokenizers = { version = "0.22.2", features = ["hf-hub", "http"] }
 # tokenizer download runs without hf-hub's own terminal progress bar.
 hf-hub = { version = "0.4.3", default-features = false, features = ["ureq"] }
 tracing-appender = "0.2.4"
-opentelemetry = "0.21.0"
-opentelemetry_sdk = { version = "0.21.0", features = ["rt-tokio"] }
-opentelemetry-otlp = "0.14.0"
-tracing-opentelemetry = "0.22.0"
+opentelemetry = { version = "0.21.0", optional = true }
+opentelemetry_sdk = { version = "0.21.0", features = ["rt-tokio"], optional = true }
+opentelemetry-otlp = { version = "0.14.0", optional = true }
+tracing-opentelemetry = { version = "0.22.0", optional = true }
 metrics = "0.21.0"
-metrics-exporter-prometheus = "0.12.1"
+metrics-exporter-prometheus = { version = "0.12.1", optional = true }
 syn = { version = "2.0", features = ["full", "parsing"] }
 
 # Self-evolve feature (code graph + evolution UI server)
@@ -178,8 +174,20 @@ system-tests = []
 # Redis backend for workflow state (optional, requires redis server)
 redis = ["dep:redis"]
 
+# OpenTelemetry OTLP gRPC exporter and Prometheus HTTP metrics endpoint
+telemetry = [
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:tracing-opentelemetry",
+    "dep:metrics-exporter-prometheus",
+]
+
+# Native xcap screen/window capture backend (OS CLI fallback remains active without this)
+screen-capture = ["dep:xcap"]
+
 # Convenience feature that enables all optional modules
-extras = ["tui", "resilience", "execution-modes", "log-analysis", "self-improvement", "hot-reload", "vlm-bench", "bench-harness", "consolidation"]
+extras = ["tui", "resilience", "execution-modes", "log-analysis", "self-improvement", "hot-reload", "vlm-bench", "bench-harness", "consolidation", "telemetry", "screen-capture"]
 
 [dev-dependencies]
 # tokio-test was removed (zero usages) but it used to pull in tokio's test-util

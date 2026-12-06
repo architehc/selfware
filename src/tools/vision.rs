@@ -673,8 +673,6 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-use xcap::image;
-
 #[cfg(test)]
 #[path = "../../tests/unit/tools/vision/vision_test.rs"]
 mod tests;
