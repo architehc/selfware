@@ -57,6 +57,8 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "git_status",
         "git_diff",
         "tool_search",
+        "mobile_capability_matrix",
+        "mobile_app_compat_audit",
         "code_introspect",
         "code_map",
         "code_metrics",

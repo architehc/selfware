@@ -47,6 +47,7 @@ pub mod knowledge;
 pub mod line_numbers;
 pub mod localize_issue;
 pub mod lsp_tools;
+pub mod mobile_tools;
 pub mod net_policy;
 pub mod package;
 pub mod page_controller;
@@ -92,6 +93,7 @@ pub use knowledge::{
     KnowledgeRelate, KnowledgeRemove, KnowledgeStats as KnowledgeStatsTool,
 };
 pub use localize_issue::LocalizeIssue;
+pub use mobile_tools::{MobileAppCompatAuditTool, MobileCapabilityMatrixTool};
 pub use package::{NpmInstall, NpmRun, NpmScripts, PipFreeze, PipInstall, PipList, YarnInstall};
 pub use page_controller::PageControlTool;
 pub use patch_apply::PatchApply;
@@ -960,6 +962,11 @@ impl ToolRegistry {
         // Agent::new / with_run_supervisor / with_subagent_depth re-register it
         // with the live session RunSupervisor, Config, depth, and WorkspaceRoot.
         registry.register_deferred(subagent::SubagentTool::default());
+
+        // Deferred: Read-only mobile phone capability matrix, BrowserStack receipt
+        // verifier, and cross-device Micro-App / Peripheral HAL compatibility auditor.
+        registry.register_deferred(mobile_tools::MobileCapabilityMatrixTool);
+        registry.register_deferred(mobile_tools::MobileAppCompatAuditTool);
 
         registry.rebuild_search_index();
         registry

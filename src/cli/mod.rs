@@ -395,7 +395,7 @@ fn apply_session_model_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
     }
 
     // ── Apply named configuration profile (if requested) ──
-    // `--profile architect|swarm-8|batch-16|batch-32|visual|quick` applies
+    // `--profile architect|swarm-8|batch-16|batch-32|visual|quick|mobile` applies
     // built-in overrides from `ProfileManager` and records `--profile <name>`
     // provenance for every modified field.
     if let Some(ref profile_name) = cli.profile {
@@ -413,7 +413,7 @@ fn apply_session_model_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
             }
             Err(e) => {
                 anyhow::bail!(
-                    "Unknown --profile '{}': {}. Available profiles: architect, swarm-8, batch-16, batch-32, visual, quick.",
+                    "Unknown --profile '{}': {}. Available profiles: architect, swarm-8, batch-16, batch-32, visual, quick, mobile.",
                     profile_name, e
                 );
             }

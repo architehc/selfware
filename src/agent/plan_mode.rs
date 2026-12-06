@@ -359,6 +359,8 @@ pub const READONLY_TOOLS: &[&str] = &[
     "symbol_search",
     "tool_search",
     "context_bulk_read",
+    "mobile_capability_matrix",
+    "mobile_app_compat_audit",
 ];
 
 /// Check if a tool name is in the read-only list

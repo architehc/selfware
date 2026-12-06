@@ -1275,7 +1275,8 @@ impl SafetyChecker {
             // `..` escapes, and symlink escapes are rejected like `file_read`.
             "tool_search" | "process_list" | "process_logs"
             | "port_check" | "pip_list" | "container_list"
-            | "container_logs" | "container_images" | "knowledge_query" | "knowledge_stats" => {
+            | "container_logs" | "container_images" | "knowledge_query" | "knowledge_stats"
+            | "mobile_capability_matrix" | "mobile_app_compat_audit" => {
                 // These are read-only operations, safe to execute
             }
             // Search tools walk and read the filesystem (ripgrep / built-in

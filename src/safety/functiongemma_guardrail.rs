@@ -1064,6 +1064,8 @@ pub fn evaluate_tool_call_guardrail(tool_name: &str, args_json: &str) -> Guardra
             | "search"
             | "analyze"
             | "tech_debt_report"
+            | "mobile_capability_matrix"
+            | "mobile_app_compat_audit"
     ) || lower_name.starts_with("knowledge_")
         || lower_name.starts_with("lsp_")
         || lower_name.starts_with("code_")

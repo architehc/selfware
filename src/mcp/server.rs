@@ -439,6 +439,8 @@ impl McpServer {
             "initialize" => self.handle_initialize(&request.params),
             "tools/list" => self.handle_tools_list(&request.params).await,
             "tools/call" => self.handle_tools_call(&request.params).await,
+            "prompts/list" => self.handle_prompts_list(&request.params),
+            "prompts/get" => self.handle_prompts_get(&request.params),
             "resources/list" => self.handle_resources_list(&request.params),
             "resources/read" => self.handle_resources_read(&request.params).await,
             "ping" => (Some(serde_json::json!({})), None),
@@ -512,6 +514,9 @@ impl McpServer {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {
                 "tools": {},
+                "prompts": {
+                    "listChanged": false
+                },
                 "resources": {
                     "subscribe": false,
                     "listChanged": false
@@ -761,6 +766,169 @@ impl McpServer {
                 });
                 (Some(response), None)
             }
+        }
+    }
+
+    /// Handle `prompts/list` request.
+    fn handle_prompts_list(
+        &self,
+        _params: &Option<Value>,
+    ) -> (Option<Value>, Option<JsonRpcError>) {
+        let prompts = vec![serde_json::json!({
+            "name": "mobile_substrate_capabilities",
+            "description": "Token-measured system prompt mapping all 7 FunctionGemma router tools, 12 PeripheralInterface HAL building blocks, 15 PeripheralCommands, 25 UiNode widgets, 9 SwlActions, and Solana Seeker + BrowserStack iPhone/Android capabilities & fallbacks.",
+            "arguments": [
+                {
+                    "name": "devices",
+                    "description": "Optional comma-separated device slugs (e.g. 'solana_seeker,iphone_16_pro,iphone_se_2022')",
+                    "required": false
+                },
+                {
+                    "name": "max_tokens",
+                    "description": "Optional integer token budget ceiling (measured via estimate_content_tokens; fails closed if exceeded)",
+                    "required": false
+                }
+            ]
+        })];
+        (Some(serde_json::json!({ "prompts": prompts })), None)
+    }
+
+    /// Handle `prompts/get` request.
+    fn handle_prompts_get(&self, params: &Option<Value>) -> (Option<Value>, Option<JsonRpcError>) {
+        let Some(p) = params else {
+            return (
+                None,
+                Some(JsonRpcError {
+                    code: INVALID_PARAMS,
+                    message: "Missing params for prompts/get".to_string(),
+                    data: None,
+                }),
+            );
+        };
+        let Some(name) = p.get("name").and_then(Value::as_str) else {
+            return (
+                None,
+                Some(JsonRpcError {
+                    code: INVALID_PARAMS,
+                    message: "Missing 'name' parameter in prompts/get".to_string(),
+                    data: None,
+                }),
+            );
+        };
+        if name != "mobile_substrate_capabilities" {
+            return (
+                None,
+                Some(JsonRpcError {
+                    code: INVALID_PARAMS,
+                    message: format!("Unknown prompt: {name}"),
+                    data: None,
+                }),
+            );
+        }
+
+        let args_obj = p.get("arguments");
+        let devices: Vec<String> = args_obj
+            .and_then(|a| a.get("devices"))
+            .and_then(Value::as_str)
+            .map(|csv| {
+                csv.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let max_tokens = match args_obj.and_then(|a| a.get("max_tokens")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(v) => Some(v as usize),
+                None => {
+                    return (
+                        None,
+                        Some(JsonRpcError {
+                            code: INVALID_PARAMS,
+                            message: "max_tokens must be a non-negative integer".to_string(),
+                            data: None,
+                        }),
+                    );
+                }
+            },
+            Some(Value::String(s)) => match s.trim().parse::<usize>() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    return (
+                        None,
+                        Some(JsonRpcError {
+                            code: INVALID_PARAMS,
+                            message: format!("invalid max_tokens integer '{s}'"),
+                            data: None,
+                        }),
+                    );
+                }
+            },
+            _ => {
+                return (
+                    None,
+                    Some(JsonRpcError {
+                        code: INVALID_PARAMS,
+                        message: "max_tokens must be an integer or numeric string".to_string(),
+                        data: None,
+                    }),
+                );
+            }
+        };
+
+        let fleet = crate::cli::mobile_cmd::default_mobile_fleet();
+        match crate::cli::mobile_cmd::render_mobile_agent_prompt(&fleet, &devices, max_tokens) {
+            Ok(rendered) if rendered.fits => {
+                let text = rendered.prompt.unwrap_or_default();
+                (
+                    Some(serde_json::json!({
+                        "description": format!(
+                            "Selfware Mobile Substrate capability & tool prompt ({} devices, {} measured tokens)",
+                            rendered.device_count, rendered.measured_tokens
+                        ),
+                        "measuredTokens": rendered.measured_tokens,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": {
+                                    "type": "text",
+                                    "text": text
+                                }
+                            }
+                        ]
+                    })),
+                    None,
+                )
+            }
+            Ok(rendered) => (
+                None,
+                Some(JsonRpcError {
+                    code: INVALID_PARAMS,
+                    message: format!(
+                        "Prompt exceeds max_tokens budget: measured {} tokens > cap {} tokens (shortfall: {} tokens)",
+                        rendered.measured_tokens,
+                        rendered.max_tokens.unwrap_or(0),
+                        rendered.shortfall_tokens
+                    ),
+                    data: Some(serde_json::json!({
+                        "fits": false,
+                        "measured_tokens": rendered.measured_tokens,
+                        "max_tokens": rendered.max_tokens,
+                        "shortfall_tokens": rendered.shortfall_tokens
+                    })),
+                }),
+            ),
+            Err(e) => (
+                None,
+                Some(JsonRpcError {
+                    code: INVALID_PARAMS,
+                    message: e.to_string(),
+                    data: None,
+                }),
+            ),
         }
     }
 

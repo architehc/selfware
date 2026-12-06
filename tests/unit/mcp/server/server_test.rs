@@ -2520,3 +2520,132 @@ fn test_project_structure_reports_capped_omitted_count_and_unreadable_dirs() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_mcp_mobile_prompts_and_tools_roundtrip_and_budget_enforcement() {
+    let server = McpServer::with_explicit_safety_config(crate::config::SafetyConfig::default());
+    let init_resp = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(1)),
+            method: "initialize".to_string(),
+            params: Some(serde_json::json!({"protocolVersion": "2024-11-05"})),
+        })
+        .await
+        .unwrap();
+    assert!(init_resp.error.is_none());
+    assert!(init_resp.result.as_ref().unwrap()["capabilities"]["prompts"].is_object());
+
+    // 1. prompts/list exposes `mobile_substrate_capabilities`.
+    let list_resp = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(2)),
+            method: "prompts/list".to_string(),
+            params: None,
+        })
+        .await
+        .unwrap();
+    assert!(list_resp.error.is_none());
+    let prompts = list_resp.result.unwrap()["prompts"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert!(prompts
+        .iter()
+        .any(|p| p["name"] == "mobile_substrate_capabilities"));
+
+    // 2. prompts/get returns measured prompt for selected phones.
+    let get_ok = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(3)),
+            method: "prompts/get".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_substrate_capabilities",
+                "arguments": {
+                    "devices": "solana_seeker,iphone_16_pro",
+                    "max_tokens": 8000
+                }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(get_ok.error.is_none());
+    let get_res = get_ok.result.unwrap();
+    assert!(get_res["measuredTokens"].as_u64().unwrap() > 200);
+    let msg_text = get_res["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(msg_text.contains("Solana Seeker (Chapter 2)"));
+    assert!(msg_text.contains("iPhone 16 Pro"));
+
+    // 3. prompts/get fails closed with INVALID_PARAMS when max_tokens is exceeded.
+    let get_over = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(4)),
+            method: "prompts/get".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_substrate_capabilities",
+                "arguments": { "max_tokens": 40 }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(get_over.result.is_none());
+    let err = get_over.error.unwrap();
+    assert_eq!(err.code, INVALID_PARAMS);
+    assert!(err.data.unwrap()["shortfall_tokens"].as_u64().unwrap() > 0);
+
+    // 4. tools/call activates deferred `mobile_capability_matrix` & `mobile_app_compat_audit`.
+    let matrix_call = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(5)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_capability_matrix",
+                "arguments": {
+                    "mode": "fleet",
+                    "devices": ["solana_seeker", "iphone_se_2022"]
+                }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(matrix_call.error.is_none());
+    assert_eq!(matrix_call.result.as_ref().unwrap()["isError"], false);
+
+    let audit_call = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(6)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_app_compat_audit",
+                "arguments": {
+                    "spec": {
+                        "app_id": "seeker-vault-tracker",
+                        "router_tools": ["create_micro_app", "check_privacy_ledger"],
+                        "ui_nodes": [{"kind": "HStack", "children_count": 3, "wrap_on_compact": true}],
+                        "swl_actions": ["AppendRecord", "ComputeSummary"],
+                        "peripheral_commands": [{"cmd": "probe_inventory"}],
+                        "solana_features": ["seed_vault_tee"],
+                        "fallbacks": ["biometric_challenge"]
+                    }
+                }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(audit_call.error.is_none());
+    let audit_body: Value = serde_json::from_str(
+        audit_call.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(audit_body["overall_ok"], true);
+    assert_eq!(audit_body["device_count"], 10);
+}

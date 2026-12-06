@@ -361,8 +361,13 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         // Destructive file operations
         "file_delete" => ToolMetadata::file_destructive(),
 
-        // Search operations (read-only)
-        "grep_search" | "glob_find" | "symbol_search" | "tool_search" => ToolMetadata::read_only(),
+        // Search & mobile capability audit operations (read-only)
+        "grep_search"
+        | "glob_find"
+        | "symbol_search"
+        | "tool_search"
+        | "mobile_capability_matrix"
+        | "mobile_app_compat_audit" => ToolMetadata::read_only(),
 
         // Shell execution
         "shell_exec" | "pty_shell" => ToolMetadata::shell(),

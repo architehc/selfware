@@ -216,7 +216,7 @@ pub(crate) struct Cli {
     pub(crate) output_format: HeadlessOutputFormat,
 
     /// Configuration profile to apply (e.g. `architect`, `swarm-8`, `batch-16`,
-    /// `batch-32`, `visual`, `quick`).  Overrides `max_tokens` and
+    /// `batch-32`, `visual`, `quick`, `mobile`).  Overrides `max_tokens` and
     /// `temperature` from the profile's built-in defaults.
     #[arg(long, value_name = "NAME", global = true)]
     pub(crate) profile: Option<String>,
@@ -1612,6 +1612,40 @@ pub(crate) enum MobileCommands {
         #[arg(long)]
         serial: Option<String>,
         /// Output JSON envelope with `measured_tokens`, `fits`, and `prompt`
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit an agent-constructed Micro-App spec JSON (`-` for stdin) across Solana Seeker & BrowserStack phones
+    CheckApp {
+        /// Path to `MobileAppAuditSpec` JSON file, or `-` to read from stdin
+        spec_path: String,
+        /// Optional target phone slugs (repeatable; defaults to all 10 phones)
+        #[arg(long = "device")]
+        devices: Vec<String>,
+        /// Output machine-readable `MobileAppCompatReport` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate BrowserStack App Automate / Mobile Web session receipts (`-` for stdin) and merge provenance
+    IngestBrowserstack {
+        /// Path to JSON array of `BrowserStackSessionReceipt` objects, or `-` for stdin
+        receipts_path: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit zero-slack native inference & stdio MCP config snippets for CLI, `neon`, and Solana Seeker
+    Align {
+        /// Host/device loopback TCP port for `selfware engine serve --prefix-cache`
+        #[arg(long, default_value_t = 8787)]
+        engine_port: u16,
+        /// Host/device loopback TCP port for `selfware self-evolve` (`/phi/`)
+        #[arg(long, default_value_t = 7777)]
+        phi_port: u16,
+        /// Optional path to local `.gguf` model file
+        #[arg(long)]
+        model_path: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },

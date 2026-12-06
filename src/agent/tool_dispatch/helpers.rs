@@ -3052,6 +3052,8 @@ pub(crate) fn tool_call_is_observational(name: &str, args_str: &str) -> bool {
         | "git_diff"
         | "git_log"
         | "tool_search"
+        | "mobile_capability_matrix"
+        | "mobile_app_compat_audit"
         | "cargo_check"
         | "cargo_test"
         | crate::tools::context::CONTEXT_BULK_READ

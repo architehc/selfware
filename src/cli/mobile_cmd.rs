@@ -1980,6 +1980,103 @@ pub(crate) fn render_mobile_agent_prompt(
     })
 }
 
+/// Read up to 4 MiB of JSON from `path_or_dash` (`"-"` reads stdin; file paths
+/// refuse private discovery state such as `.git` / `.claude` / `.selfware`).
+fn read_cli_json_input(path_or_dash: &str) -> Result<String> {
+    use std::io::Read;
+    const MAX_JSON_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+    if path_or_dash.trim() == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .take((MAX_JSON_INPUT_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_JSON_INPUT_BYTES {
+            bail!("JSON input on stdin exceeds 4 MiB limit");
+        }
+        return Ok(String::from_utf8(buf)?);
+    }
+
+    let path = std::path::Path::new(path_or_dash);
+    if crate::safety::source_context::path_contains_private_discovery_state(path) {
+        bail!(
+            "refusing to read JSON input inside private discovery directory: {}",
+            path.display()
+        );
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("failed to open '{}': {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((MAX_JSON_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_JSON_INPUT_BYTES {
+        bail!("JSON input '{}' exceeds 4 MiB limit", path.display());
+    }
+    Ok(String::from_utf8(buf)?)
+}
+
+/// Build the zero-slack native inference + stdio MCP alignment bundle for CLI,
+/// `neon` / peer agents, and Solana Seeker (pure local config generation).
+pub(crate) fn build_native_alignment_bundle(
+    engine_port: u16,
+    phi_port: u16,
+    model_path: Option<&std::path::Path>,
+) -> Result<Value> {
+    if engine_port == 0 || phi_port == 0 {
+        bail!("engine_port and phi_port must be non-zero (1..=65535)");
+    }
+    let selfware_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "selfware".to_string());
+    let model_display = model_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<PATH_TO_COHORT_MODEL.gguf>".to_string());
+    let endpoint_v1 = format!("http://127.0.0.1:{engine_port}/v1");
+
+    let selfware_toml_snippet = format!(
+        "# Zero-slack native local inference profile (shared KV prefix cache)\n\
+         endpoint = \"{endpoint_v1}\"\n\
+         model = \"local-native\"\n\
+         max_tokens = 4096\n\
+         temperature = 0.2\n\n\
+         [agent]\n\
+         streaming = true\n\
+         native_function_calling = true\n"
+    );
+
+    let mcp_client_config = json!({
+        "mcpServers": {
+            "selfware": {
+                "command": selfware_exe,
+                "args": ["mcp-server"],
+                "description": "Zero-middleware stdio JSON-RPC bridge exposing mobile_capability_matrix, mobile_app_compat_audit, and prompts/get(mobile_substrate_capabilities)"
+            }
+        }
+    });
+
+    Ok(json!({
+        "ok": true,
+        "architecture": "zero_middleware_native_rust_stack",
+        "engine_endpoint": endpoint_v1,
+        "phi_companion_url": format!("http://127.0.0.1:{phi_port}/phi/"),
+        "commands": {
+            "1_host_native_gguf_server": format!(
+                "{selfware_exe} engine serve \"{model_display}\" --host 127.0.0.1 --port {engine_port} --device metal --kv q8_0 --prefix-cache"
+            ),
+            "2_cli_mobile_profile_run": format!(
+                "{selfware_exe} --profile mobile -p \"<MOBILE_TASK>\""
+            ),
+            "3_seeker_usb_reverse_tunnel": format!(
+                "{selfware_exe} mobile tunnel --engine-port {engine_port} --phi-port {phi_port}"
+            ),
+            "4_seeker_on_device_pair_call": format!("pair_lan_node(\"{endpoint_v1}\")"),
+        },
+        "neon_and_peer_mcp_config": mcp_client_config,
+        "selfware_toml_snippet": selfware_toml_snippet,
+    }))
+}
+
 /// Entrypoint for `selfware mobile <SUBCOMMAND>`.
 pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
     let runner = SystemAdbRunner;
@@ -2199,6 +2296,153 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rendered)?);
             } else if let Some(ref text) = rendered.prompt {
                 print!("{text}");
+            }
+            Ok(())
+        }
+        MobileCommands::CheckApp {
+            spec_path,
+            devices,
+            json,
+        } => {
+            let raw = read_cli_json_input(spec_path)?;
+            let spec: crate::tools::mobile_tools::MobileAppAuditSpec =
+                serde_json::from_str(&raw)
+                    .map_err(|e| anyhow::anyhow!("invalid MobileAppAuditSpec JSON: {e}"))?;
+            let fleet = default_mobile_fleet();
+            let selected: Vec<&MobileDeviceProfile> = if devices.is_empty() {
+                fleet.iter().collect()
+            } else {
+                let mut picked = Vec::with_capacity(devices.len());
+                for slug in devices {
+                    let Some(prof) = fleet.iter().find(|p| p.slug == *slug) else {
+                        bail!("unknown mobile device slug '{slug}'");
+                    };
+                    picked.push(prof);
+                }
+                picked
+            };
+            let report = crate::tools::mobile_tools::audit_mobile_app_spec(&spec, &selected);
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Mobile App Compatibility Audit for '{}' — overall_ok={} (native={}, fallback={}, blocked={})",
+                    report.app_id,
+                    report.overall_ok,
+                    report.supported_native_count,
+                    report.compatible_via_fallback_count,
+                    report.blocked_device_count
+                );
+                for ge in &report.global_errors {
+                    eprintln!("  [GLOBAL BLOCK] {ge}");
+                }
+                for v in &report.device_verdicts {
+                    println!(
+                        "  - {:<24} [{:<23}] services={} fallbacks={} blockers={}",
+                        v.slug,
+                        v.status,
+                        v.active_services.len(),
+                        v.active_fallbacks.len(),
+                        v.blockers.len()
+                    );
+                    for b in &v.blockers {
+                        eprintln!("      * {b}");
+                    }
+                }
+            }
+            if !report.overall_ok {
+                bail!(
+                    "mobile check-app failed for '{}': {} global error(s), {} blocked device(s)",
+                    report.app_id,
+                    report.global_errors.len(),
+                    report.blocked_device_count
+                );
+            }
+            Ok(())
+        }
+        MobileCommands::IngestBrowserstack {
+            receipts_path,
+            json,
+        } => {
+            let raw = read_cli_json_input(receipts_path)?;
+            let receipts: Vec<crate::tools::mobile_tools::BrowserStackSessionReceipt> =
+                serde_json::from_str(&raw).map_err(|e| {
+                    anyhow::anyhow!("invalid BrowserStackSessionReceipt JSON array: {e}")
+                })?;
+            let mut fleet = default_mobile_fleet();
+            let ingestion =
+                crate::tools::mobile_tools::ingest_browserstack_receipts(&mut fleet, &receipts);
+            let mut devices_map = serde_json::Map::new();
+            for slug in &ingestion.accepted_slugs {
+                if let Some(dev) = fleet.iter().find(|d| d.slug == *slug) {
+                    devices_map.insert(dev.slug.clone(), dev.to_peripheral_inventory_json());
+                }
+            }
+            let out = json!({
+                "ok": ingestion.rejected_count == 0,
+                "ingestion": ingestion,
+                "verified_devices": devices_map,
+            });
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "BrowserStack receipt ingestion: accepted={}, rejected={}",
+                    ingestion.accepted_count, ingestion.rejected_count
+                );
+                for r in &ingestion.rejections {
+                    eprintln!(
+                        "  [REJECTED] {} (session '{}'): {}",
+                        r.slug, r.session_id, r.reason
+                    );
+                }
+            }
+            if ingestion.rejected_count > 0 {
+                bail!(
+                    "{} BrowserStack receipt(s) failed provenance/honesty validation",
+                    ingestion.rejected_count
+                );
+            }
+            Ok(())
+        }
+        MobileCommands::Align {
+            engine_port,
+            phi_port,
+            model_path,
+            json,
+        } => {
+            let bundle =
+                build_native_alignment_bundle(*engine_port, *phi_port, model_path.as_deref())?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&bundle)?);
+            } else {
+                println!("# Zero-Slack Native Alignment (Selfware CLI + Neon + Solana Seeker)\n");
+                println!(
+                    "1. Host Native Engine (Metal + Q8_0 KV + Shared Prefix Cache):\n   {}\n",
+                    bundle["commands"]["1_host_native_gguf_server"]
+                        .as_str()
+                        .unwrap_or("")
+                );
+                println!(
+                    "2. CLI Mobile Profile Run:\n   {}\n",
+                    bundle["commands"]["2_cli_mobile_profile_run"]
+                        .as_str()
+                        .unwrap_or("")
+                );
+                println!(
+                    "3. Solana Seeker USB Loopback Tunnel:\n   {}\n",
+                    bundle["commands"]["3_seeker_usb_reverse_tunnel"]
+                        .as_str()
+                        .unwrap_or("")
+                );
+                println!(
+                    "4. Neon / Peer Agent stdio MCP Config:\n{}\n",
+                    serde_json::to_string_pretty(&bundle["neon_and_peer_mcp_config"])?
+                );
+                println!(
+                    "5. selfware.toml Snippet:\n{}",
+                    bundle["selfware_toml_snippet"].as_str().unwrap_or("")
+                );
             }
             Ok(())
         }

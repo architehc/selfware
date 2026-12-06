@@ -1567,6 +1567,8 @@ impl Agent {
         "process_list",
         "process_logs",
         "port_check",
+        "mobile_capability_matrix",
+        "mobile_app_compat_audit",
     ];
 
     /// Returns true if the current task appears to be a non-Rust task that should
