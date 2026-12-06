@@ -82,19 +82,20 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             if argv == ["adb", "devices", "-l"]:
                 return (
                     0,
-                    "List of devices attached\nSEEKER2026CH2          device usb:1-1 product:seeker model:Seeker device:seeker\n",
+                    "List of devices attached\n"
+                    "emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64\n"
+                    "SEEKER2026CH2          device usb:1-1 product:seeker model:Seeker device:seeker\n",
                     "",
                 )
             shell_cmd = argv[4:]
             table: Dict[Tuple[str, ...], str] = {
-                ("getprop", "ro.product.manufacturer"): "Solana Mobile\n",
+                ("getprop", "ro.product.manufacturer"): "Solana Mobile Inc.\n",
                 ("getprop", "ro.product.model"): "Seeker\n",
-                ("getprop", "ro.build.version.release"): "15\n",
-                ("getprop", "ro.build.version.sdk"): "35\n",
+                ("getprop", "ro.build.version.release"): "16\n",
+                ("getprop", "ro.build.version.sdk"): "36\n",
                 ("getprop", "ro.soc.model"): "MT6878\n",
                 ("pm", "list", "features"): "\n".join(
                     [
-                        "feature:android.hardware.microphone",
                         "feature:android.hardware.camera",
                         "feature:android.hardware.camera.front",
                         "feature:android.hardware.camera.flash",
@@ -104,19 +105,24 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                         "feature:android.hardware.nfc",
                         "feature:android.hardware.usb.host",
                         "feature:android.hardware.fingerprint",
-                        "feature:android.hardware.strongbox_keystore",
+                        "feature:android.hardware.strongbox_keystore=300",
                         "feature:android.hardware.location.gps",
-                        "feature:android.hardware.vulkan.version",
-                        "feature:com.solanamobile.seedvault",
+                        "feature:android.hardware.vulkan.compute",
+                        "feature:android.hardware.vulkan.version=4206592",
                     ]
                 )
                 + "\n",
                 ("pm", "list", "packages", "com.solanamobile"): (
                     "package:com.solanamobile.seedvaultimpl\n"
+                    "package:com.solanamobile.wallet\n"
                     "package:com.solanamobile.dappstore\n"
+                    "package:com.solanamobile.rewards\n"
                 ),
-                ("cat", "/proc/meminfo"): "MemTotal:        8192000 kB\nMemAvailable:    5120000 kB\n",
-                ("cat", "/proc/cpuinfo"): "Features : fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp asimddp i8mm\n",
+                ("pm", "list", "packages", "design.selfware.substrate"): "package:design.selfware.substrate\n",
+                ("cat", "/proc/meminfo"): "MemTotal:        7673856 kB\nMemAvailable:    5120000 kB\n",
+                ("cat", "/proc/cpuinfo"): "Features : fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp asimddp\n",
+                ("wm", "size"): "Physical size: 1200x2670\n",
+                ("wm", "density"): "Physical density: 480\n",
             }
             out = table.get(tuple(shell_cmd), "")
             return 0, out, ""
@@ -125,6 +131,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertTrue(res["verified_live"])
         self.assertTrue(res["is_solana_seeker"])
+        self.assertTrue(res["substrate_installed"])
         self.assertTrue(res["ram_measured"])
         self.assertEqual(res["serial"], "SEEKER2026CH2")
         self.assertIn("com.solanamobile.seedvaultimpl", res["solana_packages"])
@@ -134,7 +141,10 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(inv["measurement_source"], "adb_live_probe")
         self.assertEqual(inv["solana_mobile"]["seed_vault_tee"], "available")
         self.assertEqual(inv["solana_mobile"]["seeker_genesis_token"], "available")
-        self.assertEqual(res["profile"]["cpu_simd"], ["neon", "dotprod", "i8mm", "fp16"])
+        self.assertEqual(res["profile"]["gpu_backend"], "vulkan_1_3")
+        self.assertEqual(res["profile"]["biometric_modality"], "strongbox_biometric")
+        self.assertEqual(res["profile"]["web"]["viewport_logical_px"], (400, 890))
+        self.assertEqual(res["profile"]["cpu_simd"], ["neon", "dotprod", "fp16"])
         self.assertGreaterEqual(len(calls), 9)
 
     def test_probe_unauthorized_or_flag_serial_fails_closed_honestly(self) -> None:

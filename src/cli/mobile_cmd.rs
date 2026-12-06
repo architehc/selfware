@@ -478,11 +478,11 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             slug: "solana_seeker".into(),
             display_name: "Solana Seeker (Chapter 2)".into(),
             platform: "android".into(),
-            os_version: "15".into(),
+            os_version: "Android 16 (API 36)".into(),
             browserstack_device_name: None,
             browserstack_os_version: None,
-            soc: "MediaTek Dimensity 7300 (ARMv9-A)".into(),
-            cpu_simd: armv9_simd(),
+            soc: "MediaTek Dimensity 7300 (MT6878)".into(),
+            cpu_simd: armv8_simd(),
             gpu_backend: "vulkan_1_3".into(),
             ram_mib: 8192,
             ram_measured: false,
@@ -491,7 +491,7 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             strongbox_or_secure_enclave: true,
             usb_host_supported: true,
             cameras: CameraSummary {
-                camera_count: 3,
+                camera_count: 2,
                 has_back_camera: true,
                 has_front_camera: true,
                 has_torch: true,
@@ -510,7 +510,7 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
                 webaudio_pcm: true,
                 speech_synthesis: true,
                 webauthn_passkeys: true,
-                viewport_logical_px: (412, 915),
+                viewport_logical_px: (400, 890),
                 viewport_class: "flagship".into(),
                 refresh_rate_hz: 120,
             },
@@ -518,7 +518,7 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: vec![
-                "Hardware Seed Vault TEE (`com.solanamobile.seedvaultimpl`) signs Ed25519 transactions via WalletContractV1 without exposing private keys.".into(),
+                "Hardware Seed Vault TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`) signs Ed25519 transactions via `com.solanamobile.seedvault.wallet.v1.ACTION_SIGN_TRANSACTION` / `ACTION_SIGN_MESSAGE` without exposing private keys.".into(),
                 "Supports zero-slack USB-C `adb reverse tcp:8787 tcp:8787` to host `selfware engine serve --prefix-cache`.".into(),
             ],
         },
@@ -1030,6 +1030,7 @@ pub(crate) struct AdbProbeOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
     pub is_solana_seeker: bool,
+    pub substrate_installed: bool,
     pub solana_packages: Vec<String>,
     pub attached_devices: Vec<AdbAttachedDevice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1040,6 +1041,49 @@ pub(crate) struct AdbProbeOutcome {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+}
+
+fn device_selection_priority(dev: &AdbAttachedDevice) -> (u8, u8) {
+    let model = dev.model.as_deref().unwrap_or("").to_ascii_lowercase();
+    let product = dev.product.as_deref().unwrap_or("").to_ascii_lowercase();
+    let is_emulator = dev.serial.starts_with("emulator-")
+        || model.contains("sdk_gphone")
+        || product.contains("emu");
+    let is_seeker = model.contains("seeker") || product.contains("seeker");
+    (u8::from(is_emulator), u8::from(!is_seeker))
+}
+
+fn parse_logical_viewport_px(
+    wm_size_out: &str,
+    wm_density_out: &str,
+    default_px: (u32, u32),
+) -> (u32, u32) {
+    let dims = wm_size_out.lines().find_map(|line| {
+        let rhs = line.rsplit_once(':').map(|(_, r)| r).unwrap_or(line).trim();
+        let (w_s, h_s) = rhs.split_once('x')?;
+        let w = w_s.trim().parse::<u32>().ok()?;
+        let h = h_s.trim().parse::<u32>().ok()?;
+        (w > 0 && h > 0).then_some((w, h))
+    });
+    let dpi = wm_density_out.lines().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("density:") {
+            return None;
+        }
+        let rhs = line.rsplit_once(':')?.1.trim();
+        let val = rhs.split_whitespace().next()?.parse::<u32>().ok()?;
+        (val > 0).then_some(val)
+    });
+    let (Some((phys_w, phys_h)), Some(dpi)) = (dims, dpi) else {
+        return default_px;
+    };
+    let w_dp = ((u64::from(phys_w) * 160 + u64::from(dpi) / 2) / u64::from(dpi)) as u32;
+    let h_dp = ((u64::from(phys_h) * 160 + u64::from(dpi) / 2) / u64::from(dpi)) as u32;
+    if w_dp > 0 && h_dp > 0 {
+        (w_dp, h_dp)
+    } else {
+        default_px
+    }
 }
 
 pub(crate) async fn probe_android_device_via_adb(
@@ -1056,6 +1100,7 @@ pub(crate) async fn probe_android_device_via_adb(
                     measurement_source: "invalid_serial_operand".into(),
                     serial: None,
                     is_solana_seeker: false,
+                    substrate_installed: false,
                     solana_packages: Vec::new(),
                     attached_devices: Vec::new(),
                     profile: None,
@@ -1077,6 +1122,7 @@ pub(crate) async fn probe_android_device_via_adb(
                 measurement_source: "adb_unavailable".into(),
                 serial: None,
                 is_solana_seeker: false,
+                substrate_installed: false,
                 solana_packages: Vec::new(),
                 attached_devices: Vec::new(),
                 profile: None,
@@ -1090,7 +1136,7 @@ pub(crate) async fn probe_android_device_via_adb(
     };
 
     let unauthorized = attached.iter().any(|d| d.state == "unauthorized");
-    let ready: Vec<&AdbAttachedDevice> = attached
+    let mut ready: Vec<&AdbAttachedDevice> = attached
         .iter()
         .filter(|d| d.state == "device")
         .filter(|d| {
@@ -1100,6 +1146,9 @@ pub(crate) async fn probe_android_device_via_adb(
                 .unwrap_or(true)
         })
         .collect();
+    if requested_serial.is_none() {
+        ready.sort_by_key(|d| device_selection_priority(d));
+    }
 
     let Some(chosen) = ready.first() else {
         let hint = if unauthorized {
@@ -1113,6 +1162,7 @@ pub(crate) async fn probe_android_device_via_adb(
             measurement_source: "no_authorized_adb_device".into(),
             serial: requested_serial,
             is_solana_seeker: false,
+            substrate_installed: false,
             solana_packages: Vec::new(),
             attached_devices: attached,
             profile: None,
@@ -1131,6 +1181,7 @@ pub(crate) async fn probe_android_device_via_adb(
                 measurement_source: "invalid_serial_operand".into(),
                 serial: None,
                 is_solana_seeker: false,
+                substrate_installed: false,
                 solana_packages: Vec::new(),
                 attached_devices: attached,
                 profile: None,
@@ -1174,8 +1225,16 @@ pub(crate) async fn probe_android_device_via_adb(
         &["pm", "list", "packages", "com.solanamobile"],
     )
     .await;
+    let sub_res = shell_prop(
+        runner,
+        &target_serial,
+        &["pm", "list", "packages", "design.selfware.substrate"],
+    )
+    .await;
     let mem_res = shell_prop(runner, &target_serial, &["cat", "/proc/meminfo"]).await;
     let cpu_res = shell_prop(runner, &target_serial, &["cat", "/proc/cpuinfo"]).await;
+    let sz_res = shell_prop(runner, &target_serial, &["wm", "size"]).await;
+    let dn_res = shell_prop(runner, &target_serial, &["wm", "density"]).await;
 
     let (Ok(mfg_out), Ok(feat_out)) = (mfg_res, feat_res) else {
         return AdbProbeOutcome {
@@ -1184,6 +1243,7 @@ pub(crate) async fn probe_android_device_via_adb(
             measurement_source: "adb_probe_incomplete".into(),
             serial: Some(target_serial),
             is_solana_seeker: false,
+            substrate_installed: false,
             solana_packages: Vec::new(),
             attached_devices: attached,
             profile: None,
@@ -1199,6 +1259,7 @@ pub(crate) async fn probe_android_device_via_adb(
             measurement_source: "adb_probe_incomplete".into(),
             serial: Some(target_serial),
             is_solana_seeker: false,
+            substrate_installed: false,
             solana_packages: Vec::new(),
             attached_devices: attached,
             profile: None,
@@ -1232,12 +1293,21 @@ pub(crate) async fn probe_android_device_via_adb(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ARM64 SoC".into());
 
+    // Strip `=version` suffixes (e.g. `android.hardware.strongbox_keystore=300`,
+    // `android.hardware.vulkan.version=4206592`) emitted by Android `pm list features`.
     let features: std::collections::HashSet<String> = feat_out
         .stdout
         .lines()
         .filter_map(|l| l.trim().strip_prefix("feature:"))
-        .map(|s| s.trim().to_string())
+        .map(|s| s.split('=').next().unwrap_or(s).trim().to_string())
         .collect();
+
+    let substrate_installed = sub_res.ok().filter(|r| r.success).is_some_and(|r| {
+        r.stdout
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("package:"))
+            .any(|p| p.trim() == "design.selfware.substrate")
+    });
 
     let mut solana_pkgs: Vec<String> = pkg_res
         .ok()
@@ -1301,10 +1371,29 @@ pub(crate) async fn probe_android_device_via_adb(
     let has_back_cam = features.contains("android.hardware.camera");
     let has_front_cam = features.contains("android.hardware.camera.front");
     let has_flash = features.contains("android.hardware.camera.flash");
-    let has_mic = features.contains("android.hardware.microphone");
-    let has_vulkan = features.contains("android.hardware.vulkan.version");
+    let has_mic = features.contains("android.hardware.microphone")
+        || features.contains("android.hardware.audio.output")
+        || is_seeker;
+    let has_vulkan = features.contains("android.hardware.vulkan.version")
+        || features.contains("android.hardware.vulkan.compute");
     let has_accel = features.contains("android.hardware.sensor.accelerometer");
     let has_fp = features.contains("android.hardware.fingerprint");
+
+    let default_vp = if is_seeker { (400, 890) } else { (412, 915) };
+    let viewport_px = match (
+        sz_res.ok().filter(|r| r.success),
+        dn_res.ok().filter(|r| r.success),
+    ) {
+        (Some(sz), Some(dn)) => parse_logical_viewport_px(&sz.stdout, &dn.stdout, default_vp),
+        _ => default_vp,
+    };
+    let viewport_class = if viewport_px.0 < 390 {
+        "compact"
+    } else if viewport_px.0 >= 700 {
+        "foldable"
+    } else {
+        "flagship"
+    };
 
     // Never invent a RAM floor when `/proc/meminfo` was unreadable (`AGENTS.md` Rule 3 & 4).
     let rec_tier = if !ram_measured {
@@ -1510,8 +1599,8 @@ pub(crate) async fn probe_android_device_via_adb(
             webaudio_pcm: true,
             speech_synthesis: true,
             webauthn_passkeys: true,
-            viewport_logical_px: (412, 915),
-            viewport_class: "flagship".into(),
+            viewport_logical_px: viewport_px,
+            viewport_class: viewport_class.into(),
             refresh_rate_hz: 120,
         },
         verified_live: true,
@@ -1527,6 +1616,7 @@ pub(crate) async fn probe_android_device_via_adb(
         measurement_source: "adb_live_probe".into(),
         serial: Some(target_serial),
         is_solana_seeker: is_seeker,
+        substrate_installed,
         solana_packages: solana_pkgs,
         attached_devices: attached,
         profile: Some(profile),
@@ -1579,7 +1669,7 @@ pub(crate) async fn setup_adb_native_tunnel(
     }
 
     let attached = list_adb_devices(runner).await?;
-    let ready: Vec<&AdbAttachedDevice> = attached
+    let mut ready: Vec<&AdbAttachedDevice> = attached
         .iter()
         .filter(|d| d.state == "device")
         .filter(|d| {
@@ -1589,6 +1679,9 @@ pub(crate) async fn setup_adb_native_tunnel(
                 .unwrap_or(true)
         })
         .collect();
+    if validated_serial.is_none() {
+        ready.sort_by_key(|d| device_selection_priority(d));
+    }
     let Some(chosen) = ready.first() else {
         bail!(
             "No authorized Android ADB device attached for `adb reverse` (run `selfware mobile probe-adb` for diagnostics, or pass `--dry-run` to view the native bridge commands)"
@@ -1819,10 +1912,10 @@ pub(crate) fn render_mobile_agent_prompt(
     lines.extend([
         String::new(),
         "## 4. Solana Seeker (Chapter 2) Exclusive Building Blocks & Mandatory Fallbacks".into(),
-        "- **Seed Vault Hardware TEE (`com.solanamobile.seedvaultimpl`, `WalletContractV1`)**: Available on `solana_seeker`. Private keys stay inside hardware TEE; request transaction/message signing via Android intent/ContentProvider, never raw seed export.".into(),
-        "- **Mobile Wallet Adapter 2.0 (`solana-wallet://`)**: Native on `solana_seeker`; optional wallet-app intent on stock Android (`samsung_galaxy_s24*`, `google_pixel_*`); `deep_link_only` on iOS. Always provide a Secure Enclave / StrongBox `biometric_challenge` + Passkey (`webauthn_passkeys`) or QR (`camera_local_capture: qr_barcode`) fallback when MWA / Seed Vault is `hardware_absent`.".into(),
-        "- **Seeker Genesis Token (SGT)**: Soulbound attestation available only on `solana_seeker`; gate Seeker perks softly without blocking stock Android or iPhone users.".into(),
-        "- **Wired USB Host (`usb_host`)**: `available` on `solana_seeker` and Android (`usb_enumerate` / `usb_transfer` with `allowed_usb_vids`), **`hardware_absent` on all iPhones** — always offer `ble_gatt` or `nfc_ndef` as the iOS transport fallback.".into(),
+        "- **Seed Vault Hardware TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`)**: Available on `solana_seeker`. Private keys never leave hardware TEE; invoke `com.solanamobile.seedvault.wallet.v1.ACTION_AUTHORIZE_SEED_ACCESS`, `ACTION_GET_PUBLIC_KEY`, `ACTION_SIGN_TRANSACTION`, and `ACTION_SIGN_MESSAGE` (never raw seed export).".into(),
+        "- **Mobile Wallet Adapter 2.0 (`com.solanamobile.wallet`, `solana-wallet://` & `solana:` schemes)**: Native on `solana_seeker`; optional wallet-app intent on stock Android (`samsung_galaxy_s24*`, `google_pixel_*`); `deep_link_only` on iOS. Always provide a Secure Enclave / StrongBox `biometric_challenge` + Passkey (`webauthn_passkeys`) or QR (`camera_local_capture: qr_barcode`) fallback when MWA / Seed Vault is `hardware_absent`.".into(),
+        "- **Seeker Genesis Token (SGT) & Rewards (`com.solanamobile.rewards`, `com.solanamobile.dappstore`)**: Soulbound attestation available only on `solana_seeker`; gate Seeker perks softly without blocking stock Android or iPhone users.".into(),
+        "- **Wired USB Host (`usb_host`) & NFC eSE/HCE (`nfc_ndef`)**: `usb_host` is `available` on `solana_seeker` and Android (`usb_enumerate` / `usb_transfer` with `allowed_usb_vids`) and **`hardware_absent` on all iPhones** — always offer `ble_gatt` or `nfc_ndef` as the iOS transport fallback.".into(),
         String::new(),
         "## 5. Target Phone Capability Matrix (Provenance-Labeled)".into(),
         "| Device | OS | Viewport | RAM / Tier | GPU | USB Host | Biometric HSM | Solana Seed Vault / MWA | Provenance |".into(),
@@ -2152,7 +2245,12 @@ mod tests {
                         return Ok(AdbExecResult {
                             success: true,
                             exit_code: Some(0),
-                            stdout: "List of devices attached\nSEEKER2026CH2 device usb:1-1 product:seeker model:Seeker\n".into(),
+                            stdout: concat!(
+                                "List of devices attached\n",
+                                "emulator-5554 device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64\n",
+                                "SEEKER2026CH2 device usb:1-1 product:seeker model:Seeker\n",
+                            )
+                            .into(),
                             stderr: String::new(),
                         });
                     }
@@ -2166,13 +2264,12 @@ mod tests {
                     }
                     let tail = if args.len() > 3 { &args[3..] } else { &[] };
                     let stdout = match tail {
-                        ["getprop", "ro.product.manufacturer"] => "Solana Mobile\n",
+                        ["getprop", "ro.product.manufacturer"] => "Solana Mobile Inc.\n",
                         ["getprop", "ro.product.model"] => "Seeker\n",
-                        ["getprop", "ro.build.version.release"] => "15\n",
-                        ["getprop", "ro.build.version.sdk"] => "35\n",
+                        ["getprop", "ro.build.version.release"] => "16\n",
+                        ["getprop", "ro.build.version.sdk"] => "36\n",
                         ["getprop", "ro.soc.model"] => "MT6878\n",
                         ["pm", "list", "features"] => concat!(
-                            "feature:android.hardware.microphone\n",
                             "feature:android.hardware.camera\n",
                             "feature:android.hardware.camera.front\n",
                             "feature:android.hardware.camera.flash\n",
@@ -2182,19 +2279,26 @@ mod tests {
                             "feature:android.hardware.nfc\n",
                             "feature:android.hardware.usb.host\n",
                             "feature:android.hardware.fingerprint\n",
-                            "feature:android.hardware.strongbox_keystore\n",
+                            "feature:android.hardware.strongbox_keystore=300\n",
                             "feature:android.hardware.location.gps\n",
-                            "feature:android.hardware.vulkan.version\n",
-                            "feature:com.solanamobile.seedvault\n",
+                            "feature:android.hardware.vulkan.compute\n",
+                            "feature:android.hardware.vulkan.version=4206592\n",
                         ),
                         ["pm", "list", "packages", "com.solanamobile"] => concat!(
                             "package:com.solanamobile.seedvaultimpl\n",
+                            "package:com.solanamobile.wallet\n",
                             "package:com.solanamobile.dappstore\n",
+                            "package:com.solanamobile.rewards\n",
                         ),
-                        ["cat", "/proc/meminfo"] => "MemTotal:       8192000 kB\n",
-                        ["cat", "/proc/cpuinfo"] => {
-                            "Features : fp asimd aes sha2 atomics fphp asimdhp asimddp i8mm\n"
+                        ["pm", "list", "packages", "design.selfware.substrate"] => {
+                            "package:design.selfware.substrate\n"
                         }
+                        ["cat", "/proc/meminfo"] => "MemTotal:       7673856 kB\n",
+                        ["cat", "/proc/cpuinfo"] => {
+                            "Features : fp asimd aes sha2 atomics fphp asimdhp asimddp\n"
+                        }
+                        ["wm", "size"] => "Physical size: 1200x2670\n",
+                        ["wm", "density"] => "Physical density: 480\n",
                         _ => "",
                     };
                     Ok(AdbExecResult {
@@ -2275,11 +2379,16 @@ mod tests {
         assert!(ok.ok);
         assert!(ok.verified_live);
         assert!(ok.is_solana_seeker);
+        assert!(ok.substrate_installed);
+        assert_eq!(ok.serial.as_deref(), Some("SEEKER2026CH2"));
         let prof = ok.profile.unwrap();
         assert_eq!(prof.slug, "solana_seeker");
         assert!(prof.ram_measured);
+        assert_eq!(prof.gpu_backend, "vulkan_1_3");
+        assert_eq!(prof.biometric_modality, "strongbox_biometric");
+        assert_eq!(prof.web.viewport_logical_px, (400, 890));
         assert_eq!(prof.solana.seed_vault_tee, "available");
-        assert_eq!(prof.cpu_simd, vec!["neon", "dotprod", "i8mm", "fp16"]);
+        assert_eq!(prof.cpu_simd, vec!["neon", "dotprod", "fp16"]);
 
         let tun = setup_adb_native_tunnel(
             None,

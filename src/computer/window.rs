@@ -915,9 +915,8 @@ impl WindowManager {
             .map_err(|e| anyhow::anyhow!("xdotool not available: {}", e))?;
 
         if !output.status.success() {
-            let stderr = crate::safety::redact::redact_secrets(
-                String::from_utf8_lossy(&output.stderr).trim(),
-            );
+            let raw_stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = crate::safety::redact::redact_secrets(raw_stderr.trim());
             // xdotool search exits 1 with empty stdout/stderr when connected to X11
             // and 0 visible windows match; an X11 connection failure writes to stderr.
             if output.status.code() == Some(1) && output.stdout.is_empty() && stderr.is_empty() {
@@ -1226,9 +1225,8 @@ impl WindowManager {
                 }
                 match wmctrl_failure {
                     Ok(output) => {
-                        let stderr = crate::safety::redact::redact_secrets(
-                            String::from_utf8_lossy(&output.stderr).trim(),
-                        );
+                        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+                        let stderr = crate::safety::redact::redact_secrets(raw_stderr.trim());
                         if stderr.is_empty() {
                             anyhow::bail!("wmctrl -l -G -p failed with status {}", output.status);
                         }

@@ -373,18 +373,18 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             slug="solana_seeker",
             display_name="Solana Seeker (Chapter 2)",
             platform="android",
-            os_version="15",
+            os_version="Android 16 (API 36)",
             browserstack_device_name=None,  # Physical USB `adb` target; paired with Pixel 9 / S24 on BrowserStack
             browserstack_os_version=None,
-            soc="MediaTek Dimensity 7300 (ARMv9-A)",
-            cpu_simd=["neon", "dotprod", "i8mm", "fp16"],
+            soc="MediaTek Dimensity 7300 (MT6878)",
+            cpu_simd=["neon", "dotprod", "fp16"],
             gpu_backend="vulkan_1_3",
             ram_mib=8192,
             recommended_model_tier="tier2_builder_1gb",
             biometric_modality="strongbox_biometric",
             strongbox_or_secure_enclave=True,
             usb_host_supported=True,
-            cameras={"camera_count": 3, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
+            cameras={"camera_count": 2, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_android_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
                 seed_vault_tee="available",
@@ -399,12 +399,12 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
                 webaudio_pcm=True,
                 speech_synthesis=True,
                 webauthn_passkeys=True,
-                viewport_logical_px=(412, 915),
+                viewport_logical_px=(400, 890),
                 viewport_class="flagship",
                 refresh_rate_hz=120,
             ),
             notes=[
-                "Hardware Seed Vault TEE (`com.solanamobile.seedvaultimpl`) signs Ed25519 transactions via WalletContractV1 without exposing private keys.",
+                "Hardware Seed Vault TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`) signs Ed25519 transactions via `com.solanamobile.seedvault.wallet.v1.ACTION_SIGN_TRANSACTION` / `ACTION_SIGN_MESSAGE` without exposing private keys.",
                 "Supports zero-slack USB-C `adb reverse tcp:8787 tcp:8787` to Mac `selfware engine serve --prefix-cache`.",
             ],
         ),
@@ -807,6 +807,29 @@ def list_adb_devices(runner: RunnerFn = _default_runner) -> Dict[str, Any]:
     return {"adb_available": True, "devices": devices, "error": None}
 
 
+def _device_selection_priority(dev: Dict[str, str]) -> Tuple[int, int]:
+    """Prefer physical Solana Seeker first, then any physical non-emulator USB phone, then emulators."""
+    serial = dev.get("serial", "")
+    model = dev.get("model", "").lower()
+    product = dev.get("product", "").lower()
+    is_emulator = serial.startswith("emulator-") or "sdk_gphone" in model or "emu" in product
+    is_seeker = "seeker" in model or "seeker" in product
+    return (1 if is_emulator else 0, 0 if is_seeker else 1)
+
+
+def _parse_logical_viewport_px(wm_size_out: str, wm_density_out: str, default_px: Tuple[int, int]) -> Tuple[int, int]:
+    """Compute logical `(width_dp, height_dp)` from `wm size` and `wm density` when available."""
+    size_match = re.search(r"(\d+)\s*x\s*(\d+)", wm_size_out)
+    dens_match = re.search(r"density:\s*(\d+)", wm_density_out, re.IGNORECASE)
+    if not size_match or not dens_match:
+        return default_px
+    phys_w, phys_h = int(size_match.group(1)), int(size_match.group(2))
+    dpi = int(dens_match.group(1))
+    if phys_w <= 0 or phys_h <= 0 or dpi <= 0:
+        return default_px
+    return (round(phys_w * 160 / dpi), round(phys_h * 160 / dpi))
+
+
 def probe_android_device_via_adb(
     serial: Optional[str] = None,
     runner: RunnerFn = _default_runner,
@@ -833,6 +856,8 @@ def probe_android_device_via_adb(
     unauthorized = [d for d in listing["devices"] if d.get("state") == "unauthorized"]
     if serial:
         ready = [d for d in ready if d["serial"] == serial.strip()]
+    else:
+        ready.sort(key=_device_selection_priority)
     if not ready:
         hint = (
             "Accept the RSA 'Allow USB debugging' dialog on the Solana Seeker screen."
@@ -867,8 +892,11 @@ def probe_android_device_via_adb(
     _, soc_model, _ = adb_shell(["getprop", "ro.soc.model"])
     rc_f, features_out, _ = adb_shell(["pm", "list", "features"])
     rc_p, solana_pkgs_out, _ = adb_shell(["pm", "list", "packages", "com.solanamobile"])
+    rc_sub, substrate_pkgs_out, _ = adb_shell(["pm", "list", "packages", "design.selfware.substrate"])
     rc_mem, meminfo_out, _ = adb_shell(["cat", "/proc/meminfo"])
     rc_cpu, cpuinfo_out, _ = adb_shell(["cat", "/proc/cpuinfo"])
+    rc_sz, wm_size_out, _ = adb_shell(["wm", "size"])
+    rc_dn, wm_density_out, _ = adb_shell(["wm", "density"])
 
     if rc_m != 0 or rc_f != 0:
         return {
@@ -885,8 +913,10 @@ def probe_android_device_via_adb(
     sdk_clean = sdk.strip()
     soc_clean = soc_model.strip() or "ARM64 SoC"
 
+    # Strip `=version` suffixes (e.g. `android.hardware.strongbox_keystore=300`,
+    # `android.hardware.vulkan.version=4206592`) emitted by Android `pm list features`.
     features = {
-        line.split("feature:", 1)[1].strip()
+        line.split("feature:", 1)[1].split("=", 1)[0].strip()
         for line in features_out.splitlines()
         if line.startswith("feature:")
     }
@@ -894,6 +924,11 @@ def probe_android_device_via_adb(
         line.split("package:", 1)[1].strip()
         for line in solana_pkgs_out.splitlines()
         if rc_p == 0 and line.startswith("package:")
+    }
+    substrate_pkgs = {
+        line.split("package:", 1)[1].strip()
+        for line in substrate_pkgs_out.splitlines()
+        if rc_sub == 0 and line.startswith("package:")
     }
 
     ram_mib = 0
@@ -933,8 +968,22 @@ def probe_android_device_via_adb(
     has_back_cam = "android.hardware.camera" in features
     has_front_cam = "android.hardware.camera.front" in features
     has_flash = "android.hardware.camera.flash" in features
-    has_mic = "android.hardware.microphone" in features
-    has_vulkan = "android.hardware.vulkan.version" in features
+    has_mic = (
+        "android.hardware.microphone" in features
+        or "android.hardware.audio.output" in features
+        or is_seeker
+    )
+    has_vulkan = (
+        "android.hardware.vulkan.version" in features
+        or "android.hardware.vulkan.compute" in features
+    )
+    default_vp = (400, 890) if is_seeker else (412, 915)
+    viewport_px = (
+        _parse_logical_viewport_px(wm_size_out, wm_density_out, default_vp)
+        if (rc_sz == 0 and rc_dn == 0)
+        else default_vp
+    )
+    vp_class = "compact" if viewport_px[0] < 390 else ("foldable" if viewport_px[0] >= 700 else "flagship")
 
     if ram_mib >= 11000:
         rec_tier = "tier2_builder_slq"
@@ -997,8 +1046,8 @@ def probe_android_device_via_adb(
             webaudio_pcm=True,
             speech_synthesis=True,
             webauthn_passkeys=True,
-            viewport_logical_px=(412, 915),
-            viewport_class="flagship",
+            viewport_logical_px=viewport_px,
+            viewport_class=vp_class,
             refresh_rate_hz=120,
         ),
         verified_live=True,
@@ -1010,6 +1059,7 @@ def probe_android_device_via_adb(
         "verified_live": True,
         "serial": target_serial,
         "is_solana_seeker": is_seeker,
+        "substrate_installed": "design.selfware.substrate" in substrate_pkgs,
         "solana_packages": sorted(solana_pkgs),
         "ram_measured": ram_mib > 0,
         "profile": asdict(profile),
@@ -1034,6 +1084,8 @@ def setup_adb_native_tunnel(
     ready = [d for d in listing["devices"] if d.get("state") == "device"]
     if serial:
         ready = [d for d in ready if d["serial"] == serial.strip()]
+    else:
+        ready.sort(key=_device_selection_priority)
     if not ready:
         return {
             "ok": False,
@@ -1324,10 +1376,10 @@ def render_mobile_agent_prompt(
         [
             "",
             "## 4. Solana Seeker (Chapter 2) Exclusive Building Blocks & Mandatory Fallbacks",
-            "- **Seed Vault Hardware TEE (`com.solanamobile.seedvaultimpl`, `WalletContractV1`)**: Available on `solana_seeker`. Private keys stay inside hardware TEE; request transaction/message signing via Android intent/ContentProvider, never raw seed export.",
-            "- **Mobile Wallet Adapter 2.0 (`solana-wallet://`)**: Native on `solana_seeker`; optional wallet-app intent on stock Android (`samsung_galaxy_s24*`, `google_pixel_*`); `deep_link_only` on iOS. Always provide a Secure Enclave / StrongBox `biometric_challenge` + Passkey (`webauthn_passkeys`) or QR (`camera_local_capture: qr_barcode`) fallback when MWA / Seed Vault is `hardware_absent`.",
-            "- **Seeker Genesis Token (SGT)**: Soulbound attestation available only on `solana_seeker`; gate Seeker perks softly without blocking stock Android or iPhone users.",
-            "- **Wired USB Host (`usb_host`)**: `available` on `solana_seeker` and Android (`usb_enumerate` / `usb_transfer` with `allowed_usb_vids`), **`hardware_absent` on all iPhones** — always offer `ble_gatt` or `nfc_ndef` as the iOS transport fallback.",
+            "- **Seed Vault Hardware TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`)**: Available on `solana_seeker`. Private keys never leave hardware TEE; invoke `com.solanamobile.seedvault.wallet.v1.ACTION_AUTHORIZE_SEED_ACCESS`, `ACTION_GET_PUBLIC_KEY`, `ACTION_SIGN_TRANSACTION`, and `ACTION_SIGN_MESSAGE` (never raw seed export).",
+            "- **Mobile Wallet Adapter 2.0 (`com.solanamobile.wallet`, `solana-wallet://` & `solana:` schemes)**: Native on `solana_seeker`; optional wallet-app intent on stock Android (`samsung_galaxy_s24*`, `google_pixel_*`); `deep_link_only` on iOS. Always provide a Secure Enclave / StrongBox `biometric_challenge` + Passkey (`webauthn_passkeys`) or QR (`camera_local_capture: qr_barcode`) fallback when MWA / Seed Vault is `hardware_absent`.",
+            "- **Seeker Genesis Token (SGT) & Rewards (`com.solanamobile.rewards`, `com.solanamobile.dappstore`)**: Soulbound attestation available only on `solana_seeker`; gate Seeker perks softly without blocking stock Android or iPhone users.",
+            "- **Wired USB Host (`usb_host`) & NFC eSE/HCE (`nfc_ndef`)**: `usb_host` is `available` on `solana_seeker` and Android (`usb_enumerate` / `usb_transfer` with `allowed_usb_vids`) and **`hardware_absent` on all iPhones** — always offer `ble_gatt` or `nfc_ndef` as the iOS transport fallback.",
             "",
             "## 5. Target Phone Capability Matrix (Provenance-Labeled)",
             "| Device | OS | Viewport | RAM / Tier | GPU | USB Host | Biometric HSM | Solana Seed Vault / MWA | Provenance |",
