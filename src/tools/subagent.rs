@@ -172,6 +172,7 @@ fn outcome_to_json(o: &SubagentOutcome) -> Value {
         "run_id": o.id.0,
         "role": o.role,
         "status": format!("{:?}", o.status),
+        "succeeded": o.status == crate::supervision::RunStatus::Completed,
         "depth": o.depth,
         "elapsed_ms": o.elapsed.as_millis() as u64,
         "tool_calls": o.tool_calls,
@@ -525,10 +526,14 @@ impl Tool for SubagentTool {
                         let outcomes = self.supervisor.wait_all(None, timeout).await?;
                         let total_mutating: usize =
                             outcomes.iter().map(|o| o.mutating_tool_calls).sum();
+                        let all_succeeded = outcomes
+                            .iter()
+                            .all(|o| o.status == crate::supervision::RunStatus::Completed);
                         let items: Vec<Value> = outcomes.iter().map(outcome_to_json).collect();
                         Ok(json!({
                             "outcomes": items,
                             "count": outcomes.len(),
+                            "all_succeeded": all_succeeded,
                             "mutating_tool_calls": total_mutating,
                         }))
                     }

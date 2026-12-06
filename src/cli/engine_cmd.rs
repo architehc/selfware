@@ -868,7 +868,7 @@ fn evaluate_models_fit_cohort(
         };
         let fits_hw = hw.can_fit_cohort_model(spec.id, ctx);
         let memory_ok = (hw.ram_available_measured || has_discrete_gpu) && fits_hw;
-        let disk_ok = disk_measured && (downloaded || avail_disk_mb >= req_disk_mb);
+        let disk_ok = disk_measured && avail_disk_mb >= req_disk_mb;
         let ready = memory_ok && disk_ok;
         let fit_reason = describe_model_fit_reason(
             hw,
@@ -1199,6 +1199,19 @@ mod tests {
             assert_eq!(row["disk_measured"], json!(true));
             assert_eq!(row["disk_ok"], json!(true));
             assert_eq!(row["ready"], row["memory_ok"]);
+        }
+
+        // 4. Cached GGUF (`downloaded = true`, `req_disk_mb = 64`) on a measured disk with
+        //    only 32 MiB free (< 64 MiB runtime scratch floor) MUST report `disk_ok = false` and `ready = false`.
+        let rows_cached_low_scratch =
+            evaluate_models_fit_cohort(&live_unknown_mount, 32, true, |_| true);
+        for row in &rows_cached_low_scratch {
+            assert_eq!(row["downloaded"], json!(true));
+            assert_eq!(row["required_disk_mb"], json!(64));
+            assert_eq!(row["disk_measured"], json!(true));
+            assert_eq!(row["disk_ok"], json!(false));
+            assert_eq!(row["ready"], json!(false));
+            assert_ne!(row["fit_reason"], json!("Fits"));
         }
     }
 

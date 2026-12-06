@@ -54,8 +54,8 @@ use super::gpu_metal::{
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{dequantize_row, matvec_batch_q8_0, matvec_parallel, row_byte_size};
 use super::kv_cache::{
-    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
-    KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
+    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
+    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{NativeCausalModel, NativeStreamResult};
@@ -2275,13 +2275,7 @@ impl NativeBonsaiEngine {
             Some(explicit) => (explicit, config.max_context),
             None => {
                 let hw = probe_hardware();
-                let avail_mb = if hw.ram_available_measured && hw.ram_available_mb > 0 {
-                    hw.ram_available_mb
-                } else if hw.ram_total_mb > 0 {
-                    hw.ram_total_mb / 2
-                } else {
-                    8192
-                };
+                let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
                 let weight_bytes = gguf.file_len() as u64;
                 let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,

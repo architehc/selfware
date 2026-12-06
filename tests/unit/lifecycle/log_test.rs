@@ -125,3 +125,24 @@ fn test_builds_default_to_a_temp_dir_not_the_home_log() {
     assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
     assert!(path.ends_with("events.jsonl"));
 }
+
+#[test]
+fn read_all_detailed_distinguishes_missing_generations_from_real_read_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = EventLog::at(dir.path().join("events.jsonl"));
+    let (recs, skipped, errs) = missing.read_all_detailed();
+    assert!(recs.is_empty());
+    assert_eq!(skipped, 0);
+    assert!(
+        errs.is_empty(),
+        "absent log must not report read errors: {errs:?}"
+    );
+
+    // Non-regular directory occupying `events.jsonl` is a real read error, not NotFound.
+    let bad_path = dir.path().join("dir_as_log.jsonl");
+    std::fs::create_dir(&bad_path).unwrap();
+    let bad_log = EventLog::at(&bad_path);
+    let (recs2, _, errs2) = bad_log.read_all_detailed();
+    assert!(recs2.is_empty());
+    assert_eq!(errs2.len(), 1, "expected 1 read error, got: {errs2:?}");
+}

@@ -248,6 +248,7 @@ fn context_json_withholds_fits_context_window_when_used_fallback_is_true() {
     let fallback_json = context_json(
         &fallback_summary,
         100_000,
+        100_000,
         &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
         None,
         None,
@@ -266,6 +267,7 @@ fn context_json_withholds_fits_context_window_when_used_fallback_is_true() {
     let measured_json = context_json(
         &measured_summary,
         100_000,
+        100_000,
         &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
         None,
         None,
@@ -277,9 +279,11 @@ fn context_json_withholds_fits_context_window_when_used_fallback_is_true() {
     );
 
     // Measured but exceeding context_length is still false.
+    let tight = measured_summary.estimated_tokens.saturating_sub(1);
     let over_json = context_json(
         &measured_summary,
-        measured_summary.estimated_tokens.saturating_sub(1),
+        tight,
+        tight,
         &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
         None,
         None,

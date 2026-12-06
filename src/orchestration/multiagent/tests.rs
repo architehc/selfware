@@ -1145,6 +1145,11 @@ fn rust_step_down_and_budget_guard_match_lean_formal_table() {
                     trk.unmetered_cost = true;
                     50usize
                 }
+                "unmetered_tokens_latched" => {
+                    let mut trk = guard.tracker.lock().unwrap();
+                    trk.unmetered_tokens = true;
+                    50usize
+                }
                 other => panic!("unknown budget_reserve scenario in formal table: {other}"),
             };
 
@@ -1168,8 +1173,8 @@ fn rust_step_down_and_budget_guard_match_lean_formal_table() {
         "all 15 SV3 step_down rows in formal/supervision_table.json must be verified"
     );
     assert_eq!(
-        checked_budget, 4,
-        "all 4 SV4 budget_reserve rows in formal/supervision_table.json must be verified"
+        checked_budget, 5,
+        "all 5 SV4 budget_reserve rows in formal/supervision_table.json must be verified"
     );
 }
 
@@ -1356,4 +1361,312 @@ async fn test_run_task_reasoning_content_fallback_and_non_disabled_thinking() {
         "MultiAgentChat must NOT inject ThinkingMode::Disabled directive"
     );
     server.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_run_task_api_error_latches_unmetered_tokens_and_cost() {
+    let _g = crate::test_support::ExecGuard::hold();
+
+    // 1. --max-budget-tokens: post-dispatch API error latches unmetered_tokens.
+    let server = MockLlmServer::builder()
+        .with_error(500, r#"{"error":"boom"}"#)
+        .build()
+        .await;
+    let mut config = mock_fanout_config(format!("{}/v1", server.url()));
+    config.agent.max_budget_tokens = Some(100_000);
+    let agent_config = MultiAgentConfig {
+        failure_policy: MultiAgentFailurePolicy::BestEffort,
+        ..Default::default()
+    }
+    .with_concurrency(1);
+    let chat = MultiAgentChat::new(&config, agent_config).unwrap();
+
+    let results = chat.run_task("say hi").await.unwrap();
+    assert_eq!(results.len(), 4);
+    assert!(results.iter().all(|r| !r.success));
+    assert_eq!(
+        server.captured_request_bodies().await.len(),
+        1,
+        "subsequent waves must be blocked after an unmetered API error under --max-budget-tokens"
+    );
+    let budget_skips = results
+        .iter()
+        .filter(|r| {
+            r.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("--max-budget-tokens=100000")
+        })
+        .count();
+    assert_eq!(budget_skips, 3);
+    assert_eq!(chat.last_reserved_tokens(), 0);
+    server.stop().await;
+
+    // 2. --max-cost-usd: post-dispatch API error latches unmetered_cost.
+    let server2 = MockLlmServer::builder()
+        .with_error(500, r#"{"error":"boom"}"#)
+        .build()
+        .await;
+    let mut config2 = mock_fanout_config(format!("{}/v1", server2.url()));
+    config2.agent.max_cost_usd = Some(10.0);
+    let agent_config2 = MultiAgentConfig {
+        failure_policy: MultiAgentFailurePolicy::BestEffort,
+        ..Default::default()
+    }
+    .with_concurrency(1);
+    let chat2 = MultiAgentChat::new(&config2, agent_config2).unwrap();
+
+    let results2 = chat2.run_task("say hi").await.unwrap();
+    assert_eq!(results2.len(), 4);
+    assert!(results2.iter().all(|r| !r.success));
+    assert_eq!(
+        server2.captured_request_bodies().await.len(),
+        1,
+        "subsequent waves must be blocked after an unmetered API error under --max-cost-usd"
+    );
+    let cost_skips = results2
+        .iter()
+        .filter(|r| {
+            r.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("--max-cost-usd=$10")
+        })
+        .count();
+    assert_eq!(cost_skips, 3);
+    assert_eq!(chat2.last_reserved_tokens(), 0);
+    server2.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_run_task_timeout_latches_unmetered_tokens_and_cost() {
+    let _g = crate::test_support::ExecGuard::hold();
+
+    // 1. --max-budget-tokens: client timeout latches unmetered_tokens.
+    let server = MockLlmServer::builder()
+        .with_response("too slow")
+        .with_latency(2500)
+        .build()
+        .await;
+    let mut config = mock_fanout_config(format!("{}/v1", server.url()));
+    config.agent.max_budget_tokens = Some(100_000);
+    let agent_config = MultiAgentConfig {
+        failure_policy: MultiAgentFailurePolicy::BestEffort,
+        timeout_secs: Some(1),
+        ..Default::default()
+    }
+    .with_roles(vec![AgentRole::Architect, AgentRole::Coder])
+    .with_concurrency(1);
+    let chat = MultiAgentChat::new(&config, agent_config).unwrap();
+
+    let results = chat.run_task("say hi").await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| !r.success));
+    assert_eq!(
+        server.captured_request_bodies().await.len(),
+        1,
+        "second agent must be blocked after client timeout under --max-budget-tokens"
+    );
+    assert!(results
+        .iter()
+        .any(|r| r.error.as_deref().unwrap_or("").contains("timed out")));
+    assert!(results.iter().any(|r| {
+        r.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("--max-budget-tokens=100000")
+    }));
+    assert_eq!(chat.last_reserved_tokens(), 0);
+    server.stop().await;
+
+    // 2. --max-cost-usd: client timeout latches unmetered_cost.
+    let server2 = MockLlmServer::builder()
+        .with_response("too slow")
+        .with_latency(2500)
+        .build()
+        .await;
+    let mut config2 = mock_fanout_config(format!("{}/v1", server2.url()));
+    config2.agent.max_cost_usd = Some(10.0);
+    let agent_config2 = MultiAgentConfig {
+        failure_policy: MultiAgentFailurePolicy::BestEffort,
+        timeout_secs: Some(1),
+        ..Default::default()
+    }
+    .with_roles(vec![AgentRole::Architect, AgentRole::Coder])
+    .with_concurrency(1);
+    let chat2 = MultiAgentChat::new(&config2, agent_config2).unwrap();
+
+    let results2 = chat2.run_task("say hi").await.unwrap();
+    assert_eq!(results2.len(), 2);
+    assert!(results2.iter().all(|r| !r.success));
+    assert_eq!(
+        server2.captured_request_bodies().await.len(),
+        1,
+        "second agent must be blocked after client timeout under --max-cost-usd"
+    );
+    assert!(results2.iter().any(|r| {
+        r.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("--max-cost-usd=$10")
+    }));
+    assert_eq!(chat2.last_reserved_tokens(), 0);
+    server2.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_run_task_gateway_timeout_retry_refused_under_token_and_cost_budgets() {
+    let _g = crate::test_support::ExecGuard::hold();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let non_stream_calls = Arc::new(AtomicUsize::new(0));
+    let stream_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://127.0.0.1:{}/v1", addr.port());
+
+    let non_stream_srv = Arc::clone(&non_stream_calls);
+    let stream_srv = Arc::clone(&stream_calls);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let non_stream_srv = Arc::clone(&non_stream_srv);
+            let stream_srv = Arc::clone(&stream_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_length];
+                if content_length > 0 {
+                    let _ = reader.read_exact(&mut body_bytes).await;
+                }
+                let body_str = String::from_utf8_lossy(&body_bytes);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body_str).unwrap_or(serde_json::Value::Null);
+                let is_stream = parsed.get("stream").and_then(|v| v.as_bool()) == Some(true);
+
+                if !is_stream {
+                    non_stream_srv.fetch_add(1, Ordering::SeqCst);
+                    let err_body = "ERR_NGROK_3004: gateway timeout waiting for upstream";
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    stream_srv.fetch_add(1, Ordering::SeqCst);
+                    let sse = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered via SSE\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    // 1. --max-budget-tokens: abandoned gateway-timeout attempt latches unmetered_tokens,
+    // blocking both the side_chat retry AND subsequent agents.
+    let mut tok_cfg = mock_fanout_config(endpoint.clone());
+    tok_cfg.retry.max_retries = 0;
+    tok_cfg.agent.max_budget_tokens = Some(100_000);
+    let tok_chat = MultiAgentChat::new(
+        &tok_cfg,
+        MultiAgentConfig {
+            failure_policy: MultiAgentFailurePolicy::BestEffort,
+            ..Default::default()
+        }
+        .with_roles(vec![AgentRole::Architect, AgentRole::Coder])
+        .with_concurrency(1),
+    )
+    .unwrap();
+    let tok_results = tok_chat
+        .run_task("Explain resilience concisely without referencing a workspace.")
+        .await
+        .unwrap();
+    assert_eq!(tok_results.len(), 2);
+    assert!(tok_results.iter().all(|r| !r.success));
+    assert_eq!(non_stream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stream_calls.load(Ordering::SeqCst),
+        0,
+        "side_chat retry must be refused once abandoned gateway-timeout attempt latches unmetered_tokens"
+    );
+    assert!(tok_results.iter().all(|r| {
+        r.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("--max-budget-tokens=100000")
+    }));
+    assert_eq!(tok_chat.last_reserved_tokens(), 0);
+
+    // 2. --max-cost-usd: abandoned gateway-timeout attempt latches unmetered_cost,
+    // blocking both the side_chat retry AND subsequent agents.
+    non_stream_calls.store(0, Ordering::SeqCst);
+    stream_calls.store(0, Ordering::SeqCst);
+    let mut cost_cfg = mock_fanout_config(endpoint);
+    cost_cfg.retry.max_retries = 0;
+    cost_cfg.agent.max_cost_usd = Some(10.0);
+    let cost_chat = MultiAgentChat::new(
+        &cost_cfg,
+        MultiAgentConfig {
+            failure_policy: MultiAgentFailurePolicy::BestEffort,
+            ..Default::default()
+        }
+        .with_roles(vec![AgentRole::Architect, AgentRole::Coder])
+        .with_concurrency(1),
+    )
+    .unwrap();
+    let cost_results = cost_chat
+        .run_task("Explain resilience concisely without referencing a workspace.")
+        .await
+        .unwrap();
+    assert_eq!(cost_results.len(), 2);
+    assert!(cost_results.iter().all(|r| !r.success));
+    assert_eq!(non_stream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stream_calls.load(Ordering::SeqCst),
+        0,
+        "side_chat retry must be refused once abandoned gateway-timeout attempt latches unmetered_cost"
+    );
+    assert!(cost_results.iter().all(|r| {
+        r.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("--max-cost-usd=$10")
+    }));
+    assert_eq!(cost_chat.last_reserved_tokens(), 0);
+
+    server.abort();
 }

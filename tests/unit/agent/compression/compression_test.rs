@@ -1159,3 +1159,90 @@ fn test_micro_compact_emits_honest_omission_banner() {
         "banner must never falsely claim decisions/edits were preserved: {banner}"
     );
 }
+
+#[test]
+fn test_micro_compact_with_budget_trims_13_to_23_message_band() {
+    let mut messages = vec![Message::system("System prompt")];
+    messages.push(Message::user("Inspect huge output"));
+
+    let call_id = "call_band_15";
+    let mut call_msg = Message::assistant("");
+    call_msg.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: call_id.to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "shell_exec".to_string(),
+            arguments: r#"{"command":"cargo test"}"#.to_string(),
+        },
+    }]);
+    messages.push(call_msg);
+    let big_json = serde_json::json!({
+        "stdout": format!("BAND_HEAD_OK\n{}", "verbose test output line\n".repeat(300)),
+        "exit_code": 0
+    })
+    .to_string();
+    messages.push(Message::tool(big_json, call_id));
+    for i in 0..11 {
+        messages.push(Message::user(format!("Turn {i}")));
+    }
+    // 15 messages lies inside the `13..=23` (`keep_start <= 1`) band.
+    assert_eq!(messages.len(), 15);
+
+    let metrics = micro_compact_with_budget(&mut messages, Some(600));
+    assert!(
+        metrics.tokens_before > 1_000 && metrics.tokens_after < metrics.tokens_before,
+        "13..=23 message band must trim kept tool results when over budget: {metrics:?}"
+    );
+    assert!(
+        crate::token_count::estimate_messages_tokens(&messages) <= 600,
+        "post-trim messages must fit budget"
+    );
+}
+
+#[tokio::test]
+async fn test_full_compact_trims_short_4_message_history_to_target_budget() {
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("unused")
+        .build()
+        .await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let client = ApiClient::new(&config).unwrap();
+    let tracker = FileAccessTracker::default();
+
+    let call_id = "call_short_4";
+    let mut call_msg = Message::assistant("");
+    call_msg.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: call_id.to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "shell_exec".to_string(),
+            arguments: r#"{"command":"cargo test"}"#.to_string(),
+        },
+    }]);
+    let big_json = serde_json::json!({
+        "stdout": format!("SHORT4_HEAD\n{}", "test log line\n".repeat(300)),
+        "exit_code": 0
+    })
+    .to_string();
+    let mut messages = vec![
+        Message::system("System prompt"),
+        Message::user("Run tests"),
+        call_msg,
+        Message::tool(big_json, call_id),
+    ];
+    assert_eq!(messages.len(), 4);
+
+    let metrics = full_compact(&client, &mut messages, &tracker, 600)
+        .await
+        .unwrap();
+    server.stop().await;
+
+    assert!(
+        metrics.tokens_before > 1_000 && metrics.tokens_after < metrics.tokens_before,
+        "<=4 message full_compact must trim kept tool results to target_budget: {metrics:?}"
+    );
+    assert!(
+        crate::token_count::estimate_messages_tokens(&messages) <= 600,
+        "short full_compact history must fit target_budget"
+    );
+}

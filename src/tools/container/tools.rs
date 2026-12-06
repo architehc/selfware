@@ -58,6 +58,314 @@ fn validate_container_kv(field_label: &str, key: &str, val: &str) -> Result<()> 
     Ok(())
 }
 
+fn redacted_stderr(raw: &[u8]) -> String {
+    crate::safety::redact::redact_secrets(&String::from_utf8_lossy(raw)).into_owned()
+}
+
+fn reject_private_discovery_in_container_args(tool_name: &str, args: &Value) -> Result<()> {
+    if let Some(cmd_val) = args.get("command") {
+        if let Some(s) = cmd_val.as_str() {
+            if let Some(priv_dir) = super::validation::command_arg_references_private_discovery(s) {
+                anyhow::bail!(
+                    "Safety error: {tool_name} refuses command referencing private discovery directory '{priv_dir}'"
+                );
+            }
+        } else if let Some(arr) = cmd_val.as_array() {
+            for elem in arr {
+                if let Some(s) = elem.as_str() {
+                    if let Some(priv_dir) =
+                        super::validation::command_arg_references_private_discovery(s)
+                    {
+                        anyhow::bail!(
+                            "Safety error: {tool_name} refuses command argument referencing private discovery directory '{priv_dir}'"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(workdir) = args.get("workdir").and_then(|v| v.as_str()) {
+        if let Some(priv_dir) = super::validation::command_arg_references_private_discovery(workdir)
+        {
+            anyhow::bail!(
+                "Safety error: {tool_name} refuses workdir referencing private discovery directory '{priv_dir}'"
+            );
+        }
+    }
+    if let Some(env_map) = args.get("env").and_then(|v| v.as_object()) {
+        for (_k, v) in env_map {
+            if let Some(val_str) = v.as_str() {
+                if let Some(priv_dir) =
+                    super::validation::command_arg_references_private_discovery(val_str)
+                {
+                    anyhow::bail!(
+                        "Safety error: {tool_name} refuses env value referencing private discovery directory '{priv_dir}'"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_mask_sentinel_paths(
+    mask_root: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let empty_dir = mask_root.join("empty_dir");
+    let empty_file = mask_root.join("empty_file");
+    if !empty_dir.exists() {
+        std::fs::create_dir_all(&empty_dir).context("Failed to create read-only mask directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&empty_dir, std::fs::Permissions::from_mode(0o555));
+        }
+    }
+    if !empty_file.exists() {
+        std::fs::write(&empty_file, b"").context("Failed to create read-only mask file")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&empty_file, std::fs::Permissions::from_mode(0o444));
+        }
+    }
+    Ok((empty_dir, empty_file))
+}
+
+fn mask_mounts_for_volume_spec(spec: &str, mask_root: &std::path::Path) -> Result<Vec<String>> {
+    let Some((host_raw, container_dest, _opts)) = super::validation::parse_volume_spec_parts(spec)
+    else {
+        return Ok(Vec::new());
+    };
+    let host_dir = if std::path::Path::new(host_raw).is_absolute() {
+        std::path::PathBuf::from(host_raw)
+    } else {
+        crate::tools::workspace_root::current_path().join(host_raw)
+    };
+    let subpaths = super::validation::existing_private_discovery_subpaths(&host_dir);
+    if subpaths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (empty_dir, empty_file) = ensure_mask_sentinel_paths(mask_root)?;
+    let dest_base = container_dest.trim_end_matches('/');
+    let mut mounts = Vec::with_capacity(subpaths.len());
+    for (rel_slash, is_dir) in subpaths {
+        let dest = if dest_base.is_empty() {
+            format!("/{rel_slash}")
+        } else {
+            format!("{dest_base}/{rel_slash}")
+        };
+        let src = if is_dir { &empty_dir } else { &empty_file };
+        mounts.push(format!("{}:{dest}:ro", src.display()));
+    }
+    Ok(mounts)
+}
+
+fn ensure_session_owns_container(
+    registry: &crate::resources::ResourceRegistry,
+    target: &str,
+    tool_name: &str,
+) -> Result<String> {
+    let session = registry.session().id.as_str();
+    let is_short_hex = target.len() >= 12 && target.chars().all(|c| c.is_ascii_hexdigit());
+    for res in registry.unreleased() {
+        if res.session != session {
+            continue;
+        }
+        if let crate::resources::ResourceHandle::Container { id, .. } = &res.handle {
+            let id_matches =
+                !id.is_empty() && (id == target || (is_short_hex && id.starts_with(target)));
+            let name_matches = res
+                .label
+                .split_once(' ')
+                .is_some_and(|(_, recorded_name)| recorded_name == target);
+            if id_matches || name_matches {
+                return Ok(res.id);
+            }
+        }
+    }
+    anyhow::bail!(
+        "Safety error: {tool_name} refuses container '{target}': container was not registered by this session"
+    )
+}
+
+fn ensure_session_owns_compose(
+    registry: &crate::resources::ResourceRegistry,
+    dir: &std::path::Path,
+    file: &Option<String>,
+) -> Result<()> {
+    let session = registry.session().id.as_str();
+    let owned = registry.unreleased().into_iter().any(|r| {
+        r.session == session
+            && matches!(
+                &r.handle,
+                crate::resources::ResourceHandle::Compose { dir: d, file: f, .. }
+                    if *d == *dir && (f == file || file.is_none())
+            )
+    });
+    if !owned {
+        anyhow::bail!(
+            "Safety error: compose_down refuses project '{}': compose project was not registered by this session",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn is_credential_or_private_dir_name(name: &std::ffi::OsStr) -> bool {
+    crate::safety::source_context::is_private_discovery_dir_name(name)
+        || name.to_str().is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".azure"
+            )
+        })
+}
+
+fn stage_filtered_build_context(
+    raw_context_path: &str,
+    explicit_dockerfile: Option<&str>,
+) -> Result<(
+    tempfile::TempDir,
+    Option<(tempfile::TempDir, std::path::PathBuf)>,
+)> {
+    let safety = crate::tools::file::resolve_safety_config(None);
+    let anchored_ctx =
+        std::path::PathBuf::from(crate::tools::workspace_root::anchor(raw_context_path));
+    if !anchored_ctx.is_dir() {
+        anyhow::bail!(
+            "container_build context '{}' is not an existing directory",
+            anchored_ctx.display()
+        );
+    }
+    let ctx_canon = anchored_ctx
+        .canonicalize()
+        .context("Failed to canonicalize build context")?;
+
+    let staged_ctx = tempfile::tempdir().context("Failed to create staged build context")?;
+    let mut it = walkdir::WalkDir::new(&ctx_canon)
+        .follow_links(false)
+        .into_iter();
+    while let Some(Ok(entry)) = it.next() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.file_type().is_symlink() {
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if is_credential_or_private_dir_name(entry.file_name()) {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&ctx_canon) else {
+            continue;
+        };
+        if crate::safety::source_context::path_contains_private_discovery_state(rel)
+            || crate::tools::file::validate_tool_path(&entry.path().to_string_lossy(), &safety)
+                .is_err()
+        {
+            continue;
+        }
+        let Ok(mut src_file) =
+            crate::safety::source_context::open_broad_discovery_regular(entry.path())
+        else {
+            continue;
+        };
+        let Ok(meta) =
+            crate::safety::source_context::validate_broad_discovery_file_handle(&src_file)
+        else {
+            continue;
+        };
+        let dst_path = staged_ctx.path().join(rel);
+        if let Some(parent) = dst_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to stage build directory {}", parent.display()))?;
+        }
+        let mut dst_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst_path)
+            .with_context(|| format!("Failed to stage build file {}", dst_path.display()))?;
+        std::io::copy(&mut src_file, &mut dst_file)
+            .with_context(|| format!("Failed to copy staged build file {}", dst_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            let _ = std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+    }
+
+    let staged_df = if let Some(df) = explicit_dockerfile {
+        let anchored_df = std::path::PathBuf::from(crate::tools::workspace_root::anchor(df));
+        if crate::safety::source_context::path_contains_private_discovery_state(&anchored_df) {
+            anyhow::bail!(
+                "Safety error: container_build refuses dockerfile in private discovery directory"
+            );
+        }
+        let mut df_handle = crate::safety::source_context::open_broad_discovery_regular(
+            &anchored_df,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Refusing container_build dockerfile '{}' (must be regular single-link file): {e}",
+                anchored_df.display()
+            )
+        })?;
+        crate::safety::source_context::validate_broad_discovery_file_handle(&df_handle).map_err(
+            |e| {
+                anyhow::anyhow!(
+                    "Refusing container_build dockerfile '{}' (must be regular single-link file): {e}",
+                    anchored_df.display()
+                )
+            },
+        )?;
+        super::validation::dockerfile_references_private_discovery(&anchored_df)?;
+        let df_dir = tempfile::tempdir().context("Failed to create staged dockerfile dir")?;
+        let df_dst = df_dir.path().join("Dockerfile");
+        let mut out_df = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&df_dst)?;
+        std::io::copy(&mut df_handle, &mut out_df)?;
+        Some((df_dir, df_dst))
+    } else {
+        let default_df = ctx_canon.join("Dockerfile");
+        if default_df.exists() {
+            let df_handle =
+                crate::safety::source_context::open_broad_discovery_regular(&default_df).map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "Refusing container_build Dockerfile '{}' (must be regular single-link file): {e}",
+                            default_df.display()
+                        )
+                    },
+                )?;
+            crate::safety::source_context::validate_broad_discovery_file_handle(&df_handle)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Refusing container_build Dockerfile '{}' (must be regular single-link file): {e}",
+                        default_df.display()
+                    )
+                })?;
+            super::validation::dockerfile_references_private_discovery(&default_df)?;
+        }
+        None
+    };
+
+    Ok((staged_ctx, staged_df))
+}
+
 /// Build the container-runtime isolation flags for a run request's `profile`
 /// (default: "hardened"). Pure and validated so it is unit-tested without a
 /// container runtime. See docs/redteam_boundary_lab.md for the threat model and
@@ -262,6 +570,7 @@ impl ContainerRun {
             "workdir",
             args.get("workdir").and_then(|v| v.as_str()),
         )?;
+        reject_private_discovery_in_container_args("container_run", &args)?;
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
         let mut cmd = Command::new(runtime.command());
@@ -322,7 +631,11 @@ impl ContainerRun {
             }
         }
 
-        // Volume mounts -- validate to prevent argument injection
+        // Volume mounts -- validate to prevent argument injection, and overlay
+        // read-only empty masks onto any existing private discovery subpaths
+        // inside a mounted host directory (`.git`, `.selfware`, `.claude`, ...).
+        let _mask_dir_guard = tempfile::tempdir().context("create bind-mask directory")?;
+        let mut mask_mounts: Vec<String> = Vec::new();
         if let Some(volumes) = args.get("volumes").and_then(|v| v.as_array()) {
             for vol in volumes {
                 if let Some(v) = vol.as_str() {
@@ -333,8 +646,12 @@ impl ContainerRun {
                         );
                     }
                     cmd.args(["-v", v]);
+                    mask_mounts.extend(mask_mounts_for_volume_spec(v, _mask_dir_guard.path())?);
                 }
             }
+        }
+        for mask in &mask_mounts {
+            cmd.args(["-v", mask]);
         }
 
         // Environment variables -- validate names and values
@@ -472,7 +789,7 @@ impl ContainerRun {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
 
         // When detached, docker/podman prints just the container ID (a 64-char
         // hex string) on stdout.  When NOT detached, stdout is the command's
@@ -556,11 +873,23 @@ impl Tool for ContainerStop {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        self.execute_with_registry(args, crate::resources::ResourceRegistry::global())
+            .await
+    }
+}
+
+impl ContainerStop {
+    async fn execute_with_registry(
+        &self,
+        args: Value,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
         let container = args
             .get("container")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("container is required"))?;
         reject_flag_like_operand("container_stop", "container", Some(container))?;
+        ensure_session_owns_container(registry, container, "container_stop")?;
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
         let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(10);
@@ -582,7 +911,7 @@ impl Tool for ContainerStop {
         .await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
         let stderr_meta = crate::tools::truncate_output_meta(
             &stderr,
             8_192,
@@ -690,7 +1019,7 @@ impl Tool for ContainerList {
         .await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
 
         let containers: Vec<ContainerInfo> = stdout
             .lines()
@@ -799,6 +1128,17 @@ impl Tool for ContainerLogs {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        self.execute_with_registry(args, crate::resources::ResourceRegistry::global())
+            .await
+    }
+}
+
+impl ContainerLogs {
+    async fn execute_with_registry(
+        &self,
+        args: Value,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
         let container = args
             .get("container")
             .and_then(|v| v.as_str())
@@ -809,6 +1149,7 @@ impl Tool for ContainerLogs {
             "since",
             args.get("since").and_then(|v| v.as_str()),
         )?;
+        ensure_session_owns_container(registry, container, "container_logs")?;
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
         let tail = args.get("tail").and_then(|v| v.as_u64()).unwrap_or(100);
@@ -842,7 +1183,7 @@ impl Tool for ContainerLogs {
         .await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
 
         // Container logs often go to stderr
         let logs = if stdout.is_empty() && !stderr.is_empty() {
@@ -931,6 +1272,17 @@ impl Tool for ContainerExec {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        self.execute_with_registry(args, crate::resources::ResourceRegistry::global())
+            .await
+    }
+}
+
+impl ContainerExec {
+    async fn execute_with_registry(
+        &self,
+        args: Value,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
         let container = args
             .get("container")
             .and_then(|v| v.as_str())
@@ -977,6 +1329,9 @@ impl Tool for ContainerExec {
             }
         }
 
+        reject_private_discovery_in_container_args("container_exec", &args)?;
+        ensure_session_owns_container(registry, container, "container_exec")?;
+
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
         let mut cmd = Command::new(runtime.command());
@@ -1016,7 +1371,7 @@ impl Tool for ContainerExec {
         .await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
         let stdout_meta = crate::tools::truncate_output_meta(
             &stdout,
             32_768,
@@ -1118,7 +1473,8 @@ impl Tool for ContainerBuild {
 
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         validate_container_path("container_build", "path", path)?;
-        if let Some(dockerfile) = args.get("dockerfile").and_then(|v| v.as_str()) {
+        let explicit_dockerfile = args.get("dockerfile").and_then(|v| v.as_str());
+        if let Some(dockerfile) = explicit_dockerfile {
             validate_container_path("container_build", "dockerfile", dockerfile)?;
         }
         if let Some(build_args) = args.get("build_args").and_then(|v| v.as_object()) {
@@ -1128,6 +1484,11 @@ impl Tool for ContainerBuild {
                 }
             }
         }
+
+        // Stage a filtered build context containing only regular single-link
+        // files (`nlink == 1`), omitting private discovery and denied paths.
+        let (staged_ctx, staged_dockerfile) =
+            stage_filtered_build_context(path, explicit_dockerfile)?;
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
@@ -1140,9 +1501,9 @@ impl Tool for ContainerBuild {
         // user's own container must never look selfware-owned to the reaper.
         cmd.args(crate::resources::context::image_label_args());
 
-        // Dockerfile path
-        if let Some(dockerfile) = args.get("dockerfile").and_then(|v| v.as_str()) {
-            cmd.args(["-f", dockerfile]);
+        // Dockerfile path (staged outside the raw workspace context)
+        if let Some((_, ref df_path)) = staged_dockerfile {
+            cmd.arg("-f").arg(df_path);
         }
 
         // Build args
@@ -1168,7 +1529,7 @@ impl Tool for ContainerBuild {
             cmd.args(["--target", target]);
         }
 
-        cmd.arg(path);
+        cmd.arg(staged_ctx.path());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
@@ -1184,7 +1545,7 @@ impl Tool for ContainerBuild {
         })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
 
         // Parse build output for image ID
         let image_id = parse_build_output(&stdout, &stderr);
@@ -1304,7 +1665,7 @@ impl Tool for ContainerImages {
         .await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
 
         let images: Vec<ImageInfo> = stdout
             .lines()
@@ -1412,7 +1773,7 @@ impl Tool for ContainerPull {
         })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
         let stdout_meta = crate::tools::truncate_output_meta(
             &stdout,
             16_384,
@@ -1488,11 +1849,23 @@ impl Tool for ContainerRemove {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        self.execute_with_registry(args, crate::resources::ResourceRegistry::global())
+            .await
+    }
+}
+
+impl ContainerRemove {
+    async fn execute_with_registry(
+        &self,
+        args: Value,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
         let container = args
             .get("container")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("container is required"))?;
         reject_flag_like_operand("container_remove", "container", Some(container))?;
+        let resource_id = ensure_session_owns_container(registry, container, "container_remove")?;
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
@@ -1524,8 +1897,12 @@ impl Tool for ContainerRemove {
         )
         .await?;
 
+        if output.status.success() {
+            registry.release_where("container_remove succeeded", |r| r.id == resource_id);
+        }
+
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
         let stderr_meta = crate::tools::truncate_output_meta(
             &stderr,
             8_192,
@@ -1647,6 +2024,73 @@ impl ComposeUp {
             )?;
         }
 
+        let explicit_file = args.get("file").and_then(|v| v.as_str());
+        let anchored_project = std::path::PathBuf::from(crate::tools::workspace_root::anchor(path));
+        let workspace = crate::tools::workspace_root::current_path();
+        let validated = super::validation::validate_compose_project(
+            &anchored_project,
+            explicit_file,
+            &workspace,
+        )?;
+
+        // Build read-only mask override YAML if any host bind mount contains
+        // existing private discovery subdirectories/files.
+        let _compose_mask_guard = tempfile::tempdir().context("create compose mask directory")?;
+        let mut service_masks: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for bm in &validated.bind_mounts {
+            let subpaths = super::validation::existing_private_discovery_subpaths(&bm.host_path);
+            if subpaths.is_empty() {
+                continue;
+            }
+            let (empty_dir, empty_file) = ensure_mask_sentinel_paths(_compose_mask_guard.path())?;
+            let dest_base = bm.target.trim_end_matches('/');
+            let entry_list = service_masks.entry(bm.service.clone()).or_default();
+            for (rel_slash, is_dir) in subpaths {
+                let dest = if dest_base.is_empty() {
+                    format!("/{rel_slash}")
+                } else {
+                    format!("{dest_base}/{rel_slash}")
+                };
+                let src = if is_dir { &empty_dir } else { &empty_file };
+                let mount_str = format!("{}:{dest}:ro", src.display());
+                if !entry_list.contains(&mount_str) {
+                    entry_list.push(mount_str);
+                }
+            }
+        }
+        let mask_override_file = if !service_masks.is_empty() {
+            let mut services_map = serde_yaml::Mapping::new();
+            for (svc, vols) in service_masks {
+                let mut svc_map = serde_yaml::Mapping::new();
+                svc_map.insert(
+                    serde_yaml::Value::String("volumes".into()),
+                    serde_yaml::Value::Sequence(
+                        vols.into_iter().map(serde_yaml::Value::String).collect(),
+                    ),
+                );
+                services_map.insert(
+                    serde_yaml::Value::String(svc),
+                    serde_yaml::Value::Mapping(svc_map),
+                );
+            }
+            let mut top = serde_yaml::Mapping::new();
+            top.insert(
+                serde_yaml::Value::String("services".into()),
+                serde_yaml::Value::Mapping(services_map),
+            );
+            let yaml_str = serde_yaml::to_string(&serde_yaml::Value::Mapping(top))
+                .context("Failed to serialize compose mask override")?;
+            let override_path = _compose_mask_guard
+                .path()
+                .join("compose.mask.override.yaml");
+            std::fs::write(&override_path, yaml_str)
+                .context("Failed to write compose mask override")?;
+            Some(override_path)
+        } else {
+            None
+        };
+
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
         // Use 'docker compose' (v2) for Docker, 'podman-compose' for Podman
@@ -1660,9 +2104,17 @@ impl ComposeUp {
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args(&compose_args);
 
-        // Compose file
-        if let Some(file) = args.get("file").and_then(|v| v.as_str()) {
+        // Pin the exact validated compose file(s) and optional mask override.
+        if let Some(file) = explicit_file {
             cmd.args(["-f", file]);
+        } else {
+            cmd.arg("-f").arg(&validated.primary_file);
+            for extra in &validated.extra_files {
+                cmd.arg("-f").arg(extra);
+            }
+        }
+        if let Some(ref mask_file) = mask_override_file {
+            cmd.arg("-f").arg(mask_file);
         }
 
         cmd.arg("up");
@@ -1774,7 +2226,7 @@ impl ComposeUp {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
         let stdout_meta = crate::tools::truncate_output_meta(
             &stdout,
             16_384,
@@ -1850,6 +2302,17 @@ impl Tool for ComposeDown {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        self.execute_with_registry(args, crate::resources::ResourceRegistry::global())
+            .await
+    }
+}
+
+impl ComposeDown {
+    async fn execute_with_registry(
+        &self,
+        args: Value,
+        registry: &crate::resources::ResourceRegistry,
+    ) -> Result<Value> {
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         validate_container_path("compose_down", "path", path)?;
         if let Some(file) = args.get("file").and_then(|v| v.as_str()) {
@@ -1866,6 +2329,10 @@ impl Tool for ComposeDown {
             "rmi",
             args.get("rmi").and_then(|v| v.as_str()),
         )?;
+
+        let dir = compose_project_dir(path);
+        let file_opt = args.get("file").and_then(|v| v.as_str()).map(String::from);
+        ensure_session_owns_compose(registry, &dir, &file_opt)?;
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
@@ -1909,18 +2376,16 @@ impl Tool for ComposeDown {
         .await?;
 
         if output.status.success() {
-            use crate::resources::{ResourceHandle, ResourceRegistry};
-            let dir = compose_project_dir(path);
-            let file = args.get("file").and_then(|v| v.as_str()).map(String::from);
-            let session = crate::resources::session_id();
-            ResourceRegistry::global().release_where("compose down succeeded", |r| {
+            use crate::resources::ResourceHandle;
+            let session = registry.session().id.clone();
+            registry.release_where("compose down succeeded", |r| {
                 r.session == session
-                    && matches!(&r.handle, ResourceHandle::Compose { dir: d, file: f, .. } if *d == dir && *f == file)
+                    && matches!(&r.handle, ResourceHandle::Compose { dir: d, file: f, .. } if *d == dir && *f == file_opt)
             });
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = redacted_stderr(&output.stderr);
         let stdout_meta = crate::tools::truncate_output_meta(
             &stdout,
             16_384,

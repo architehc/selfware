@@ -1030,15 +1030,58 @@ impl McpServer {
         max_depth: usize,
         max_entries: usize,
     ) -> String {
+        const MAX_OMITTED_SCAN: usize = 10_000;
+        self.build_directory_tree_with_scan_cap(
+            path,
+            depth,
+            max_depth,
+            max_entries,
+            MAX_OMITTED_SCAN,
+        )
+    }
+
+    fn build_directory_tree_with_scan_cap(
+        &self,
+        path: &Path,
+        depth: usize,
+        max_depth: usize,
+        max_entries: usize,
+        max_omitted_scan: usize,
+    ) -> String {
         let mut remaining = max_entries;
         let mut omitted = 0usize;
-        let mut tree =
-            self.build_directory_tree_bounded(path, depth, max_depth, &mut remaining, &mut omitted);
-        if omitted > 0 {
-            tree.push_str(&format!(
-                "... [truncated: omitted {} entries (max_depth={}, max_entries={})]\n",
-                omitted, max_depth, max_entries
-            ));
+        let mut omitted_capped = false;
+        let mut unreadable_dirs = 0usize;
+        let mut tree = self.build_directory_tree_bounded(
+            path,
+            depth,
+            max_depth,
+            max_omitted_scan,
+            &mut remaining,
+            &mut omitted,
+            &mut omitted_capped,
+            &mut unreadable_dirs,
+        );
+        if omitted >= max_omitted_scan {
+            omitted_capped = true;
+        }
+        if omitted > 0 || unreadable_dirs > 0 {
+            let omitted_label = if omitted_capped {
+                format!("omitted at least {} entries", max_omitted_scan)
+            } else {
+                format!("omitted {} entries", omitted)
+            };
+            if unreadable_dirs > 0 {
+                tree.push_str(&format!(
+                    "... [truncated: {}, unreadable_entries={} (max_depth={}, max_entries={})]\n",
+                    omitted_label, unreadable_dirs, max_depth, max_entries
+                ));
+            } else {
+                tree.push_str(&format!(
+                    "... [truncated: {} (max_depth={}, max_entries={})]\n",
+                    omitted_label, max_depth, max_entries
+                ));
+            }
         }
         tree
     }
@@ -1066,28 +1109,53 @@ impl McpServer {
         }
     }
 
-    fn count_omitted_tree_entries(&self, path: &Path, omitted: &mut usize) {
-        const MAX_OMITTED_SCAN: usize = 10_000;
-        if *omitted >= MAX_OMITTED_SCAN {
+    fn count_omitted_tree_entries(
+        &self,
+        path: &Path,
+        max_omitted_scan: usize,
+        omitted: &mut usize,
+        omitted_capped: &mut bool,
+        unreadable_dirs: &mut usize,
+    ) {
+        if *omitted >= max_omitted_scan {
+            *omitted_capped = true;
             return;
         }
         *omitted = omitted.saturating_add(1);
+        if *omitted >= max_omitted_scan {
+            *omitted_capped = true;
+        }
         let mut stack = vec![path.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            if *omitted >= MAX_OMITTED_SCAN {
+            if *omitted >= max_omitted_scan {
+                *omitted_capped = true;
                 break;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    *unreadable_dirs = unreadable_dirs.saturating_add(1);
+                    continue;
+                }
             };
-            let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                if *omitted >= MAX_OMITTED_SCAN {
+            let mut valid_entries = Vec::new();
+            for entry_res in entries {
+                match entry_res {
+                    Ok(entry) => valid_entries.push(entry),
+                    Err(_) => *unreadable_dirs = unreadable_dirs.saturating_add(1),
+                }
+            }
+            valid_entries.sort_by_key(|e| e.file_name());
+            for entry in valid_entries {
+                if *omitted >= max_omitted_scan {
+                    *omitted_capped = true;
                     break;
                 }
                 if let Some(is_dir) = self.is_visible_tree_entry(&entry) {
                     *omitted = omitted.saturating_add(1);
+                    if *omitted >= max_omitted_scan {
+                        *omitted_capped = true;
+                    }
                     if is_dir {
                         stack.push(entry.path());
                     }
@@ -1096,19 +1164,29 @@ impl McpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_directory_tree_bounded(
         &self,
         path: &Path,
         depth: usize,
         max_depth: usize,
+        max_omitted_scan: usize,
         remaining: &mut usize,
         omitted: &mut usize,
+        omitted_capped: &mut bool,
+        unreadable_dirs: &mut usize,
     ) -> String {
         if depth == 0 && crate::safety::source_context::discovery_root_is_private(path) {
             return String::new();
         }
         if depth >= max_depth || *remaining == 0 {
-            self.count_omitted_tree_entries(path, omitted);
+            self.count_omitted_tree_entries(
+                path,
+                max_omitted_scan,
+                omitted,
+                omitted_capped,
+                unreadable_dirs,
+            );
             return String::new();
         }
 
@@ -1124,10 +1202,16 @@ impl McpServer {
 
         match std::fs::read_dir(path) {
             Ok(entries) => {
-                let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-                entries.sort_by_key(|e| e.file_name());
+                let mut valid_entries = Vec::new();
+                for entry_res in entries {
+                    match entry_res {
+                        Ok(entry) => valid_entries.push(entry),
+                        Err(_) => *unreadable_dirs = unreadable_dirs.saturating_add(1),
+                    }
+                }
+                valid_entries.sort_by_key(|e| e.file_name());
 
-                for entry in entries {
+                for entry in valid_entries {
                     let Some(is_dir) = self.is_visible_tree_entry(&entry) else {
                         continue;
                     };
@@ -1136,11 +1220,21 @@ impl McpServer {
                             &entry.path(),
                             depth + 1,
                             max_depth,
+                            max_omitted_scan,
                             remaining,
                             omitted,
+                            omitted_capped,
+                            unreadable_dirs,
                         ));
                     } else if *remaining == 0 {
-                        *omitted = omitted.saturating_add(1);
+                        if *omitted >= max_omitted_scan {
+                            *omitted_capped = true;
+                        } else {
+                            *omitted = omitted.saturating_add(1);
+                            if *omitted >= max_omitted_scan {
+                                *omitted_capped = true;
+                            }
+                        }
                     } else {
                         let name = entry.file_name().to_string_lossy().to_string();
                         result.push_str(&format!("{}  {}\n", indent, name));
@@ -1149,7 +1243,7 @@ impl McpServer {
                 }
             }
             Err(_) => {
-                *omitted = omitted.saturating_add(1);
+                *unreadable_dirs = unreadable_dirs.saturating_add(1);
             }
         }
 

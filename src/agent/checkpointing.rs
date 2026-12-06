@@ -941,11 +941,13 @@ impl Agent {
             .last_failed_verification_summary
             .clone();
         agent.verification_failures = checkpoint.guard_counters.verification_failures.clone();
-        let discharged_false_positive = agent.verification_failures.normalize_restored(
+        let task_root_for_restore = agent.verification_task_root();
+        let discharged_false_positive = agent.verification_failures.normalize_restored_at(
             &checkpoint.tool_calls,
             checkpoint
                 .guard_counters
                 .last_successful_verification_mutation_sequence,
+            &task_root_for_restore,
         );
         // The rest of the per-run guard state (review finding: the D9
         // not-run waiver was lost, so a resume on a host without the
@@ -1610,7 +1612,22 @@ impl Agent {
         let split = self.cumulative_token_split();
         let wall = self.budget_elapsed_secs();
         let cost = self.cumulative_cost_usd + self.client.pending_usage().cost.unwrap_or(0.0);
+        let memory_entries: Vec<crate::checkpoint::MemoryEntry> = self
+            .memory
+            .recent(self.memory.len())
+            .into_iter()
+            .rev()
+            .map(|e| crate::checkpoint::MemoryEntry {
+                timestamp: e.timestamp.clone(),
+                role: e.role.clone(),
+                content: e.content.clone(),
+                token_estimate: e.token_estimate,
+            })
+            .collect();
+        let evidence_ledger = self.evidence_ledger.clone();
         if let Some(checkpoint) = self.current_checkpoint.as_mut() {
+            checkpoint.evidence_ledger = evidence_ledger;
+            checkpoint.memory_entries = memory_entries;
             checkpoint.guard_counters = counters;
             checkpoint.cumulative_tokens = tokens;
             checkpoint.cumulative_token_split = Some(split);

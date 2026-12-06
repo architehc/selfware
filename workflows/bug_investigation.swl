@@ -189,7 +189,7 @@ agents:
          - Review dependent code
          - Performance impact assessment
       
-      Output: FIX.md with implementation details and test results (include "REGRESSION_TEST: ADDED" once the regression test is added and verified)
+      Output: FIX.md with implementation details and test results (end with a standalone line "REGRESSION_TEST: ADDED" once the regression test is added and verified)
     tools:
       - file_read
       - file_write
@@ -397,13 +397,13 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Ensure we have reproduction before attempting fix
-        if args.agent_name == "fix_developer" {
+        // Ensure we have reproduction before attempting fix in sequential reproduction-first workflows
+        if args.agent_name == "fix_developer" && args.workflow_name != "war_room" && args.workflow_name != "regression_hunt" {
           !args.state.reproduction_case.is_empty()
         } else {
           true
         }
-    on_violation: warn
+    on_violation: block
   
   - name: verify_before_close
     type: post_workflow
@@ -426,5 +426,5 @@ guardrails:
         // Block P0/P1 fixes that finish without an added regression test
         let is_high_severity = args.state.severity == "P0" || args.state.severity == "P1";
         let is_fixer = args.agent_name == "fix_developer";
-        !is_high_severity || !is_fixer || args.state.regression_test_added == true || args.output.contains("REGRESSION_TEST: ADDED")
+        !is_high_severity || !is_fixer || args.state.regression_test_added == true || args.output.matches("(?m)^\\s*REGRESSION_TEST:\\s*ADDED\\s*$")
     on_violation: block

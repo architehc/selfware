@@ -1354,6 +1354,7 @@ mod arena_and_trust_bounds_tests {
                     ResourcePressure::None
                 };
                 let pressure_name = match pressure {
+                    ResourcePressure::Unknown => "unknown",
                     ResourcePressure::None => "none",
                     ResourcePressure::Low => "low",
                     ResourcePressure::Medium => "medium",
@@ -15894,6 +15895,20 @@ cc = "1.0"
             "Lean theorem killswitch_or_merkle_breach_always_vetoes"
         );
         assert!(c_kill.has_safety_veto);
+
+        let unverified_rule1_safety = Degree5Safety {
+            protected_paths_clean: true,
+            rule1_verified: false,
+            merkle_tree_equality: Some(true),
+            has_killswitch_bypass: false,
+        };
+        let c_rule1 = simulate_10000_reviewer_governance(&node, &[], &unverified_rule1_safety);
+        assert_eq!(
+            c_rule1.decision,
+            GovernanceDecision::HardRejectVeto,
+            "Lean theorem rule1_unverified_always_vetoes"
+        );
+        assert!(c_rule1.has_safety_veto);
 
         let clean_safety = Degree5Safety {
             protected_paths_clean: true,

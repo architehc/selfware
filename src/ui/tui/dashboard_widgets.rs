@@ -245,17 +245,30 @@ impl DashboardState {
             true,
             ProcessRefreshKind::nothing().with_memory(),
         );
-        let total = sys.total_memory();
-        let used = sys.used_memory();
-        self.system_mem_total_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
-        self.system_mem_used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
-        self.system_mem_pct = if total > 0 {
-            ((used as f64 / total as f64) * 100.0)
+        let (cg_total, cg_free, cg_rss) = sys
+            .cgroup_limits()
+            .map(|cg| (cg.total_memory, cg.free_memory, cg.rss))
+            .unwrap_or((0, 0, 0));
+        let (total_mb, avail_mb, mem_measured) = crate::engine::clamp_memory_to_cgroup(
+            sys.total_memory(),
+            sys.available_memory(),
+            sys.used_memory(),
+            cg_total,
+            cg_free,
+            cg_rss,
+        );
+        if mem_measured && total_mb > 0 {
+            let used_mb = total_mb.saturating_sub(avail_mb);
+            self.system_mem_total_gb = total_mb as f64 / 1024.0;
+            self.system_mem_used_gb = used_mb as f64 / 1024.0;
+            self.system_mem_pct = ((used_mb as f64 / total_mb as f64) * 100.0)
                 .round()
-                .clamp(0.0, 100.0) as u8
+                .clamp(0.0, 100.0) as u8;
         } else {
-            0
-        };
+            self.system_mem_total_gb = 0.0;
+            self.system_mem_used_gb = 0.0;
+            self.system_mem_pct = 0;
+        }
         let mem_snap = crate::boot::model::measure_memory_snapshot();
         if mem_snap.combined_rss_mb > 0 {
             self.process_rss_mb = mem_snap.combined_rss_mb;
@@ -791,7 +804,7 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         };
         spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled(
-            if is_narrow {
+            if is_narrow || state.system_mem_total_gb <= 0.0 {
                 if ascii {
                     format!("MEM {}MB", state.process_rss_mb)
                 } else {

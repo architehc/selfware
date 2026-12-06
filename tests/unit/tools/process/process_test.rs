@@ -674,6 +674,7 @@ async fn test_process_logs_reports_truncated_and_omitted_lines() {
             "id": id,
             "command": "sh",
             "args": [script.to_str().unwrap()],
+            "cwd": temp_dir.path().to_str().unwrap(),
             "health_check_pattern": "log-line-11",
             "health_check_timeout_secs": 5
         }))

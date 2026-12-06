@@ -171,9 +171,7 @@ impl AutoConfigurator {
                             .or_else(|| m.get("context_length").and_then(|v| v.as_u64()))
                             .or_else(|| {
                                 m.get("meta")
-                                    .and_then(|meta| {
-                                        meta.get("n_ctx").or_else(|| meta.get("n_ctx_train"))
-                                    })
+                                    .and_then(|meta| meta.get("n_ctx"))
                                     .and_then(|v| v.as_u64())
                             })
                             .unwrap_or(0) as usize;

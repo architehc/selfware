@@ -2838,9 +2838,18 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     app.on_char('\n');
                 }
                 KeyCode::Enter
-                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help)
+                        || (!show_help && matches!(app.state, AppState::Confirming(_))) =>
                 {
-                    if let Some(input) = app.on_enter() {
+                    let submitted = app.on_enter();
+                    if app.should_quit {
+                        cancel_token.store(true, Ordering::Relaxed);
+                        with_dashboard_state(&shared_state, |state| {
+                            state.log(LogLevel::Info, "Shutting down...");
+                        });
+                        break;
+                    }
+                    if let Some(input) = submitted {
                         let treat_as_slash = should_treat_tui_input_as_slash(
                             &input,
                             task_control.has_pending_clarification(),
@@ -4395,10 +4404,8 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                 state.log(LogLevel::Warning, "Task cancellation requested (Esc)");
                             });
                         }
-                    } else if app.state == AppState::Chatting && app.input.is_empty() {
-                        quit_armed_at = None;
-                        app.status = "Ready (press q twice or Ctrl+C to quit)".into();
                     } else {
+                        quit_armed_at = None;
                         app.on_escape();
                     }
                 }

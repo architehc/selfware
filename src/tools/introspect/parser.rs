@@ -65,6 +65,8 @@ pub struct ParsedFile {
     pub imports: Vec<Import>,
     pub symbols: Vec<Symbol>,
     pub module_doc: Option<String>,
+    /// True when one or more non-comment declarations failed lexical extraction.
+    pub partial: bool,
 }
 
 /// An import statement
@@ -177,48 +179,49 @@ static RUST_DOC_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*//!\s*(.+)$").expect("valid rust doc regex"));
 static RUST_USE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*use\s+(.+);$").expect("valid rust use regex"));
-static RUST_FN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+static RUST_FN_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r##"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#?"[^"]*"#?)?)\s+)*fn\s+(\w+)\s*(<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^\{;]+))?"##,
+        r##"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"##,
     )
-    .expect("valid rust fn regex")
+    .expect("valid rust fn header regex")
 });
 static RUST_STRUCT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)(?:struct|enum)\s+(\w+)")
-        .expect("valid rust struct regex")
+    Regex::new(
+        r"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)(struct|enum)\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("valid rust struct regex")
 });
 static RUST_TRAIT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)trait\s+(\w+)")
-        .expect("valid rust trait regex")
+    Regex::new(
+        r"(?m)^[ \t]*((?:pub(?:\s*\([^)]*\))?\s+)?)(?:(?:unsafe|auto)\s+)*trait\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("valid rust trait regex")
 });
 static PY_IMPORT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:from\s+(\S+)\s+import\s+(.+)|import\s+(.+))$")
         .expect("valid python import regex")
 });
-static PY_CLASS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*class\s+(\w+)(?:\(([^)]*)\))?:").expect("valid python class regex")
+static PY_CLASS_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*class\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid python class regex")
 });
-static PY_FN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*def\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?:")
+static PY_FN_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)")
         .expect("valid python fn regex")
 });
-static TS_FN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?m)^[ \t]*(?:export\s+)?(?:async\s+)?(?:function|const)\s+(\w+)\s*(?:=\s*)?(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*([^\{=]+))?",
-    )
-    .expect("valid ts fn regex")
+static TS_FN_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?(function|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+        .expect("valid ts fn header regex")
 });
 static TS_TYPE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*(?:export\s+)?(?:interface|type)\s+(\w+)").expect("valid ts type regex")
+    Regex::new(r"(?m)^[ \t]*(?:export\s+)?(interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+        .expect("valid ts type regex")
 });
 
-/// Extract a regex match captured from `masked` back out of `content` when the
+/// Extract a byte range discovered on `masked` back out of `content` when the
 /// byte range lands on valid UTF-8 char boundaries in `content`, falling back
-/// to the masked match text (`m.as_str()`) otherwise so multi-byte UTF-8
-/// characters replaced with ASCII spaces inside comments/strings can never panic.
-fn safe_capture_slice<'a>(content: &'a str, m: regex::Match<'a>) -> &'a str {
-    let start = m.start();
-    let end = m.end();
+/// to the masked slice otherwise so multi-byte UTF-8 characters replaced with
+/// ASCII spaces inside comments/strings can never panic.
+fn safe_slice_range<'a>(content: &'a str, masked: &'a str, start: usize, end: usize) -> &'a str {
     if start <= end
         && end <= content.len()
         && content.is_char_boundary(start)
@@ -226,15 +229,600 @@ fn safe_capture_slice<'a>(content: &'a str, m: regex::Match<'a>) -> &'a str {
     {
         &content[start..end]
     } else {
-        m.as_str()
+        let m_end = end.min(masked.len());
+        let m_start = start.min(m_end);
+        &masked[m_start..m_end]
     }
 }
 
-/// Parse Rust code using lexical masking + regex extraction
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ascii_ws(s: &str, mut idx: usize) -> usize {
+    let bytes = s.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn skip_horizontal_ws(s: &str, mut idx: usize) -> usize {
+    let bytes = s.as_bytes();
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+        idx += 1;
+    }
+    idx
+}
+
+/// Scan balanced `<...>` in a comment/string-masked buffer starting at `open_idx`
+/// (where `masked.as_bytes()[open_idx] == b'<'`), returning the byte offset
+/// immediately after the matching `>`.
+///
+/// Ignores `->` and `=>` arrows and angle brackets nested inside `(...)`,
+/// `[...]`, or const-generic `= { ... }` blocks, and rejects unclosed `<` before
+/// an item body `{` or `;`.
+pub(crate) fn scan_balanced_angle(masked: &str, open_idx: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    if bytes.get(open_idx) != Some(&b'<') {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    let mut angle_depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut prev_non_ws = b'<';
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+                prev_non_ws = b'>';
+                i += 2;
+                continue;
+            }
+            if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+                prev_non_ws = b'>';
+                i += 2;
+                continue;
+            }
+            match b {
+                b'<' => {
+                    angle_depth += 1;
+                    prev_non_ws = b'<';
+                    i += 1;
+                    continue;
+                }
+                b'>' => {
+                    angle_depth -= 1;
+                    if angle_depth == 0 {
+                        return Some(i + 1);
+                    }
+                    prev_non_ws = b'>';
+                    i += 1;
+                    continue;
+                }
+                b';' => return None,
+                b'{' if prev_non_ws != b'=' => return None,
+                _ => {}
+            }
+        }
+
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return None;
+                }
+                bracket_depth -= 1;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            prev_non_ws = b;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scan balanced `(...)` in a comment/string-masked buffer starting at `open_idx`
+/// (where `masked.as_bytes()[open_idx] == b'('`), returning the byte offset
+/// immediately after the matching `)`.
+pub(crate) fn scan_balanced_parens(masked: &str, open_idx: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    let mut paren_depth = 1usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren_depth += 1,
+            b')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return None;
+                }
+                bracket_depth -= 1;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_keyword_at(s: &str, idx: usize, kw: &str) -> bool {
+    let bytes = s.as_bytes();
+    if idx + kw.len() > bytes.len() || &s[idx..idx + kw.len()] != kw {
+        return false;
+    }
+    let prev_ok = idx == 0 || !is_ascii_ident_byte(bytes[idx - 1]);
+    let next_ok = idx + kw.len() == bytes.len() || !is_ascii_ident_byte(bytes[idx + kw.len()]);
+    prev_ok && next_ok
+}
+
+fn scan_rust_return_type(masked: &str, after_parens: usize) -> Option<String> {
+    let mut cursor = skip_horizontal_ws(masked, after_parens);
+    if masked.as_bytes().get(cursor) == Some(&b'\r') {
+        cursor += 1;
+    }
+    if masked.as_bytes().get(cursor) == Some(&b'\n') {
+        let next = skip_ascii_ws(masked, cursor + 1);
+        if masked[next..].starts_with("->") {
+            cursor = next;
+        }
+    }
+    if !masked[cursor..].starts_with("->") {
+        return None;
+    }
+    cursor += 2;
+    let ret_start = skip_horizontal_ws(masked, cursor);
+    let bytes = masked.as_bytes();
+    let mut i = ret_start;
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+            if b == b'{' || b == b';' {
+                break;
+            }
+            if starts_with_keyword_at(masked, i, "where") {
+                break;
+            }
+            if b == b'\n' {
+                if !masked[ret_start..i].trim().is_empty() {
+                    break;
+                }
+                let next = skip_ascii_ws(masked, i + 1);
+                if next >= bytes.len()
+                    || [
+                        "pub", "fn", "struct", "enum", "trait", "impl", "mod", "use", "const",
+                        "static", "type", "unsafe", "async", "default", "extern",
+                    ]
+                    .iter()
+                    .any(|kw| starts_with_keyword_at(masked, next, kw))
+                    || bytes[next] == b'#'
+                {
+                    break;
+                }
+            }
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'<' if paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
+            b'>' if paren_depth == 0 && bracket_depth == 0 && angle_depth > 0 => {
+                angle_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let trimmed = masked[ret_start..i].trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn scan_rust_fn_signature<'a>(
+    content: &'a str,
+    masked: &'a str,
+    after_name: usize,
+) -> Option<(&'a str, Option<String>)> {
+    let mut cursor = skip_ascii_ws(masked, after_name);
+    if masked.as_bytes().get(cursor) == Some(&b'<') {
+        cursor = scan_balanced_angle(masked, cursor)?;
+        cursor = skip_ascii_ws(masked, cursor);
+    }
+    if masked.as_bytes().get(cursor) != Some(&b'(') {
+        return None;
+    }
+    let open_paren = cursor;
+    let after_parens = scan_balanced_parens(masked, open_paren)?;
+    let params = safe_slice_range(content, masked, open_paren + 1, after_parens - 1);
+    let ret = scan_rust_return_type(masked, after_parens);
+    Some((params, ret))
+}
+
+/// Strip optional Rust visibility (`pub`, `pub(crate)`, `pub(in ...)`), returning
+/// `None` if `pub(` is opened without a matching `)`.
+pub(crate) fn strip_rust_visibility(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let Some(after_pub) = s.strip_prefix("pub") else {
+        return Some(("", s));
+    };
+    if after_pub.is_empty() {
+        return Some(("pub", ""));
+    }
+    let ws_trimmed = after_pub.trim_start_matches([' ', '\t']);
+    if ws_trimmed.starts_with('(') {
+        let open_idx = s.len() - ws_trimmed.len();
+        let close_end = scan_balanced_parens(s, open_idx)?;
+        return Some((&s[..close_end], s[close_end..].trim_start()));
+    }
+    if after_pub.starts_with(char::is_whitespace) {
+        return Some(("pub", after_pub.trim_start()));
+    }
+    // Identifier starting with `pub` (e.g. `publish()`), not visibility.
+    Some(("", s))
+}
+
+/// Strip any sequence of Rust function qualifiers (`default`, `const`, `async`,
+/// `unsafe`, `safe`, `extern` + optional ABI string) from the front of `s`.
+pub(crate) fn strip_rust_fn_qualifiers(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let mut progressed = false;
+        for kw in ["default", "const", "async", "unsafe", "safe"] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    s = rest.trim_start();
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if progressed {
+            continue;
+        }
+        if let Some(after_ext) = s.strip_prefix("extern") {
+            if after_ext.is_empty()
+                || after_ext.starts_with(char::is_whitespace)
+                || after_ext.starts_with('"')
+            {
+                let mut ext_rest = after_ext.trim_start();
+                if let Some(after_q) = ext_rest.strip_prefix('"') {
+                    if let Some(close) = after_q.find('"') {
+                        ext_rest = after_q[close + 1..].trim_start();
+                    } else {
+                        break;
+                    }
+                } else if ext_rest.starts_with("r\"") || ext_rest.starts_with("r#") {
+                    let hashes = ext_rest[1..].bytes().take_while(|&b| b == b'#').count();
+                    let prefix_len = 1 + hashes;
+                    if ext_rest.as_bytes().get(prefix_len) == Some(&b'"') {
+                        let body = &ext_rest[prefix_len + 1..];
+                        let needle = format!("\"{}", "#".repeat(hashes));
+                        if let Some(close) = body.find(&needle) {
+                            ext_rest = body[close + needle.len()..].trim_start();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                s = ext_rest;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+pub(crate) fn take_rust_ident_str(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let s = s.strip_prefix("r#").unwrap_or(s);
+    let first = s.chars().next()?;
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return None;
+    }
+    let end = s
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(s.len());
+    (!s[..end].is_empty()).then_some(&s[..end])
+}
+
+/// Extract the function name from a Rust `fn` item line (with any visibility and
+/// qualifier order). Returns `None` for non-function lines and fn-pointer types.
+pub(crate) fn extract_rust_fn_decl_name(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    let (_, after_vis) = strip_rust_visibility(trimmed)?;
+    let after_quals = strip_rust_fn_qualifiers(after_vis);
+    let after_fn = after_quals.strip_prefix("fn")?;
+    if !after_fn.starts_with(char::is_whitespace) {
+        return None;
+    }
+    take_rust_ident_str(after_fn).map(str::to_string)
+}
+
+/// True when a comment/string-masked Rust line begins a `fn` item declaration
+/// whose name could not be extracted (e.g. malformed `pub(...)`, split `fn\n`,
+/// or macro token `fn $ident`), excluding fn-pointer types (`pub fn(i32)`).
+pub(crate) fn line_has_unparsed_rust_fn(masked_line: &str) -> bool {
+    let trimmed = masked_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    if extract_rust_fn_decl_name(trimmed).is_some() {
+        return false;
+    }
+    let Some((_, after_vis)) = strip_rust_visibility(trimmed) else {
+        return starts_with_fn_token_anywhere(trimmed);
+    };
+    let after_quals = strip_rust_fn_qualifiers(after_vis);
+    if after_quals == "fn" {
+        return true;
+    }
+    if let Some(rest) = after_quals.strip_prefix("fn") {
+        if rest.starts_with(char::is_whitespace) {
+            let next = rest.trim_start();
+            // Tuple-struct field or bare fn-pointer type `fn(...)` is not an item decl unless `{` follows.
+            if next.starts_with('(') {
+                return next.ends_with('{');
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_fn_token_anywhere(s: &str) -> bool {
+    for (idx, _) in s.match_indices("fn") {
+        if starts_with_keyword_at(s, idx, "fn") {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_has_unparsed_rust_item(masked_line: &str) -> bool {
+    if line_has_unparsed_rust_fn(masked_line) {
+        return true;
+    }
+    let trimmed = masked_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let Some((_, mut rest)) = strip_rust_visibility(trimmed) else {
+        return ["trait", "struct", "enum"]
+            .iter()
+            .any(|kw| trimmed.split_whitespace().any(|tok| tok == *kw));
+    };
+    loop {
+        let mut stripped = false;
+        for kw in ["unsafe", "auto", "default"] {
+            if let Some(after) = rest.strip_prefix(kw) {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    rest = after.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    for kw in ["trait", "struct", "enum"] {
+        if rest == kw {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix(kw) {
+            if after.starts_with(char::is_whitespace) && take_rust_ident_str(after).is_none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parse a Rust `impl` header from `masked[line_offset..]` (handling `unsafe` /
+/// `default` qualifiers and arbitrarily nested `<...>` generics), returning
+/// `(trait_name_if_trait_impl, target_type_name)`.
+pub(crate) fn parse_rust_impl_targets(
+    masked: &str,
+    line_offset: usize,
+) -> Option<(Option<String>, String)> {
+    let slice = &masked[line_offset.min(masked.len())..];
+    let first_line = slice.lines().next().unwrap_or("");
+    let mut trimmed = first_line.trim_start();
+    let leading_ws = first_line.len() - trimmed.len();
+    let mut cursor = line_offset + leading_ws;
+
+    loop {
+        let mut stripped = false;
+        for kw in ["default", "unsafe"] {
+            if let Some(after) = trimmed.strip_prefix(kw) {
+                if after.starts_with(char::is_whitespace) {
+                    let ws = after.len() - after.trim_start().len();
+                    cursor += kw.len() + ws;
+                    trimmed = after.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let after_impl = trimmed.strip_prefix("impl")?;
+    if !after_impl.starts_with(char::is_whitespace) && !after_impl.starts_with('<') {
+        return None;
+    }
+    cursor += 4;
+    cursor = skip_ascii_ws(masked, cursor);
+    if masked.as_bytes().get(cursor) == Some(&b'<') {
+        cursor = scan_balanced_angle(masked, cursor)?;
+        cursor = skip_ascii_ws(masked, cursor);
+    }
+
+    // Scan impl header up to `{`, `;`, or top-level `where`.
+    let bytes = masked.as_bytes();
+    let header_start = cursor;
+    let mut i = header_start;
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut for_split: Option<(usize, usize)> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+            if b == b'{' || b == b';' || starts_with_keyword_at(masked, i, "where") {
+                break;
+            }
+            if for_split.is_none()
+                && starts_with_keyword_at(masked, i, "for")
+                && i > header_start
+                && bytes[i - 1].is_ascii_whitespace()
+                && bytes.get(i + 3).is_some_and(|c| c.is_ascii_whitespace())
+            {
+                for_split = Some((i, i + 3));
+            }
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'<' if paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
+            b'>' if paren_depth == 0 && bracket_depth == 0 && angle_depth > 0 => {
+                angle_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if angle_depth != 0 || paren_depth != 0 || bracket_depth != 0 {
+        return None;
+    }
+
+    let header = masked[header_start..i].trim();
+    if header.is_empty() {
+        return None;
+    }
+    if let Some((for_start, for_end)) = for_split {
+        let trait_str = masked[header_start..for_start]
+            .trim()
+            .trim_start_matches('!');
+        let target_str = masked[for_end..i].trim();
+        let trait_name = extract_last_type_ident(trait_str);
+        let target_name = extract_last_type_ident(target_str)?;
+        Some((trait_name, target_name))
+    } else {
+        let target_name = extract_last_type_ident(header)?;
+        Some((None, target_name))
+    }
+}
+
+fn extract_last_type_ident(type_expr: &str) -> Option<String> {
+    let mut s = type_expr.trim();
+    // Strip leading reference / pointer / lifetime / mutability tokens (`&'a mut Foo<T>`).
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('*') {
+            s = rest;
+            continue;
+        }
+        if s.starts_with('\'') {
+            let end = s[1..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map(|idx| idx + 1)
+                .unwrap_or(s.len());
+            s = &s[end..];
+            continue;
+        }
+        for kw in ["mut", "const", "dyn", "impl"] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                if rest.starts_with(char::is_whitespace) {
+                    s = rest;
+                    break;
+                }
+            }
+        }
+        break;
+    }
+    let base = s.split('<').next().unwrap_or(s).trim();
+    let seg = base.rsplit("::").next().unwrap_or(base).trim();
+    take_rust_ident_str(seg).map(str::to_string)
+}
+
+/// Parse Rust code using lexical masking + balanced delimiter scanning
 pub fn parse_rust(content: &str) -> ParsedFile {
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let mut module_doc = None;
+    let mut partial = false;
+    let mut matched_lines = std::collections::HashSet::new();
 
     // Extract module-level doc comment
     for line in content.lines().take(20) {
@@ -265,29 +853,25 @@ pub fn parse_rust(content: &str) -> ParsedFile {
         }
     }
 
-    // Extract function signatures
-    for cap in RUST_FN_REGEX.captures_iter(&masked) {
-        let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
+    // Extract function signatures with balanced `<>` and `()` scanning
+    for cap in RUST_FN_HEADER_REGEX.captures_iter(&masked) {
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let start_byte = full_match.start();
         let line_start = line_number_at(&masked, start_byte);
+        matched_lines.insert(line_start);
+
+        let Some((params, ret)) = scan_rust_fn_signature(content, &masked, full_match.end()) else {
+            partial = true;
+            continue;
+        };
         let line_end = find_rust_fn_body_end_line(&masked, start_byte);
         let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
         let name = cap
             .get(2)
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
-        let _generics = cap
-            .get(3)
-            .map(|m| safe_capture_slice(content, m).to_string())
-            .unwrap_or_default();
-        let params = cap
-            .get(4)
-            .map(|m| safe_capture_slice(content, m).to_string())
-            .unwrap_or_default();
-        let ret = cap
-            .get(5)
-            .map(|m| m.as_str().trim().to_string())
-            .filter(|s| !s.is_empty());
-
         let visibility = parse_visibility(vis_str);
 
         let signature = if let Some(ret) = ret {
@@ -311,21 +895,39 @@ pub fn parse_rust(content: &str) -> ParsedFile {
 
     // Extract structs and enums
     for cap in RUST_STRUCT_REGEX.captures_iter(&masked) {
-        let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let start_byte = full_match.start();
         let line_start = line_number_at(&masked, start_byte);
+        matched_lines.insert(line_start);
+
+        let after_name = skip_ascii_ws(&masked, full_match.end());
+        if masked.as_bytes().get(after_name) == Some(&b'<')
+            && scan_balanced_angle(&masked, after_name).is_none()
+        {
+            partial = true;
+        }
+
         let line_end = find_brace_span_end_line(&masked, start_byte);
         let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let kw = cap.get(2).map(|m| m.as_str()).unwrap_or("struct");
         let name = cap
-            .get(2)
+            .get(3)
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
         let visibility = parse_visibility(vis_str);
+        let (kind, signature) = if kw == "enum" {
+            (SymbolKind::Enum, format!("enum {}", name))
+        } else {
+            (SymbolKind::Struct, format!("struct {}", name))
+        };
 
         symbols.push(Symbol {
-            name: name.clone(),
-            kind: SymbolKind::Struct,
+            name,
+            kind,
             visibility,
-            signature: format!("struct {}", name),
+            signature,
             documentation: None,
             line_start,
             line_end,
@@ -334,10 +936,22 @@ pub fn parse_rust(content: &str) -> ParsedFile {
         });
     }
 
-    // Extract traits
+    // Extract traits (including `unsafe trait` and `auto trait`)
     for cap in RUST_TRAIT_REGEX.captures_iter(&masked) {
-        let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let start_byte = full_match.start();
         let line_start = line_number_at(&masked, start_byte);
+        matched_lines.insert(line_start);
+
+        let after_name = skip_ascii_ws(&masked, full_match.end());
+        if masked.as_bytes().get(after_name) == Some(&b'<')
+            && scan_balanced_angle(&masked, after_name).is_none()
+        {
+            partial = true;
+        }
+
         let line_end = find_brace_span_end_line(&masked, start_byte);
         let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
         let name = cap
@@ -359,6 +973,13 @@ pub fn parse_rust(content: &str) -> ParsedFile {
         });
     }
 
+    for (idx, masked_line) in masked.lines().enumerate() {
+        let line_no = idx + 1;
+        if !matched_lines.contains(&line_no) && line_has_unparsed_rust_item(masked_line) {
+            partial = true;
+        }
+    }
+
     // Sort symbols by name for consistent output
     symbols.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -367,6 +988,7 @@ pub fn parse_rust(content: &str) -> ParsedFile {
         imports,
         symbols,
         module_doc,
+        partial,
     }
 }
 
@@ -884,10 +1506,71 @@ fn parse_visibility(s: &str) -> Visibility {
     }
 }
 
+fn scan_python_return_type(
+    masked: &str,
+    after_parens: usize,
+) -> std::result::Result<Option<String>, ()> {
+    let mut cursor = skip_ascii_ws(masked, after_parens);
+    let bytes = masked.as_bytes();
+    if bytes.get(cursor) == Some(&b':') {
+        return Ok(None);
+    }
+    if !masked[cursor..].starts_with("->") {
+        return Err(());
+    }
+    cursor += 2;
+    let ret_start = skip_ascii_ws(masked, cursor);
+    let mut i = ret_start;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if b == b':' {
+                let trimmed = masked[ret_start..i].trim();
+                return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
+            }
+            if b == b'\n' {
+                return Err(());
+            }
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return Err(());
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return Err(());
+                }
+                bracket_depth -= 1;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return Err(());
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(())
+}
+
 /// Parse Python code
 fn parse_python(content: &str) -> ParsedFile {
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
+    let mut partial = false;
+    let mut matched_lines = std::collections::HashSet::new();
     let masked = mask_code_preserving_layout(content, Language::Python);
 
     // Extract imports from non-comment / non-docstring lines
@@ -909,19 +1592,41 @@ fn parse_python(content: &str) -> ParsedFile {
         }
     }
 
-    // Extract class definitions
-    for cap in PY_CLASS_REGEX.captures_iter(&masked) {
-        let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
+    // Extract class definitions with balanced `(...)` scanning
+    for cap in PY_CLASS_HEADER_REGEX.captures_iter(&masked) {
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let start_byte = full_match.start();
         let line_start = line_number_at(&masked, start_byte);
-        let line_end = find_python_block_end_line(&masked, line_start);
+        matched_lines.insert(line_start);
+
         let name = cap
             .get(1)
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
-        let parents = cap
-            .get(2)
-            .map(|m| safe_capture_slice(content, m).to_string());
+        let cursor = skip_horizontal_ws(&masked, full_match.end());
+        let parents = match masked.as_bytes().get(cursor) {
+            Some(b':') => None,
+            Some(b'(') => {
+                let Some(after_parens) = scan_balanced_parens(&masked, cursor) else {
+                    partial = true;
+                    continue;
+                };
+                let colon_idx = skip_ascii_ws(&masked, after_parens);
+                if masked.as_bytes().get(colon_idx) != Some(&b':') {
+                    partial = true;
+                    continue;
+                }
+                Some(safe_slice_range(content, &masked, cursor + 1, after_parens - 1).to_string())
+            }
+            _ => {
+                partial = true;
+                continue;
+            }
+        };
 
+        let line_end = find_python_block_end_line(&masked, line_start);
         let signature = if let Some(parents) = parents {
             format!("class {}({})", name, parents)
         } else {
@@ -929,7 +1634,7 @@ fn parse_python(content: &str) -> ParsedFile {
         };
 
         symbols.push(Symbol {
-            name: name.clone(),
+            name,
             kind: SymbolKind::Class,
             visibility: Visibility::Public,
             signature,
@@ -941,23 +1646,34 @@ fn parse_python(content: &str) -> ParsedFile {
         });
     }
 
-    // Extract function definitions
-    for cap in PY_FN_REGEX.captures_iter(&masked) {
-        let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
+    // Extract function definitions with balanced `(...)` scanning
+    for cap in PY_FN_HEADER_REGEX.captures_iter(&masked) {
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let start_byte = full_match.start();
         let line_start = line_number_at(&masked, start_byte);
-        let line_end = find_python_block_end_line(&masked, line_start);
+        matched_lines.insert(line_start);
+
         let name = cap
             .get(1)
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
-        let params = cap
-            .get(2)
-            .map(|m| safe_capture_slice(content, m).to_string())
-            .unwrap_or_default();
-        let ret = cap
-            .get(3)
-            .map(|m| m.as_str().trim().to_string())
-            .filter(|s| !s.is_empty());
+        let cursor = skip_ascii_ws(&masked, full_match.end());
+        if masked.as_bytes().get(cursor) != Some(&b'(') {
+            partial = true;
+            continue;
+        }
+        let Some(after_parens) = scan_balanced_parens(&masked, cursor) else {
+            partial = true;
+            continue;
+        };
+        let Ok(ret) = scan_python_return_type(&masked, after_parens) else {
+            partial = true;
+            continue;
+        };
+        let params = safe_slice_range(content, &masked, cursor + 1, after_parens - 1);
+        let line_end = find_python_block_end_line(&masked, line_start);
 
         let signature = if let Some(ret) = ret {
             format!("def {}({}) -> {}:", name, params, ret)
@@ -978,37 +1694,152 @@ fn parse_python(content: &str) -> ParsedFile {
         });
     }
 
+    for (idx, masked_line) in masked.lines().enumerate() {
+        let line_no = idx + 1;
+        if matched_lines.contains(&line_no) {
+            continue;
+        }
+        let trimmed = masked_line.trim();
+        let rest = trimmed
+            .strip_prefix("async ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if rest == "def"
+            || rest.starts_with("def ")
+            || rest == "class"
+            || rest.starts_with("class ")
+        {
+            partial = true;
+        }
+    }
+
     ParsedFile {
         language: Language::Python,
         imports,
         symbols,
         module_doc: None,
+        partial,
     }
+}
+
+fn scan_ts_return_type(masked: &str, after_parens: usize, is_arrow_fn: bool) -> Option<String> {
+    let cursor = skip_horizontal_ws(masked, after_parens);
+    if masked.as_bytes().get(cursor) != Some(&b':') {
+        return None;
+    }
+    let ret_start = skip_horizontal_ws(masked, cursor + 1);
+    let bytes = masked.as_bytes();
+    let mut i = ret_start;
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+            if b == b'{' || b == b';' || b == b'\n' {
+                break;
+            }
+            if is_arrow_fn && b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+                break;
+            }
+        }
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'<' if paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
+            b'>' if paren_depth == 0 && bracket_depth == 0 && angle_depth > 0 => {
+                angle_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let trimmed = masked[ret_start..i].trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Parse TypeScript/JavaScript code
 fn parse_typescript(content: &str) -> ParsedFile {
     let mut symbols = Vec::new();
+    let mut partial = false;
+    let mut matched_lines = std::collections::HashSet::new();
     let masked = mask_code_preserving_layout(content, Language::TypeScript);
 
-    // Extract functions
-    for cap in TS_FN_REGEX.captures_iter(&masked) {
-        let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
+    // Extract functions with balanced `<>` and `()` scanning
+    for cap in TS_FN_HEADER_REGEX.captures_iter(&masked) {
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let start_byte = full_match.start();
         let line_start = line_number_at(&masked, start_byte);
-        let line_end = find_brace_span_end_line(&masked, start_byte);
+        let kw = cap.get(1).map(|m| m.as_str()).unwrap_or("function");
         let name = cap
-            .get(1)
+            .get(2)
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
-        let params = cap
-            .get(2)
-            .map(|m| safe_capture_slice(content, m).to_string())
-            .unwrap_or_default();
-        let ret = cap
-            .get(3)
-            .map(|m| m.as_str().trim().to_string())
-            .filter(|s| !s.is_empty());
 
+        let (params, ret) = if kw == "function" {
+            matched_lines.insert(line_start);
+            let mut cursor = skip_ascii_ws(&masked, full_match.end());
+            if masked.as_bytes().get(cursor) == Some(&b'*') {
+                cursor = skip_ascii_ws(&masked, cursor + 1);
+            }
+            if masked.as_bytes().get(cursor) == Some(&b'<') {
+                let Some(after_gen) = scan_balanced_angle(&masked, cursor) else {
+                    partial = true;
+                    continue;
+                };
+                cursor = skip_ascii_ws(&masked, after_gen);
+            }
+            if masked.as_bytes().get(cursor) != Some(&b'(') {
+                partial = true;
+                continue;
+            }
+            let Some(after_parens) = scan_balanced_parens(&masked, cursor) else {
+                partial = true;
+                continue;
+            };
+            let params = safe_slice_range(content, &masked, cursor + 1, after_parens - 1);
+            let ret = scan_ts_return_type(&masked, after_parens, false);
+            (params, ret)
+        } else {
+            // `const name = ...`: only treat as arrow function when `=` leads to `<...>(...) =>` or `(...) =>`.
+            let mut cursor = skip_ascii_ws(&masked, full_match.end());
+            if masked.as_bytes().get(cursor) != Some(&b'=') {
+                continue;
+            }
+            cursor = skip_ascii_ws(&masked, cursor + 1);
+            if starts_with_keyword_at(&masked, cursor, "async") {
+                cursor = skip_ascii_ws(&masked, cursor + 5);
+            }
+            if masked.as_bytes().get(cursor) == Some(&b'<') {
+                let Some(after_gen) = scan_balanced_angle(&masked, cursor) else {
+                    continue;
+                };
+                cursor = skip_ascii_ws(&masked, after_gen);
+            }
+            if masked.as_bytes().get(cursor) != Some(&b'(') {
+                continue;
+            }
+            let Some(after_parens) = scan_balanced_parens(&masked, cursor) else {
+                partial = true;
+                continue;
+            };
+            matched_lines.insert(line_start);
+            let params = safe_slice_range(content, &masked, cursor + 1, after_parens - 1);
+            let ret = scan_ts_return_type(&masked, after_parens, true);
+            (params, ret)
+        };
+
+        let line_end = find_brace_span_end_line(&masked, start_byte);
         let signature = if let Some(ret) = ret {
             format!("function {}({}): {}", name, params, ret)
         } else {
@@ -1030,19 +1861,37 @@ fn parse_typescript(content: &str) -> ParsedFile {
 
     // Extract interfaces and types
     for cap in TS_TYPE_REGEX.captures_iter(&masked) {
-        let start_byte = cap.get(0).map(|m| m.start()).unwrap_or(0);
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let start_byte = full_match.start();
         let line_start = line_number_at(&masked, start_byte);
+        matched_lines.insert(line_start);
+
+        let after_name = skip_ascii_ws(&masked, full_match.end());
+        if masked.as_bytes().get(after_name) == Some(&b'<')
+            && scan_balanced_angle(&masked, after_name).is_none()
+        {
+            partial = true;
+        }
+
         let line_end = find_brace_span_end_line(&masked, start_byte);
+        let kw = cap.get(1).map(|m| m.as_str()).unwrap_or("type");
         let name = cap
-            .get(1)
+            .get(2)
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
+        let (kind, signature) = if kw == "interface" {
+            (SymbolKind::Trait, format!("interface {}", name))
+        } else {
+            (SymbolKind::TypeAlias, format!("type {}", name))
+        };
 
         symbols.push(Symbol {
-            name: name.clone(),
-            kind: SymbolKind::TypeAlias,
+            name,
+            kind,
             visibility: Visibility::Public,
-            signature: format!("interface {}", name),
+            signature,
             documentation: None,
             line_start,
             line_end,
@@ -1051,11 +1900,32 @@ fn parse_typescript(content: &str) -> ParsedFile {
         });
     }
 
+    for (idx, masked_line) in masked.lines().enumerate() {
+        let line_no = idx + 1;
+        if matched_lines.contains(&line_no) {
+            continue;
+        }
+        let mut rest = masked_line.trim();
+        for prefix in ["export ", "default ", "async "] {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                rest = after.trim_start();
+            }
+        }
+        if rest == "function"
+            || rest.starts_with("function ")
+            || rest == "interface"
+            || rest.starts_with("interface ")
+        {
+            partial = true;
+        }
+    }
+
     ParsedFile {
         language: Language::TypeScript,
         imports: Vec::new(),
         symbols,
         module_doc: None,
+        partial,
     }
 }
 
@@ -1069,6 +1939,7 @@ fn parse_generic(_content: &str) -> ParsedFile {
         imports: Vec::new(),
         symbols,
         module_doc: None,
+        partial: false,
     }
 }
 

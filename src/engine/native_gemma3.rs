@@ -45,8 +45,8 @@ use super::k_quants::{
     dequantize_row, matvec_batch_q8_0, uses_q8_0_activation, vec_dot_row_q8_0, Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
-    KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
+    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
+    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_server::{
     format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
@@ -2914,13 +2914,7 @@ impl NativeGemma3Engine {
             Some(explicit) => (explicit, config.max_context),
             None => {
                 let hw = probe_hardware();
-                let avail_mb = if hw.ram_available_measured && hw.ram_available_mb > 0 {
-                    hw.ram_available_mb
-                } else if hw.ram_total_mb > 0 {
-                    hw.ram_total_mb / 2
-                } else {
-                    4096
-                };
+                let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
                 let weight_bytes = gguf.file_len() as u64;
                 let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,

@@ -74,13 +74,6 @@ const MIN_BALANCED_SHARD_TOKENS: usize = 8_000;
 /// (system prompt, task, inventory, format instructions), before measuring.
 const SHARD_PROMPT_RESERVE: usize = 4_096;
 
-/// Tokens of per-file notes / unverified findings shown in the context note.
-const NOTES_NOTE_MIN_TOKENS: usize = 1_000;
-const NOTES_NOTE_MAX_TOKENS: usize = 16_000;
-
-/// Measured cap of the inventory text each shard prompt carries.
-pub(crate) const SHARD_INVENTORY_TOKENS: usize = 600;
-
 /// How far (lines) a quoted line may sit from the cited line and still be
 /// relocated rather than rejected.
 const RELOCATE_MAX_DISTANCE: usize = 30;
@@ -746,39 +739,48 @@ pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) 
         return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed("no usable evidence quote"));
     }
     let norm: Vec<(usize, String)> = lines.iter().map(|(n, t)| (*n, normalize(t))).collect();
-    let matches_at = |idx: usize| -> bool {
+    let match_span_at = |idx: usize| -> Option<(usize, usize)> {
         // Every quote line, in order, within the lines from idx onward
-        // (a small gap tolerated for elided lines).
+        // (a small gap tolerated for blank/short elided lines).
         let mut pos = idx;
+        let mut last_matched = idx;
         for (k, ql) in q.iter().enumerate() {
             let window_end = if k == 0 { pos + 1 } else { pos + 4 };
             let found =
                 (pos..window_end.min(norm.len())).find(|&j| norm[j].1.contains(ql.as_str()));
             match found {
-                Some(j) => pos = j + 1,
-                None => return false,
+                Some(j) => {
+                    last_matched = j;
+                    pos = j + 1;
+                }
+                None => return None,
             }
         }
-        true
+        Some((norm[idx].0, norm[last_matched].0))
     };
-    let candidates: Vec<usize> = (0..norm.len()).filter(|&i| matches_at(i)).collect();
+    let candidates: Vec<(usize, usize)> = (0..norm.len()).filter_map(match_span_at).collect();
     if candidates.is_empty() {
         return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(
             "evidence quote not found in the lines read",
         ));
     }
-    let nearest = candidates
+    let delivered_cited = norm.iter().any(|&(n, _)| n == line);
+    let cand_dist = |&(s, e): &(usize, usize)| -> usize {
+        if s == line || (s <= line && line <= e && delivered_cited) {
+            0
+        } else {
+            s.abs_diff(line)
+        }
+    };
+    let &(at, end_at) = candidates
         .iter()
-        .copied()
-        .min_by_key(|&i| norm[i].0.abs_diff(line))
+        .min_by_key(|p| cand_dist(p))
         .expect("non-empty");
-    let at = norm[nearest].0;
     let distance = at.abs_diff(line);
-    // A multi-line quote may start just above the cited line — which must
-    // itself be a line the shard read: a quote matched across two slices of
-    // one file (lines 1-10 and 50-60) does not make line 11 read
-    // (formal/ReviewBounds.lean, RV6 `old_rule_cited_an_unread_line`).
-    let spans_cited = at <= line && line < at + q.len() && norm.iter().any(|&(n, _)| n == line);
+    // A multi-line quote may start above `line` and span across blank/short
+    // lines up to `end_at` — `line` itself must be a line the shard read
+    // (formal/ReviewBounds.lean, RV6 `recorded_is_grounded`).
+    let spans_cited = at <= line && line <= end_at && delivered_cited;
     if distance == 0 || spans_cited {
         QuoteVerdict::Verified
     } else if distance <= RELOCATE_MAX_DISTANCE {
@@ -999,7 +1001,6 @@ fn verify_answer(slices: &[&Slice], answer: &ShardAnswer) -> ShardOutcome {
             continue;
         }
         if let Some(s) = match_slice(slices, &note.path) {
-            let summary: String = summary.chars().take(300).collect();
             out.notes.push((s.path.clone(), summary));
         }
     }
@@ -1008,7 +1009,6 @@ fn verify_answer(slices: &[&Slice], answer: &ShardAnswer) -> ShardOutcome {
         if title.is_empty() {
             continue;
         }
-        let title: String = title.chars().take(220).collect();
         let sev = normalize_severity(&f.severity);
         let line = f.line_number().unwrap_or(0);
         // Every slice of the cited file in this shard (a big file may come
@@ -1037,26 +1037,20 @@ fn verify_answer(slices: &[&Slice], answer: &ShardAnswer) -> ShardOutcome {
         // The quote rides right after the citation, in backticks: the form
         // the final answer's citation check verifies content by.
         let quote = normalize(&f.evidence_quote).replace('`', "");
-        let quote_short: String = if quote.chars().count() > 120 {
-            format!("{}…", quote.chars().take(119).collect::<String>())
-        } else {
-            quote.clone()
-        };
         match verify_quote(&lines, line, &f.evidence_quote) {
             QuoteVerdict::Verified => {
                 out.evidence
                     .push((path.clone(), line, f.evidence_quote.clone()));
                 out.verified.push(format!(
-                    "FINDING: {path}:{line} `{quote_short}` — [{sev}] {title}"
+                    "FINDING: {path}:{line} `{quote}` — [{sev}] {title}"
                 ));
             }
             QuoteVerdict::Relocated(at) => {
                 out.evidence
                     .push((path.clone(), at, f.evidence_quote.clone()));
                 out.relocated += 1;
-                out.verified.push(format!(
-                    "FINDING: {path}:{at} `{quote_short}` — [{sev}] {title}"
-                ));
+                out.verified
+                    .push(format!("FINDING: {path}:{at} `{quote}` — [{sev}] {title}"));
             }
             // No `path:line` here: an unverified claim must not read like a
             // citation (0.9.5 live review: the answer copied one — a line
@@ -1267,7 +1261,7 @@ impl Agent {
         {
             return;
         }
-        let Some((root, targets, inventory)) = self.review_shard_targets() else {
+        let Some((root, targets)) = self.review_shard_targets() else {
             return;
         };
         if targets.is_empty() {
@@ -1329,16 +1323,25 @@ impl Agent {
         let pack_budget = balanced_shard_tokens(content_tokens, parallelism, budget);
         let shards = pack_shards(&metas, pack_budget);
         let task = self.task_context_for_classification().to_string();
+        let shard_output_reserve = cfg.shard_max_tokens.max(1024);
+        let sys_tokens = estimate_content_tokens(SHARD_SYSTEM_PROMPT);
         let prompts: Vec<Vec<Message>> = shards
             .iter()
             .enumerate()
             .map(|(i, idx)| {
                 let refs: Vec<&Slice> = idx.iter().map(|&j| &slices[j]).collect();
+                let skeleton_prompt = render_shard_prompt(&task, "", i, shards.len(), &refs);
+                let used_shard_tokens = sys_tokens
+                    .saturating_add(estimate_content_tokens(&skeleton_prompt))
+                    .saturating_add(shard_output_reserve)
+                    .saturating_add(32);
+                let shard_inv_room = self.config.context_length.saturating_sub(used_shard_tokens);
+                let shard_inventory = self.render_review_shard_inventory(shard_inv_room);
                 vec![
                     Message::system(SHARD_SYSTEM_PROMPT),
                     Message::user(render_shard_prompt(
                         &task,
-                        &inventory,
+                        &shard_inventory,
                         i,
                         shards.len(),
                         &refs,
@@ -1643,17 +1646,20 @@ impl Agent {
         report.files_read = self
             .with_review_session(|s| s.files_fully_read(targets.iter().map(|t| t.0.as_str())))
             .unwrap_or(0);
-        unreadable.truncate(10);
         report.unreadable = unreadable;
         report.render_line();
         self.review_shard_progress("review_shards_done", &report.line.clone());
-        let note_budget =
-            (self.max_context_tokens / 5).clamp(NOTES_NOTE_MIN_TOKENS, NOTES_NOTE_MAX_TOKENS);
+        let used_tokens = crate::token_count::estimate_messages_tokens(&self.messages)
+            .saturating_add(super::context::work_ledger_token_cap(
+                self.max_context_tokens,
+            ))
+            .saturating_add(256);
+        let note_budget = self.max_context_tokens.saturating_sub(used_tokens);
         let note = self.with_review_session(|s| {
             s.set_shard_report(report.clone());
             s.shard_context_note(&report, &all_unverified, note_budget)
         });
-        if let Some(note) = note {
+        if let Some(note) = note.filter(|n| !n.is_empty()) {
             self.messages.push(Message::user(note));
         }
     }

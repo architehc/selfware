@@ -335,6 +335,35 @@ impl GuardrailEngine {
         None
     }
 
+    /// Unescape standard string literal escapes (`\\`, `\"`, `\'`, `\n`, `\r`, `\t`)
+    /// while preserving regex metacharacter escapes (e.g. `\s`, `\d`, `\b`) written
+    /// with a single backslash in inline single-quoted expressions.
+    fn unescape_string_arg(raw: &str) -> String {
+        let trimmed = raw.trim_matches('\'').trim_matches('"');
+        let mut out = String::with_capacity(trimmed.len());
+        let mut chars = trimmed.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     /// Extract `(receiver, pattern)` from `<receiver><method>('pattern')` or `"pattern"`.
     fn extract_string_method_call<'a>(expr: &'a str, method: &str) -> Option<(&'a str, &'a str)> {
         let open_idx = Self::find_matching_open_paren_for_end(expr)?;
@@ -585,9 +614,9 @@ impl GuardrailEngine {
 
         let source_string = source_value.to_string();
         let source_str = source_value.as_str().unwrap_or(&source_string);
-        let pattern_str = pattern.trim_matches('\'').trim_matches('"');
+        let pattern_str = Self::unescape_string_arg(pattern);
 
-        if source_str.starts_with(pattern_str) {
+        if source_str.starts_with(&pattern_str) {
             InternalEval::Pass
         } else {
             InternalEval::Fail(format!("'{source}' does not start with '{pattern}'"))
@@ -674,9 +703,9 @@ impl GuardrailEngine {
 
         let source_string = source_value.to_string();
         let source_str = source_value.as_str().unwrap_or(&source_string);
-        let pattern_str = pattern.trim_matches('\'').trim_matches('"');
+        let pattern_str = Self::unescape_string_arg(pattern);
 
-        if source_str.contains(pattern_str) {
+        if source_str.contains(&pattern_str) {
             InternalEval::Pass
         } else {
             InternalEval::Fail(format!("'{source}' does not contain '{pattern}'"))
@@ -705,9 +734,9 @@ impl GuardrailEngine {
 
         let source_string = source_value.to_string();
         let source_str = source_value.as_str().unwrap_or(&source_string);
-        let pattern = pattern.trim_matches('\'').trim_matches('"');
+        let pattern = Self::unescape_string_arg(pattern);
 
-        match Regex::new(pattern) {
+        match Regex::new(&pattern) {
             Ok(regex) => {
                 if regex.is_match(source_str) {
                     InternalEval::Pass
@@ -2101,9 +2130,29 @@ impl GuardrailEngine {
                 1,
             ),
             "workflow_name" => (context.state.get("workflow_name").cloned(), 1),
+            "git_branch" => (
+                context
+                    .git_branch
+                    .clone()
+                    .map(serde_json::Value::String)
+                    .or_else(|| context.state.get("git_branch").cloned())
+                    .or_else(|| {
+                        Some(serde_json::Value::String(
+                            super::types::resolve_current_git_branch(),
+                        ))
+                    }),
+                1,
+            ),
             "args" if had_args_prefix => {
-                // `args.args.<field>` accesses ONLY tool-call input JSON (never workflow state).
-                if parts.len() >= 2 {
+                // `args.args` / `args.args.<field>` accesses ONLY tool-call input JSON (never workflow state).
+                if parts.len() == 1 {
+                    let obj = context.tool_input.as_deref().and_then(|s| {
+                        serde_json::from_str::<serde_json::Value>(s)
+                            .ok()
+                            .filter(|v| v.is_object())
+                    });
+                    (obj, 1)
+                } else {
                     let key = parts[1];
                     let from_tool_input = context
                         .tool_input
@@ -2119,8 +2168,6 @@ impl GuardrailEngine {
                         })
                         .filter(|v| !v.is_null());
                     (from_tool_input, 2)
-                } else {
-                    (None, 1)
                 }
             }
             ident => {

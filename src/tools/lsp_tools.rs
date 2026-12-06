@@ -233,7 +233,7 @@ fn list_response<T: serde::Serialize>(
     response
 }
 
-/// Build the `lsp_hover` response (same indexing honesty as [`list_response`]).
+/// Build the `lsp_hover` response (same indexing and open-verification honesty as [`list_response`]).
 fn hover_response(outcome: &LspQueryOutcome<Option<String>>) -> Value {
     match &outcome.value {
         Some(text) => json!({ "status": "ok", "hover": text }),
@@ -241,6 +241,11 @@ fn hover_response(outcome: &LspQueryOutcome<Option<String>>) -> Value {
             "status": "incomplete",
             "server_indexing": true,
             "message": INDEXING_INCOMPLETE_MESSAGE,
+        }),
+        None if outcome.unverified_open => json!({
+            "status": "incomplete",
+            "unverified_open": true,
+            "message": UNVERIFIED_OPEN_MESSAGE,
         }),
         None => json!({
             "status": "not_found",
@@ -292,7 +297,7 @@ impl Tool for LspGotoDefinitionTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let content = crate::tools::file::read_to_string_capped_async(
+        let _ = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
@@ -300,9 +305,7 @@ impl Tool for LspGotoDefinitionTool {
         .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
         let client = self.handle.get().await?;
 
-        // Ensure the file is open in the server.
-        client.did_open(&file, &content).await?;
-
+        // `client.goto_definition` opens, verifies, queries, and closes `file` once.
         let outcome = client
             .goto_definition(&file, args.line, args.column)
             .await?;
@@ -458,7 +461,9 @@ impl Tool for LspHoverTool {
 
         client.did_open(&file, &content).await?;
 
-        let outcome = client.hover(&file, args.line, args.column).await?;
+        let outcome = client.hover(&file, args.line, args.column).await;
+        let _ = client.did_close(&file).await;
+        let outcome = outcome?;
 
         Ok(hover_response(&outcome))
     }

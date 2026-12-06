@@ -78,8 +78,6 @@ struct WindowsCapturePayload {
 impl ScreenCapture {
     /// Capture the full primary screen.
     pub async fn capture_full() -> Result<CapturedScreen> {
-        Self::validate_capture_dimensions(0, 0, 32768, 32768)?;
-
         info!("Capturing full screen");
 
         match Self::capture_full_xcap() {
@@ -128,8 +126,23 @@ impl ScreenCapture {
 
         // Use run_blocking so current-thread Tokio runtimes do not panic on block_in_place
         let png_data = crate::tools::screen_capture::run_blocking(|| std::fs::read(&tmp_path))?;
+        Self::finalize_encoded_capture(width, height, &png_data)
+    }
+
+    pub(crate) fn finalize_encoded_capture(
+        width: u32,
+        height: u32,
+        png_data: &[u8],
+    ) -> Result<CapturedScreen> {
+        Self::validate_capture_dimensions(0, 0, width, height)?;
+        if png_data.is_empty() {
+            bail!("Screen capture returned an empty image");
+        }
         use base64::Engine as _;
-        let base64_png = base64::engine::general_purpose::STANDARD.encode(&png_data);
+        let base64_png = base64::engine::general_purpose::STANDARD.encode(png_data);
+        if base64_png.is_empty() {
+            bail!("Screen capture returned an empty image");
+        }
 
         Ok(CapturedScreen {
             width,
@@ -360,14 +373,10 @@ $stream.Dispose()
         cropped
             .write_to(&mut buf, xcap::image::ImageFormat::Png)
             .map_err(|e| anyhow::anyhow!("PNG encoding failed: {}", e))?;
-        let base64_png = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
-
-        Ok(CapturedScreen {
-            width: region.width,
-            height: region.height,
-            base64_png,
-            analysis: full.analysis.clone(),
-        })
+        let mut captured =
+            Self::finalize_encoded_capture(cropped.width(), cropped.height(), &buf.into_inner())?;
+        captured.analysis = full.analysis.clone();
+        Ok(captured)
     }
 
     /// Validate capture dimensions to prevent unreasonable values.
@@ -389,3 +398,34 @@ $stream.Dispose()
 #[cfg(test)]
 #[path = "../../tests/unit/computer/screen/screen_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod s10_screen_validation_tests {
+    use super::*;
+
+    #[test]
+    fn finalize_encoded_capture_rejects_zero_oversized_and_empty_png() {
+        assert!(ScreenCapture::finalize_encoded_capture(0, 1080, b"png")
+            .unwrap_err()
+            .to_string()
+            .contains("non-zero"));
+        assert!(ScreenCapture::finalize_encoded_capture(1920, 0, b"png")
+            .unwrap_err()
+            .to_string()
+            .contains("non-zero"));
+        assert!(
+            ScreenCapture::finalize_encoded_capture(40_000, 1080, b"png")
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        assert!(ScreenCapture::finalize_encoded_capture(1920, 1080, b"")
+            .unwrap_err()
+            .to_string()
+            .contains("empty image"));
+        let ok = ScreenCapture::finalize_encoded_capture(640, 480, b"\x89PNG\r\n\x1a\npayload")
+            .expect("valid dimensions and non-empty PNG bytes succeed");
+        assert_eq!((ok.width, ok.height), (640, 480));
+        assert!(!ok.base64_png.is_empty());
+    }
+}

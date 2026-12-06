@@ -1599,3 +1599,80 @@ fn sandbox_and_destructive_yolo_tiers_preserve_hard_safety_floors() {
         YoloDecision::Block(_)
     ));
 }
+
+#[test]
+fn s4_3_and_s7_1_yolo_compose_up_and_windows_basename_readers() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_canon = ws.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws_canon.join(".claude")).unwrap();
+    std::fs::write(ws_canon.join(".claude/secret.txt"), "top-secret\n").unwrap();
+    std::fs::write(ws_canon.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(
+        ws_canon.join("compose.yaml"),
+        "services:\n  web:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
+    )
+    .unwrap();
+
+    let mgr = YoloManager::new(
+        YoloConfig {
+            enabled: true,
+            denied_paths: default_denied(),
+            ..YoloConfig::fully_autonomous()
+        }
+        .with_destructive_shell(true),
+    );
+
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone());
+    crate::tools::workspace_root::sync_scope(root, || {
+        let bad_vol = mgr.should_auto_approve(
+            "compose_up",
+            &serde_json::json!({ "volumes": ["/etc:/host"] }),
+        );
+        assert!(
+            matches!(bad_vol, YoloDecision::Block(_)),
+            "YOLO compose_up must block unsafe explicit volumes, got {bad_vol:?}"
+        );
+
+        let bad_compose = mgr.should_auto_approve(
+            "compose_up",
+            &serde_json::json!({ "path": ws_canon.to_str().unwrap() }),
+        );
+        assert!(
+            matches!(bad_compose, YoloDecision::Block(_)),
+            "YOLO compose_up must block compose.yaml mounting docker.sock, got {bad_compose:?}"
+        );
+    });
+
+    for reader_cmd in [
+        "cat.exe .env",
+        "CAT .env",
+        r"C:\Tools\pr.exe .env",
+        "SUDO cat.exe .env",
+    ] {
+        assert!(
+            reads_sensitive_path(reader_cmd).is_some()
+                || reads_denied_path(reader_cmd, &default_denied()).is_some(),
+            "YOLO reader heuristic must catch `{reader_cmd}`"
+        );
+        let decision = mgr.should_auto_approve(
+            "shell_exec",
+            &serde_json::json!({ "command": reader_cmd, "cwd": ws_canon.to_str().unwrap() }),
+        );
+        assert!(
+            !matches!(decision, YoloDecision::AutoApprove),
+            "YOLO must not auto-approve `{reader_cmd}`, got {decision:?}"
+        );
+    }
+
+    let rec_decision = mgr.should_auto_approve(
+        "shell_exec",
+        &serde_json::json!({
+            "command": "find . -type f | xargs.exe cat.exe",
+            "cwd": ws_canon.to_str().unwrap()
+        }),
+    );
+    assert!(
+        matches!(rec_decision, YoloDecision::RequireConfirmation(_)),
+        "YOLO recursive read guard must catch `xargs.exe cat.exe`, got {rec_decision:?}"
+    );
+}

@@ -781,13 +781,26 @@ fn shell_call_steers_execution(args: &serde_json::Value) -> bool {
 /// the chain — must be a trusted repository or one whose own configuration
 /// sets no exec-capable key (`core.fsmonitor`, textconv, filters, …).
 /// Commands without a `git` segment pass.
+fn normalize_exec_basename_lower(prog: &str) -> String {
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    let lower = base.to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+        }
+    }
+    lower
+}
+
 fn git_segments_are_inert(
     segments: &[crate::safety::shell_read::Segment],
     cwd: Option<&str>,
 ) -> bool {
     let runs_git = segments.iter().any(|seg| {
         seg.program()
-            .is_some_and(|(prog, _)| prog.rsplit('/').next().unwrap_or(prog) == "git")
+            .is_some_and(|(prog, _)| normalize_exec_basename_lower(prog) == "git")
     });
     if !runs_git {
         return true;
@@ -5120,8 +5133,8 @@ impl Agent {
             let mut p = existing;
             p.endpoint = scouted.endpoint.clone();
             p.model = scouted.model.clone();
-            if scouted.context_length > 0 {
-                p.context_length = scouted.context_length;
+            if let Some(ctx) = scouted.context_length.filter(|&c| c > 0) {
+                p.context_length = ctx;
             }
             let has_nonempty_key = p
                 .api_key
@@ -5135,14 +5148,15 @@ impl Agent {
             }
             p
         } else {
-            let context_length = if scouted.context_length > 0 {
-                scouted.context_length
-            } else {
-                matched
-                    .as_ref()
-                    .and_then(|p| p.context_length)
-                    .unwrap_or(crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH)
-            };
+            let context_length = scouted
+                .context_length
+                .filter(|&c| c > 0)
+                .or_else(|| matched.as_ref().and_then(|p| p.context_length))
+                .unwrap_or(if self.config.context_length > 0 {
+                    self.config.context_length
+                } else {
+                    crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH
+                });
             let max_tokens = matched
                 .as_ref()
                 .and_then(|p| p.max_tokens)
@@ -5781,7 +5795,7 @@ mod scout_failover_tests {
             provider: "Profile [hf]".to_string(),
             endpoint: "https://router.huggingface.co/v1".to_string(),
             model: "mock-hf-model".to_string(),
-            context_length: 32_768,
+            context_length: Some(32_768),
             latency_ms: 42,
             profile_name: Some("hf".to_string()),
         };
@@ -5806,7 +5820,7 @@ mod scout_failover_tests {
             provider: "Profile [local]".to_string(),
             endpoint: "http://127.0.0.1:11434/v1".to_string(),
             model: "mock-local-model".to_string(),
-            context_length: 32_768,
+            context_length: Some(32_768),
             latency_ms: 6,
             profile_name: Some("local".to_string()),
         };
@@ -5823,7 +5837,7 @@ mod scout_failover_tests {
             provider: "Profile [cloud]".to_string(),
             endpoint: "https://api.example.com/v1".to_string(),
             model: "mock-cloud-model".to_string(),
-            context_length: 32_768,
+            context_length: Some(32_768),
             latency_ms: 20,
             profile_name: Some("cloud".to_string()),
         };

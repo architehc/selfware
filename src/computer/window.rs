@@ -683,31 +683,25 @@ impl WindowManager {
     #[cfg(target_os = "linux")]
     async fn list_windows_linux(&self) -> Result<Vec<WindowInfo>> {
         match self.display_server {
-            DisplayServer::X11 => {
-                // Try wmctrl first (has better position/size info)
-                if let Ok(windows) = self.list_windows_wmctrl().await {
-                    return Ok(windows);
-                }
-                // Fall back to xdotool
-                if let Ok(windows) = self.list_windows_xdotool().await {
-                    return Ok(windows);
-                }
-                warn!("Neither wmctrl nor xdotool available for window listing");
-                Ok(Vec::new())
-            }
+            DisplayServer::X11 => match self.list_windows_wmctrl().await {
+                Ok(windows) => Ok(windows),
+                Err(wmctrl_err) => match self.list_windows_xdotool().await {
+                    Ok(windows) => Ok(windows),
+                    Err(xdotool_err) => resolve_linux_window_listing(
+                        DisplayServer::X11,
+                        Some(Err(wmctrl_err)),
+                        Some(Err(xdotool_err)),
+                    ),
+                },
+            },
             DisplayServer::Wayland => {
-                // Wayland has limited window management support
-                // Try wlr-randr for wlroots-based compositors
+                // Wayland has limited window management support; wmctrl may work via XWayland
                 warn!("Wayland window management is limited; trying available tools");
-                if let Ok(windows) = self.list_windows_wmctrl().await {
-                    // wmctrl might still work under XWayland
-                    return Ok(windows);
-                }
-                Ok(Vec::new())
+                let wmctrl_res = self.list_windows_wmctrl().await;
+                resolve_linux_window_listing(DisplayServer::Wayland, Some(wmctrl_res), None)
             }
             DisplayServer::Unknown => {
-                warn!("Unknown display server, cannot list windows");
-                Ok(Vec::new())
+                resolve_linux_window_listing(DisplayServer::Unknown, None, None)
             }
         }
     }
@@ -921,7 +915,18 @@ impl WindowManager {
             .map_err(|e| anyhow::anyhow!("xdotool not available: {}", e))?;
 
         if !output.status.success() {
-            anyhow::bail!("xdotool search failed");
+            let stderr = crate::safety::redact::redact_secrets(
+                String::from_utf8_lossy(&output.stderr).trim(),
+            );
+            // xdotool search exits 1 with empty stdout/stderr when connected to X11
+            // and 0 visible windows match; an X11 connection failure writes to stderr.
+            if output.status.code() == Some(1) && output.stdout.is_empty() && stderr.is_empty() {
+                return Ok(Vec::new());
+            }
+            if stderr.is_empty() {
+                anyhow::bail!("xdotool search failed with status {}", output.status);
+            }
+            anyhow::bail!("xdotool search failed: {}", stderr);
         }
 
         let active_id = self.get_active_window_id_xdotool().await.ok();
@@ -1203,20 +1208,36 @@ impl WindowManager {
         linux_move_window_with_ops(self.policy.as_ref(), self, id, x, y).await
     }
 
-    /// Run `wmctrl -l -G -p` and return the geometry of `id`.
+    /// Run `wmctrl -l -G -p` (falling back to `xdotool getwindowgeometry` on X11 when
+    /// `wmctrl` is unavailable) and return the geometry of `id`.
     #[cfg(target_os = "linux")]
     async fn verify_wmctrl_placement(&self, id: &WindowId) -> Result<Option<(i32, i32, u32, u32)>> {
         let mut cmd = tokio::process::Command::new("wmctrl");
         sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
-        let output = cmd
-            .args(["-l", "-G", "-p"])
-            .output()
-            .await
-            .map_err(|e| anyhow::anyhow!("wmctrl not available: {}", e))?;
-        if !output.status.success() {
-            anyhow::bail!("wmctrl -l -G -p failed with status {}", output.status);
+        match cmd.args(["-l", "-G", "-p"]).output().await {
+            Ok(output) if output.status.success() => {
+                Ok(window_geometry_from_wmctrl_lgp(&output.stdout, id.0))
+            }
+            wmctrl_failure => {
+                if self.display_server == DisplayServer::X11 {
+                    if let Ok(geom) = self.get_window_geometry_xdotool(id.0).await {
+                        return Ok(Some(geom));
+                    }
+                }
+                match wmctrl_failure {
+                    Ok(output) => {
+                        let stderr = crate::safety::redact::redact_secrets(
+                            String::from_utf8_lossy(&output.stderr).trim(),
+                        );
+                        if stderr.is_empty() {
+                            anyhow::bail!("wmctrl -l -G -p failed with status {}", output.status);
+                        }
+                        anyhow::bail!("wmctrl -l -G -p failed: {}", stderr);
+                    }
+                    Err(e) => anyhow::bail!("wmctrl not available: {}", e),
+                }
+            }
         }
-        Ok(window_geometry_from_wmctrl_lgp(&output.stdout, id.0))
     }
 
     #[cfg(target_os = "linux")]
@@ -1652,10 +1673,43 @@ pub(crate) fn placement_matches_expectations(
     inside && pos_ok && size_ok
 }
 
+/// Resolve Linux window listing outcomes without turning failed display servers
+/// or failed `wmctrl`/`xdotool` invocations into fake empty window lists.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_linux_window_listing(
+    display_server: DisplayServer,
+    wmctrl_res: Option<Result<Vec<WindowInfo>>>,
+    xdotool_res: Option<Result<Vec<WindowInfo>>>,
+) -> Result<Vec<WindowInfo>> {
+    match display_server {
+        DisplayServer::X11 => match (wmctrl_res, xdotool_res) {
+            (Some(Ok(windows)), _) => Ok(windows),
+            (_, Some(Ok(windows))) => Ok(windows),
+            (Some(Err(w_err)), Some(Err(x_err))) => anyhow::bail!(
+                "Failed to list X11 windows: wmctrl ({w_err}) and xdotool ({x_err}) both failed"
+            ),
+            (Some(Err(w_err)), None) => {
+                anyhow::bail!("Failed to list X11 windows via wmctrl: {w_err}")
+            }
+            _ => anyhow::bail!("Failed to list X11 windows: no window-listing backend succeeded"),
+        },
+        DisplayServer::Wayland => match wmctrl_res {
+            Some(Ok(windows)) => Ok(windows),
+            Some(Err(w_err)) => {
+                anyhow::bail!("Failed to list Wayland windows via wmctrl (XWayland): {w_err}")
+            }
+            None => anyhow::bail!("Failed to list Wayland windows: no backend available"),
+        },
+        DisplayServer::Unknown => anyhow::bail!(
+            "Cannot list windows on Linux: unknown display server (neither DISPLAY nor WAYLAND_DISPLAY is active)"
+        ),
+    }
+}
+
 /// Poll `wmctrl -l -G -p` briefly so async X11/Mutter `ConfigureNotify`
 /// geometry updates settle before post-move/resize verification evaluates bounds.
 /// Never treats unchanged geometry as settled unless it satisfies `region` AND
-/// is within acceptance tolerance of any requested `(x, y)` and `(width, height)`.
+/// is within acceptance tolerance of a requested `(x, y)` or `(width, height)`.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) async fn linux_verify_placement_settled_with_ops(
     ops: &dyn LinuxWindowOps,
@@ -1671,10 +1725,8 @@ pub(crate) async fn linux_verify_placement_settled_with_ops(
         }
         let current = ops.verify_placement(id.0).await?;
         if let Some(geom) = current {
-            if placement_matches_expectations(geom, expected_pos, expected_size, region)
-                && (expected_pos.is_some()
-                    || expected_size.is_some()
-                    || (poll_idx >= 1 && prev == Some(geom)))
+            if (expected_pos.is_some() || expected_size.is_some())
+                && placement_matches_expectations(geom, expected_pos, expected_size, region)
             {
                 return Ok(Some(geom));
             }
@@ -1682,6 +1734,40 @@ pub(crate) async fn linux_verify_placement_settled_with_ops(
         prev = current;
     }
     Ok(prev)
+}
+
+/// Poll geometry after `clear_maximized` until the reported `(width, height)` differs
+/// from `maximized_size` and settles across two consecutive post-change polls (or
+/// the poll budget is exhausted). Never treats two identical pre-unmaximize frames
+/// as a restored unmaximized window.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn linux_wait_unmaximized_geometry_with_ops(
+    ops: &dyn LinuxWindowOps,
+    id: &WindowId,
+    maximized_size: (u32, u32),
+) -> Result<Option<(i32, i32, u32, u32)>> {
+    let mut prev_restored: Option<(i32, i32, u32, u32)> = None;
+    let mut last_seen: Option<(i32, i32, u32, u32)> = None;
+    for poll_idx in 0..8 {
+        if poll_idx > 0 {
+            ops.sleep_poll().await;
+        }
+        let current = ops.verify_placement(id.0).await?;
+        if let Some(geom @ (_, _, uw, uh)) = current {
+            last_seen = Some(geom);
+            if (uw, uh) == maximized_size {
+                prev_restored = None;
+            } else {
+                if prev_restored == Some(geom) {
+                    return Ok(Some(geom));
+                }
+                prev_restored = Some(geom);
+            }
+        } else {
+            prev_restored = None;
+        }
+    }
+    Ok(prev_restored.or(last_seen))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1750,7 +1836,7 @@ pub(crate) async fn linux_resize_window_with_ops(
 ) -> Result<()> {
     let owned = linux_enforce_ownership_with_ops(policy, ops, id, "resize").await?;
     let region = policy.and_then(|p| p.visible_region);
-    let verify = policy.is_some_and(|p| p.verify_after_move);
+    let verify = policy.map(|p| p.verify_after_move).unwrap_or(true);
     let scale = policy.map(|p| p.request_scale).unwrap_or(1);
     let orig_was_maximized = ops.is_window_maximized(id.0).await;
 
@@ -1832,7 +1918,7 @@ async fn linux_move_window_xdotool_with_ops(
     scale: u32,
 ) -> Result<()> {
     ops.xdotool_move(id.0, x, y).await?;
-    let verify = policy.is_some_and(|p| p.verify_after_move);
+    let verify = policy.map(|p| p.verify_after_move).unwrap_or(true);
     if !verify {
         debug!("Moved window {} to {}, {} via xdotool", id.0, x, y);
         return Ok(());
@@ -1883,7 +1969,7 @@ pub(crate) async fn linux_move_window_with_ops(
 ) -> Result<()> {
     let owned = linux_enforce_ownership_with_ops(policy, ops, id, "move").await?;
     let region = policy.and_then(|p| p.visible_region);
-    let verify = policy.is_some_and(|p| p.verify_after_move);
+    let verify = policy.map(|p| p.verify_after_move).unwrap_or(true);
     let scale = policy.map(|p| p.request_scale).unwrap_or(1);
     let orig_was_maximized = ops.is_window_maximized(id.0).await;
 
@@ -1903,7 +1989,8 @@ pub(crate) async fn linux_move_window_with_ops(
             ops.clear_maximized(id.0).await;
             unmaximized_early = true;
             if let Ok(Some((ux, uy, uw, uh))) =
-                linux_verify_placement_settled_with_ops(ops, id, None, None, None).await
+                linux_wait_unmaximized_geometry_with_ops(ops, id, (saved_orig.2, saved_orig.3))
+                    .await
             {
                 info.x = ux;
                 info.y = uy;

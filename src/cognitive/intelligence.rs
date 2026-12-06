@@ -20,41 +20,77 @@ use std::sync::{Arc, RwLock};
 // Pre-compiled regexes for Rust symbol indexing (compiled once, reused across calls)
 static FN_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r##"^\s*(pub(\(.*?\))?\s+)?((?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#?"[^"]*"#?)?)\s+)*)fn\s+(\w+)"##,
+        r##"^\s*(pub(\s*\([^)]*\))?\s+)?((?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*)fn\s+(?:r#)?(\w+)"##,
     )
     .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static STRUCT_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?struct\s+(\w+)")
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?struct\s+(?:r#)?(\w+)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static ENUM_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?enum\s+(\w+)")
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?enum\s+(?:r#)?(\w+)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static TRAIT_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?trait\s+(\w+)")
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+(?:r#)?(\w+)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static IMPL_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*impl(<.*?>)?\s+(\w+)").unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
+static IMPL_HEADER_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\s+|<)")
+        .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static CONST_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?const\s+(\w+)")
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?const\s+(?:r#)?(\w+)")
+        .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
+});
+static STATIC_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?static(?:\s+mut)?\s+(?:r#)?(\w+)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static TYPE_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?type\s+(\w+)")
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?type\s+(?:r#)?(\w+)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static MACRO_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?macro_rules!\s+(\w+)")
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?macro_rules!\s+(?:r#)?(\w+)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 static MOD_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\(.*?\))?\s+)?mod\s+(\w+)")
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
+
+/// Completeness accounting for `ProjectIntelligence::index_files`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexCompleteness {
+    /// Directory/entry walk errors encountered while traversing the workspace.
+    pub walk_errors: usize,
+    /// Regular files skipped because broad-discovery open or metadata failed.
+    pub skipped_files: usize,
+    /// Rust files present in `FileIndex` whose source could not be read for symbols.
+    pub unindexed_rust_files: usize,
+    /// Rust files where one or more item declarations failed symbol extraction.
+    pub partial_symbol_files: usize,
+}
+
+impl IndexCompleteness {
+    /// Whether any file or symbol failed full indexing.
+    pub fn is_incomplete(&self) -> bool {
+        self.walk_errors > 0
+            || self.skipped_files > 0
+            || self.unindexed_rust_files > 0
+            || self.partial_symbol_files > 0
+    }
+
+    /// Total count of walk/file/symbol-parse omissions.
+    pub fn omitted_count(&self) -> usize {
+        self.walk_errors
+            .saturating_add(self.skipped_files)
+            .saturating_add(self.unindexed_rust_files)
+            .saturating_add(self.partial_symbol_files)
+    }
+}
 
 // std::sync::RwLock is intentional here. All ProjectIntelligence methods are synchronous,
 // so std::sync::RwLock avoids requiring .await at every lock acquisition. Migrating to
@@ -76,6 +112,8 @@ pub struct ProjectIntelligence {
     files: Arc<RwLock<FileIndex>>,
     /// Pattern detector
     patterns: Arc<RwLock<PatternDetector>>,
+    /// Completeness counters from the most recent `index_files` pass
+    completeness: Arc<RwLock<IndexCompleteness>>,
     /// Last update time
     last_update: DateTime<Utc>,
 }
@@ -258,6 +296,8 @@ pub struct SymbolIndex {
     by_file: HashMap<PathBuf, Vec<Symbol>>,
     /// Files that were successfully scanned for symbols (including 0-symbol files)
     indexed_files: HashSet<PathBuf>,
+    /// Files where one or more item declarations failed symbol extraction
+    partial_files: HashSet<PathBuf>,
     /// Symbols by kind
     by_kind: HashMap<SymbolKind, Vec<Symbol>>,
     /// Total count
@@ -280,6 +320,16 @@ impl SymbolIndex {
     /// Check whether `file` was scanned by the symbol indexer.
     pub fn is_file_indexed(&self, file: &Path) -> bool {
         self.indexed_files.contains(file) || self.by_file.contains_key(file)
+    }
+
+    /// Record that `file` had one or more item lines that failed symbol extraction.
+    pub fn mark_file_partial(&mut self, file: PathBuf) {
+        self.partial_files.insert(file);
+    }
+
+    /// Check whether `file` had any unparsed item lines during symbol extraction.
+    pub fn is_file_partial(&self, file: &Path) -> bool {
+        self.partial_files.contains(file)
     }
 
     /// Add a symbol to the index
@@ -386,6 +436,7 @@ impl SymbolIndex {
         self.by_name.clear();
         self.by_file.clear();
         self.indexed_files.clear();
+        self.partial_files.clear();
         self.by_kind.clear();
         self.bm25.clear();
         self.count = 0;
@@ -394,6 +445,7 @@ impl SymbolIndex {
     /// Remove symbols from a file
     pub fn remove_file(&mut self, file: &Path) {
         self.indexed_files.remove(file);
+        self.partial_files.remove(file);
         if let Some(symbols) = self.by_file.remove(file) {
             let removed_count = symbols.len();
             for symbol in &symbols {
@@ -1167,8 +1219,14 @@ impl ProjectIntelligence {
             git_state: Arc::new(RwLock::new(GitState::new())),
             files: Arc::new(RwLock::new(FileIndex::new())),
             patterns: Arc::new(RwLock::new(PatternDetector::new())),
+            completeness: Arc::new(RwLock::new(IndexCompleteness::default())),
             last_update: Utc::now(),
         }
+    }
+
+    /// Completeness counters recorded during the latest `index_files` pass.
+    pub fn completeness(&self) -> IndexCompleteness {
+        self.completeness.read().map(|c| *c).unwrap_or_default()
     }
 
     /// Get project root
@@ -1247,31 +1305,47 @@ impl ProjectIntelligence {
             .write()
             .map_err(|_| anyhow::anyhow!("Lock error"))?;
 
+        let mut completeness_guard = self
+            .completeness
+            .write()
+            .map_err(|_| anyhow::anyhow!("Lock error"))?;
+
         file_index.clear();
         symbol_index.clear();
         pattern_detector.clear();
+        let mut completeness = IndexCompleteness::default();
 
-        for entry in WalkDir::new(&self.root)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return !crate::safety::source_context::discovery_root_is_private(e.path());
+        if crate::safety::source_context::discovery_root_is_private(&self.root) {
+            completeness.walk_errors = completeness.walk_errors.saturating_add(1);
+        }
+
+        for entry in WalkDir::new(&self.root).into_iter().filter_entry(|e| {
+            if e.depth() == 0 {
+                return !crate::safety::source_context::discovery_root_is_private(e.path());
+            }
+            let name = e.file_name().to_string_lossy();
+            !name.starts_with('.') && name != "target" && name != "node_modules"
+        }) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    completeness.walk_errors = completeness.walk_errors.saturating_add(1);
+                    continue;
                 }
-                let name = e.file_name().to_string_lossy();
-                !name.starts_with('.') && name != "target" && name != "node_modules"
-            })
-            .filter_map(|e| e.ok())
-        {
+            };
             if entry.file_type().is_file() {
                 let path = entry.path().to_path_buf();
                 let Ok(file) = crate::safety::source_context::open_broad_discovery_regular(&path)
                 else {
+                    completeness.skipped_files = completeness.skipped_files.saturating_add(1);
                     continue;
                 };
                 let Ok(metadata) = file.metadata() else {
+                    completeness.skipped_files = completeness.skipped_files.saturating_add(1);
                     continue;
                 };
                 let Ok(modified) = metadata.modified() else {
+                    completeness.skipped_files = completeness.skipped_files.saturating_add(1);
                     continue;
                 };
                 let extension = path.extension().map(|e| e.to_string_lossy().to_string());
@@ -1293,28 +1367,53 @@ impl ProjectIntelligence {
                         crate::tools::file::MAX_SOURCE_READ_SIZE,
                     ) {
                         symbol_index.mark_file_indexed(path.clone());
-                        if let Ok(canon) = path.canonicalize() {
-                            symbol_index.mark_file_indexed(canon);
+                        let canon_opt = path.canonicalize().ok();
+                        if let Some(canon) = &canon_opt {
+                            symbol_index.mark_file_indexed(canon.clone());
                         }
-                        self.index_rust_symbols(&mut symbol_index, &path, &content);
+                        if self.index_rust_symbols_checked(&mut symbol_index, &path, &content) {
+                            completeness.partial_symbol_files =
+                                completeness.partial_symbol_files.saturating_add(1);
+                            symbol_index.mark_file_partial(path.clone());
+                            if let Some(canon) = canon_opt {
+                                symbol_index.mark_file_partial(canon);
+                            }
+                        }
                         pattern_detector.analyze(&path, &content);
+                    } else {
+                        completeness.unindexed_rust_files =
+                            completeness.unindexed_rust_files.saturating_add(1);
                     }
                 }
             }
         }
 
+        *completeness_guard = completeness;
         Ok(())
     }
 
-    /// Extract Rust symbols from in-memory source text (used by both disk
-    /// indexing and `textDocument/didOpen` buffers in `SelfwareLspServer`).
-    pub fn extract_rust_symbols(file: &Path, content: &str) -> Vec<Symbol> {
+    /// Extract Rust symbols from in-memory source text alongside a `partial`
+    /// flag that is `true` when any item declaration failed extraction.
+    pub fn extract_rust_symbols_checked(file: &Path, content: &str) -> (Vec<Symbol>, bool) {
         let mut extracted = Vec::new();
-        for (line_num, line) in content.lines().enumerate() {
-            let line_num = line_num + 1;
+        let mut partial = false;
+        let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+            content,
+            crate::tools::introspect::parser::Language::Rust,
+        );
+        let mut line_starts = vec![0usize];
+        for (idx, b) in masked.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+
+        for (line_idx, (raw_line, masked_line)) in content.lines().zip(masked.lines()).enumerate() {
+            let line_num = line_idx + 1;
+            let line_offset = line_starts.get(line_idx).copied().unwrap_or(0);
 
             // Functions
-            if let Some(caps) = FN_REGEX.captures(line) {
+            if let Some(caps) = FN_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(4) {
                     extracted.push(
@@ -1325,12 +1424,12 @@ impl ProjectIntelligence {
                             line_num,
                         )
                         .with_visibility(vis)
-                        .with_signature(line.trim().to_string()),
+                        .with_signature(raw_line.trim().to_string()),
                     );
                 }
             }
             // Structs
-            else if let Some(caps) = STRUCT_REGEX.captures(line) {
+            else if let Some(caps) = STRUCT_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
                     extracted.push(
@@ -1341,12 +1440,12 @@ impl ProjectIntelligence {
                             line_num,
                         )
                         .with_visibility(vis)
-                        .with_signature(line.trim().to_string()),
+                        .with_signature(raw_line.trim().to_string()),
                     );
                 }
             }
             // Enums
-            else if let Some(caps) = ENUM_REGEX.captures(line) {
+            else if let Some(caps) = ENUM_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
                     extracted.push(
@@ -1357,12 +1456,12 @@ impl ProjectIntelligence {
                             line_num,
                         )
                         .with_visibility(vis)
-                        .with_signature(line.trim().to_string()),
+                        .with_signature(raw_line.trim().to_string()),
                     );
                 }
             }
-            // Traits
-            else if let Some(caps) = TRAIT_REGEX.captures(line) {
+            // Traits (`trait`, `unsafe trait`, `auto trait`)
+            else if let Some(caps) = TRAIT_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
                     extracted.push(
@@ -1373,26 +1472,25 @@ impl ProjectIntelligence {
                             line_num,
                         )
                         .with_visibility(vis)
-                        .with_signature(line.trim().to_string()),
+                        .with_signature(raw_line.trim().to_string()),
                     );
                 }
             }
-            // Impls
-            else if let Some(caps) = IMPL_REGEX.captures(line) {
-                if let Some(name_match) = caps.get(2) {
+            // Impls (`impl<...>`, `unsafe impl<...>`, `default impl<...>` with balanced `<>`)
+            else if IMPL_HEADER_REGEX.is_match(masked_line) {
+                if let Some((_, target_name)) =
+                    crate::tools::introspect::parser::parse_rust_impl_targets(&masked, line_offset)
+                {
                     extracted.push(
-                        Symbol::new(
-                            name_match.as_str().to_string(),
-                            SymbolKind::Impl,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_signature(line.trim().to_string()),
+                        Symbol::new(target_name, SymbolKind::Impl, file.to_path_buf(), line_num)
+                            .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
             // Constants
-            else if let Some(caps) = CONST_REGEX.captures(line) {
+            else if let Some(caps) = CONST_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
                     extracted.push(
@@ -1403,12 +1501,28 @@ impl ProjectIntelligence {
                             line_num,
                         )
                         .with_visibility(vis)
-                        .with_signature(line.trim().to_string()),
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                }
+            }
+            // Statics
+            else if let Some(caps) = STATIC_REGEX.captures(masked_line) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                if let Some(name_match) = caps.get(3) {
+                    extracted.push(
+                        Symbol::new(
+                            name_match.as_str().to_string(),
+                            SymbolKind::Static,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
                     );
                 }
             }
             // Type aliases
-            else if let Some(caps) = TYPE_REGEX.captures(line) {
+            else if let Some(caps) = TYPE_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
                     extracted.push(
@@ -1419,12 +1533,12 @@ impl ProjectIntelligence {
                             line_num,
                         )
                         .with_visibility(vis)
-                        .with_signature(line.trim().to_string()),
+                        .with_signature(raw_line.trim().to_string()),
                     );
                 }
             }
             // Macros
-            else if let Some(caps) = MACRO_REGEX.captures(line) {
+            else if let Some(caps) = MACRO_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
                     extracted.push(
@@ -1435,15 +1549,15 @@ impl ProjectIntelligence {
                             line_num,
                         )
                         .with_visibility(vis)
-                        .with_signature(line.trim().to_string()),
+                        .with_signature(raw_line.trim().to_string()),
                     );
                 }
             }
             // Modules
-            else if let Some(caps) = MOD_REGEX.captures(line) {
+            else if let Some(caps) = MOD_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
                 if let Some(name_match) = caps.get(3) {
-                    if !line.contains(';') || line.contains('{') {
+                    if !masked_line.contains(';') || masked_line.contains('{') {
                         extracted.push(
                             Symbol::new(
                                 name_match.as_str().to_string(),
@@ -1452,20 +1566,43 @@ impl ProjectIntelligence {
                                 line_num,
                             )
                             .with_visibility(vis)
-                            .with_signature(line.trim().to_string()),
+                            .with_signature(raw_line.trim().to_string()),
                         );
                     }
                 }
+            } else if crate::tools::introspect::parser::line_has_unparsed_rust_fn(masked_line)
+                || line_has_unparsed_non_fn_item(masked_line)
+            {
+                partial = true;
             }
         }
-        extracted
+        (extracted, partial)
+    }
+
+    /// Extract Rust symbols from in-memory source text (used by both disk
+    /// indexing and `textDocument/didOpen` buffers in `SelfwareLspServer`).
+    pub fn extract_rust_symbols(file: &Path, content: &str) -> Vec<Symbol> {
+        Self::extract_rust_symbols_checked(file, content).0
+    }
+
+    /// Index symbols from Rust source, returning `true` if any item line failed extraction.
+    fn index_rust_symbols_checked(
+        &self,
+        index: &mut SymbolIndex,
+        file: &Path,
+        content: &str,
+    ) -> bool {
+        let (symbols, partial) = Self::extract_rust_symbols_checked(file, content);
+        for symbol in symbols {
+            index.add(symbol);
+        }
+        partial
     }
 
     /// Index symbols from Rust source
+    #[cfg_attr(not(test), allow(dead_code))]
     fn index_rust_symbols(&self, index: &mut SymbolIndex, file: &Path, content: &str) {
-        for symbol in Self::extract_rust_symbols(file, content) {
-            index.add(symbol);
-        }
+        let _ = self.index_rust_symbols_checked(index, file, content);
     }
 
     /// Get last update time
@@ -1475,7 +1612,8 @@ impl ProjectIntelligence {
 
     /// Search workspace symbols with an explicit post-filter limit, returning
     /// `(kept_symbols, total_matching_symbols, truncated)` so callers never
-    /// mistake a 100-item BM25 slice for the complete match set.
+    /// mistake a 100-item BM25 slice or an incomplete workspace index for the
+    /// complete match set.
     pub fn search_symbols_with_limit(
         &self,
         query: &str,
@@ -1483,16 +1621,19 @@ impl ProjectIntelligence {
         mut accept: impl FnMut(&Symbol) -> bool,
     ) -> (Vec<Symbol>, usize, bool) {
         let Ok(mut symbols) = self.symbols.write() else {
-            return (Vec::new(), 0, false);
+            return (Vec::new(), 0, true);
         };
         let (all_hits, _, _) = symbols.search_with_limit(query, usize::MAX);
+        let raw_hit_count = all_hits.len();
         let mut accepted: Vec<Symbol> = all_hits
             .into_iter()
             .filter(|sym| accept(sym))
             .cloned()
             .collect();
+        let filtered_out = raw_hit_count.saturating_sub(accepted.len());
         let total_matches = accepted.len();
-        let truncated = total_matches > limit;
+        let truncated =
+            total_matches > limit || filtered_out > 0 || self.completeness().is_incomplete();
         accepted.truncate(limit);
         (accepted, total_matches, truncated)
     }
@@ -1520,6 +1661,47 @@ impl ProjectIntelligence {
 
         results
     }
+}
+
+fn line_has_unparsed_non_fn_item(masked_line: &str) -> bool {
+    let trimmed = masked_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let Some((_, mut rest)) = crate::tools::introspect::parser::strip_rust_visibility(trimmed)
+    else {
+        return ["trait", "struct", "enum", "type", "mod"]
+            .iter()
+            .any(|kw| trimmed.split_whitespace().any(|tok| tok == *kw));
+    };
+    loop {
+        let mut stripped = false;
+        for kw in ["unsafe", "auto", "default"] {
+            if let Some(after) = rest.strip_prefix(kw) {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    rest = after.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    for kw in ["trait", "struct", "enum", "type", "mod", "impl"] {
+        if rest == kw {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix(kw) {
+            if after.starts_with(char::is_whitespace)
+                && crate::tools::introspect::parser::take_rust_ident_str(after).is_none()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Search result types

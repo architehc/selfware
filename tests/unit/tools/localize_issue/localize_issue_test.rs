@@ -845,6 +845,29 @@ async fn test_localize_issue_tool_exposes_max_candidates_and_truncation_census()
         )
         .unwrap();
     }
+    let init_ok = std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(repo)
+        .status()
+        .is_ok_and(|s| s.success());
+    if init_ok {
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(repo)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(repo)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(repo)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(repo)
+            .status();
+    }
 
     let tool = LocalizeIssue::with_safety_config(permissive_safety_config());
     let default_res = tool
@@ -875,6 +898,87 @@ async fn test_localize_issue_tool_exposes_max_candidates_and_truncation_census()
     assert_eq!(full_res["total_candidates"], 15);
     assert_eq!(full_res["candidates_truncated"], false);
     assert_eq!(full_res["ranking_truncated"], false);
-    assert_eq!(full_res["truncated"], false);
+    if init_ok {
+        assert_eq!(full_res["git_history_truncated"], false);
+        assert_eq!(full_res["truncated"], false);
+    }
     assert_eq!(full_res["census_complete"], true);
+}
+
+#[tokio::test]
+async fn test_localize_issue_marks_git_history_truncated_on_nonzero_and_commit_cap() {
+    let non_git = TempDir::new().unwrap();
+    fs::create_dir_all(non_git.path().join("src")).unwrap();
+    fs::write(
+        non_git.path().join("src/lib.rs"),
+        "pub(crate) unsafe extern \"C\" fn qualified_focus_target() {}\n",
+    )
+    .unwrap();
+
+    let tool = LocalizeIssue::with_safety_config(permissive_safety_config());
+    let res = tool
+        .execute(serde_json::json!({
+            "issue": "qualified_focus_target",
+            "repo_path": non_git.path().to_str().unwrap()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(res["git_history_truncated"], true, "{res}");
+    assert_eq!(res["truncated"], true, "{res}");
+    assert_eq!(
+        res["candidates"][0]["function"], "qualified_focus_target",
+        "best_function_in_file must recognize pub(crate) unsafe extern fn: {res}"
+    );
+
+    // Verify > 1000 recent commits sets `git_history_truncated = true`.
+    let mut synthetic = Vec::new();
+    for i in 0..1001 {
+        synthetic.push(0u8);
+        synthetic.extend_from_slice(GIT_COMMIT_SENTINEL.as_bytes());
+        synthetic.push(0u8);
+        synthetic.extend_from_slice(format!("\nsrc/file_{i}.rs").as_bytes());
+        synthetic.push(0u8);
+    }
+    let (parsed_files, hit_cap) = parse_recent_git_nul_output(&synthetic);
+    assert!(hit_cap, "1001 commits in window must set hit_commit_cap");
+    assert_eq!(parsed_files.len(), 1000);
+    assert!(!parsed_files.contains("src/file_1000.rs"));
+}
+
+#[test]
+fn test_localize_issue_allows_ancestor_target_build_dist_directories() {
+    let outer = TempDir::new().unwrap();
+    for ancestor in ["target", "build", "dist", "node_modules"] {
+        let repo = outer.path().join(ancestor).join("workspace");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn ancestor_safe_symbol() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("target/generated.rs"),
+            "pub fn ancestor_safe_symbol() {}\n",
+        )
+        .unwrap();
+
+        let census =
+            localize_issue_with_census_sync("ancestor_safe_symbol", repo.to_str().unwrap(), None)
+                .unwrap();
+        assert!(
+            census.census_complete(),
+            "ancestor {ancestor} must not spoil census: {census:?}"
+        );
+        assert!(
+            census.eligible_relative_paths.contains("src/lib.rs"),
+            "ancestor {ancestor} must retain src/lib.rs"
+        );
+        assert!(
+            !census
+                .eligible_relative_paths
+                .contains("target/generated.rs"),
+            "in-workspace target/ must still be skipped"
+        );
+    }
 }

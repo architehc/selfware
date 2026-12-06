@@ -367,7 +367,7 @@ impl<'g> GraphOverlay<'g> {
         let tokens = content
             .as_deref()
             .map(crate::token_count::estimate_content_tokens)
-            .unwrap_or(UNREADABLE_FILE_FALLBACK_TOKENS);
+            .unwrap_or(0);
         let deps = content.as_deref().map(extract_use_deps).unwrap_or_default();
         (tokens, deps, true, unreadable)
     }
@@ -423,6 +423,7 @@ struct CodeMapBuildResult {
     nodes: HashMap<String, CodeMapNode>,
     focus_found: bool,
     truncated: bool,
+    outside_src_omitted: bool,
     unreadable_files: usize,
     walk_errors: usize,
 }
@@ -502,7 +503,8 @@ fn build_code_map_for_resolved_focus(
     if crate::safety::source_context::discovery_root_is_private(root) {
         return CodeMapBuildResult {
             nodes,
-            focus_found: resolved_focus.is_none(),
+            focus_found: false,
+            truncated: resolved_focus.is_none(),
             ..CodeMapBuildResult::default()
         };
     }
@@ -536,7 +538,7 @@ fn build_code_map_for_resolved_focus(
                             content
                                 .as_deref()
                                 .map(crate::token_count::estimate_content_tokens)
-                                .unwrap_or(UNREADABLE_FILE_FALLBACK_TOKENS),
+                                .unwrap_or(0),
                             content.as_deref().map(extract_use_deps).unwrap_or_default(),
                             true,
                             unreadable,
@@ -558,6 +560,7 @@ fn build_code_map_for_resolved_focus(
                     nodes,
                     focus_found: true,
                     truncated: unreadable,
+                    outside_src_omitted: false,
                     unreadable_files: usize::from(unreadable),
                     walk_errors: 0,
                 };
@@ -575,7 +578,8 @@ fn build_code_map_for_resolved_focus(
     {
         return CodeMapBuildResult {
             nodes,
-            focus_found: resolved_focus.is_none(),
+            focus_found: false,
+            truncated: resolved_focus.is_none(),
             ..CodeMapBuildResult::default()
         };
     }
@@ -597,16 +601,77 @@ fn build_code_map_for_resolved_focus(
         &mut unreadable_files,
         &mut walk_errors,
     );
-    if unreadable_files > 0 || walk_errors > 0 {
+    let outside_src_omitted = if resolved_focus.is_none() {
+        repo_has_rs_files_outside_src(root, &mut walk_errors)
+    } else {
+        false
+    };
+    if outside_src_omitted || unreadable_files > 0 || walk_errors > 0 {
         truncated = true;
     }
     CodeMapBuildResult {
         nodes,
         focus_found: true,
         truncated,
+        outside_src_omitted,
         unreadable_files,
         walk_errors,
     }
+}
+
+/// Returns true when non-excluded `.rs` files exist under `root` outside `root/src`
+/// (or when a non-excluded directory outside `src/` cannot be listed, incrementing
+/// `walk_errors` so unfocused scans never claim completeness over an unread tree).
+fn repo_has_rs_files_outside_src(root: &Path, walk_errors: &mut usize) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                *walk_errors = walk_errors.saturating_add(1);
+                return true;
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(_) => {
+                    *walk_errors = walk_errors.saturating_add(1);
+                    return true;
+                }
+            };
+            let Ok(ft) = entry.file_type() else {
+                *walk_errors = walk_errors.saturating_add(1);
+                return true;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if dir == root && name_str == "src" {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                if name_str.starts_with('.')
+                    || crate::evolve::graph::is_excluded_repository_directory(&name)
+                    || crate::safety::source_context::discovery_root_is_private(&path)
+                    || path.join("pyvenv.cfg").is_file()
+                    || path.join("CACHEDIR.TAG").is_file()
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file()
+                && path.extension().is_some_and(|e| e == "rs")
+                && crate::safety::source_context::broad_discovery_file_is_safe(&path)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns true if `dir` has at least one non-excluded child `.rs` file or
@@ -729,27 +794,47 @@ fn collect_rs_files(
             );
         } else if file_type.is_file()
             && path.extension().is_some_and(|e| e == "rs")
-            && crate::safety::source_context::broad_discovery_file_is_safe(&path)
+            && !crate::safety::source_context::path_contains_private_discovery_state(&path)
         {
+            let is_safe_readable =
+                crate::safety::source_context::broad_discovery_file_is_safe(&path);
+            #[cfg(unix)]
+            let is_unreadable_single_link = !is_safe_readable
+                && std::fs::symlink_metadata(&path).is_ok_and(|m| {
+                    m.file_type().is_file() && std::os::unix::fs::MetadataExt::nlink(&m) == 1
+                })
+                && std::fs::File::open(&path)
+                    .err()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            #[cfg(not(unix))]
+            let is_unreadable_single_link = false;
+
+            if !is_safe_readable && !is_unreadable_single_link {
+                continue;
+            }
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .to_string();
-            let (tokens, dependencies, live, unreadable) = match overlay {
-                Some(overlay) => overlay.tokens_and_deps(&path, &rel),
-                None => {
-                    let content = read_safe_source_file(&path);
-                    let unreadable = content.is_none();
-                    (
-                        content
-                            .as_deref()
-                            .map(crate::token_count::estimate_content_tokens)
-                            .unwrap_or(UNREADABLE_FILE_FALLBACK_TOKENS),
-                        content.as_deref().map(extract_use_deps).unwrap_or_default(),
-                        true,
-                        unreadable,
-                    )
+            let (tokens, dependencies, live, unreadable) = if is_unreadable_single_link {
+                (0, Vec::new(), true, true)
+            } else {
+                match overlay {
+                    Some(overlay) => overlay.tokens_and_deps(&path, &rel),
+                    None => {
+                        let content = read_safe_source_file(&path);
+                        let unreadable = content.is_none();
+                        (
+                            content
+                                .as_deref()
+                                .map(crate::token_count::estimate_content_tokens)
+                                .unwrap_or(0),
+                            content.as_deref().map(extract_use_deps).unwrap_or_default(),
+                            true,
+                            unreadable,
+                        )
+                    }
                 }
             };
             if unreadable {
@@ -817,10 +902,11 @@ impl Tool for CodeMapTool {
     }
 
     fn description(&self) -> &str {
-        "Generate a code graph for the project or a focused module. Returns graph nodes with \
-         token cost estimates and dependency edges. Use `focus` to narrow to a module path \
-         (e.g. \"tools::codemap\"), `depth` (1-3) to control recursion, and `format` \
-         (json/summary) to choose output shape."
+        "Generate a code graph for src/ or a focused module under src/. Returns graph nodes with \
+         measured token cost estimates and dependency edges. Use `focus` to narrow to a module \
+         path under src/ (e.g. \"tools::codemap\"), `depth` (1-3) to control recursion, and \
+         `format` (json/summary) to choose output shape. Rust files outside src/ mark \
+         `truncated: true` on unfocused scans."
     }
 
     fn schema(&self) -> Value {
@@ -829,7 +915,7 @@ impl Tool for CodeMapTool {
             "properties": {
                 "focus": {
                     "type": "string",
-                    "description": "Module path to focus on (e.g. \"tools::codemap\"). Omit for full project."
+                    "description": "Module path under src/ to focus on (e.g. \"tools::codemap\"). Omit to scan src/ (Rust files outside src/ mark truncated: true)."
                 },
                 "depth": {
                     "type": "integer",
@@ -931,18 +1017,20 @@ impl CodeMapTool {
                 "nodes": nodes,
                 "total_token_estimate": total_tokens,
                 "node_count": nodes.len(),
+                "scope": "src/",
                 "focus": focus,
                 "focus_found": map_result.focus_found,
                 "truncated": map_result.truncated,
+                "outside_src_omitted": map_result.outside_src_omitted,
                 "unreadable_files": map_result.unreadable_files,
                 "walk_errors": map_result.walk_errors,
                 "depth": depth,
             });
             if !map_result.focus_found {
-                out["message"] = json!(format!(
-                    "Focus '{}' was not found under src/",
-                    focus.as_deref().unwrap_or_default()
-                ));
+                out["message"] = json!(match focus.as_deref() {
+                    Some(f) => format!("Focus '{}' was not found under src/", f),
+                    None => "Default scope 'src/' was not found".to_string(),
+                });
             }
             Ok(out)
         } else {
@@ -959,12 +1047,16 @@ impl CodeMapTool {
                 } else {
                     lines.push(format!("Focus: {} (not found under src/)", f));
                 }
+            } else if map_result.focus_found {
+                lines.push("Scope: src/".to_string());
+            } else {
+                lines.push("Scope: src/ (not found)".to_string());
             }
             lines.push(format!("Depth: {}", depth));
             if map_result.truncated {
                 lines.push(format!(
-                    "Truncated: true (subdirectories deeper than depth {} omitted; unreadable_files={}, walk_errors={})",
-                    depth, map_result.unreadable_files, map_result.walk_errors
+                    "Truncated: true (subdirectories deeper than depth {} or files outside src/ omitted; outside_src_omitted={}, unreadable_files={}, walk_errors={})",
+                    depth, map_result.outside_src_omitted, map_result.unreadable_files, map_result.walk_errors
                 ));
             }
             lines.push(String::new());
@@ -995,7 +1087,10 @@ impl CodeMapTool {
 
             Ok(json!({
                 "summary": lines.join("\n"),
+                "scope": "src/",
+                "focus_found": map_result.focus_found,
                 "truncated": map_result.truncated,
+                "outside_src_omitted": map_result.outside_src_omitted,
                 "unreadable_files": map_result.unreadable_files,
                 "walk_errors": map_result.walk_errors,
                 "node_count": nodes.len(),

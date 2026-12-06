@@ -339,14 +339,19 @@ pub fn micro_compact_with_budget(
         .or_else(|| messages.first().cloned());
     let keep_start = messages.len().saturating_sub(MIN_MESSAGES_TO_KEEP);
 
-    // Early return if there's nothing meaningful to compress
+    // Early return if there's nothing meaningful to compress; still enforce
+    // `max_context_tokens` when explicitly requested (13..=23 message band).
     if keep_start <= 1 {
+        if let Some(budget) = max_context_tokens {
+            super::result_compaction::trim_kept_tool_results_to_budget(messages, budget);
+        }
+        let tokens_after = messages.iter().map(estimate_tokens).sum::<usize>();
         return CompressionMetrics::new(
             CompressionMethod::Micro,
             tokens_before,
-            tokens_before,
+            tokens_after,
             messages_before,
-            messages_before,
+            messages.len(),
             start.elapsed().as_millis() as u64,
         );
     }
@@ -368,23 +373,7 @@ pub fn micro_compact_with_budget(
         compressed.push(sys);
     }
 
-    // Preserve the ORIGINAL TASK — the first user message after the system
-    // prompt. `to_compress` slices `&messages[1..keep_start]` away, which
-    // destroys the user's initial prompt on a long run; pin it right after
-    // the system message so the model never loses its root objective.
-    if let Some(task) = super::Agent::original_task_anchor(messages) {
-        if !recent
-            .iter()
-            .any(|r| r.content.text() == task.content.text())
-        {
-            compressed.push(Message::user(super::context_management::task_anchor_text(
-                task.content.text(),
-            )));
-        }
-    }
-
-    // Add compressed summary message for old content
-    if !to_compress.is_empty() {
+    let summary_msg = if !to_compress.is_empty() {
         let old_user_count = to_compress.iter().filter(|m| m.role == "user").count();
         let old_assistant_count = to_compress.iter().filter(|m| m.role == "assistant").count();
         let old_tool_count = to_compress.iter().filter(|m| m.role == "tool").count();
@@ -397,10 +386,12 @@ pub fn micro_compact_with_budget(
             old_assistant_count,
             old_tool_count
         );
+        Some(Message::user(summary))
+    } else {
+        None
+    };
 
-        compressed.push(Message::user(summary));
-    }
-
+    let mut cleaned_recent = Vec::with_capacity(recent.len());
     // Add recent messages cleanly: leave kept tool bodies intact when the
     // post-drop history fits `max_context_tokens` (`AGENTS.md` Rule 4).
     for (i, msg) in recent.iter().enumerate() {
@@ -413,8 +404,49 @@ pub fn micro_compact_with_budget(
             cleaned.reasoning_content = None;
         }
 
-        compressed.push(cleaned);
+        cleaned_recent.push(cleaned);
     }
+
+    // Preserve the ORIGINAL TASK — the first user message after the system
+    // prompt. `to_compress` slices `&messages[1..keep_start]` away, which
+    // destroys the user's initial prompt on a long run; pin it right after
+    // the system message so the model never loses its root objective.
+    if let Some(task) = super::Agent::original_task_anchor(messages) {
+        if !recent
+            .iter()
+            .any(|r| r.content.text() == task.content.text())
+        {
+            match max_context_tokens {
+                Some(budget) => {
+                    let msg_overhead = estimate_tokens(&Message::user(""));
+                    let fixed_tokens = compressed
+                        .iter()
+                        .map(estimate_tokens)
+                        .sum::<usize>()
+                        .saturating_add(summary_msg.as_ref().map_or(0, estimate_tokens))
+                        .saturating_add(cleaned_recent.iter().map(estimate_tokens).sum::<usize>())
+                        .saturating_add(msg_overhead);
+                    let task_room = budget.saturating_sub(fixed_tokens);
+                    if let Some(pinned) = super::context_management::render_task_anchor_within_room(
+                        task.content.text(),
+                        task_room,
+                    ) {
+                        compressed.push(Message::user(pinned));
+                    }
+                }
+                None => {
+                    compressed.push(Message::user(super::context_management::task_anchor_text(
+                        task.content.text(),
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(summary) = summary_msg {
+        compressed.push(summary);
+    }
+    compressed.extend(cleaned_recent);
 
     // The recent window can open on a `role: "tool"` message whose matching
     // assistant tool_call was compacted away, and can hold an assistant
@@ -507,7 +539,7 @@ pub(crate) async fn auto_compact_cancelable(
     // Build summary prompt with proportional Rule-4 budget
     let max_ctx = client.config().context_length;
     let reserve = COMPACT_SUMMARY_MAX_TOKENS.min(max_ctx / 2) + 512;
-    let summarizer_input_budget = max_ctx.saturating_sub(reserve).max(2_048);
+    let summarizer_input_budget = max_ctx.saturating_sub(reserve);
     let (formatted_messages, transcript_truncated) =
         super::context::format_messages_for_summarizer_with_meta(
             to_summarize,
@@ -551,20 +583,6 @@ pub(crate) async fn auto_compact_cancelable(
         compressed.push(sys);
     }
 
-    // Preserve the ORIGINAL TASK — the first user message after the system
-    // prompt — so the LLM summary can't erase the root objective on a long
-    // run (the anchor message lives inside `to_summarize` otherwise).
-    if let Some(task) = super::Agent::original_task_anchor(messages) {
-        if !recent_msgs
-            .iter()
-            .any(|r| r.content.text() == task.content.text())
-        {
-            compressed.push(Message::user(super::context_management::task_anchor_text(
-                task.content.text(),
-            )));
-        }
-    }
-
     let auto_header = if transcript_truncated {
         format!(
             "[AUTO-COMPACT SUMMARY — {} earlier messages (summarizer transcript truncated to fit budget)]:\n{}",
@@ -578,7 +596,35 @@ pub(crate) async fn auto_compact_cancelable(
             summary
         )
     };
-    compressed.push(Message::user(auto_header));
+    let auto_summary_msg = Message::user(auto_header);
+
+    // Preserve the ORIGINAL TASK — the first user message after the system
+    // prompt — so the LLM summary can't erase the root objective on a long
+    // run (the anchor message lives inside `to_summarize` otherwise).
+    if let Some(task) = super::Agent::original_task_anchor(messages) {
+        if !recent_msgs
+            .iter()
+            .any(|r| r.content.text() == task.content.text())
+        {
+            let msg_overhead = estimate_tokens(&Message::user(""));
+            let fixed_tokens = compressed
+                .iter()
+                .map(estimate_tokens)
+                .sum::<usize>()
+                .saturating_add(estimate_tokens(&auto_summary_msg))
+                .saturating_add(recent_msgs.iter().map(estimate_tokens).sum::<usize>())
+                .saturating_add(msg_overhead);
+            let task_room = max_ctx.saturating_sub(fixed_tokens);
+            if let Some(pinned) = super::context_management::render_task_anchor_within_room(
+                task.content.text(),
+                task_room,
+            ) {
+                compressed.push(Message::user(pinned));
+            }
+        }
+    }
+
+    compressed.push(auto_summary_msg);
 
     compressed.extend(recent_msgs);
 
@@ -664,12 +710,14 @@ async fn full_compact_with_safety_cancelable(
     let last_user_msg = messages.iter().rev().find(|m| m.role == "user").cloned();
 
     if messages.len() <= 4 {
+        super::result_compaction::trim_kept_tool_results_to_budget(messages, target_budget);
+        let tokens_after = messages.iter().map(estimate_tokens).sum::<usize>();
         return Ok(CompressionMetrics::new(
             CompressionMethod::Full,
             tokens_before,
-            tokens_before,
+            tokens_after,
             messages_before,
-            messages_before,
+            messages.len(),
             start.elapsed().as_millis() as u64,
         ));
     }
@@ -683,7 +731,7 @@ async fn full_compact_with_safety_cancelable(
 
     let max_ctx = client.config().context_length;
     let reserve = COMPACT_SUMMARY_MAX_TOKENS.min(max_ctx / 2) + 512;
-    let summarizer_input_budget = max_ctx.saturating_sub(reserve).max(2_048);
+    let summarizer_input_budget = max_ctx.saturating_sub(reserve);
     let (formatted_conversation, transcript_truncated) =
         super::context::format_messages_for_summarizer_with_meta(messages, summarizer_input_budget);
 
@@ -721,6 +769,17 @@ async fn full_compact_with_safety_cancelable(
         compressed.push(sys);
     }
 
+    // 2. Summary of the transcript the summarizer received (labeled honestly
+    // when that transcript had to be shrunk to fit `summarizer_input_budget`).
+    let summary_header = if transcript_truncated {
+        "[FULL-COMPACT — Summary of truncated conversation transcript (input shrunk to fit summarizer budget)]"
+    } else {
+        "[FULL-COMPACT — Summary of conversation transcript]"
+    };
+    let summary_msg = Message::user(format!(
+        "{summary_header}:\n{summary}\n\n[Recent files and context follow]"
+    ));
+
     // 1b. Original task anchor — the nuclear compaction must not erase the
     // root objective either. The whole conversation becomes a summary, so
     // the anchor is the only verbatim trace of the original task that stays.
@@ -729,22 +788,25 @@ async fn full_compact_with_safety_cancelable(
             .as_ref()
             .is_some_and(|u| u.content.text() == task.content.text());
         if !already_preserved {
-            compressed.push(Message::user(super::context_management::task_anchor_text(
+            let msg_overhead = estimate_tokens(&Message::user(""));
+            let fixed_tokens = compressed
+                .iter()
+                .map(estimate_tokens)
+                .sum::<usize>()
+                .saturating_add(estimate_tokens(&summary_msg))
+                .saturating_add(last_user_msg.as_ref().map_or(0, estimate_tokens))
+                .saturating_add(msg_overhead);
+            let task_room = target_budget.saturating_sub(fixed_tokens);
+            if let Some(pinned) = super::context_management::render_task_anchor_within_room(
                 task.content.text(),
-            )));
+                task_room,
+            ) {
+                compressed.push(Message::user(pinned));
+            }
         }
     }
 
-    // 2. Summary of the transcript the summarizer received (labeled honestly
-    // when that transcript had to be shrunk to fit `summarizer_input_budget`).
-    let summary_header = if transcript_truncated {
-        "[FULL-COMPACT — Summary of truncated conversation transcript (input shrunk to fit summarizer budget)]"
-    } else {
-        "[FULL-COMPACT — Summary of conversation transcript]"
-    };
-    compressed.push(Message::user(format!(
-        "{summary_header}:\n{summary}\n\n[Recent files and context follow]"
-    )));
+    compressed.push(summary_msg);
 
     // 3. Re-inject recently accessed files bounded to measured `target_budget`
     let recent_files = file_tracker.get_recent_files(5);

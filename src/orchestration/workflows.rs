@@ -46,6 +46,7 @@ pub(crate) struct WorkflowStepRuntimeContext {
     pub temperature: Option<f32>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
+    pub late_llm_settlements: std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>,
 }
 
 tokio::task_local! {
@@ -686,7 +687,7 @@ impl WorkflowBudget {
         }
         if let Some(max_tokens) = self.max_tokens {
             let used_tokens = telemetry.measured_tokens();
-            if used_tokens >= max_tokens {
+            if used_tokens >= max_tokens || telemetry.unmetered_llm_calls > 0 {
                 return Some(WorkflowStopReason::TokenBudget {
                     max_tokens,
                     used_tokens,
@@ -799,6 +800,11 @@ pub struct WorkflowContext {
     pub stop_reason: Option<WorkflowStopReason>,
     /// Timeout of the currently executing step attempt, if set by the step runner
     pub active_step_timeout: Option<Duration>,
+    /// Whether this workflow context is running in dry-run mode
+    pub dry_run: bool,
+    /// Shared queue of late-completing `spawn_blocking` LLM outputs whose step
+    /// timed out before the blocking closure returned.
+    pub(crate) late_llm_settlements: std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>,
 }
 
 /// Log entry
@@ -831,6 +837,8 @@ impl WorkflowContext {
             budget: WorkflowBudget::default(),
             stop_reason: None,
             active_step_timeout: None,
+            dry_run: false,
+            late_llm_settlements: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -1298,7 +1306,7 @@ impl WorkflowContext {
                             || t == "1"
                             || t.eq_ignore_ascii_case("t")
                             || t.eq_ignore_ascii_case("y")
-                            || t.starts_with("(dry-run) ")
+                            || (self.dry_run && t.starts_with("(dry-run) "))
                     }
                     _ => false,
                 },
@@ -1410,12 +1418,43 @@ impl WorkflowContext {
         self.budget.exceeded(self.elapsed_ms(), &self.telemetry)
     }
 
+    /// Drain any `spawn_blocking` LLM call outputs that finished after their
+    /// step timeout already fired, folding their reported usage/cost into
+    /// `self.telemetry` without double-counting `llm_calls`.
+    pub fn drain_late_llm_settlements(&mut self) {
+        let settled: Vec<LlmCallOutput> = {
+            let mut guard = self
+                .late_llm_settlements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for output in settled {
+            if let Some(usage) = output.usage {
+                self.telemetry.prompt_tokens += usage.prompt_tokens;
+                self.telemetry.completion_tokens += usage.completion_tokens;
+                self.telemetry.total_tokens += usage.total_tokens;
+                self.telemetry.unmetered_llm_calls =
+                    self.telemetry.unmetered_llm_calls.saturating_sub(1);
+                if usage.total_tokens > 0 {
+                    add_tokens_processed(usage.total_tokens);
+                }
+            }
+            if let Some(c) = output.cost_usd {
+                self.telemetry.cost_usd = Some(self.telemetry.cost_usd.unwrap_or(0.0) + c);
+                self.telemetry.uncosted_llm_calls =
+                    self.telemetry.uncosted_llm_calls.saturating_sub(1);
+            }
+        }
+    }
+
     /// Budget check before a control-flow body step (loop iteration, `until`
     /// pass, condition branch): once the run is over budget (or already
     /// stopped on one), record the typed stop reason and return it as the
     /// error, so the body stops before starting a step it cannot afford —
     /// the same stop the top-level loop makes between steps.
     fn stop_if_over_budget(&mut self, before: impl FnOnce() -> String) -> Result<()> {
+        self.drain_late_llm_settlements();
         if let Some(reason) = self.stop_reason.clone().or_else(|| self.budget_exceeded()) {
             self.log(
                 LogLevel::Error,
@@ -1640,25 +1679,86 @@ impl WorkflowExecutor {
     ///
     /// The closure runs on the blocking thread pool (`spawn_blocking`) so a
     /// slow handler cannot stall the executor's poll and the step timeout
-    /// still fires. On timeout the step fails and the closure's result is
-    /// discarded (a blocking thread cannot be cancelled mid-call). Prefer
-    /// [`Self::with_async_llm_handler`] for real network clients.
+    /// still fires. On timeout the step fails immediately as unmetered, and if
+    /// the blocking closure subsequently completes with reported usage/cost it
+    /// is pushed into the run's `late_llm_settlements` queue for settlement.
+    /// Prefer [`Self::with_async_llm_handler`] for real network clients.
     pub fn with_llm_handler<F, R>(mut self, handler: F) -> Self
     where
         F: Fn(&str, &[String]) -> Result<R> + Send + Sync + 'static,
         R: Into<LlmCallOutput>,
     {
+        enum BlockingLlmSlot {
+            Running,
+            CancelledByCaller,
+            Finished(Result<LlmCallOutput>),
+            TakenByCaller,
+        }
+
+        struct CancelBlockingLlmGuard {
+            slot: std::sync::Arc<std::sync::Mutex<BlockingLlmSlot>>,
+            late_queue: Option<std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>>,
+            armed: bool,
+        }
+
+        impl Drop for CancelBlockingLlmGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = std::mem::replace(&mut *guard, BlockingLlmSlot::CancelledByCaller);
+                drop(guard);
+                if let BlockingLlmSlot::Finished(Ok(output)) = prev {
+                    if let Some(ref queue) = self.late_queue {
+                        queue.lock().unwrap_or_else(|e| e.into_inner()).push(output);
+                    }
+                }
+            }
+        }
+
         let handler = std::sync::Arc::new(handler);
         self.llm_handler = Some(Arc::new(move |prompt, context| {
             let handler = std::sync::Arc::clone(&handler);
             let prompt = prompt.to_string();
             let context = context.to_vec();
+            let late_queue = CURRENT_WORKFLOW_STEP
+                .try_with(|ctx| std::sync::Arc::clone(&ctx.late_llm_settlements))
+                .ok();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(BlockingLlmSlot::Running));
+            let slot_for_worker = std::sync::Arc::clone(&slot);
+            let queue_for_worker = late_queue.clone();
             Box::pin(async move {
+                let mut cancel_guard = CancelBlockingLlmGuard {
+                    slot: std::sync::Arc::clone(&slot),
+                    late_queue,
+                    armed: true,
+                };
                 crate::tools::workspace_root::spawn_blocking(move || {
-                    handler(&prompt, &context).map(Into::into)
+                    let res = handler(&prompt, &context).map(Into::into);
+                    let mut guard = slot_for_worker.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*guard {
+                        BlockingLlmSlot::Running => {
+                            *guard = BlockingLlmSlot::Finished(res);
+                        }
+                        BlockingLlmSlot::CancelledByCaller => {
+                            drop(guard);
+                            if let (Ok(output), Some(ref queue)) = (res, queue_for_worker) {
+                                queue.lock().unwrap_or_else(|e| e.into_inner()).push(output);
+                            }
+                        }
+                        BlockingLlmSlot::Finished(_) | BlockingLlmSlot::TakenByCaller => {}
+                    }
                 })
                 .await
-                .map_err(|e| anyhow!("LLM handler task failed: {}", e))?
+                .map_err(|e| anyhow!("LLM handler task failed: {}", e))?;
+
+                cancel_guard.armed = false;
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                match std::mem::replace(&mut *guard, BlockingLlmSlot::TakenByCaller) {
+                    BlockingLlmSlot::Finished(res) => res,
+                    _ => Err(anyhow!("LLM handler task finished without result")),
+                }
             })
         }));
         self
@@ -1985,6 +2085,7 @@ impl WorkflowExecutor {
             .clone();
 
         let mut context = WorkflowContext::new(working_dir.clone());
+        context.dry_run = self.dry_run;
         if let Some(counter) = step_executions {
             context.step_executions = counter;
         }
@@ -2183,6 +2284,7 @@ impl WorkflowExecutor {
                 }
 
                 // Check budget before starting the next step/wave.
+                context.drain_late_llm_settlements();
                 if let Some(reason) = context
                     .stop_reason
                     .clone()
@@ -2392,6 +2494,7 @@ impl WorkflowExecutor {
                         break 'wave_loop;
                     }
                     if handled.len() >= workflow.steps.len() {
+                        context.drain_late_llm_settlements();
                         if let Some(reason) = context
                             .stop_reason
                             .clone()
@@ -2416,9 +2519,9 @@ impl WorkflowExecutor {
                         .execute_concurrent_wave(&workflow, &runnable_indices, &mut context)
                         .await;
 
-                    for (idx, result, llm_record) in outcomes {
+                    for (idx, result, llm_records) in outcomes {
                         let step = &workflow.steps[idx];
-                        if let Some((llm_out, llm_ms)) = llm_record {
+                        for (llm_out, llm_ms) in llm_records {
                             context.record_llm_call(&llm_out, llm_ms);
                         }
                         context.step_results.insert(step.id.clone(), result.clone());
@@ -2432,6 +2535,7 @@ impl WorkflowExecutor {
                         }
                         handled.insert(step.id.clone());
                     }
+                    context.drain_late_llm_settlements();
 
                     if let Some(run) = &run {
                         checkpoint::save_progress(
@@ -2482,6 +2586,7 @@ impl WorkflowExecutor {
 
                 // Budget check between steps: stop before starting a step the
                 // run can no longer afford; results so far are kept.
+                context.drain_late_llm_settlements();
                 if let Some(reason) = context
                     .stop_reason
                     .clone()
@@ -2655,6 +2760,8 @@ impl WorkflowExecutor {
             }
         }
 
+        context.drain_late_llm_settlements();
+
         // Set final status if not already failed
         if context.status == WorkflowStatus::Running {
             if context.stop_reason.is_none() {
@@ -2824,6 +2931,10 @@ impl WorkflowExecutor {
                 .unwrap_or(timeout_duration);
 
             let prev_timeout = context.active_step_timeout.replace(attempt_timeout);
+            let is_live_llm_attempt = matches!(step.step_type, StepType::Llm { .. })
+                && !self.dry_run
+                && self.llm_handler.is_some();
+            let attempt_start = Instant::now();
 
             // Use tokio::select! to ensure the step future is explicitly
             // dropped (cancelled) when the timeout fires, preventing
@@ -2865,6 +2976,13 @@ impl WorkflowExecutor {
                     };
                 }
                 Some(Err(e)) => {
+                    if is_live_llm_attempt {
+                        context.record_llm_call(
+                            &LlmCallOutput::text(String::new()),
+                            attempt_start.elapsed().as_millis() as u64,
+                        );
+                        context.drain_late_llm_settlements();
+                    }
                     last_error = Some(e.to_string());
                     context.log(
                         LogLevel::Warn,
@@ -2873,11 +2991,18 @@ impl WorkflowExecutor {
                     );
                     // A budget stop is final: another attempt cannot
                     // un-spend the budget, it would only stop again.
-                    if context.stop_reason.is_some() {
+                    if context.stop_reason.is_some() || context.budget_exceeded().is_some() {
                         break;
                     }
                 }
                 None => {
+                    if is_live_llm_attempt {
+                        context.record_llm_call(
+                            &LlmCallOutput::text(String::new()),
+                            attempt_start.elapsed().as_millis() as u64,
+                        );
+                        context.drain_late_llm_settlements();
+                    }
                     // Timeout elapsed — step future has been cancelled
                     last_error = Some(format!(
                         "Step timed out after {} seconds",
@@ -2892,6 +3017,9 @@ impl WorkflowExecutor {
                         ),
                         Some(step.id.clone()),
                     );
+                    if context.stop_reason.is_some() || context.budget_exceeded().is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -3095,8 +3223,23 @@ impl WorkflowExecutor {
                                     ));
                                 }
 
-                                // For required steps, all dependency errors are hard failures
+                                // For required steps, all dependency errors are hard failures.
+                                // Record Failed in step_results first so an outer optional
+                                // condition cannot hide a required child failure.
                                 if step.required {
+                                    context.step_results.insert(
+                                        step_id.clone(),
+                                        StepResult {
+                                            step_id: step_id.clone(),
+                                            status: StepStatus::Failed,
+                                            output: None,
+                                            error: Some(format!(
+                                                "Unsatisfied dependency: {dep_err}"
+                                            )),
+                                            duration_ms: 0,
+                                            retry_count: 0,
+                                        },
+                                    );
                                     return Err(anyhow!(
                                         "Required step '{}' has unsatisfied dependency: {}",
                                         step_id,
@@ -3539,6 +3682,7 @@ impl WorkflowExecutor {
                         temperature: *temperature,
                         system_prompt: resolved_system_prompt,
                         model: model.clone(),
+                        late_llm_settlements: std::sync::Arc::clone(&context.late_llm_settlements),
                     };
                     let handler = Arc::clone(handler);
                     let llm_start = Instant::now();
@@ -3667,8 +3811,23 @@ impl WorkflowExecutor {
                                         ));
                                     }
 
-                                    // For required steps, all dependency errors are hard failures
+                                    // For required steps, all dependency errors are hard failures.
+                                    // Record Failed in step_results before bailing so an outer
+                                    // optional loop cannot hide a required child failure.
                                     if step.required {
+                                        let iter_key = format!("{}@{}", step_id, idx);
+                                        let fail_res = StepResult {
+                                            step_id: step_id.clone(),
+                                            status: StepStatus::Failed,
+                                            output: None,
+                                            error: Some(format!(
+                                                "Unsatisfied dependency: {dep_err}"
+                                            )),
+                                            duration_ms: 0,
+                                            retry_count: 0,
+                                        };
+                                        context.step_results.insert(iter_key, fail_res.clone());
+                                        context.step_results.insert(step_id.clone(), fail_res);
                                         return Err(anyhow!(
                                             "Required step '{}' has unsatisfied dependency in loop iteration {}: {}",
                                             step_id, idx + 1, dep_err
@@ -4478,9 +4637,10 @@ impl WorkflowExecutor {
                     .ok_or_else(|| anyhow!("Until loop references unknown step: {}", step_id))?;
 
                 // Body steps see the latest pass's results (plain ids are
-                // overwritten each pass). An unsatisfied dependency skips
-                // the step for THIS pass — the condition decides whether
-                // another pass runs; unknown ids are definition errors.
+                // overwritten each pass). For optional steps, an unsatisfied
+                // dependency skips the step for THIS pass (without overwriting
+                // an earlier Failed result); for required steps, record Failed
+                // and abort the current pass. Unknown ids are definition errors.
                 if let Err(dep_err) = context.check_dependencies(step, &all_step_ids, None) {
                     if dep_err.is_definition_error() {
                         return Err(anyhow!(
@@ -4489,22 +4649,49 @@ impl WorkflowExecutor {
                             dep_err
                         ));
                     }
+                    if step.required {
+                        context.log(
+                            LogLevel::Error,
+                            format!(
+                                "Required step {step_id} has unsatisfied dependency in until pass {pass}: {dep_err}"
+                            ),
+                            Some(step_id.clone()),
+                        );
+                        context.step_results.insert(
+                            step_id.clone(),
+                            StepResult {
+                                step_id: step_id.clone(),
+                                status: StepStatus::Failed,
+                                output: None,
+                                error: Some(format!("Unsatisfied dependency: {dep_err}")),
+                                duration_ms: 0,
+                                retry_count: 0,
+                            },
+                        );
+                        break;
+                    }
                     context.log(
                         LogLevel::Warn,
                         format!("Skipping step {step_id} in until pass {pass}: {dep_err}"),
                         Some(step_id.clone()),
                     );
-                    context.step_results.insert(
-                        step_id.clone(),
-                        StepResult {
-                            step_id: step_id.clone(),
-                            status: StepStatus::Skipped,
-                            output: None,
-                            error: Some(dep_err.to_string()),
-                            duration_ms: 0,
-                            retry_count: 0,
-                        },
-                    );
+                    let preserve_failed = context
+                        .step_results
+                        .get(step_id)
+                        .is_some_and(|prev| prev.status == StepStatus::Failed);
+                    if !preserve_failed {
+                        context.step_results.insert(
+                            step_id.clone(),
+                            StepResult {
+                                step_id: step_id.clone(),
+                                status: StepStatus::Skipped,
+                                output: None,
+                                error: Some(dep_err.to_string()),
+                                duration_ms: 0,
+                                retry_count: 0,
+                            },
+                        );
+                    }
                     continue;
                 }
 
@@ -4514,7 +4701,7 @@ impl WorkflowExecutor {
                 context.stop_if_over_budget(|| format!("until pass {pass} step '{step_id}'"))?;
 
                 context.enter_step(step_id);
-                let step_result =
+                let mut step_result =
                     Box::pin(self.execute_step_with_retry(step, context, steps)).await;
                 context.exit_step();
 
@@ -4522,6 +4709,7 @@ impl WorkflowExecutor {
                     if let Some(output) = step_result.output.clone() {
                         context.set_var(step_id, output);
                     }
+                    context.step_results.insert(step_id.clone(), step_result);
                 } else {
                     context.log(
                         LogLevel::Warn,
@@ -4531,8 +4719,19 @@ impl WorkflowExecutor {
                         ),
                         Some(step_id.clone()),
                     );
+                    if step.required {
+                        step_result.status = StepStatus::Failed;
+                        context.step_results.insert(step_id.clone(), step_result);
+                        break;
+                    }
+                    let preserve_failed = context
+                        .step_results
+                        .get(step_id)
+                        .is_some_and(|prev| prev.status == StepStatus::Failed);
+                    if !preserve_failed || step_result.status == StepStatus::Failed {
+                        context.step_results.insert(step_id.clone(), step_result);
+                    }
                 }
-                context.step_results.insert(step_id.clone(), step_result);
             }
 
             if context.evaluate_condition(condition) {
@@ -4587,7 +4786,7 @@ impl WorkflowExecutor {
         workflow: &Workflow,
         runnable_indices: &[usize],
         context: &mut WorkflowContext,
-    ) -> Vec<(usize, StepResult, Option<(LlmCallOutput, u64)>)> {
+    ) -> Vec<(usize, StepResult, Vec<(LlmCallOutput, u64)>)> {
         struct AbortHandlesOnDrop(Vec<tokio::task::AbortHandle>);
         impl Drop for AbortHandlesOnDrop {
             fn drop(&mut self) {
@@ -4610,7 +4809,7 @@ impl WorkflowExecutor {
 
         struct TaskOutput {
             step_result: StepResult,
-            llm_record: Option<(LlmCallOutput, u64)>,
+            llm_records: Vec<(LlmCallOutput, u64)>,
             logs: Vec<(LogLevel, String)>,
         }
 
@@ -4636,7 +4835,7 @@ impl WorkflowExecutor {
                         duration_ms: 0,
                         retry_count: 0,
                     },
-                    None,
+                    Vec::new(),
                 ));
                 continue;
             }
@@ -4664,6 +4863,7 @@ impl WorkflowExecutor {
                         temperature: *temperature,
                         system_prompt: system_prompt.as_deref().map(|s| context.substitute(s)),
                         model: model.clone(),
+                        late_llm_settlements: std::sync::Arc::clone(&context.late_llm_settlements),
                     },
                 ),
                 StepType::Tool { name, args } => (
@@ -4699,6 +4899,7 @@ impl WorkflowExecutor {
                 }
                 _ => step_timeout,
             };
+            let has_token_budget = context.budget.max_tokens.is_some();
             let dry_run = self.dry_run;
             let llm_handler = self.llm_handler.as_ref().map(Arc::clone);
             let tool_handler = self.tool_handler.as_ref().map(Arc::clone);
@@ -4709,7 +4910,11 @@ impl WorkflowExecutor {
                 let deadline = start.checked_add(timeout_duration.saturating_mul(max_attempts));
                 let mut last_error = None;
                 let mut attempts_made: u32 = 0;
+                let mut llm_records = Vec::new();
                 let mut logs = Vec::new();
+                let is_live_llm_attempt = matches!(prepared, PreparedStep::Llm { .. })
+                    && !dry_run
+                    && llm_handler.is_some();
 
                 for attempt in 0..max_attempts {
                     let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -4743,6 +4948,7 @@ impl WorkflowExecutor {
                     let attempt_timeout = deadline
                         .map(|d| timeout_duration.min(d.saturating_duration_since(Instant::now())))
                         .unwrap_or(timeout_duration);
+                    let attempt_start = Instant::now();
 
                     let exec_fut = async {
                         match &prepared {
@@ -4823,6 +5029,9 @@ impl WorkflowExecutor {
 
                     match timed {
                         Some(Ok((val, llm_record))) => {
+                            if let Some(rec) = llm_record {
+                                llm_records.push(rec);
+                            }
                             return TaskOutput {
                                 step_result: StepResult {
                                     step_id,
@@ -4832,15 +5041,30 @@ impl WorkflowExecutor {
                                     duration_ms: start.elapsed().as_millis() as u64,
                                     retry_count: attempt,
                                 },
-                                llm_record,
+                                llm_records,
                                 logs,
                             };
                         }
                         Some(Err(e)) => {
+                            if is_live_llm_attempt {
+                                llm_records.push((
+                                    LlmCallOutput::text(String::new()),
+                                    attempt_start.elapsed().as_millis() as u64,
+                                ));
+                            }
                             last_error = Some(e.to_string());
                             logs.push((LogLevel::Warn, format!("Step {} failed: {}", step_id, e)));
+                            if is_live_llm_attempt && has_token_budget {
+                                break;
+                            }
                         }
                         None => {
+                            if is_live_llm_attempt {
+                                llm_records.push((
+                                    LlmCallOutput::text(String::new()),
+                                    attempt_start.elapsed().as_millis() as u64,
+                                ));
+                            }
                             last_error = Some(format!(
                                 "Step timed out after {} seconds",
                                 attempt_timeout.as_secs()
@@ -4853,6 +5077,9 @@ impl WorkflowExecutor {
                                     attempt_timeout.as_secs()
                                 ),
                             ));
+                            if is_live_llm_attempt && has_token_budget {
+                                break;
+                            }
                         }
                     }
                 }
@@ -4866,7 +5093,7 @@ impl WorkflowExecutor {
                         duration_ms: start.elapsed().as_millis() as u64,
                         retry_count: attempts_made.saturating_sub(1),
                     },
-                    llm_record: None,
+                    llm_records,
                     logs,
                 }
             });
@@ -4883,7 +5110,7 @@ impl WorkflowExecutor {
                     for (level, msg) in task_out.logs {
                         context.log(level, msg, Some(step_id.clone()));
                     }
-                    results.push((idx, task_out.step_result, task_out.llm_record));
+                    results.push((idx, task_out.step_result, task_out.llm_records));
                 }
                 Err(join_err) => {
                     let err_msg = format!("Concurrent step '{}' failed: {}", step_id, join_err);
@@ -4898,7 +5125,7 @@ impl WorkflowExecutor {
                             duration_ms: 0,
                             retry_count: 0,
                         },
-                        None,
+                        Vec::new(),
                     ));
                 }
             }
@@ -5614,5 +5841,72 @@ guardrails:
             clean_res.logs
         );
         assert_eq!(step2_ok_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn truthy_honors_dry_run_prefix_only_when_executor_is_in_dry_run() {
+        let mut live_ctx = WorkflowContext::new("/tmp");
+        live_ctx.set_var("flag", "(dry-run) llm: pretend true");
+        assert!(
+            !live_ctx.evaluate_condition("truthy(flag)"),
+            "live WorkflowContext must not treat '(dry-run) ' prefix as truthy"
+        );
+
+        live_ctx.dry_run = true;
+        assert!(
+            live_ctx.evaluate_condition("truthy(flag)"),
+            "dry-run WorkflowContext must honor '(dry-run) ' prefix"
+        );
+
+        let wf_yaml = r#"
+name: dry_run_truthy_gate
+steps:
+  - id: set_fake
+    name: Set fake dry-run string
+    type: set_var
+    var: gate
+    value: "(dry-run) forged"
+  - id: branch
+    name: Branch
+    type: condition
+    if: "truthy(gate)"
+    then: [took_true]
+    else: [took_false]
+  - id: took_true
+    name: True branch
+    type: set_var
+    var: outcome
+    value: "true_branch"
+  - id: took_false
+    name: False branch
+    type: set_var
+    var: outcome
+    value: "false_branch"
+outputs:
+  - name: outcome
+    from: outcome
+"#;
+
+        let mut live_exec = WorkflowExecutor::new();
+        live_exec.load_yaml(wf_yaml).unwrap();
+        let live_res = live_exec
+            .execute("dry_run_truthy_gate", HashMap::new(), PathBuf::from("/tmp"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            live_res.get_output("outcome"),
+            Some(VarValue::String(v)) if v == "false_branch"
+        ));
+
+        let mut dry_exec = WorkflowExecutor::new_dry_run();
+        dry_exec.load_yaml(wf_yaml).unwrap();
+        let dry_res = dry_exec
+            .execute("dry_run_truthy_gate", HashMap::new(), PathBuf::from("/tmp"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            dry_res.get_output("outcome"),
+            Some(VarValue::String(v)) if v == "true_branch"
+        ));
     }
 }

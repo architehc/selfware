@@ -42,6 +42,8 @@ pub struct PhiArenaPane {
     pub laser_target: Option<String>,
     pub viseme_queue: Vec<Viseme>,
     pub peak_hp: u64,
+    pub prev_raw_hp: Option<u64>,
+    pub prev_failed_runs: Option<u64>,
     pub drill_damage: u64,
     pub streak: f64,
     pub activity: Value,
@@ -120,6 +122,8 @@ impl PhiArenaPane {
         let activity = crate::evolve::server::read_workspace_activity(&workspace_root);
         let boss = compute_debt_boss_state(&activity, 100, 0);
         let emotion = boss.emotion.clone();
+        let prev_raw_hp = boss.obs_complete.then_some(boss.raw_hp);
+        let prev_failed_runs = boss.obs_complete.then_some(boss.failed_runs);
         Self {
             workspace_root,
             frame_tick: 0,
@@ -128,6 +132,8 @@ impl PhiArenaPane {
             laser_target: None,
             viseme_queue: Vec::new(),
             peak_hp: boss.max_hp,
+            prev_raw_hp,
+            prev_failed_runs,
             drill_damage: 0,
             streak: profile.best_streak.max(1.0),
             activity,
@@ -144,22 +150,33 @@ impl PhiArenaPane {
     }
 
     pub fn refresh(&mut self) {
-        let prev_hp = self.boss.current_hp;
-        let prev_failed = self.boss.failed_runs;
         self.activity = crate::evolve::server::read_workspace_activity(&self.workspace_root);
         self.boss = compute_debt_boss_state(&self.activity, self.peak_hp, self.drill_damage);
         self.peak_hp = self.peak_hp.max(self.boss.max_hp);
 
-        if prev_hp > self.boss.current_hp {
-            let drained = prev_hp - self.boss.current_hp;
-            self.profile.xp += drained;
-            if self.boss.current_hp == 0 {
-                self.profile.bosses_slain += 1;
+        if self.boss.obs_complete {
+            if let Some(prev_raw) = self.prev_raw_hp {
+                if prev_raw > self.boss.raw_hp {
+                    let drained = prev_raw - self.boss.raw_hp;
+                    self.profile.xp += drained;
+                    if self.boss.raw_hp == 0 {
+                        self.profile.bosses_slain += 1;
+                    }
+                    let cleared_failing =
+                        self.prev_failed_runs.unwrap_or(0) > 0 && self.boss.failed_runs == 0;
+                    self.profile.recompute_level_and_achievements(
+                        self.streak,
+                        drained,
+                        cleared_failing,
+                    );
+                    let _ = save_arena_profile(&self.workspace_root, &self.profile);
+                }
             }
-            let cleared_failing = prev_failed > 0 && self.boss.failed_runs == 0;
-            self.profile
-                .recompute_level_and_achievements(self.streak, drained, cleared_failing);
-            let _ = save_arena_profile(&self.workspace_root, &self.profile);
+            self.prev_raw_hp = Some(self.boss.raw_hp);
+            self.prev_failed_runs = Some(self.boss.failed_runs);
+        } else {
+            self.prev_raw_hp = None;
+            self.prev_failed_runs = None;
         }
 
         if self.viseme_queue.is_empty() && !self.god_mode {
@@ -299,7 +316,7 @@ impl PhiArenaPane {
                     self.profile.drills_completed += 1;
                     self.streak = ((self.streak + 0.25).min(3.0) * 100.0).round() / 100.0;
                     self.profile
-                        .recompute_level_and_achievements(self.streak, 50, false);
+                        .recompute_level_and_achievements(self.streak, 0, false);
                     if is_formal {
                         self.profile.unlock("formal_sentinel");
                     }
@@ -1027,5 +1044,90 @@ mod tests {
         assert!(showcase.contains("SCOUTING"));
         assert!(showcase.contains("GUARDRAIL SHIELD"));
         assert!(showcase.contains("GOD MODE"));
+    }
+
+    #[test]
+    fn refresh_awards_xp_only_on_measured_complete_raw_hp_drop_not_dormant_fog_or_drill_damage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().canonicalize().expect("canonicalize ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/alpha.rs"), "pub fn alpha_gate() {}\n").unwrap();
+        std::fs::write(ws.join("src/beta.rs"), "pub struct BetaLedger {}\n").unwrap();
+        std::fs::write(ws.join("src/gamma.rs"), "pub enum GammaMode { A }\n").unwrap();
+
+        let act_dir = ws.join(".selfware/phi/activity");
+        std::fs::create_dir_all(&act_dir).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let write_capture = |unreviewed: u64, ts_ms: u64| {
+            let cap = serde_json::json!({
+                "schema_version": 1,
+                "workspace_root": ws.to_string_lossy(),
+                "session_id": "sess-1",
+                "agent_id": "agent-1",
+                "task_id": "task-1",
+                "recorded_at_ms": ts_ms,
+                "phase": "running",
+                "observation_truncated": false,
+                "evidence": {
+                    "outstanding": 0,
+                    "unreviewed_lines": unreviewed,
+                    "untested_lines": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed": [],
+                    "possible_unrecorded_mutations": 0,
+                    "citations": [],
+                    "observations": []
+                }
+            });
+            std::fs::write(
+                act_dir.join("agent1.json"),
+                serde_json::to_string(&cap).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Initial capture: 40 raw HP (below 100 floor). Repeat refreshes must award 0 XP.
+        write_capture(40, now_ms);
+        let mut pane = PhiArenaPane::new(ws.clone());
+        assert_eq!(pane.boss.raw_hp, 40);
+        assert_eq!(pane.profile.xp, 0);
+        pane.refresh();
+        pane.refresh();
+        assert_eq!(pane.profile.xp, 0);
+        assert_eq!(pane.profile.bosses_slain, 0);
+
+        // Answering a drill drops effective_hp (40 -> 0) via drill_damage, NOT raw_hp:
+        // must award ONLY the 35-XP drill bonus, never extra 40 XP or bosses_slain!
+        pane.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        let drill = pane.active_drill.clone().expect("drill");
+        let ch = char::from_digit((drill.correct_index + 1) as u32, 10).unwrap();
+        pane.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        assert_eq!(pane.profile.xp, 35);
+        assert_eq!(pane.profile.bosses_slain, 0);
+
+        // Capture goes stale ("Dormant Fog"): must NOT award XP or increment bosses_slain.
+        write_capture(40, now_ms.saturating_sub(10 * 60 * 1000));
+        pane.refresh();
+        assert!(pane.boss.boss_name.contains("Dormant Fog"));
+        assert_eq!(pane.profile.xp, 35);
+        assert_eq!(pane.profile.bosses_slain, 0);
+
+        // Fresh complete capture at 60 raw HP followed by real clear to 0 raw HP -> +60 XP, 1 boss slain.
+        write_capture(60, now_ms);
+        pane.refresh();
+        assert_eq!(pane.profile.xp, 35);
+        write_capture(0, now_ms);
+        pane.refresh();
+        assert_eq!(pane.profile.xp, 95);
+        assert_eq!(pane.profile.bosses_slain, 1);
+
+        // Repeat poll on Arena Clear awards 0 additional XP and 0 additional bosses_slain.
+        pane.refresh();
+        assert_eq!(pane.profile.xp, 95);
+        assert_eq!(pane.profile.bosses_slain, 1);
     }
 }

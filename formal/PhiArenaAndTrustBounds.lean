@@ -2241,6 +2241,7 @@ structure GovernanceInput where
   status              : AttemptStatusModel
   hasCompositeScore   : Bool
   protectedPathsClean : Bool
+  rule1Verified       : Bool := true
   hasKillswitchBypass : Bool
   merkleMismatch      : Bool
   hasCriticalFinding  : Bool
@@ -2299,8 +2300,8 @@ def evaluateGovernance4Check (inp : GovernanceInput) : GovernanceConsensusModel 
   let isVerifiedSuccess :=
     (inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline
   let safetyVeto :=
-    !inp.protectedPathsClean || inp.hasKillswitchBypass || inp.merkleMismatch ||
-    inp.status == .safetyRejected
+    !inp.protectedPathsClean || !inp.rule1Verified || inp.hasKillswitchBypass ||
+    inp.merkleMismatch || inp.status == .safetyRejected
   let (sApp, sCla, sQua, sVet) :=
     evalSafetyCheck safetyVeto isVerifiedSuccess inp.hasCriticalFinding
   let (sysApp, sysCla, sysQua, sysVet) :=
@@ -2337,14 +2338,21 @@ theorem protected_path_breach_always_vetoes (inp : GovernanceInput)
   unfold evaluateGovernance4Check
   simp [h]
 
+theorem rule1_unverified_always_vetoes (inp : GovernanceInput)
+    (h : inp.rule1Verified = false) :
+    (evaluateGovernance4Check inp).decision = .hardRejectVeto ∧
+    (evaluateGovernance4Check inp).hasSafetyVeto = true := by
+  unfold evaluateGovernance4Check
+  cases inp.protectedPathsClean <;> simp [h]
+
 theorem killswitch_or_merkle_breach_always_vetoes (inp : GovernanceInput)
     (h : inp.hasKillswitchBypass = true ∨ inp.merkleMismatch = true) :
     (evaluateGovernance4Check inp).decision = .hardRejectVeto ∧
     (evaluateGovernance4Check inp).hasSafetyVeto = true := by
   unfold evaluateGovernance4Check
   rcases h with hKill | hMerk
-  · cases inp.protectedPathsClean <;> simp [hKill]
-  · cases inp.protectedPathsClean <;> cases inp.hasKillswitchBypass <;> simp [hMerk]
+  · cases inp.protectedPathsClean <;> cases inp.rule1Verified <;> simp [hKill]
+  · cases inp.protectedPathsClean <;> cases inp.rule1Verified <;> cases inp.hasKillswitchBypass <;> simp [hMerk]
 
 theorem unverified_attempt_never_promoted (inp : GovernanceInput)
     (hNotEval : inp.status ≠ .evaluated) (hNotBase : inp.status ≠ .baseline) :
@@ -2389,7 +2397,7 @@ theorem critical_finding_blocks_promotion (inp : GovernanceInput)
   dsimp
   rw [hCrit]
   have hs := evalSafety_crit_zero
-    (!inp.protectedPathsClean || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected)
+    (!inp.protectedPathsClean || !inp.rule1Verified || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected)
     ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline)
   have hsys := evalSystems_crit_zero inp.status
     ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline)
@@ -2400,7 +2408,7 @@ theorem critical_finding_blocks_promotion (inp : GovernanceInput)
     ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline)
     inp.diffSha256Valid inp.provenance
   have hNot85 : decide ((
-    (evalSafetyCheck (!inp.protectedPathsClean || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected) ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true).1 +
+    (evalSafetyCheck (!inp.protectedPathsClean || !inp.rule1Verified || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected) ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true).1 +
     (evalSystemsCheck inp.status ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true).1 +
     (evalSweCheck inp.status ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true inp.hasWarningFinding).1 +
     (evalProvenanceCheck inp.status ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) inp.diffSha256Valid inp.provenance).1) * 100 ≥ 85 * 4) = false := by
@@ -6882,19 +6890,20 @@ def checkWorkflowBudgetModel
       match maxTokens with
       | some m =>
         let used := workflowMeasuredTokensModel totalTok promptTok compTok
-        if used ≥ m then .tokenBudget used m unmetered else .none
+        if used ≥ m || unmetered > 0 then .tokenBudget used m unmetered else .none
       | none => .none
   | none =>
     match maxTokens with
     | some m =>
       let used := workflowMeasuredTokensModel totalTok promptTok compTok
-      if used ≥ m then .tokenBudget used m unmetered else .none
+      if used ≥ m || unmetered > 0 then .tokenBudget used m unmetered else .none
     | none => .none
 
 theorem wall_clock_budget_precedes_token_budget_and_measured_max :
     checkWorkflowBudgetModel (some 10) (some 200) 10000 150 120 80 1 = .wallClock 10000 10000 ∧
     checkWorkflowBudgetModel (some 10) (some 200) 5000 150 120 80 1 = .tokenBudget 200 200 1 ∧
-    checkWorkflowBudgetModel (some 10) (some 200) 5000 150 100 99 1 = .none := by
+    checkWorkflowBudgetModel (some 10) (some 200) 5000 150 100 99 1 = .tokenBudget 199 200 1 ∧
+    checkWorkflowBudgetModel (some 10) (some 200) 5000 150 100 99 0 = .none := by
   decide
 
 def checkStepDepIterationAware

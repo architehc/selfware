@@ -362,6 +362,7 @@ pub fn save_arena_profile(workspace_root: &Path, profile: &PhiArenaProfile) -> s
 pub struct DebtBossState {
     pub boss_name: String,
     pub current_hp: u64,
+    pub raw_hp: u64,
     pub max_hp: u64,
     pub debt_ratio: f64,
     pub status_label: String,
@@ -369,6 +370,7 @@ pub struct DebtBossState {
     pub quests: Vec<String>,
     pub emotion: String,
     pub failed_runs: u64,
+    pub obs_complete: bool,
 }
 
 /// Pure Debt Boss archetype & HP calculation used by both `compute_debt_boss_state` and formal verification.
@@ -463,6 +465,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         return DebtBossState {
             boss_name: boss_name.to_string(),
             current_hp,
+            raw_hp: 0,
             max_hp,
             debt_ratio: 0.0,
             status_label: format!("{prefix} ({reason}) — NOT VERIFIED"),
@@ -478,6 +481,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
                 "curious".to_string()
             },
             failed_runs: 0,
+            obs_complete: false,
         };
     }
 
@@ -490,6 +494,19 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
     let mut unknown_obl = 0u64;
     let mut running = 0u64;
 
+    const EXPECTED_EVIDENCE_COUNTERS: &[&str] = &[
+        "unreviewed_lines",
+        "untested_lines",
+        "outstanding",
+        "failed_runs",
+        "unknown_runs",
+        "possible_unrecorded_mutations",
+        "unknown_size_obligations",
+        "unattributed_mutations",
+        "observed_runs",
+        "passed_runs",
+    ];
+
     for agent in &agents {
         if agent["phase"].as_str() == Some("running") {
             running += 1;
@@ -499,6 +516,15 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
             obs_complete = false;
         }
         if let Some(ev) = agent["evidence"].as_object() {
+            let mut ev_malformed = false;
+            for key in EXPECTED_EVIDENCE_COUNTERS {
+                if let Some(val) = ev.get(*key) {
+                    if val.as_u64().is_none() {
+                        obs_complete = false;
+                        ev_malformed = true;
+                    }
+                }
+            }
             unreviewed += ev
                 .get("unreviewed_lines")
                 .and_then(Value::as_u64)
@@ -525,7 +551,10 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
                 + unrecorded;
-            if agent_status != "available" && agent_unknown_obl == 0 && agent_unknown_runs == 0 {
+            if (agent_status != "available" || ev_malformed)
+                && agent_unknown_obl == 0
+                && agent_unknown_runs == 0
+            {
                 agent_unknown_obl = 1;
             }
             unknown_runs += agent_unknown_runs;
@@ -540,6 +569,12 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         unknown_obl += 1;
     }
 
+    let raw_hp = unreviewed
+        + untested * 2
+        + outstanding * 25
+        + failed_runs * 50
+        + unknown_runs * 20
+        + unknown_obl * 40;
     let (boss_name, effective_hp, max_hp) = classify_debt_boss_archetype_with_completeness(
         true,
         obs_complete,
@@ -610,6 +645,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
     DebtBossState {
         boss_name: boss_name.to_string(),
         current_hp: effective_hp,
+        raw_hp,
         max_hp,
         debt_ratio: (effective_hp as f64 / (max_hp.max(1) as f64)).clamp(0.0, 1.0),
         status_label,
@@ -617,6 +653,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         quests,
         emotion,
         failed_runs,
+        obs_complete,
     }
 }
 
@@ -2478,5 +2515,25 @@ mod tests {
         assert!(truncated_boss.boss_name.contains("Phantom Specter"));
         assert!(!truncated_boss.boss_name.contains("Arena Clear"));
         assert!(!truncated_boss.quests[0].contains("All observed agent obligations cleared"));
+
+        let null_counter_activity = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": null,
+                    "failed_runs": 0
+                }
+            }]
+        });
+        let null_boss = compute_debt_boss_state(&null_counter_activity, 100, 0);
+        assert!(!null_boss.obs_complete);
+        assert_eq!(null_boss.raw_hp, 40);
+        assert!(null_boss.boss_name.contains("Phantom Specter"));
+        assert!(!null_boss.boss_name.contains("Arena Clear"));
     }
 }

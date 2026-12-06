@@ -516,7 +516,7 @@ fn replay_rendered_request_tells_the_model_which_content_is_gone() {
         history,
         vec![],
         &|h, cap| compressor.render_work_ledger_for(cap, h),
-        budget + 4_000,
+        budget + 6_000,
         None,
         &compressor.path_keys(),
     )
@@ -533,13 +533,24 @@ fn replay_rendered_request_tells_the_model_which_content_is_gone() {
     assert!(line_of("src/agent/task_policy.rs").contains("[content NOT in context]"));
     assert!(line_of("src/agent/loop_control.rs").contains("[content in context]"));
     assert!(line_of("src/agent/progress.rs").contains("[content in context]"));
-    // Every item by kind and name (the full signatures of all of them do
-    // not fit the per-file digest; completeness wins over signatures).
+    // With 6,000 tokens of ledger room, full signatures fit across all three
+    // gone files without any fixed 200-token per-file cap; under a tighter
+    // budget, the digest falls back to kind-and-name.
     let digest = tail
         .lines()
         .find(|l| l.contains("symbols (index, not code; [doc] = documented): 4: pub fn f0_0"))
         .unwrap_or_else(|| panic!("a gone file carries its digest with line numbers:\n{tail}"));
-    assert!(digest.contains(": pub fn f0_1 [doc];"), "{digest}");
+    assert!(
+        digest.contains("pub fn f0_1(input: &str) -> usize [doc]"),
+        "6,000-token room must preserve full signatures: {digest}"
+    );
+    let tight_ledger = compressor
+        .render_work_ledger_for(950, &request[..request.len() - 1])
+        .expect("tight ledger renders");
+    assert!(
+        tight_ledger.contains(": pub fn f") && tight_ledger.contains(" [doc];"),
+        "tight ledger budget must fall back to kind+name digest: {tight_ledger}"
+    );
     assert!(tail.contains("re-read just the line range you need"));
     assert!(
         tail.contains("Your context cannot hold every file at once"),
@@ -550,7 +561,7 @@ fn replay_rendered_request_tells_the_model_which_content_is_gone() {
         !tail.contains("Do not re-read a file listed here"),
         "must never forbid re-reading content that is gone"
     );
-    assert!(crate::token_count::estimate_messages_tokens(&request) <= budget + 4_000);
+    assert!(crate::token_count::estimate_messages_tokens(&request) <= budget + 6_000);
 }
 
 /// `trim_messages` (the request-fitting and history trim) compacts results
@@ -1268,25 +1279,43 @@ fn stubbed_review_history(live: &mut WorkLedger) -> Vec<Message> {
     live.begin_turn(Some("review"));
     live.observe(&messages, None);
     live.absorb_summary("- src/a.rs: the parser entry point and its error recovery");
-    let old = estimate_content_tokens(messages[3].content.text())
-        + estimate_content_tokens(messages[5].content.text());
     let live_ref = &*live;
-    let s1 = estimate_content_tokens(&build_stub(
+    let s1_initial = build_stub(
         "file_read",
         r#"{"path":"src/a.rs"}"#,
         messages[3].content.text(),
         400,
         live_ref.file_finding("src/a.rs").as_deref(),
-    ));
-    let s2 = estimate_content_tokens(&build_stub(
+    );
+    let s2_initial = build_stub(
         "file_read",
         r#"{"path":"src/b.rs","line_range":[1,40]}"#,
         messages[5].content.text(),
         400,
         None,
-    ));
-    let stub_cap = s1.max(s2).max(400);
-    let budget = estimate_messages_tokens(&messages) - old + s1 + s2 + 16;
+    );
+    let stub_cap = estimate_content_tokens(&s1_initial)
+        .max(estimate_content_tokens(&s2_initial))
+        .max(400)
+        + 16;
+    let s1 = build_stub(
+        "file_read",
+        r#"{"path":"src/a.rs"}"#,
+        messages[3].content.text(),
+        stub_cap,
+        live_ref.file_finding("src/a.rs").as_deref(),
+    );
+    let s2 = build_stub(
+        "file_read",
+        r#"{"path":"src/b.rs","line_range":[1,40]}"#,
+        messages[5].content.text(),
+        stub_cap,
+        None,
+    );
+    let mut probe = messages.clone();
+    probe[3] = Message::tool(s1, "r1");
+    probe[5] = Message::tool(s2, "r2");
+    let budget = estimate_messages_tokens(&probe);
     compact_tool_results_to_budget_opts(
         &mut messages,
         budget,
@@ -1744,12 +1773,29 @@ fn the_ledger_keeps_a_one_file_searchs_hits_after_its_result_is_gone() {
         .lines()
         .find(|l| l.contains("hits (line: text):"))
         .unwrap_or_else(|| panic!("{rendered}"));
-    assert!(hits_line.contains("50: pub fn f0;"), "{hits_line}");
+    assert!(
+        hits_line.contains("50: pub fn f0(&self, messages: &[Message], budget: usize) -> Vec<Message>"),
+        "2,000-token ledger room must retain full hit signatures without a 320-token cap: {hits_line}"
+    );
     assert!(
         hits_line.contains(&format!("{}: pub fn f32", 50 + 32 * 20)),
         "all 33 hits: {hits_line}"
     );
     assert!(!hits_line.contains("more)"), "{hits_line}");
+
+    let tight_rendered = ledger.render(520).unwrap();
+    let tight_hits_line = tight_rendered
+        .lines()
+        .find(|l| l.contains("hits (line: text):"))
+        .unwrap_or_else(|| panic!("{tight_rendered}"));
+    assert!(
+        tight_hits_line.contains("50: pub fn f0;"),
+        "genuinely tight ledger budget falls back to kind+name hits: {tight_hits_line}"
+    );
+    assert!(
+        tight_hits_line.contains(&format!("{}: pub fn f32", 50 + 32 * 20)),
+        "all 33 hits in tight mode: {tight_hits_line}"
+    );
     // Several files: no hits recorded (the count only, as before).
     let mut two = serde_json::from_str::<serde_json::Value>(&grep_payload("src/a.rs", 2)).unwrap();
     two["matches"][1]["file"] = serde_json::json!("src/b.rs");
@@ -1872,4 +1918,60 @@ fn one_token_over_budget_trims_excess_without_collapsing_to_stub() {
     );
     assert!(report.stubbed.is_empty(), "{report:?}");
     assert_eq!(report.truncated, vec!["file_read src/agent/huge_read.rs"]);
+}
+
+#[test]
+fn partial_keep_within_old_128_slack_band_head_trims_instead_of_collapsing_to_stub() {
+    let mut messages = native_history(&[
+        ("src/agent/target_read.rs", 2_000),
+        ("src/agent/recent_a.rs", 1_000),
+        ("src/agent/recent_b.rs", 1_000),
+    ]);
+    let total = estimate_messages_tokens(&messages);
+    let candidate_tokens = estimate_content_tokens(messages[3].content.text());
+    let stub_tokens = 300; // >= MIN_TRUNCATED_RESULT_TOKENS (256)
+                           // Put `candidate_tokens - excess` at `stub_tokens + 64` (inside the retired `+ 128` band).
+    let excess = candidate_tokens - (stub_tokens + 64);
+    let budget = total - excess;
+
+    let report = compact_tool_results_to_budget(
+        &mut messages,
+        budget,
+        RECENT_RESULTS_KEPT_INTACT,
+        stub_tokens,
+        &|_| None,
+    )
+    .expect("compacted");
+    assert!(
+        report.stubbed.is_empty(),
+        "must head-trim rather than collapsing to stub when partial keep > stub_tokens: {report:?}"
+    );
+    assert_eq!(report.truncated, vec!["file_read src/agent/target_read.rs"]);
+}
+
+#[test]
+fn manual_compact_on_roomy_window_does_not_blame_context_window_in_ledger_header() {
+    let compressor = ContextCompressor::new(128_000);
+    let mut messages = native_history(&[("src/agent/old_read.rs", 1_500)]);
+    for i in 0..14 {
+        messages.push(Message::user(format!("Follow-up question {i}")));
+        messages.push(Message::assistant(format!("Follow-up answer {i}")));
+    }
+    compressor.begin_ledger_turn(Some(TASK));
+    compressor.observe_work(&messages);
+
+    // Manual `/compact micro` drops `old_read.rs` without budget pressure.
+    crate::agent::compression::micro_compact(&mut messages);
+
+    let ledger = compressor
+        .render_work_ledger_for(4_000, &messages)
+        .expect("ledger renders");
+    assert!(
+        ledger.contains("[content NOT in context]"),
+        "file should be reported as not in context: {ledger}"
+    );
+    assert!(
+        !ledger.contains("Your context cannot hold every file at once"),
+        "manual /compact on a roomy window must not falsely blame the context window: {ledger}"
+    );
 }

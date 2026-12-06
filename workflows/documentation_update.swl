@@ -443,7 +443,7 @@ guardrails:
         if args.agent_name == "technical_writer" || args.agent_name == "guide_writer" {
           !args.output.contains("```") ||
             args.state.code_examples_verified == true ||
-            (args.output.contains("CODE_EXAMPLES_VERIFIED: PASS") &&
+            (args.output.matches("(?m)^\\s*CODE_EXAMPLES_VERIFIED:\\s*PASS\\s*$") &&
              !args.output.contains("CODE_EXAMPLES_VERIFIED: FAIL"))
         } else {
           true
@@ -473,4 +473,4 @@ guardrails:
         !output_lower.contains("todo:") &&
         !output_lower.contains("fixme:") &&
         !output_lower.contains("coming soon")
-    on_violation: warn
+    on_violation: block

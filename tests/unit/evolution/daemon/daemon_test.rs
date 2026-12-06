@@ -5140,3 +5140,86 @@ fn test_revert_applied_diff_surfaces_reverse_apply_failure() {
         .expect_err("revert_applied_diff must return Err when git apply -R fails");
     assert!(err.contains("git apply -R"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_verified_passing_test_summary_and_build_candidate_metrics_reject_missing_or_zero_summaries(
+) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let ok_status = std::process::ExitStatus::from_raw(0);
+    let fail_status = std::process::ExitStatus::from_raw(1 << 8);
+
+    // 1. Non-zero exit must fail even if a `test result:` line was printed.
+    let nonzero_out = std::process::Output {
+        status: fail_status,
+        stdout: b"test result: ok. 5 passed; 0 failed\n".to_vec(),
+        stderr: b"Authorization: Bearer sk-live-secret-token-xyz123456\n".to_vec(),
+    };
+    let nonzero_err = verified_passing_test_summary(&nonzero_out).unwrap_err();
+    assert!(
+        !nonzero_err.contains("sk-live-secret-token-xyz123456"),
+        "stderr secrets must be redacted in test error tails: {nonzero_err}"
+    );
+
+    // 2. Zero exit without `test result:` must fail closed.
+    let no_summary_out = std::process::Output {
+        status: ok_status,
+        stdout: b"Compiling foo v0.1.0\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    assert!(verified_passing_test_summary(&no_summary_out).is_err());
+
+    // 3. Zero exit with malformed `test result:` (no parsed counts) or any failed test must fail closed;
+    //    a genuine libtest `0 passed; 0 failed` summary parses as (0, 0).
+    let malformed_summary_out = std::process::Output {
+        status: ok_status,
+        stdout: b"test result: truncated\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    assert!(verified_passing_test_summary(&malformed_summary_out).is_err());
+
+    let zero_passed_out = std::process::Output {
+        status: ok_status,
+        stdout: b"test result: ok. 0 passed; 0 failed; 0 ignored\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    assert_eq!(
+        verified_passing_test_summary(&zero_passed_out).unwrap(),
+        (0, 0)
+    );
+
+    let with_failures_out = std::process::Output {
+        status: ok_status,
+        stdout: b"test result: FAILED. 3 passed; 1 failed; 0 ignored\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    assert!(verified_passing_test_summary(&with_failures_out).is_err());
+
+    // 4. Valid non-empty passing summary succeeds.
+    let valid_out = std::process::Output {
+        status: ok_status,
+        stdout: b"test result: ok. 4 passed; 0 failed; 1 ignored\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    assert_eq!(verified_passing_test_summary(&valid_out).unwrap(), (4, 4));
+
+    // 5. `build_candidate_metrics` rejects missing `test result:` before running release build.
+    let _exec = crate::test_support::ExecGuard::hold();
+    crate::reset_shutdown_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let config = EvolutionConfig::default();
+    let err = build_candidate_metrics(
+        dir.path(),
+        &no_summary_out,
+        std::time::Duration::from_millis(10),
+        &[],
+        &config,
+    )
+    .await
+    .expect_err("missing test summary must fail build_candidate_metrics");
+    assert!(
+        matches!(err, SubprocessError::Io(_)),
+        "expected Io error for missing test summary, got {err:?}"
+    );
+}

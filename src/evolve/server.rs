@@ -209,7 +209,10 @@ impl EvolveServer {
             speech: speech::SpeechBridge::from_env()?,
             friction: friction::FrictionFeed::default(),
         };
-        server.rebuild_envelope()?;
+        let initial_envelope = server.rebuild_envelope()?;
+        if matches!(server.requested_mode()?, RequestedMode::Fixed(_)) {
+            validate_pinned_envelope(&initial_envelope, server.fit_budget.usable())?;
+        }
         Ok(server)
     }
 
@@ -455,15 +458,7 @@ impl EvolveServer {
         let read_root = root.clone();
         let envelope =
             build_envelope_with_root(&graph, &mode, &included, &revision, &root, move |rel| {
-                let rel_path = Path::new(rel);
-                if rel_path.is_absolute()
-                    || !rel_path
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-                {
-                    return None;
-                }
-                super::graph::read_broad_discovery_utf8(&read_root.join(rel_path)).ok()
+                read_envelope_source_under_root(&read_root, rel)
             });
         *self
             .envelope
@@ -482,7 +477,7 @@ impl EvolveServer {
             .graph
             .write()
             .map_err(|_| anyhow::anyhow!("graph lock poisoned"))? = refreshed.clone();
-        let requested = self.requested_mode()?;
+        let mut requested = self.requested_mode()?;
         let mut current = self
             .composer
             .write()
@@ -497,12 +492,41 @@ impl EvolveServer {
         };
         let mut composer =
             ContextComposer::with_root(refreshed.clone(), self.project_root.as_ref());
-        let (mode, outcome) =
+        let (mode, mut outcome) =
             fit_mode(&requested, &refreshed, &self.project_root, &self.fit_budget);
         if let Some(ids) = custom_selection {
             composer.set_custom(ids);
         } else {
             composer.set_mode(mode);
+        }
+        if matches!(requested, RequestedMode::Fixed(_)) {
+            let root = self.project_root.as_ref().clone();
+            let read_root = root.clone();
+            let candidate = build_envelope_with_root(
+                &refreshed,
+                composer.mode(),
+                &composer.included_nodes(),
+                &revision,
+                &root,
+                move |rel| read_envelope_source_under_root(&read_root, rel),
+            );
+            if let Err(err) = validate_pinned_envelope(&candidate, self.fit_budget.usable()) {
+                tracing::warn!(
+                    "refresh_graph: pinned context mode '{}' no longer valid ({err:#}); falling back to auto",
+                    candidate.mode.name()
+                );
+                requested = RequestedMode::Auto;
+                let (auto_mode, auto_outcome) =
+                    fit_mode(&requested, &refreshed, &self.project_root, &self.fit_budget);
+                composer =
+                    ContextComposer::with_root(refreshed.clone(), self.project_root.as_ref());
+                composer.set_mode(auto_mode);
+                outcome = auto_outcome;
+                *self
+                    .requested_mode
+                    .write()
+                    .map_err(|_| anyhow::anyhow!("context lock poisoned"))? = RequestedMode::Auto;
+            }
         }
         *current = composer;
         drop(current);
@@ -511,6 +535,43 @@ impl EvolveServer {
         self.save_graph()?;
         Ok(revision)
     }
+}
+
+fn read_envelope_source_under_root(read_root: &Path, raw_path: &str) -> Option<String> {
+    let raw = Path::new(raw_path);
+    let rel_path = if raw.is_absolute() {
+        raw.strip_prefix(read_root).ok()?
+    } else {
+        raw
+    };
+    if rel_path.as_os_str().is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    super::graph::read_broad_discovery_utf8(&read_root.join(rel_path)).ok()
+}
+
+fn validate_pinned_envelope(envelope: &ContextEnvelope, budget: usize) -> Result<()> {
+    if !envelope.is_complete() {
+        anyhow::bail!(
+            "pinned context mode '{}' has an incomplete envelope (omitted_nodes={}, had_unreadable_nodes={})",
+            envelope.mode.name(),
+            envelope.omitted_nodes,
+            envelope.had_unreadable_nodes
+        );
+    }
+    if envelope.total_tokens > budget {
+        anyhow::bail!(
+            "pinned context mode '{}' exceeds usable context budget ({} > {} tokens)",
+            envelope.mode.name(),
+            envelope.total_tokens,
+            budget
+        );
+    }
+    Ok(())
 }
 
 /// Resolve a requested mode against the current graph. `Auto` measures the
@@ -577,19 +638,19 @@ fn reject_over_budget(
         &composer.included_nodes(),
         &revision,
         &root,
-        move |rel| {
-            let rel_path = Path::new(rel);
-            if rel_path.is_absolute()
-                || !rel_path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return None;
-            }
-            super::graph::read_broad_discovery_utf8(&read_root.join(rel_path)).ok()
-        },
+        move |rel| read_envelope_source_under_root(&read_root, rel),
     );
     let budget = server.fit_budget.usable();
+    if !candidate.is_complete() {
+        return Err(unprocessable(json!({
+            "error": "context_incomplete",
+            "mode": candidate.mode.name(),
+            "omitted_nodes": candidate.omitted_nodes,
+            "had_unreadable_nodes": candidate.had_unreadable_nodes,
+            "measured_tokens": candidate.total_tokens,
+            "budget_tokens": budget,
+        })));
+    }
     if candidate.total_tokens > budget {
         return Err(unprocessable(json!({
             "error": "context_over_budget",
@@ -644,6 +705,7 @@ async fn workspace_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult
     let context_value = context_json(
         &context,
         server.context_length,
+        server.fit_budget.usable(),
         &server.requested_mode().map_err(internal_error)?,
         fit.as_ref(),
         envelope.as_ref(),
@@ -687,10 +749,13 @@ async fn context_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<J
     let summary = server.context_summary().map_err(internal_error)?;
     let fit = server.last_fit().map_err(internal_error)?;
     let envelope = server.cached_envelope().map_err(internal_error)?;
+    let requested = server.requested_mode().map_err(internal_error)?;
+    let usable_budget = server.fit_budget.usable();
     let mut value = context_json(
         &summary,
         server.context_length,
-        &server.requested_mode().map_err(internal_error)?,
+        usable_budget,
+        &requested,
         fit.as_ref(),
         envelope.as_ref(),
     )
@@ -700,22 +765,37 @@ async fn context_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<J
     if matches!(summary.mode, ContextMode::Map) {
         let graph = server.graph_snapshot().map_err(internal_error)?;
         let root = server.project_root.as_ref().clone();
-        let map_tokens =
-            tokio::task::spawn_blocking(move || super::build_map(&graph, &root).map_tokens)
-                .await
-                .map_err(join_error)?;
+        let map = tokio::task::spawn_blocking(move || super::build_map(&graph, &root))
+            .await
+            .map_err(join_error)?;
+        let env_complete =
+            envelope.as_ref().is_none_or(ContextEnvelope::is_complete) && !map.had_unreadable_nodes;
+        let ceiling = match requested {
+            RequestedMode::Fixed(_) => usable_budget.min(server.context_length),
+            RequestedMode::Auto => server.context_length,
+        };
         if let Some(obj) = value.as_object_mut() {
-            obj.insert("estimated_tokens".into(), json!(map_tokens));
+            obj.insert("estimated_tokens".into(), json!(map.map_tokens));
+            obj.insert("envelope_complete".into(), json!(env_complete));
+            obj.insert(
+                "envelope_had_unreadable_nodes".into(),
+                json!(
+                    envelope
+                        .as_ref()
+                        .is_some_and(|env| env.had_unreadable_nodes)
+                        || map.had_unreadable_nodes
+                ),
+            );
             obj.insert(
                 "fits_context_window".into(),
-                json!(!summary.used_fallback && map_tokens <= server.context_length),
+                json!(!summary.used_fallback && env_complete && map.map_tokens <= ceiling),
             );
             obj.insert(
                 "overflow_tokens".into(),
-                json!(map_tokens.saturating_sub(server.context_length)),
+                json!(map.map_tokens.saturating_sub(ceiling)),
             );
             if let Some(prod) = obj.get_mut("production").and_then(|p| p.as_object_mut()) {
-                prod.insert("tokens".into(), json!(map_tokens));
+                prod.insert("tokens".into(), json!(map.map_tokens));
             }
         }
     }
@@ -1495,6 +1575,7 @@ async fn context_mode_handler(
         context_json(
             &summary,
             server.context_length,
+            server.fit_budget.usable(),
             &requested,
             fit.as_ref(),
             Some(&envelope),
@@ -1557,6 +1638,7 @@ async fn context_custom_handler(
         context_json(
             &summary,
             server.context_length,
+            server.fit_budget.usable(),
             &requested,
             fit.as_ref(),
             Some(&envelope),
@@ -1568,6 +1650,7 @@ async fn context_custom_handler(
 fn context_json(
     summary: &super::ContextSummary,
     context_length: usize,
+    usable_budget: usize,
     requested: &RequestedMode,
     auto_fit: Option<&FitOutcome>,
     envelope: Option<&ContextEnvelope>,
@@ -1586,19 +1669,41 @@ fn context_json(
             _ => Value::Null,
         };
         object.insert("auto_fit".to_string(), fit_value);
-        let (env_tokens, env_hash) = match envelope {
-            Some(env) => (json!(env.total_tokens), json!(env.content_hash)),
-            None => (Value::Null, Value::Null),
-        };
+        let (env_tokens, env_hash, env_complete, env_omitted, env_unreadable, effective_tokens) =
+            match envelope {
+                Some(env) => (
+                    json!(env.total_tokens),
+                    json!(env.content_hash),
+                    env.is_complete(),
+                    json!(env.omitted_nodes),
+                    json!(env.had_unreadable_nodes),
+                    summary.estimated_tokens.max(env.total_tokens),
+                ),
+                None => (
+                    Value::Null,
+                    Value::Null,
+                    true,
+                    json!(0),
+                    json!(false),
+                    summary.estimated_tokens,
+                ),
+            };
         object.insert("envelope_tokens".to_string(), env_tokens);
         object.insert("envelope_hash".to_string(), env_hash);
+        object.insert("envelope_complete".to_string(), json!(env_complete));
+        object.insert("envelope_omitted_nodes".to_string(), env_omitted);
+        object.insert("envelope_had_unreadable_nodes".to_string(), env_unreadable);
+        let budget_ceiling = match requested {
+            RequestedMode::Fixed(_) => usable_budget.min(context_length),
+            RequestedMode::Auto => context_length,
+        };
         object.insert(
             "fits_context_window".to_string(),
-            json!(!summary.used_fallback && summary.estimated_tokens <= context_length),
+            json!(!summary.used_fallback && env_complete && effective_tokens <= budget_ceiling),
         );
         object.insert(
             "overflow_tokens".to_string(),
-            json!(summary.estimated_tokens.saturating_sub(context_length)),
+            json!(effective_tokens.saturating_sub(budget_ceiling)),
         );
     }
     Ok(value)

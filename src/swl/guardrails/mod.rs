@@ -35,9 +35,9 @@ pub mod types;
 pub use enforcer::{GuardrailEnforcer, GuardrailStats};
 pub use engine::GuardrailEngine;
 pub use types::{
-    Condition, EvaluationResult, GuardrailContext, GuardrailDef, GuardrailOutcome,
-    GuardrailSeverity, GuardrailSummary, GuardrailTelemetryEvent, GuardrailType, LogicalOperator,
-    ViolationAction,
+    resolve_current_git_branch, resolve_git_branch_in, Condition, EvaluationResult,
+    GuardrailContext, GuardrailDef, GuardrailOutcome, GuardrailSeverity, GuardrailSummary,
+    GuardrailTelemetryEvent, GuardrailType, LogicalOperator, ViolationAction,
 };
 
 use crate::errors::SelfwareError;

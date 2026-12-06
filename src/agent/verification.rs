@@ -2669,12 +2669,30 @@ impl Agent {
                 && Self::logged_exit_status_is_zero(call)
                 && self.verification_call_is_in_scope(&call.tool_name, &args, &task_root)
             {
-                let command = args
+                let command_for_check = args
                     .get("command")
                     .and_then(Value::as_str)
                     .map(str::to_string)
-                    .unwrap_or_else(|| call.tool_name.clone());
-                pass = Some((index, command));
+                    .unwrap_or_default();
+                let check_id =
+                    super::verification_scope::check_id_for(&call.tool_name, &command_for_check);
+                let ran_no_tests_or_failed = call.result.as_deref().is_some_and(|res| {
+                    super::tool_dispatch::verification_call_ran_no_tests(
+                        &call.tool_name,
+                        &args,
+                        res,
+                    ) || super::tool_dispatch::runner_output_proves_failure(res)
+                });
+                if !super::verification_scope::check_id_skips_requested_tests(&check_id)
+                    && !ran_no_tests_or_failed
+                {
+                    let command = if command_for_check.is_empty() {
+                        call.tool_name.clone()
+                    } else {
+                        command_for_check
+                    };
+                    pass = Some((index, command));
+                }
             }
         }
         if sequence != self.mutation_sequence || later_mutation_breaks_proof {

@@ -207,6 +207,8 @@ pub struct GuardrailContext {
     pub workflow_inputs: HashMap<String, serde_json::Value>,
     /// Current agent output (for post-agent checks)
     pub agent_output: Option<String>,
+    /// Current Git HEAD branch name (`""` when not in a git repository)
+    pub git_branch: Option<String>,
 }
 
 impl GuardrailContext {
@@ -274,6 +276,17 @@ impl GuardrailContext {
         self
     }
 
+    /// Set current Git HEAD branch (`""` when not in a git repository)
+    pub fn with_git_branch(mut self, branch: impl Into<String>) -> Self {
+        let branch = branch.into();
+        self.state.insert(
+            "git_branch".to_string(),
+            serde_json::Value::String(branch.clone()),
+        );
+        self.git_branch = Some(branch);
+        self
+    }
+
     /// Convert to JSON for condition evaluation
     pub fn to_json(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
@@ -306,9 +319,52 @@ impl GuardrailContext {
         if let Some(output) = &self.agent_output {
             map.insert("agent_output".to_string(), output.clone().into());
         }
+        if let Some(branch) = &self.git_branch {
+            map.insert("git_branch".to_string(), branch.clone().into());
+        }
 
         serde_json::Value::Object(map)
     }
+}
+
+/// Resolve the active Git HEAD branch name for `dir` (walking ancestor `.git`
+/// directories or `.git` gitdir files), returning `""` when `dir` is not inside
+/// a Git repository or when HEAD is detached.
+pub fn resolve_git_branch_in(dir: &std::path::Path) -> String {
+    for ancestor in dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            std::fs::read_to_string(&dot_git).ok().and_then(|raw| {
+                let target = raw.trim().strip_prefix("gitdir:")?.trim();
+                let p = std::path::Path::new(target);
+                Some(if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    ancestor.join(p)
+                })
+            })
+        } else {
+            None
+        };
+
+        if let Some(git_dir) = git_dir {
+            let head_path = git_dir.join("HEAD");
+            if let Ok(head_raw) = std::fs::read_to_string(head_path) {
+                if let Some(branch) = head_raw.trim().strip_prefix("ref: refs/heads/") {
+                    return branch.trim().to_string();
+                }
+            }
+            return String::new();
+        }
+    }
+    String::new()
+}
+
+/// Resolve the active Git HEAD branch name for the current workspace root.
+pub fn resolve_current_git_branch() -> String {
+    resolve_git_branch_in(&crate::tools::workspace_root::current_path())
 }
 
 /// Result of guardrail evaluation

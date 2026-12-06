@@ -174,7 +174,9 @@ impl Tool for NpmInstall {
         })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         // Parse npm output for installed packages
         let installed = parse_npm_install_output(&stdout, &stderr);
@@ -322,7 +324,9 @@ impl Tool for NpmRun {
         })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
         let stdout_meta = crate::tools::truncate_output_meta(
             &stdout,
             32_768,
@@ -599,7 +603,9 @@ impl Tool for PipInstall {
         })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         let installed = parse_pip_install_output(&stdout);
         let stdout_meta = crate::tools::truncate_output_meta(
@@ -702,7 +708,9 @@ impl Tool for PipList {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
         let stderr_meta = crate::tools::truncate_output_meta(
             &stderr,
             8_192,
@@ -830,7 +838,9 @@ impl Tool for PipFreeze {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
         let stderr_meta = crate::tools::truncate_output_meta(
             &stderr,
             8_192,
@@ -1000,7 +1010,9 @@ impl Tool for YarnInstall {
         })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
         let stdout_meta = crate::tools::truncate_output_meta(
             &stdout,
             16_384,

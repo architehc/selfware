@@ -1267,3 +1267,44 @@ async fn test_code_query_include_bodies_marks_unresolved_span_partial_instead_of
         assert_eq!(item["body_partial"], true, "{item}");
     }
 }
+
+#[tokio::test]
+async fn test_code_query_propagates_parser_partial_to_truncated_and_emits_enum_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        root,
+        "src/good.rs",
+        "pub enum StatusKind { Ready, Busy }\npub fn handle_nested<T: AsRef<str>>(s: T) -> usize { s.as_ref().len() }\n",
+    );
+    write_file(
+        root,
+        "src/broken_decl.rs",
+        "pub fn unparsed_target<T: AsRef<str>(s: T) {}\n",
+    );
+    let config = scoped_config(format!("{}/**", root.to_string_lossy()), vec![]);
+    let tool = CodeQuery::with_safety_config(config);
+
+    let out = tool
+        .execute(json!({
+            "query": "StatusKind handle_nested unparsed_target",
+            "scope": root.to_string_lossy()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(out["truncated"], true, "{out}");
+    assert_eq!(out["incomplete_corpus"], true, "{out}");
+    assert_eq!(out["partial_parse_files"], 1, "{out}");
+
+    let results = out["results"].as_array().unwrap();
+    let enum_hit = results
+        .iter()
+        .find(|r| r["name"] == "StatusKind")
+        .expect("StatusKind must be returned");
+    assert_eq!(enum_hit["kind"], "Enum", "{enum_hit}");
+    assert_eq!(enum_hit["signature"], "enum StatusKind", "{enum_hit}");
+    assert!(
+        results.iter().any(|r| r["name"] == "handle_nested"),
+        "nested-generic function must be indexed: {results:?}"
+    );
+}

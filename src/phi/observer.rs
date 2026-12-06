@@ -66,6 +66,14 @@ pub const OPAQUE_MUTATION_TOOLS: &[&str] = &[
     "yarn_install",
     "pip_install",
     "npm_run",
+    "container_run",
+    "container_exec",
+    "compose_up",
+    "process_start",
+    "process_restart",
+    "computer_keyboard",
+    "page_control",
+    "subagent",
 ];
 
 /// Tools that run arbitrary commands, which may or may not be verification and
@@ -358,6 +366,9 @@ pub fn classify(call: &ToolCallRecord<'_>) -> Vec<ObservedEvent> {
         // The command's exit status, not the tool's.
         let outcome = command_outcome(call);
         let may_have_mutated = command_may_mutate(command);
+        let check_id = crate::agent::verification_scope::check_id_for(call.tool, command);
+        let skips_requested_tests =
+            crate::agent::verification_scope::check_id_skips_requested_tests(&check_id);
         match shell_command_verification_kind(command) {
             // Only executed tests discharge a test obligation. `cargo check`,
             // `npx tsc`, `go build` and `sqlfluff lint` all pass
@@ -365,12 +376,15 @@ pub fn classify(call: &ToolCallRecord<'_>) -> Vec<ObservedEvent> {
             // boolean recreated, through shell dispatch, the exact bug that
             // removing cargo_check from TEST_EXECUTION_TOOLS had just fixed.
             // A test runner that executed ZERO tests (mistyped filter, no
-            // test files) exits 0 but tested nothing: recorded as an opaque
-            // run so it discharges no obligation.
+            // test files) or carried a skip/compile-only flag (`go test -c`,
+            // `GOFLAGS=-c`, `PYTEST_ADDOPTS=--ignore=…`, `-o addopts=…`)
+            // exits 0 without testing the requested suite: recorded as an
+            // opaque run so it discharges no obligation.
             Some(VerificationKind::TestExecution)
-                if call.output.is_some_and(
-                    crate::agent::tool_dispatch::helpers::runner_output_proves_no_tests_ran,
-                ) =>
+                if skips_requested_tests
+                    || call.output.is_some_and(
+                        crate::agent::tool_dispatch::helpers::runner_output_proves_no_tests_ran,
+                    ) =>
             {
                 return vec![ObservedEvent::OpaqueRun {
                     command: command.to_string(),

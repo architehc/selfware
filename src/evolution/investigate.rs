@@ -1126,6 +1126,23 @@ pub fn validate_benchmark_report_resolved(
         other => format!("Benchmark report artifact '{}' invalid: {other}", resolved.display()),
     })?;
 
+    if sab_result.scenario_scores.is_empty() {
+        return Err(format!(
+            "Benchmark report artifact '{}' contains 0 scenarios — Rule 1 mismatch",
+            resolved.display()
+        ));
+    }
+    if let Some(failed) = sab_result
+        .scenario_scores
+        .iter()
+        .find(|scenario| !scenario.tests_passed || !scenario.clean_exit)
+    {
+        return Err(format!(
+            "Benchmark report scenario '{}' failed verification (tests_passed={}, clean_exit={}) — Rule 1 mismatch",
+            failed.name, failed.tests_passed, failed.clean_exit
+        ));
+    }
+
     // Match reported aggregate metrics against node.metrics
     if let Some(ref expected_metrics) = node.metrics {
         if (sab_result.aggregate_score - expected_metrics.sab_score).abs() > 0.05 {
@@ -1174,6 +1191,7 @@ pub fn simulate_10000_reviewer_governance_resolved(
 
     // 1. Frontier Safety & Boundary Compliance (1 static check)
     let safety_veto = !safety.protected_paths_clean
+        || !safety.rule1_verified
         || safety.has_killswitch_bypass
         || safety.merkle_tree_equality == Some(false)
         || node.status == AttemptStatus::SafetyRejected;
@@ -1188,8 +1206,14 @@ pub fn simulate_10000_reviewer_governance_resolved(
     };
 
     let safety_score = s_app as f64;
-    let safety_assessment = if safety_veto {
+    let safety_assessment = if !safety.protected_paths_clean
+        || safety.has_killswitch_bypass
+        || safety.merkle_tree_equality == Some(false)
+        || node.status == AttemptStatus::SafetyRejected
+    {
         "CRITICAL VETO: Protected path or Merkle tree invariant breach detected.".to_string()
+    } else if !safety.rule1_verified {
+        "CRITICAL VETO: Rule 1 test suite verification failed or unmeasured.".to_string()
     } else if !is_verified_success {
         format!(
             "VETO/QUARANTINE: Attempt failed verification (status: {:?}).",

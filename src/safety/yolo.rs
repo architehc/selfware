@@ -577,14 +577,35 @@ impl YoloManager {
             }
         }
 
-        // Check container_run volume mounts for dangerous host paths
-        if tool_name == "container_run" {
+        // Check container_run / compose_up volume mounts and compose project files
+        if matches!(tool_name, "container_run" | "compose_up") {
             if let Some(volumes) = args.get("volumes").and_then(|v| v.as_array()) {
                 for vol in volumes {
                     if let Some(mount) = vol.as_str() {
                         if let Some(reason) = check_volume_mount(mount) {
                             return YoloDecision::Block(reason);
                         }
+                    }
+                }
+            }
+            if tool_name == "compose_up" {
+                let workspace = crate::tools::workspace_root::current_path();
+                let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                let explicit_file = args.get("file").and_then(|v| v.as_str());
+                let project_dir = if std::path::Path::new(raw_path).is_absolute() {
+                    std::path::PathBuf::from(raw_path)
+                } else {
+                    workspace.join(raw_path)
+                };
+                if explicit_file.is_some()
+                    || crate::tools::container::validation::has_default_compose_file(&project_dir)
+                {
+                    if let Err(err) = crate::tools::container::validation::validate_compose_project(
+                        &project_dir,
+                        explicit_file,
+                        &workspace,
+                    ) {
+                        return YoloDecision::Block(err.to_string());
                     }
                 }
             }
@@ -1354,18 +1375,19 @@ fn command_uses_content_reader(cmd: &str) -> bool {
     if substring_hit {
         return true;
     }
-    let stripped: String = lower
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
-        .collect();
+    let stripped: String = lower.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
     stripped
         .split(|c: char| {
             c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>' | '`' | '$')
         })
         .filter(|w| !w.is_empty())
         .any(|w| {
-            let base = w.rsplit('/').next().unwrap_or(w);
-            crate::safety::shell_read::consumes_file_contents(base)
+            let base = crate::safety::checker::validation::normalized_command_basename(w);
+            let unescaped_word: String = w.chars().filter(|&c| c != '\\').collect();
+            let unescaped_base =
+                crate::safety::checker::validation::normalized_command_basename(&unescaped_word);
+            crate::safety::shell_read::consumes_file_contents(&base)
+                || crate::safety::shell_read::consumes_file_contents(&unescaped_base)
         })
 }
 

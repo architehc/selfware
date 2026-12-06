@@ -10013,3 +10013,232 @@ async fn failed_file_edit_escalation_centers_window_and_never_orders_file_write_
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn sequential_dispatch_and_refresh_persisted_evidence_sync_phi_ledger_and_compute_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt_dir = dir.path().join("checkpoints");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    let target = dir.path().join("seq_edit.rs");
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("ok")
+        .build()
+        .await;
+    let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    cfg.continuous_work.enabled = true;
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+
+    let mut agent = crate::agent::Agent::new(cfg).await.unwrap();
+    agent.checkpoint_manager = Some(crate::checkpoint::CheckpointManager::new(ckpt_dir).unwrap());
+    let base_ckpt = crate::checkpoint::TaskCheckpoint::new(
+        "s3-1-seq-task".to_string(),
+        "Edit seq_edit.rs sequentially".to_string(),
+    );
+    agent.current_checkpoint = Some(base_ckpt.clone());
+
+    let args = serde_json::json!({
+        "path": target.to_string_lossy(),
+        "content": "pub fn alpha() -> i32 {\n    42\n}\n"
+    })
+    .to_string();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    crate::tools::workspace_root::scope(
+        root,
+        agent.execute_single_tool_in_batch(
+            "file_write".to_string(),
+            args,
+            Some("call_seq_1".into()),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 1. Sequential `persist_checkpoint_after_mutation` saw the obligation created by `observe_tool_call`.
+    let live_outstanding = agent
+        .evidence_ledger
+        .outstanding_lines(crate::phi::ObligationKind::UnconfirmedCoverage);
+    assert!(
+        live_outstanding > 0,
+        "live phi ledger must record obligation"
+    );
+    let persisted_ckpt = agent.current_checkpoint.as_ref().unwrap();
+    assert_eq!(
+        persisted_ckpt.evidence_ledger, agent.evidence_ledger,
+        "sequential checkpoint persist must include post-tool phi evidence_ledger"
+    );
+
+    // 2. `compute_delta` detects an `evidence_ledger`-only mutation.
+    let mut ledger_only_next = base_ckpt.clone();
+    ledger_only_next.version = base_ckpt.version + 1;
+    ledger_only_next.evidence_ledger = agent.evidence_ledger.clone();
+    let delta = ledger_only_next
+        .compute_delta(&base_ckpt)
+        .expect("compute_delta must emit delta when evidence_ledger changes");
+    let mut hydrated = base_ckpt.clone();
+    hydrated.apply_delta(&delta).unwrap();
+    assert_eq!(hydrated.evidence_ledger, agent.evidence_ledger);
+
+    // 3. `refresh_persisted_evidence` stamps both `evidence_ledger` and `memory_entries`.
+    agent.current_checkpoint = Some(base_ckpt);
+    agent.memory.add_raw_entry(
+        "2026-12-05T00:00:00Z".to_string(),
+        "user".to_string(),
+        "remembered entry".to_string(),
+        4,
+    );
+    agent.refresh_persisted_evidence();
+    let refreshed = agent.current_checkpoint.as_ref().unwrap();
+    assert_eq!(refreshed.evidence_ledger, agent.evidence_ledger);
+    assert!(
+        refreshed
+            .memory_entries
+            .iter()
+            .any(|e| e.content.contains("remembered entry")),
+        "refresh_persisted_evidence must sync memory_entries"
+    );
+
+    server.stop().await;
+}
+
+#[test]
+fn s8_4_container_process_input_browser_and_subagent_tools_are_opaque_mutations() {
+    for (tool, args) in [
+        ("container_run", serde_json::json!({"image": "alpine"})),
+        (
+            "container_exec",
+            serde_json::json!({"container": "c1", "command": "sh"}),
+        ),
+        ("compose_up", serde_json::json!({})),
+        (
+            "process_start",
+            serde_json::json!({"command": "node server.js"}),
+        ),
+        ("process_restart", serde_json::json!({"id": "p1"})),
+        (
+            "computer_keyboard",
+            serde_json::json!({"action": "type", "text": "x"}),
+        ),
+        (
+            "page_control",
+            serde_json::json!({"action": "click", "selector": "#ok"}),
+        ),
+        (
+            "subagent",
+            serde_json::json!({"action": "spawn", "task": "Edit file"}),
+        ),
+    ] {
+        assert!(tool_call_is_opaque_mutation(tool, &args), "{tool}");
+        assert!(tool_call_is_mutating(tool, &args), "{tool}");
+    }
+    for ro in ["list", "status", "logs"] {
+        let args = serde_json::json!({"action": ro});
+        assert!(!tool_call_is_opaque_mutation("subagent", &args));
+        assert!(!tool_call_is_mutating("subagent", &args));
+    }
+}
+
+#[tokio::test]
+async fn s3_2_env_skip_flags_and_addopts_do_not_earn_verification_or_proof_credit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let mut agent = Agent::new(test_config("http://127.0.0.1:1".to_string()))
+        .await
+        .unwrap();
+    agent.task_verification_root = Some(dir.path().to_path_buf());
+    agent.mutation_sequence = 1;
+
+    for (cmd, res) in [
+        (
+            "GOFLAGS=-c go test",
+            r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+        ),
+        (
+            "export GOFLAGS=-c && go test ./...",
+            r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+        ),
+        (
+            "PYTEST_ADDOPTS=\"--ignore=e2e -q\" pytest",
+            r#"{"exit_code":0,"stdout":"2 passed in 0.02s","stderr":""}"#,
+        ),
+        (
+            "pytest -o addopts=--ignore=e2e",
+            r#"{"exit_code":0,"stdout":"2 passed in 0.02s","stderr":""}"#,
+        ),
+        (
+            "MAVEN_OPTS=-DskipTests mvn test",
+            r#"{"exit_code":0,"stdout":"BUILD SUCCESS","stderr":""}"#,
+        ),
+    ] {
+        let args_str = serde_json::json!({"command": cmd}).to_string();
+        assert!(
+            !agent.logged_call_proves_in_scope_verification_pass(
+                "shell_exec",
+                &args_str,
+                true,
+                Some(res),
+            ),
+            "`{cmd}` must not earn logged verification pass credit"
+        );
+
+        let mut cp = crate::checkpoint::TaskCheckpoint::new("s3-2-proof".into(), "Fix bug".into());
+        cp.tool_calls.push(crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({"path": "src/lib.rs", "content": "pub fn x() {}\n"})
+                .to_string(),
+            result: Some(r#"{"success":true}"#.to_string()),
+            success: true,
+            duration_ms: Some(5),
+        });
+        cp.tool_calls.push(crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "shell_exec".to_string(),
+            arguments: args_str,
+            result: Some(res.to_string()),
+            success: true,
+            duration_ms: Some(10),
+        });
+        agent.current_checkpoint = Some(cp);
+        agent.mutation_sequence = 1;
+        agent.last_successful_verification_mutation_sequence = 1;
+        assert!(
+            agent.fresh_authoritative_pass().is_none(),
+            "`{cmd}` must not satisfy fresh_authoritative_pass"
+        );
+    }
+
+    // Zero-test run also fails `fresh_authoritative_pass`.
+    let mut cp_zero = crate::checkpoint::TaskCheckpoint::new("s3-2-zero".into(), "Fix bug".into());
+    cp_zero.tool_calls.push(crate::checkpoint::ToolCallLog {
+        timestamp: chrono::Utc::now(),
+        tool_name: "file_write".to_string(),
+        arguments: serde_json::json!({"path": "src/lib.rs", "content": "pub fn x() {}\n"})
+            .to_string(),
+        result: Some(r#"{"success":true}"#.to_string()),
+        success: true,
+        duration_ms: Some(5),
+    });
+    cp_zero.tool_calls.push(crate::checkpoint::ToolCallLog {
+        timestamp: chrono::Utc::now(),
+        tool_name: "shell_exec".to_string(),
+        arguments: serde_json::json!({"command": "cargo test typo_filter"}).to_string(),
+        result: Some(
+            r#"{"exit_code":0,"stdout":"running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored","stderr":""}"#
+                .to_string(),
+        ),
+        success: true,
+        duration_ms: Some(10),
+    });
+    agent.current_checkpoint = Some(cp_zero);
+    agent.mutation_sequence = 1;
+    agent.last_successful_verification_mutation_sequence = 1;
+    assert!(
+        agent.fresh_authoritative_pass().is_none(),
+        "zero-test run must not satisfy fresh_authoritative_pass"
+    );
+}

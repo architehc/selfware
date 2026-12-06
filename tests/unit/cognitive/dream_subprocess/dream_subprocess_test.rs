@@ -662,4 +662,34 @@ async fn test_dream_gathers_all_sessions_parses_session_log_events_and_rejects_u
     assert!(std::fs::read_to_string(&mem_path)
         .unwrap()
         .contains("Stale fact must survive failed dream"));
+
+    // Known SessionLogEvents carrying only `arguments` or `details` are extracted with secret
+    // redaction, while empty `null` / `{}` / `[]` payloads stay ignored (`Ok(None)`).
+    let ev_dir = tempdir().unwrap();
+    let ev_file = ev_dir.path().join("events.jsonl");
+    tokio::fs::write(
+        &ev_file,
+        concat!(
+            "{\"timestamp\":\"2026-07-07T01:00:00Z\",\"event_type\":\"session_start\",\"arguments\":\"{}\",\"details\":null}\n",
+            "{\"timestamp\":\"2026-07-07T01:00:01Z\",\"event_type\":\"tool_call\",\"tool_name\":\"file_write\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\",\\\"token\\\":\\\"sk-secretkey1234567890abcdef\\\"}\"}\n",
+            "{\"timestamp\":\"2026-07-07T01:00:02Z\",\"event_type\":\"context_compression\",\"details\":{\"strategy\":\"micro_compact\",\"after_tokens\":4096}}\n"
+        ),
+    )
+    .await
+    .unwrap();
+
+    let (ev_memories, ev_errs) = gather_phase(&[ev_file], 10).await.unwrap();
+    assert!(ev_errs.is_empty(), "{ev_errs:?}");
+    assert_eq!(ev_memories.len(), 2);
+    assert!(ev_memories[0].content.contains("[tool_call:file_write]"));
+    assert!(ev_memories[0].content.contains("src/lib.rs"));
+    assert!(
+        !ev_memories[0]
+            .content
+            .contains("sk-secretkey1234567890abcdef"),
+        "secrets in session arguments must be redacted: {}",
+        ev_memories[0].content
+    );
+    assert!(ev_memories[1].content.contains("[context_compression]"));
+    assert!(ev_memories[1].content.contains("micro_compact"));
 }

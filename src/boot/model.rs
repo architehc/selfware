@@ -1226,44 +1226,19 @@ pub fn pick_boot_model_for_memory(available_ram_mb: u64) -> &'static BootModelSp
 /// inside a memory-bounded container, and never substituting `total_memory()`
 /// when `available_memory() == 0` (uses `total.saturating_sub(used)` instead).
 fn query_effective_memory_mb(sys: &sysinfo::System) -> (u64, u64, bool) {
-    let host_total = sys.total_memory();
-    let host_used = sys.used_memory();
-    let host_avail = sys.available_memory();
-
-    let mut total_bytes = host_total;
-    let mut avail_bytes = if host_avail > 0 {
-        host_avail
-    } else if host_total > 0 && host_used > 0 {
-        host_total.saturating_sub(host_used)
-    } else {
-        0
-    };
-    let mut measured = host_total > 0 && (host_avail > 0 || host_used > 0);
-
-    if let Some(cg) = sys.cgroup_limits() {
-        // Only apply cgroup ceiling when a real limit smaller than host RAM is active
-        // (unbounded cgroup v1/v2 hierarchies report u64::MAX / >= host_total).
-        if cg.total_memory > 0 && (total_bytes == 0 || cg.total_memory < total_bytes) {
-            total_bytes = cg.total_memory;
-            let cg_avail = if cg.free_memory > 0 {
-                cg.free_memory
-            } else {
-                cg.total_memory.saturating_sub(cg.rss)
-            };
-            avail_bytes = if measured {
-                avail_bytes.min(cg_avail)
-            } else {
-                cg_avail
-            };
-            measured = true;
-        }
-    }
-
-    (
-        avail_bytes / (1024 * 1024),
-        total_bytes / (1024 * 1024),
-        measured,
-    )
+    let (cg_total, cg_free, cg_rss) = sys
+        .cgroup_limits()
+        .map(|cg| (cg.total_memory, cg.free_memory, cg.rss))
+        .unwrap_or((0, 0, 0));
+    let (total_mb, avail_mb, measured) = crate::engine::clamp_memory_to_cgroup(
+        sys.total_memory(),
+        sys.available_memory(),
+        sys.used_memory(),
+        cg_total,
+        cg_free,
+        cg_rss,
+    );
+    (avail_mb, total_mb, measured)
 }
 
 /// Detect available system RAM in MiB via `sysinfo` (honoring Linux cgroup limits;
@@ -2240,13 +2215,38 @@ pub fn native_boot_server_port() -> u16 {
     BACKGROUND_NATIVE_PORT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Return the actual effective context window (`handle.max_context()`) of the
-/// active in-process pure-Rust neural server, if one is running.
+/// Return the actual effective context window of the active boot server
+/// (either in-process pure-Rust `NativeBootServerGuard.ctx_size` or external
+/// `LlamaServerGuard.ctx_size` verified via `/props` `n_ctx`), if one is running.
 pub fn active_native_boot_server_context() -> Option<usize> {
+    if matches!(
+        active_boot_server_kind(),
+        Some(
+            crate::engine::EngineKind::ManagedLlamaUpstream
+                | crate::engine::EngineKind::ManagedLlamaPrism
+        )
+    ) {
+        return background_server_slot()
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+            .or_else(|| {
+                background_native_server_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+            });
+    }
     background_native_server_slot()
         .lock()
         .ok()
         .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+        .or_else(|| {
+            background_server_slot()
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+        })
 }
 
 fn take_native_boot_server() -> Option<NativeBootServerGuard> {
@@ -3666,9 +3666,15 @@ pub(crate) async fn spawn_server_with_args_and_provenance(
             );
         }
         if verify_boot_server_ready(&client, actual_port, Some(alias)).await {
-            let live_ctx = query_llama_server_props_n_ctx(&client, actual_port)
-                .await
-                .unwrap_or(ctx_size);
+            let Some(live_ctx) = query_llama_server_props_n_ctx(&client, actual_port).await else {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "llama-server for `{}` on port {} did not report a positive active `n_ctx` on `/props`",
+                    alias,
+                    actual_port
+                );
+            };
             if live_ctx < ctx_size {
                 if context_explicit {
                     let _ = child.kill();

@@ -507,3 +507,32 @@ fn show_reports_the_edited_description_and_what_it_was_started_as() {
     assert!(shown.contains("  description: fix the parser\n"), "{shown}");
     assert!(!shown.contains("edited"), "{shown}");
 }
+
+#[test]
+fn unreadable_event_log_surfaces_read_error_instead_of_claiming_no_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_path = dir.path().join("events.jsonl");
+    std::fs::create_dir(&bad_path).unwrap();
+    let log = crate::lifecycle::EventLog::at(&bad_path);
+
+    let tasks_out = tasks_command_output(&log, 20, false);
+    assert!(
+        tasks_out.contains("Failed to read lifecycle event log")
+            && !tasks_out.contains("No task transitions recorded"),
+        "{tasks_out}"
+    );
+
+    let show_err = task_show_output(&log, "aaaa-1").unwrap_err();
+    assert!(
+        show_err.contains("Failed to read lifecycle event log")
+            && !show_err.contains("No task matching"),
+        "{show_err}"
+    );
+
+    let agents_out = agents_command_output(&log, &[], &|_| true, 10);
+    assert!(
+        agents_out.contains("Failed to read lifecycle event log")
+            && !agents_out.contains("No agent transitions recorded"),
+        "{agents_out}"
+    );
+}

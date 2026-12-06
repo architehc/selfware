@@ -277,3 +277,34 @@ fn workspace_symbols_definition_and_hover_enforce_relative_denied_paths_and_hard
         );
     }
 }
+
+#[test]
+fn workspace_symbols_propagates_incomplete_index_even_when_matches_are_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/partial.rs"),
+        "pub unsafe trait SafeOps {}\nimpl<T: AsRef<str>> SafeOps for () {}\npub fn\nunparsed_decl() {}\n",
+    )
+    .unwrap();
+
+    let server = SelfwareLspServer::with_root_and_safety_config(
+        root.to_path_buf(),
+        crate::config::SafetyConfig::default(),
+    );
+
+    let hit = server
+        .workspace_symbols(Some(&serde_json::json!({ "query": "SafeOps" })))
+        .expect("workspace_symbols hit");
+    let hit_arr = hit.as_array().expect("non-empty array");
+    assert!(!hit_arr.is_empty());
+    assert_eq!(hit_arr[0]["data"]["truncated"], true, "{hit}");
+    assert_eq!(hit_arr[0]["data"]["incomplete_index"], true, "{hit}");
+
+    let empty = server
+        .workspace_symbols(Some(&serde_json::json!({ "query": "no_such_symbol" })))
+        .expect("workspace_symbols empty");
+    assert_eq!(empty["truncated"], true, "{empty}");
+    assert_eq!(empty["incomplete_index"], true, "{empty}");
+}

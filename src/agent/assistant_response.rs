@@ -277,6 +277,7 @@ impl Agent {
                     .unwrap_or_else(|| (effective_budget / 32).clamp(256, 4_096))
                     .min(effective_budget / 10)
             };
+        let soft_compact_target = effective_budget.saturating_sub(turn_growth_reserve);
         let fits_without_compaction = crate::token_count::estimate_messages_tokens(&self.messages)
             .saturating_add(turn_growth_reserve)
             <= effective_budget
@@ -288,19 +289,12 @@ impl Agent {
         {
             info!("Context compression triggered");
             // Stage 1 — no model call, any message count: shrink old large
-            // tool results IN PLACE (oldest first, recent reads intact). The
-            // val082 windows were full because of a few huge reads, so the
-            // message-count summary below could not act (c24: "too few
-            // messages" on 10 of 12 compactions).
-            // Soft pass: the results of the last step are not touched
-            // before the model has seen them (val083: 9 of 107 file_read
-            // results in long_review, 10 of 11 in c24, reached the model
-            // already stubbed or cut). Gated to >= 64k tokens and only when
-            // `messages + turn_growth_reserve > max_context_tokens` so history
-            // that already fits in the configured window is never soft-stubbed.
+            // tool results IN PLACE (oldest first, recent reads intact) just
+            // enough to fit `effective_budget - turn_growth_reserve` rather
+            // than cutting down to the 75% `compression_threshold`.
             self.compact_tool_results_logged(
-                compression_threshold,
-                "history over the compression threshold",
+                soft_compact_target,
+                "history plus turn reserve over the context budget",
                 true,
             );
         }
@@ -357,14 +351,15 @@ impl Agent {
                             let summary_tokens = self.compressor.estimate_tokens(&compressed);
                             // Combined with result compaction: the kept
                             // tail's seen results may still be stubbed to
-                            // reach the threshold (never an unseen one).
+                            // fit `soft_compact_target` (`effective_budget - turn_growth_reserve`),
+                            // never an unseen one and never soft-stubbing down to 75%.
                             let mut combined = false;
-                            if summary_tokens > compression_threshold {
+                            if summary_tokens > soft_compact_target {
                                 let compressor = &self.compressor;
                                 combined =
                                     super::result_compaction::compact_tool_results_to_budget_opts(
                                         &mut compressed,
-                                        compression_threshold,
+                                        soft_compact_target,
                                         super::result_compaction::RECENT_RESULTS_KEPT_INTACT,
                                         super::result_compaction::stub_token_budget(
                                             self.max_context_tokens,
@@ -376,10 +371,12 @@ impl Agent {
                                     .is_some();
                             }
                             let after_tokens = self.compressor.estimate_tokens(&compressed);
-                            if after_tokens <= compression_threshold
+                            let accept_target = compression_threshold.max(soft_compact_target);
+                            if after_tokens <= accept_target
                                 && after_tokens < before_compression_tokens
                             {
                                 self.messages = compressed;
+                                self.compressor.note_budget_eviction();
                                 self.compressor.note_summary_accepted();
                                 self.log_context_compression_event(
                                     super::session_log::ContextCompressionLogDetails {
@@ -389,7 +386,7 @@ impl Agent {
                                         after_messages: self.messages.len(),
                                         before_tokens: before_compression_tokens,
                                         after_tokens,
-                                        threshold: compression_threshold,
+                                        threshold: soft_compact_target,
                                         error: combined
                                             .then_some("combined with result compaction"),
                                     },
@@ -398,9 +395,9 @@ impl Agent {
                             } else {
                                 self.compressor.note_summary_rejected(summarizable);
                                 Some(format!(
-                                    "summary would leave the history above the threshold \
+                                    "summary would leave the history above the budget target \
                                      (~{before_compression_tokens} -> ~{after_tokens} tokens, \
-                                     threshold {compression_threshold}); original kept"
+                                     target {accept_target}); original kept"
                                 ))
                             }
                         }

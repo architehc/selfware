@@ -281,10 +281,31 @@ async fn subagent_cooperative_abort_and_timeout_under_500ms_without_sigterm() {
             timeout_elapsed < Duration::from_millis(500),
             "timed-out subagent took {timeout_elapsed:?} after Started, expected < 500ms"
         );
-        assert!(
-            matches!(outcome.status, RunStatus::Failed | RunStatus::Aborted),
-            "expected Failed or Aborted on timeout, got {:?}",
+        assert_eq!(
+            outcome.status,
+            RunStatus::Failed,
+            "timed-out subagent must settle as Failed (not Aborted), got {:?}",
             outcome.status
+        );
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("subagent timed out")),
+            "expected timeout error on outcome, got: {:?}",
+            outcome.error
+        );
+        let mut saw_timeout_error_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let selfware::agent::tui_events::AgentEvent::Error { message } = ev {
+                if message.contains("subagent timed out") {
+                    saw_timeout_error_event = true;
+                }
+            }
+        }
+        assert!(
+            saw_timeout_error_event,
+            "timed-out subagent must emit AgentEvent::Error carrying the timeout reason"
         );
     })
     .await;

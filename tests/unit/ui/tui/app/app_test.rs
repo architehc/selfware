@@ -616,7 +616,30 @@ fn escape_confirmation_state_never_locks_out_typing_paste_or_enter() {
     let count = app.on_paste("retry task");
     assert_eq!(count, 10);
     assert_eq!(app.state, AppState::Chatting);
+    assert!(!app.should_quit);
     assert_eq!(app.on_enter().as_deref(), Some("retry task"));
+    assert!(!app.should_quit);
+}
+
+#[test]
+fn escape_confirmation_enter_quits_while_second_escape_cancels() {
+    let mut app = App::new("qwen3.8-27b");
+    assert!(!app.should_quit);
+
+    // Esc on empty chat arms Confirming; second Esc cancels without quitting.
+    app.on_escape();
+    assert!(matches!(app.state, AppState::Confirming(_)));
+    app.on_escape();
+    assert_eq!(app.state, AppState::Chatting);
+    assert_eq!(app.status, "Cancelled");
+    assert!(!app.should_quit);
+
+    // Esc -> Enter confirms exit (`should_quit = true`) and returns None.
+    app.on_escape();
+    assert!(matches!(app.state, AppState::Confirming(_)));
+    assert_eq!(app.on_enter(), None);
+    assert!(app.should_quit);
+    assert_eq!(app.state, AppState::Chatting);
 }
 
 #[test]

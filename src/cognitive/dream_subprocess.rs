@@ -555,8 +555,34 @@ async fn orient_phase_detailed(
 }
 
 fn normalize_event_snippet(raw: &str, max_chars: usize) -> String {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = crate::safety::redact::redact_secrets(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.chars().take(max_chars).collect()
+}
+
+fn extract_nonempty_event_field(
+    value: Option<&serde_json::Value>,
+    max_chars: usize,
+) -> Option<String> {
+    let v = value?;
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::Object(map) if map.is_empty() => None,
+        serde_json::Value::Array(arr) if arr.is_empty() => None,
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" || trimmed == "[]" {
+                return None;
+            }
+            let snippet = normalize_event_snippet(trimmed, max_chars);
+            (!snippet.is_empty()).then_some(snippet)
+        }
+        other => {
+            let rendered = other.to_string();
+            let snippet = normalize_event_snippet(&rendered, max_chars);
+            (!snippet.is_empty()).then_some(snippet)
+        }
+    }
 }
 
 fn extract_json_date(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -621,26 +647,47 @@ fn parse_session_json_object(
             .and_then(|v| v.as_str())
             .map(|s| normalize_event_snippet(s, 200))
             .filter(|s| !s.is_empty());
+        let arguments = extract_nonempty_event_field(obj.get("arguments"), 200);
         let result = obj
             .get("result")
             .and_then(|v| v.as_str())
             .map(|s| normalize_event_snippet(s, 200))
             .filter(|s| !s.is_empty());
+        let details = extract_nonempty_event_field(obj.get("details"), 200);
         let tool = obj
             .get("tool_name")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let summary = match (input, result, tool) {
-            (Some(inp), Some(res), Some(t)) => format!("[{event_type}:{t}] {inp} -> {res}"),
-            (Some(inp), Some(res), None) => format!("[{event_type}] {inp} -> {res}"),
-            (Some(inp), None, Some(t)) => format!("[{event_type}:{t}] {inp}"),
-            (Some(inp), None, None) => format!("[{event_type}] {inp}"),
-            (None, Some(res), Some(t)) => format!("[{event_type}:{t}] {res}"),
-            (None, Some(res), None) => format!("[{event_type}] {res}"),
-            (None, None, _) => return Ok(None),
+        if input.is_none() && arguments.is_none() && result.is_none() && details.is_none() {
+            return Ok(None);
+        }
+
+        let header = match tool {
+            Some(t) => format!("[{event_type}:{t}]"),
+            None => format!("[{event_type}]"),
         };
+        let req_part = match (input, arguments) {
+            (Some(inp), Some(args)) => Some(format!("{inp} (args: {args})")),
+            (Some(inp), None) => Some(inp),
+            (None, Some(args)) => Some(format!("args: {args}")),
+            (None, None) => None,
+        };
+        let mut body = match (req_part, result) {
+            (Some(req), Some(res)) => format!("{req} -> {res}"),
+            (Some(req), None) => req,
+            (None, Some(res)) => res,
+            (None, None) => String::new(),
+        };
+        if let Some(det) = details {
+            if body.is_empty() {
+                body = det;
+            } else {
+                body.push_str(&format!(" (details: {det})"));
+            }
+        }
+        let summary = format!("{header} {body}");
         let date = extract_json_date(obj);
         let formatted_raw = if let Some(ref d) = date {
             format!("- [{d}] {summary}")

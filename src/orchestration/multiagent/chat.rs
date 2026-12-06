@@ -48,8 +48,8 @@ impl Drop for AgentCleanupGuard {
     }
 }
 
-/// RAII reservation guard ensuring `BudgetGuard` reservations are always settled
-/// even if the agent task is cancelled, aborted, or panics.
+/// RAII reservation guard ensuring `BudgetGuard` reservations are always released
+/// if the agent task is cancelled, aborted, or panics before settling.
 pub(super) struct ReservationGuard {
     budget: BudgetGuard,
     reserved: usize,
@@ -74,7 +74,7 @@ impl ReservationGuard {
 impl Drop for ReservationGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.budget.settle(self.reserved, None, 0);
+            self.budget.cancel_reservation(self.reserved);
         }
     }
 }
@@ -462,8 +462,8 @@ impl MultiAgentChat {
         // Budget gate (P0-3): check before doing any paid work. A skip is
         // recorded honestly but is NOT an error — it must not trip FailFast
         // and cancel sibling agents that are legitimately in flight.
-        let reservation = match budget.try_reserve(prompt_tokens) {
-            Ok(res) => ReservationGuard::new(budget.clone(), res),
+        let mut reservation = match budget.try_reserve(prompt_tokens) {
+            Ok(res) => Some(ReservationGuard::new(budget.clone(), res)),
             Err(reason) => {
                 let mut agents = agents.write().await;
                 if let Some(agent) = agents.get_mut(agent_id) {
@@ -517,6 +517,8 @@ impl MultiAgentChat {
         // If a proxy/tunnel cut the non-streaming call (e.g. ngrok ERR_NGROK_3004
         // after 300s of silent reasoning), retry once via streamed `side_chat`
         // so SSE chunks keep the tunnel alive without truncating configured max_tokens.
+        // Settle the abandoned first attempt as unmetered and require a fresh
+        // budget reservation before launching the retry.
         if let Ok(Err(ref e)) = result {
             let is_gateway_timeout = e.chain().any(|cause| {
                 matches!(
@@ -525,20 +527,34 @@ impl MultiAgentChat {
                 )
             });
             if is_gateway_timeout {
+                if let Some(res_guard) = reservation.take() {
+                    res_guard.settle(None, 0);
+                }
                 let remaining = timeout.saturating_sub(start.elapsed());
                 if !remaining.is_zero() {
-                    tracing::warn!(
-                        "multi-chat: agent {} hit gateway timeout ({}); retrying via streamed side_chat",
-                        agent_id,
-                        e
-                    );
-                    let spec = crate::api::SideCall::new("multi_chat_gateway_recovery")
-                        .thinking(ThinkingMode::Enabled)
-                        .max_tokens(client.config().max_tokens)
-                        .time_cap_secs(remaining.as_secs().max(1))
-                        .single_attempt();
-                    result =
-                        tokio::time::timeout(remaining, client.side_chat(messages, spec)).await;
+                    match budget.try_reserve(prompt_tokens) {
+                        Ok(retry_res) => {
+                            reservation = Some(ReservationGuard::new(budget.clone(), retry_res));
+                            tracing::warn!(
+                                "multi-chat: agent {} hit gateway timeout ({}); retrying via streamed side_chat",
+                                agent_id,
+                                e
+                            );
+                            let spec = crate::api::SideCall::new("multi_chat_gateway_recovery")
+                                .thinking(ThinkingMode::Enabled)
+                                .max_tokens(client.config().max_tokens)
+                                .time_cap_secs(remaining.as_secs().max(1))
+                                .single_attempt();
+                            result =
+                                tokio::time::timeout(remaining, client.side_chat(messages, spec))
+                                    .await;
+                        }
+                        Err(budget_reason) => {
+                            let gateway_err =
+                                format!("{e}; gateway-timeout retry skipped: {budget_reason}");
+                            result = Ok(Err(anyhow::anyhow!(gateway_err)));
+                        }
+                    }
                 }
             }
         }
@@ -572,7 +588,9 @@ impl MultiAgentChat {
                 } else {
                     prompt_tokens + crate::token_count::estimate_content_tokens(&content)
                 };
-                reservation.settle(Some(&response.usage), fallback_tokens);
+                if let Some(res_guard) = reservation.take() {
+                    res_guard.settle(Some(&response.usage), fallback_tokens);
+                }
 
                 AgentResult {
                     agent_id,
@@ -586,7 +604,9 @@ impl MultiAgentChat {
                 }
             }
             Ok(Err(e)) => {
-                reservation.settle(None, 0);
+                if let Some(res_guard) = reservation.take() {
+                    res_guard.settle(None, 0);
+                }
                 settled.store(true, Ordering::Release);
                 if let Some(ref tx) = event_tx {
                     let _ = tx.try_send(MultiAgentEvent::AgentFailed {
@@ -606,7 +626,9 @@ impl MultiAgentChat {
                 }
             }
             Err(_) => {
-                reservation.settle(None, 0);
+                if let Some(res_guard) = reservation.take() {
+                    res_guard.settle(None, 0);
+                }
                 settled.store(true, Ordering::Release);
                 let error = "Request timed out".to_string();
                 if let Some(ref tx) = event_tx {
@@ -762,8 +784,13 @@ pub(super) struct BudgetTracker {
     pub(super) actual_cost: f64,
     /// Pessimistic reservations held by in-flight calls.
     pub(super) reserved_tokens: usize,
-    /// Set when `--max-cost-usd` is active and a completed call returns no
-    /// provider cost, preventing subsequent waves from bypassing the cost cap.
+    /// Set when `--max-budget-tokens` is active and a dispatched call fails,
+    /// times out, or is abandoned without usage, preventing subsequent waves
+    /// from bypassing the token cap.
+    pub(super) unmetered_tokens: bool,
+    /// Set when `--max-cost-usd` is active and a dispatched call fails, times
+    /// out, or returns no provider cost, preventing subsequent waves from
+    /// bypassing the cost cap.
     pub(super) unmetered_cost: bool,
 }
 
@@ -791,6 +818,12 @@ impl BudgetGuard {
         let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
         let call_estimate = self.estimate + prompt_tokens;
         if let Some(max) = self.limits.max_budget_tokens {
+            if tracker.unmetered_tokens {
+                return Err(format!(
+                    "skipped to stay within --max-budget-tokens={max}: \
+                     prior call failed, timed out, or did not report token usage"
+                ));
+            }
             let committed = tracker.actual_tokens + tracker.reserved_tokens;
             if committed + call_estimate > max {
                 return Err(format!(
@@ -818,8 +851,17 @@ impl BudgetGuard {
         Ok(call_estimate)
     }
 
-    /// Settle a finished (or abandoned) call: release its reservation and
-    /// record actual provider-reported usage, when available.
+    /// Release a reservation when a task is cancelled or panics without
+    /// receiving a post-dispatch outcome.
+    fn cancel_reservation(&self, reserved: usize) {
+        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.reserved_tokens = tracker.reserved_tokens.saturating_sub(reserved);
+    }
+
+    /// Settle a finished (or failed/timed-out/abandoned post-dispatch) call:
+    /// release its reservation and record actual provider-reported usage when
+    /// available, or latch `unmetered_tokens` / `unmetered_cost` when usage is
+    /// missing (`None`).
     fn settle(&self, reserved: usize, usage: Option<&Usage>, fallback_tokens: usize) {
         let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
         tracker.reserved_tokens = tracker.reserved_tokens.saturating_sub(reserved);
@@ -832,6 +874,13 @@ impl BudgetGuard {
             if let Some(cost) = usage.cost {
                 tracker.actual_cost += cost;
             } else if self.limits.max_cost_usd.is_some() {
+                tracker.unmetered_cost = true;
+            }
+        } else {
+            if self.limits.max_budget_tokens.is_some() {
+                tracker.unmetered_tokens = true;
+            }
+            if self.limits.max_cost_usd.is_some() {
                 tracker.unmetered_cost = true;
             }
         }

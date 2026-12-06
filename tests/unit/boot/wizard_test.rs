@@ -1,5 +1,6 @@
 use super::{
-    emit_config, interview, verify_loop, DetectedModel, DoctorOutcome, ScriptedIo, WizardPlan,
+    emit_config, interview, interview_with_readiness, verify_loop, DetectedModel, DoctorOutcome,
+    ScriptedIo, WizardPlan,
 };
 use crate::boot::cards::find_card;
 
@@ -189,6 +190,35 @@ fn nothing_branch_accept_recommends_openrouter_free() {
     assert_eq!(plan.api_key.as_deref(), Some("sk-free"));
     // The recommendation was explained, not silently picked.
     assert!(io.said.iter().any(|l| l.contains("openrouter.ai")));
+}
+
+#[test]
+fn nothing_branch_withholds_local_bundled_and_labels_unmeasured_when_readiness_fails() {
+    let unready = crate::boot::model::evaluate_model_resource_readiness_with_measurement(
+        crate::boot::model::shipped_boot_model_spec(),
+        32_768,
+        false,
+        0,
+        false,
+        0,
+        false,
+    );
+    assert!(!unready.is_ready());
+
+    let mut io = ScriptedIo::new(["3", "l"]);
+    let res = interview_with_readiness(&mut io, &no_detect(), Some(unready)).unwrap();
+    assert!(
+        res.is_none(),
+        "`[l]` must not select `local-bundled` when readiness failed: {:?}",
+        res.as_ref().map(|p| p.card.name)
+    );
+    let joined = io.said.join("\n");
+    assert!(joined.contains("unmeasured"), "{joined}");
+    assert!(
+        !joined.contains("recommended zero-key local card"),
+        "{joined}"
+    );
+    assert!(!joined.contains("[l] Zero-key local"), "{joined}");
 }
 
 // ── Emit ────────────────────────────────────────────────────────────────────

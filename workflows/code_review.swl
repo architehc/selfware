@@ -37,7 +37,7 @@ agents:
       Overall assessment
       
       ## Detailed Findings
-      ### [SEVERITY] File:Line - Issue
+      ### [CRITICAL|HIGH|MEDIUM|LOW] File:Line - Issue
       Description
       Suggested fix:
       ```code
@@ -52,6 +52,7 @@ agents:
       - [ ] Address high severity issues (if any)
       - [ ] Consider medium/low suggestions
       ```
+      Use the exact severity tags `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, or `[LOW]` (never emit the literal `[CRITICAL]` tag when reporting zero critical findings; if clean, write `✅ No critical issues identified`).
     tools:
       - file_read
       - git_diff
@@ -288,7 +289,7 @@ guardrails:
         if args.workflow_name == "full_review" {
           let small_measured_diff = args.diff_stats.lines_added <= 50;
           let verified_tests = args.state.tests_verified == true ||
-            (args.state.test_review.contains("TEST_REVIEW_VERDICT: PASS") &&
+            (args.state.test_review.matches("(?m)^\\s*TEST_REVIEW_VERDICT:\\s*PASS\\s*$") &&
              !args.state.test_review.contains("TEST_REVIEW_VERDICT: FAIL"));
           small_measured_diff || verified_tests
         } else {

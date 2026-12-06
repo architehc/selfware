@@ -215,8 +215,9 @@ pub struct ScoutedEndpoint {
     pub endpoint: String,
     /// Verified model ID served by this endpoint.
     pub model: String,
-    /// Context window reported by `/v1/models` or inferred from model profile.
-    pub context_length: usize,
+    /// Context window reported by `/v1/models` (or `/props` `n_ctx`), an explicit
+    /// `context_hint`, or a matched model profile; `None` when unknown.
+    pub context_length: Option<usize>,
     /// Round-trip latency of the `/v1/models` probe in milliseconds.
     pub latency_ms: u64,
     /// Optional `[models.<name>]` profile key from `selfware.toml` that matched this endpoint.
@@ -253,13 +254,17 @@ impl EndpointScoutReport {
                 } else {
                     "via deterministic endpoint probe"
                 };
+                let ctx_str = chosen
+                    .context_length
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
                 format!(
                     "🦊 Endpoint failover ({via}): switched from `{}` → `{}` ({} · model `{}` · ctx {} · {}ms)",
                     crate::config::redact_endpoint(&self.failed_endpoint),
                     crate::config::redact_endpoint(&chosen.endpoint),
                     chosen.provider,
                     chosen.model,
-                    chosen.context_length,
+                    ctx_str,
                     chosen.latency_ms
                 )
             }
@@ -619,23 +624,85 @@ pub async fn probe_openai_endpoint(
     };
 
     let model_id = chosen_entry.get("id")?.as_str()?.to_string();
-    let reported_ctx = chosen_entry
+    let mut reported_ctx = chosen_entry
         .get("max_model_len")
         .and_then(|v| v.as_u64())
         .or_else(|| chosen_entry.get("context_length").and_then(|v| v.as_u64()))
         .or_else(|| {
             chosen_entry
                 .get("meta")
-                .and_then(|m| m.get("n_ctx").or_else(|| m.get("n_ctx_train")))
+                .and_then(|m| m.get("n_ctx"))
                 .and_then(|v| v.as_u64())
         })
         .filter(|&n| n > 0)
         .map(|n| n as usize);
 
+    let is_loopback = classify_endpoint_privacy_tier(endpoint) == PrivacyTier::SovereignLoopback;
+    if is_loopback {
+        let entry_has_llama_proof = crate::boot::model::has_llama_model_entry_proof(chosen_entry);
+        let entry_has_owner = chosen_entry
+            .get("owned_by")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let port = expected_url.port_or_known_default().unwrap_or(80);
+        let is_boot_port = is_boot_server_endpoint(endpoint);
+
+        let mut health_verified = false;
+        let mut health_has_llama_slots = false;
+        if is_boot_port || (!entry_has_llama_proof && !entry_has_owner && reported_ctx.is_none()) {
+            let mut health_url = expected_url.clone();
+            health_url.set_query(None);
+            health_url.set_fragment(None);
+            health_url.set_path("/health");
+            if let Ok(h_resp) = client
+                .get(health_url.as_str())
+                .timeout(timeout.min(Duration::from_millis(250)))
+                .send()
+                .await
+            {
+                if h_resp.status().is_success() {
+                    if let Ok(h_body) = h_resp.text().await {
+                        if crate::boot::model::is_stub_health_json(&h_body) {
+                            return None;
+                        }
+                        if crate::boot::model::is_llama_health_json(&h_body) {
+                            if let Ok(h_json) = serde_json::from_str::<serde_json::Value>(&h_body) {
+                                if crate::boot::model::has_llama_health_proof(&h_json) {
+                                    health_verified = true;
+                                    health_has_llama_slots =
+                                        h_json.get("slots_idle").and_then(|n| n.as_u64()).is_some()
+                                            || h_json
+                                                .get("slots_processing")
+                                                .and_then(|n| n.as_u64())
+                                                .is_some();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_boot_port {
+            if !entry_has_llama_proof && !health_verified {
+                return None;
+            }
+        } else if !entry_has_llama_proof
+            && !entry_has_owner
+            && reported_ctx.is_none()
+            && !health_verified
+        {
+            return None;
+        }
+
+        if reported_ctx.is_none() && (entry_has_llama_proof || health_has_llama_slots) {
+            reported_ctx = crate::boot::model::query_llama_server_props_n_ctx(&client, port).await;
+        }
+    }
+
     let context_length = reported_ctx
         .or(context_hint)
-        .or_else(|| crate::config::match_profile(&model_id).and_then(|p| p.context_length))
-        .unwrap_or(crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH);
+        .or_else(|| crate::config::match_profile(&model_id).and_then(|p| p.context_length));
 
     Some(ScoutedEndpoint {
         provider: provider.to_string(),
@@ -664,6 +731,10 @@ pub fn build_functiongemma_scout_prompt(
             PrivacyTier::ExternalCloud => "external_cloud",
         };
         let exact_match = c.model.eq_ignore_ascii_case(preferred_model);
+        let ctx_display = c
+            .context_length
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
         listing.push_str(&format!(
             "[{}] provider={} | locality={} | model={} | preferred_match={} | context_length={} | latency_ms={} | endpoint={}\n",
             idx,
@@ -671,7 +742,7 @@ pub fn build_functiongemma_scout_prompt(
             locality,
             c.model,
             if exact_match { "yes" } else { "no" },
-            c.context_length,
+            ctx_display,
             c.latency_ms,
             crate::config::redact_endpoint(&c.endpoint),
         ));
@@ -855,7 +926,7 @@ fn candidate_rank_key(
         exact_model_match as u8,
         has_profile as u8,
         locality_rank,
-        c.context_length,
+        c.context_length.unwrap_or(0),
         std::cmp::Reverse(c.latency_ms),
     )
 }
@@ -1510,7 +1581,7 @@ mod tests {
                 provider: "Bundled FunctionGemma 270M".to_string(),
                 endpoint: "http://127.0.0.1:8787/v1".to_string(),
                 model: "boot-assistant".to_string(),
-                context_length: 32768,
+                context_length: Some(32768),
                 latency_ms: 2,
                 profile_name: None,
             },
@@ -1518,7 +1589,7 @@ mod tests {
                 provider: "External Catalog".to_string(),
                 endpoint: "https://router.huggingface.co/v1".to_string(),
                 model: "some-random-catalog-model".to_string(),
-                context_length: 1_000_000,
+                context_length: Some(1_000_000),
                 latency_ms: 80,
                 profile_name: None,
             },
@@ -1526,7 +1597,7 @@ mod tests {
                 provider: "Local Ollama".to_string(),
                 endpoint: "http://localhost:11434/v1".to_string(),
                 model: "qwen3:8b".to_string(),
-                context_length: 32768,
+                context_length: Some(32768),
                 latency_ms: 8,
                 profile_name: None,
             },
@@ -1652,7 +1723,7 @@ mod tests {
             .expect("should select live backup endpoint");
         assert_eq!(chosen.endpoint, fallback_endpoint);
         assert_eq!(chosen.model, "qwen3.8-27b");
-        assert_eq!(chosen.context_length, 524288);
+        assert_eq!(chosen.context_length, Some(524288));
         assert_eq!(chosen.profile_name.as_deref(), Some("backup"));
         assert!(report
             .summary_line()
@@ -1828,7 +1899,7 @@ mod tests {
             provider: "LAN".into(),
             endpoint: "http://127.0.0.1:8000/v1".into(),
             model: "qwen3.5-27b".into(),
-            context_length: 65536,
+            context_length: Some(65536),
             latency_ms: 5,
             profile_name: None,
         }];
@@ -1910,7 +1981,7 @@ mod tests {
             provider: "Local Ollama".to_string(),
             endpoint: "http://127.0.0.1:11434/v1".to_string(),
             model: "qwen3.8-27b".to_string(),
-            context_length: 65_536,
+            context_length: Some(65_536),
             latency_ms: 6,
             profile_name: None,
         };
@@ -1918,7 +1989,7 @@ mod tests {
             provider: "LAN vLLM".to_string(),
             endpoint: "http://192.168.10.20:8000/v1".to_string(),
             model: "deepseek-coder-33b".to_string(),
-            context_length: 131_072,
+            context_length: Some(131_072),
             latency_ms: 12,
             profile_name: None,
         };
@@ -1926,7 +1997,7 @@ mod tests {
             provider: "Bundled FunctionGemma 270M".to_string(),
             endpoint: "http://127.0.0.1:8787/v1".to_string(),
             model: "boot-assistant".to_string(),
-            context_length: 32_768,
+            context_length: Some(32_768),
             latency_ms: 2,
             profile_name: None,
         };
@@ -1934,7 +2005,7 @@ mod tests {
             provider: "External Cloud".to_string(),
             endpoint: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o".to_string(),
-            context_length: 128_000,
+            context_length: Some(128_000),
             latency_ms: 120,
             profile_name: None,
         };
@@ -1942,7 +2013,7 @@ mod tests {
             provider: "HuggingFace Router".to_string(),
             endpoint: "https://router.huggingface.co/v1".to_string(),
             model: "Qwen/Qwen3-32B".to_string(),
-            context_length: 131_072,
+            context_length: Some(131_072),
             latency_ms: 95,
             profile_name: None,
         };
@@ -2291,7 +2362,7 @@ mod tests {
             provider: "Local".to_string(),
             endpoint: "http://127.0.0.1:11434/v1".to_string(),
             model: "qwen3:8b".to_string(),
-            context_length: 32_768,
+            context_length: Some(32_768),
             latency_ms: 5,
             profile_name: None,
         }];
@@ -2371,5 +2442,98 @@ mod tests {
             .await;
             assert_eq!(res.is_some(), expect_some, "{desc}: got {res:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_probe_openai_endpoint_rejects_id_only_local_rows_and_withholds_n_ctx_train_or_32k_fallback(
+    ) {
+        // 1. Bare id-only local `/v1/models` row with 404 `/health` is rejected.
+        let id_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id_only_addr = id_only_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = id_only_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"mystery-local-model"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        assert!(
+            probe_openai_endpoint(
+                &format!("http://{id_only_addr}/v1"),
+                "Local",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_none(),
+            "id-only local row without engine owner/meta or health proof must be rejected"
+        );
+
+        // 2. Local row with engine owner (`owned_by: "llamacpp"`) and only `n_ctx_train` (no `/props` `n_ctx`
+        //    and unprofiled model id) is accepted for reachability, but `context_length` stays `None`
+        //    (never substituting `n_ctx_train` or `32768`), and prompt prints `context_length=unknown`.
+        let train_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let train_only_addr = train_only_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = train_only_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"unprofiled-custom-gguf","owned_by":"llamacpp","meta":{"n_ctx_train":262144}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let scouted = probe_openai_endpoint(
+            &format!("http://{train_only_addr}/v1"),
+            "Local Llama",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("engine-owned row should be accepted");
+        assert_eq!(scouted.context_length, None);
+        let prompt = build_functiongemma_scout_prompt(
+            "http://127.0.0.1:9/v1",
+            "unprofiled-custom-gguf",
+            &[scouted],
+        );
+        let user_text = prompt["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(user_text.contains("context_length=unknown"), "{user_text}");
+        assert!(!user_text.contains("262144"), "{user_text}");
+        assert!(!user_text.contains("32768"), "{user_text}");
     }
 }

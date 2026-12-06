@@ -162,18 +162,36 @@ async fn probe_generic(port: u16) -> Option<DiscoveredEndpoint> {
     let first = models.first()?;
     let model = first.get("id")?.as_str()?.to_string();
 
-    let context_length = first
+    if crate::boot::model::BOOT_PORT_RANGE.contains(&port)
+        && !crate::boot::model::has_llama_model_entry_proof(first)
+        && !crate::boot::model::is_boot_server_healthy_for_model(port, Some(&model)).await
+    {
+        return None;
+    }
+
+    let reported_ctx = first
         .get("max_model_len")
         .and_then(|v| v.as_u64())
         .or_else(|| first.get("context_length").and_then(|v| v.as_u64()))
         .or_else(|| {
             first
                 .get("meta")
-                .and_then(|m| m.get("n_ctx").or_else(|| m.get("n_ctx_train")))
+                .and_then(|m| m.get("n_ctx"))
                 .and_then(|v| v.as_u64())
         })
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| infer_context_length(&model)) as usize;
+        .filter(|&n| n > 0);
+    let has_owner = first
+        .get("owned_by")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !crate::boot::model::has_llama_model_entry_proof(first)
+        && !has_owner
+        && reported_ctx.is_none()
+    {
+        return None;
+    }
+
+    let context_length = reported_ctx.unwrap_or_else(|| infer_context_length(&model)) as usize;
 
     let multimodal = is_multimodal(&model, first);
 
@@ -338,7 +356,8 @@ async fn ollama_pull(model: &str) -> Result<bool> {
         println!("  {} Model {} ready.", "✓".green(), model.bright_white());
         Ok(true)
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
         anyhow::bail!("ollama pull failed: {}", stderr)
     }
 }

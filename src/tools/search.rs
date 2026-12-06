@@ -5,7 +5,6 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(test)]
 use std::path::Path;
 use tracing::instrument;
 use walkdir::WalkDir;
@@ -21,6 +20,22 @@ use crate::tools::grep_search::MAX_PATTERN_LENGTH;
 /// directories found beneath them.
 fn retain_search_entry(entry: &walkdir::DirEntry) -> bool {
     crate::evolve::graph::retain_repository_entry(entry)
+}
+
+fn has_relative_noise_component(root: &Path, candidate: &Path, dirs: &[&str]) -> bool {
+    let Ok(rel) = candidate.strip_prefix(root) else {
+        return false;
+    };
+    rel.parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .any(|comp| {
+            matches!(
+                comp,
+                std::path::Component::Normal(name)
+                    if name.to_str().is_some_and(|s| dirs.contains(&s))
+            )
+        })
 }
 
 /// Re-export the canonical `grep_search` tool from `tools::grep_search` so
@@ -218,11 +233,12 @@ impl Tool for GlobFind {
                     continue;
                 }
 
-                // Skip common directories
-                if path_str.contains("/.git/")
-                    || path_str.contains("/target/")
-                    || path_str.contains("/node_modules/")
-                {
+                // Skip common directories relative to `base_path`
+                if has_relative_noise_component(
+                    Path::new(base_path),
+                    path,
+                    &[".git", "target", "node_modules", "build", "dist"],
+                ) {
                     continue;
                 }
 
@@ -397,8 +413,12 @@ impl Tool for SymbolSearch {
                     continue;
                 }
 
-                // Skip target directory
-                if path_str.contains("/target/") {
+                // Skip target/build/dist directories relative to `base_path`
+                if has_relative_noise_component(
+                    Path::new(base_path),
+                    path,
+                    &["target", "build", "dist", ".git", "node_modules"],
+                ) {
                     continue;
                 }
 
@@ -439,6 +459,12 @@ impl Tool for SymbolSearch {
                     &content,
                     crate::tools::introspect::parser::Language::Rust,
                 );
+                let mut line_starts = vec![0usize];
+                for (idx, b) in masked.bytes().enumerate() {
+                    if b == b'\n' {
+                        line_starts.push(idx + 1);
+                    }
+                }
 
                 for (line_num, (raw_line, masked_line)) in
                     content.lines().zip(masked.lines()).enumerate()
@@ -446,13 +472,24 @@ impl Tool for SymbolSearch {
                     if masked_line.trim().is_empty() {
                         continue;
                     }
+                    let line_offset = line_starts.get(line_num).copied().unwrap_or(0);
                     for (regex, sym_type) in &patterns {
                         if let Some(caps) = regex.captures(masked_line) {
-                            let symbol_name = caps
-                                .get(1)
-                                .or_else(|| caps.get(2))
-                                .map(|m| m.as_str())
-                                .unwrap_or("");
+                            let extracted_impl;
+                            let symbol_name = if *sym_type == "impl" {
+                                extracted_impl =
+                                    crate::tools::introspect::parser::parse_rust_impl_targets(
+                                        &masked,
+                                        line_offset,
+                                    )
+                                    .map(|(_, target)| target);
+                                extracted_impl.as_deref().unwrap_or("")
+                            } else {
+                                caps.get(1)
+                                    .or_else(|| caps.get(2))
+                                    .map(|m| m.as_str())
+                                    .unwrap_or("")
+                            };
 
                             if symbol_name.is_empty()
                                 || !symbol_name.to_lowercase().contains(&name_pattern_lower)
@@ -519,22 +556,22 @@ struct SymbolRegexes {
 static SYMBOL_REGEXES: Lazy<SymbolRegexes> = Lazy::new(|| {
     SymbolRegexes {
     fn_pattern: Regex::new(
-        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)",
+        r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?(\w+)"##,
     )
     .unwrap(),
-    struct_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)").unwrap(),
-    enum_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(\w+)").unwrap(),
+    struct_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(?:r#)?(\w+)").unwrap(),
+    enum_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(?:r#)?(\w+)").unwrap(),
     trait_pattern: Regex::new(
-        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)",
+        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+(?:r#)?(\w+)",
     )
     .unwrap(),
     impl_pattern: Regex::new(
-        r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:(\w+)\s*(?:<[^>]*>)?\s*(?:\{|where\b|;|$)|[\w:]+(?:<[^>]*>)?\s+for\s+(\w+))",
+        r"^\s*(?:(?:default|unsafe)\s+)*impl(?:<[^>]*>)?(?:\s+(?:(?:r#)?\w+(?:::(?:r#)?\w+)*(?:<[^>]*>)?\s+for\s+)?(?:r#)?(\w+)|\s+|\s*<)",
     )
     .unwrap(),
-    const_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(\w+)\s*:").unwrap(),
-    type_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(\w+)").unwrap(),
-    mod_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)").unwrap(),
+    const_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(?:r#)?(\w+)\s*:").unwrap(),
+    type_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(?:r#)?(\w+)").unwrap(),
+    mod_pattern: Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)").unwrap(),
 }
 });
 
@@ -706,6 +743,43 @@ mod private_state_walk_tests {
             .await
             .expect("symbol search");
         assert!(found["symbols"].as_array().expect("symbols").is_empty());
+    }
+
+    #[tokio::test]
+    async fn ancestor_target_dir_and_nested_rust_items_are_searched_correctly() {
+        let outer = tempfile::tempdir().expect("outer");
+        let repo = outer.path().join("target").join("build").join("project");
+        write(
+            &repo.join("src/lib.rs"),
+            "pub unsafe trait NestedTrait {}\npub(crate) unsafe extern \"C\" fn qualified_fn() {}\nimpl<T: AsRef<str>> NestedTrait for Widget<T> {}\n",
+        );
+        write(
+            &repo.join("target/generated.rs"),
+            "pub fn qualified_fn() {}\n",
+        );
+
+        let glob = GlobFind::with_safety_config(permissive_safety());
+        let glob_out = glob
+            .execute(json!({"pattern": "**/*.rs", "path": repo}))
+            .await
+            .expect("glob");
+        assert_eq!(glob_out["count"], 1, "{glob_out}");
+
+        let symbols = SymbolSearch::with_safety_config(permissive_safety());
+        for (query_name, sym_type) in [
+            ("NestedTrait", "trait"),
+            ("qualified_fn", "function"),
+            ("Widget", "impl"),
+        ] {
+            let out = symbols
+                .execute(json!({"name": query_name, "symbol_type": sym_type, "path": repo}))
+                .await
+                .expect("symbol search");
+            assert_eq!(out["count"], 1, "missing {query_name} ({sym_type}): {out}");
+        }
+
+        let grep_out = grep_search("qualified_fn", repo.to_str().unwrap(), true, 20, 0);
+        assert_eq!(grep_out.file_count, 1);
     }
 }
 

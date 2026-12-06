@@ -18,24 +18,25 @@ use walkdir::WalkDir;
 fn type_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait)\s+([A-Za-z_]\w*)")
-            .expect("type regex")
+        Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*(struct|enum|trait)\s+(?:r#)?([A-Za-z_]\w*)",
+        )
+        .expect("type regex")
     })
 }
-fn impl_re() -> &'static Regex {
+fn impl_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"^\s*impl(?:<[^>]*>)?\s+(?:([A-Za-z_][\w:]*)(?:<[^>]*>)?\s+for\s+)?([A-Za-z_]\w*)",
-        )
-        .expect("impl regex")
+        Regex::new(r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\s+|<)").expect("impl header regex")
     })
 }
 fn fn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+|extern\s+\S+\s+)*fn\s+([A-Za-z_]\w*)")
-            .expect("fn regex")
+        Regex::new(
+            r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?([A-Za-z_]\w*)"##,
+        )
+        .expect("fn regex")
     })
 }
 
@@ -120,9 +121,21 @@ fn file_structure(rel_path: &str, text: &str) -> Option<FileStructure> {
     let mut impl_stack: Vec<(String, i32)> = Vec::new();
     let mut depth: i32 = 0;
 
-    for (i, line) in text.lines().enumerate() {
+    let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+        text,
+        crate::tools::introspect::parser::Language::Rust,
+    );
+    let mut line_starts = vec![0usize];
+    for (idx, b) in masked.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+
+    for (i, masked_line) in masked.lines().enumerate() {
         let ln = i + 1;
-        if let Some(c) = type_re().captures(line) {
+        let line_offset = line_starts.get(i).copied().unwrap_or(0);
+        if let Some(c) = type_re().captures(masked_line) {
             let name = c[2].to_string();
             classes.entry(name.clone()).or_insert(ClassEntry {
                 name,
@@ -130,14 +143,17 @@ fn file_structure(rel_path: &str, text: &str) -> Option<FileStructure> {
                 line: ln,
                 methods: Vec::new(),
             });
-        } else if let Some(c) = impl_re().captures(line) {
-            // impl target is the type being implemented (group 2).
-            impl_stack.push((c[2].to_string(), depth));
-        } else if let Some(c) = fn_re().captures(line) {
+        } else if impl_header_re().is_match(masked_line) {
+            if let Some((_, target)) =
+                crate::tools::introspect::parser::parse_rust_impl_targets(&masked, line_offset)
+            {
+                impl_stack.push((target, depth));
+            }
+        } else if let Some(c) = fn_re().captures(masked_line) {
             let method = Method {
                 name: c[1].to_string(),
                 line: ln,
-                is_pub: line.trim_start().starts_with("pub"),
+                is_pub: masked_line.trim_start().starts_with("pub"),
             };
             match impl_stack.last() {
                 Some((target, _)) => classes
@@ -154,8 +170,8 @@ fn file_structure(rel_path: &str, text: &str) -> Option<FileStructure> {
             }
         }
 
-        // Track brace depth; pop impl contexts when their block closes.
-        for ch in line.chars() {
+        // Track brace depth on the masked line; pop impl contexts when their block closes.
+        for ch in masked_line.chars() {
             match ch {
                 '{' => depth += 1,
                 '}' => {

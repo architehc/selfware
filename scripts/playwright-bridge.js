@@ -88,6 +88,12 @@ function workspaceRoot() {
   return process.env.SELFWARE_WORKSPACE_ROOT || process.cwd();
 }
 
+function applyCommandWorkspaceRoot(cmd) {
+  if (cmd && typeof cmd.selfware_workspace_root === 'string' && cmd.selfware_workspace_root.length > 0) {
+    process.env.SELFWARE_WORKSPACE_ROOT = cmd.selfware_workspace_root;
+  }
+}
+
 function isSensitiveWorkspacePath(relativePath) {
   if (!relativePath || typeof relativePath !== 'string') return false;
   const segments = relativePath.split(/[\\/]+/).filter(Boolean);
@@ -96,9 +102,17 @@ function isSensitiveWorkspacePath(relativePath) {
     if (
       lower === '.git' ||
       lower === '.selfware' ||
+      lower === '.claude' ||
+      lower === '.codex' ||
+      lower === '.agents' ||
+      lower === '.qwen' ||
+      lower === '.superpowers' ||
       lower === '.ssh' ||
       lower === '.aws' ||
       lower === '.gnupg' ||
+      lower === '.kube' ||
+      lower === '.docker' ||
+      lower === '.azure' ||
       lower === '.env' ||
       lower.startsWith('.env.') ||
       lower.endsWith('.pem') ||
@@ -121,6 +135,13 @@ function isWorkspaceFileUrl(url) {
     // pathnames mishandles Windows drive/UNC forms.
     const targetPath = fs.realpathSync(fileURLToPath(parsed));
     const rawTarget = fileURLToPath(parsed);
+    const stat = fs.statSync(targetPath);
+    if (stat.isDirectory() || !stat.isFile()) {
+      return false;
+    }
+    if (process.platform !== 'win32' && stat.nlink !== 1) {
+      return false;
+    }
     const root = fs.realpathSync(workspaceRoot());
     const relative = path.relative(root, targetPath);
     const inWorkspace = relative === '' ||
@@ -423,6 +444,51 @@ function applyLocalAuthorization(page, cmd) {
   }
 }
 
+async function resetPageToBlank(page) {
+  if (!page) return;
+  allowedLocalOrigins.delete(page);
+  if (typeof page.goto === 'function') {
+    await page.goto('about:blank').catch(() => {});
+  }
+}
+
+async function isAllowedDocumentUrl(rawUrl, page) {
+  if (!rawUrl || rawUrl === 'about:blank' || rawUrl === 'about:srcdoc') {
+    return true;
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (_) {
+    return false;
+  }
+  if (parsed.protocol === 'file:') {
+    return isWorkspaceFileUrl(parsed.href);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  const allowedOrigin = page ? (allowedLocalOrigins.get(page) || null) : null;
+  return networkTargetAllowed(parsed, allowedOrigin);
+}
+
+async function assertAllowedPageState(page) {
+  if (!page) throw new Error('No active page');
+  const mainUrl = typeof page.url === 'function' ? page.url() : '';
+  if (!await isAllowedDocumentUrl(mainUrl, page)) {
+    await resetPageToBlank(page);
+    throw new Error(`Blocked page action on disallowed URL: ${mainUrl}`);
+  }
+  const frames = typeof page.frames === 'function' ? page.frames() : [];
+  for (const frame of frames) {
+    const frameUrl = frame && typeof frame.url === 'function' ? frame.url() : '';
+    if (!await isAllowedDocumentUrl(frameUrl, page)) {
+      await resetPageToBlank(page);
+      throw new Error(`Blocked page action on disallowed frame URL: ${frameUrl}`);
+    }
+  }
+}
+
 // ---- Action handlers ----
 
 const handlers = {
@@ -437,6 +503,7 @@ const handlers = {
       timeout,
       waitUntil: cmd.wait_until || 'load',
     });
+    await assertAllowedPageState(page);
     return {
       url: page.url(),
       status: response ? response.status() : null,
@@ -445,19 +512,25 @@ const handlers = {
   },
 
   async back(_cmd) {
-    await currentPage().goBack({ timeout: DEFAULT_TIMEOUT });
-    return { url: currentPage().url() };
+    const page = currentPage();
+    await page.goBack({ timeout: DEFAULT_TIMEOUT });
+    await assertAllowedPageState(page);
+    return { url: page.url() };
   },
 
   async forward(_cmd) {
-    await currentPage().goForward({ timeout: DEFAULT_TIMEOUT });
-    return { url: currentPage().url() };
+    const page = currentPage();
+    await page.goForward({ timeout: DEFAULT_TIMEOUT });
+    await assertAllowedPageState(page);
+    return { url: page.url() };
   },
 
   async reload(cmd) {
+    const page = currentPage();
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await currentPage().reload({ timeout });
-    return { url: currentPage().url() };
+    await page.reload({ timeout });
+    await assertAllowedPageState(page);
+    return { url: page.url() };
   },
 
   async wait_for(cmd) {
@@ -465,13 +538,16 @@ const handlers = {
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
     if (cmd.selector) {
       await page.waitForSelector(cmd.selector, { timeout, state: cmd.state || 'visible' });
-      return { waited_for: 'selector', selector: cmd.selector };
+      await assertAllowedPageState(page);
+      return { waited_for: 'selector', selector: cmd.selector, url: page.url() };
     } else if (cmd.url) {
       await page.waitForURL(cmd.url, { timeout });
-      return { waited_for: 'url', url: cmd.url };
+      await assertAllowedPageState(page);
+      return { waited_for: 'url', waited_url: cmd.url, url: page.url() };
     } else if (cmd.load_state) {
       await page.waitForLoadState(cmd.load_state, { timeout });
-      return { waited_for: 'load_state', state: cmd.load_state };
+      await assertAllowedPageState(page);
+      return { waited_for: 'load_state', state: cmd.load_state, url: page.url() };
     } else {
       throw new Error('wait_for requires selector, url, or load_state');
     }
@@ -480,136 +556,168 @@ const handlers = {
   // -- Interaction --
   async click(cmd) {
     if (!cmd.selector) throw new Error('selector is required for click');
+    const page = currentPage();
+    await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await currentPage().click(cmd.selector, {
+    await page.click(cmd.selector, {
       timeout,
       button: cmd.button || 'left',
       clickCount: cmd.click_count || 1,
     });
-    return { clicked: cmd.selector };
+    await assertAllowedPageState(page);
+    return { clicked: cmd.selector, url: page.url() };
   },
 
   async type(cmd) {
     if (!cmd.selector) throw new Error('selector is required for type');
     if (cmd.text == null) throw new Error('text is required for type');
+    const page = currentPage();
+    await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await currentPage().type(cmd.selector, cmd.text, { timeout, delay: cmd.delay || 0 });
-    return { typed: cmd.text, into: cmd.selector };
+    await page.type(cmd.selector, cmd.text, { timeout, delay: cmd.delay || 0 });
+    return { typed: cmd.text, into: cmd.selector, url: page.url() };
   },
 
   async fill(cmd) {
     if (!cmd.selector) throw new Error('selector is required for fill');
     if (cmd.text == null) throw new Error('text is required for fill');
+    const page = currentPage();
+    await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await currentPage().fill(cmd.selector, cmd.text, { timeout });
-    return { filled: cmd.selector, with: cmd.text };
+    await page.fill(cmd.selector, cmd.text, { timeout });
+    return { filled: cmd.selector, with: cmd.text, url: page.url() };
   },
 
   async select(cmd) {
     if (!cmd.selector) throw new Error('selector is required for select');
     if (cmd.value == null && cmd.values == null) throw new Error('value or values is required for select');
+    const page = currentPage();
+    await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
     const values = cmd.values || [cmd.value];
-    const selected = await currentPage().selectOption(cmd.selector, values, { timeout });
-    return { selected, selector: cmd.selector };
+    const selected = await page.selectOption(cmd.selector, values, { timeout });
+    return { selected, selector: cmd.selector, url: page.url() };
   },
 
   async check(cmd) {
     if (!cmd.selector) throw new Error('selector is required for check');
+    const page = currentPage();
+    await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await currentPage().check(cmd.selector, { timeout });
-    return { checked: cmd.selector };
+    await page.check(cmd.selector, { timeout });
+    return { checked: cmd.selector, url: page.url() };
   },
 
   async uncheck(cmd) {
     if (!cmd.selector) throw new Error('selector is required for uncheck');
+    const page = currentPage();
+    await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await currentPage().uncheck(cmd.selector, { timeout });
-    return { unchecked: cmd.selector };
+    await page.uncheck(cmd.selector, { timeout });
+    return { unchecked: cmd.selector, url: page.url() };
   },
 
   async hover(cmd) {
     if (!cmd.selector) throw new Error('selector is required for hover');
+    const page = currentPage();
+    await assertAllowedPageState(page);
     const timeout = cmd.timeout_ms || DEFAULT_TIMEOUT;
-    await currentPage().hover(cmd.selector, { timeout });
-    return { hovered: cmd.selector };
+    await page.hover(cmd.selector, { timeout });
+    return { hovered: cmd.selector, url: page.url() };
   },
 
   async press(cmd) {
     if (!cmd.key) throw new Error('key is required for press');
     const page = currentPage();
+    await assertAllowedPageState(page);
     if (cmd.selector) {
       await page.press(cmd.selector, cmd.key, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT });
     } else {
       await page.keyboard.press(cmd.key);
     }
-    return { pressed: cmd.key };
+    await assertAllowedPageState(page);
+    return { pressed: cmd.key, url: page.url() };
   },
 
   // -- Content extraction --
   async text(cmd) {
     if (!cmd.selector) throw new Error('selector is required for text');
     const page = currentPage();
+    await assertAllowedPageState(page);
     if (cmd.all) {
       const elements = await page.locator(cmd.selector).allTextContents();
-      return { texts: elements, count: elements.length };
+      return { texts: elements, count: elements.length, url: page.url() };
     }
     const text = await page.textContent(cmd.selector, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT });
-    return { text };
+    return { text, url: page.url() };
   },
 
   async html(cmd) {
     if (!cmd.selector) throw new Error('selector is required for html');
     const page = currentPage();
+    await assertAllowedPageState(page);
     if (cmd.outer) {
       const html = await page.locator(cmd.selector).first().evaluate(el => el.outerHTML);
-      return { html };
+      return { html, url: page.url() };
     }
     const html = await page.innerHTML(cmd.selector, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT });
-    return { html };
+    return { html, url: page.url() };
   },
 
   async attribute(cmd) {
     if (!cmd.selector) throw new Error('selector is required for attribute');
     if (!cmd.name) throw new Error('name is required for attribute');
-    const value = await currentPage().getAttribute(cmd.selector, cmd.name, {
+    const page = currentPage();
+    await assertAllowedPageState(page);
+    const value = await page.getAttribute(cmd.selector, cmd.name, {
       timeout: cmd.timeout_ms || DEFAULT_TIMEOUT,
     });
-    return { attribute: cmd.name, value };
+    return { attribute: cmd.name, value, url: page.url() };
   },
 
   async value(cmd) {
     if (!cmd.selector) throw new Error('selector is required for value');
-    const val = await currentPage().inputValue(cmd.selector, {
+    const page = currentPage();
+    await assertAllowedPageState(page);
+    const val = await page.inputValue(cmd.selector, {
       timeout: cmd.timeout_ms || DEFAULT_TIMEOUT,
     });
-    return { value: val };
+    return { value: val, url: page.url() };
   },
 
   async count(cmd) {
     if (!cmd.selector) throw new Error('selector is required for count');
-    const count = await currentPage().locator(cmd.selector).count();
-    return { count, selector: cmd.selector };
+    const page = currentPage();
+    await assertAllowedPageState(page);
+    const count = await page.locator(cmd.selector).count();
+    return { count, selector: cmd.selector, url: page.url() };
   },
 
   async visible(cmd) {
     if (!cmd.selector) throw new Error('selector is required for visible');
-    const visible = await currentPage().isVisible(cmd.selector);
-    return { visible, selector: cmd.selector };
+    const page = currentPage();
+    await assertAllowedPageState(page);
+    const visible = await page.isVisible(cmd.selector);
+    return { visible, selector: cmd.selector, url: page.url() };
   },
 
   // -- Page info --
   async title(_cmd) {
-    const title = await currentPage().title();
-    return { title };
+    const page = currentPage();
+    await assertAllowedPageState(page);
+    const title = await page.title();
+    return { title, url: page.url() };
   },
 
   async url(_cmd) {
-    return { url: currentPage().url() };
+    const page = currentPage();
+    await assertAllowedPageState(page);
+    return { url: page.url() };
   },
 
   async screenshot(cmd) {
     const page = currentPage();
+    await assertAllowedPageState(page);
     const opts = {};
     if (cmd.path) opts.path = cmd.path;
     if (cmd.full_page) opts.fullPage = true;
@@ -619,6 +727,7 @@ const handlers = {
         path: cmd.path || null,
         size: buffer.length,
         base64: cmd.path ? null : buffer.toString('base64'),
+        url: page.url(),
       };
     }
     const buffer = await page.screenshot(opts);
@@ -626,11 +735,13 @@ const handlers = {
       path: cmd.path || null,
       size: buffer.length,
       base64: cmd.path ? null : buffer.toString('base64'),
+      url: page.url(),
     };
   },
 
   async pdf(cmd) {
     const page = currentPage();
+    await assertAllowedPageState(page);
     const opts = {};
     if (cmd.path) opts.path = cmd.path;
     if (cmd.format) opts.format = cmd.format;
@@ -638,6 +749,7 @@ const handlers = {
     return {
       path: cmd.path || null,
       size: buffer.length,
+      url: page.url(),
     };
   },
 
@@ -645,17 +757,21 @@ const handlers = {
   async evaluate(cmd) {
     if (cmd.expression == null) throw new Error('expression is required for evaluate');
     const page = currentPage();
+    await assertAllowedPageState(page);
     const result = await page.evaluate(cmd.expression);
-    return { result };
+    await assertAllowedPageState(page);
+    return { result, url: page.url() };
   },
 
   async evaluate_handle(cmd) {
     if (cmd.expression == null) throw new Error('expression is required for evaluate_handle');
     const page = currentPage();
+    await assertAllowedPageState(page);
     const handle = await page.evaluateHandle(cmd.expression);
     const json = await handle.jsonValue().catch(() => '<non-serializable>');
     await handle.dispose();
-    return { result: json };
+    await assertAllowedPageState(page);
+    return { result: json, url: page.url() };
   },
 
   // -- Multi-tab --
@@ -672,8 +788,9 @@ const handlers = {
       applyLocalAuthorization(page, cmd);
       await enforceNavRateLimit();
       await page.goto(cmd.url, { timeout: cmd.timeout_ms || DEFAULT_TIMEOUT });
+      await assertAllowedPageState(page);
     }
-    return { tab_index: currentTabIndex, total_tabs: pages.length };
+    return { tab_index: currentTabIndex, total_tabs: pages.length, url: page.url() };
   },
 
   async switch_tab(cmd) {
@@ -682,7 +799,9 @@ const handlers = {
       throw new Error(`tab_index ${cmd.tab_index} out of range [0, ${pages.length - 1}]`);
     }
     currentTabIndex = cmd.tab_index;
-    return { tab_index: currentTabIndex, url: currentPage().url() };
+    const page = currentPage();
+    await assertAllowedPageState(page);
+    return { tab_index: currentTabIndex, url: page.url() };
   },
 
   async close_tab(_cmd) {
@@ -691,7 +810,7 @@ const handlers = {
     await page.close();
     pages.splice(currentTabIndex, 1);
     if (currentTabIndex >= pages.length) currentTabIndex = pages.length - 1;
-    return { closed: true, tab_index: currentTabIndex, total_tabs: pages.length };
+    return { closed: true, tab_index: currentTabIndex, total_tabs: pages.length, url: currentPage().url() };
   },
 
   async list_tabs(_cmd) {
@@ -700,7 +819,13 @@ const handlers = {
       url: p.url(),
       active: i === currentTabIndex,
     }));
-    return { tabs, current: currentTabIndex };
+    return { tabs, current: currentTabIndex, url: currentPage().url() };
+  },
+
+  async reset_blank(_cmd) {
+    const page = currentPage();
+    await resetPageToBlank(page);
+    return { url: page.url() };
   },
 
   // -- Lifecycle --
@@ -744,6 +869,7 @@ function startBridgeProtocol() {
     }
 
     try {
+      applyCommandWorkspaceRoot(cmd);
       // Lazy-init browser on first real action (not shutdown)
       if (action !== 'shutdown') {
         await ensureBrowser();
@@ -783,7 +909,14 @@ if (require.main === module) {
 }
 
 module.exports = {
+  applyCommandWorkspaceRoot,
+  assertAllowedPageState,
   enforceRequestPolicy,
+  handlers,
   isWorkspaceFileUrl,
   validateUrl,
+  _setTestPages(testPages, activeIdx = 0) {
+    pages = testPages;
+    currentTabIndex = activeIdx;
+  },
 };

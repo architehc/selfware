@@ -4,6 +4,7 @@
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, info};
 
@@ -68,6 +69,9 @@ pub struct LongTermStore {
     embeddings: RwLock<HashMap<String, Vec<f32>>>,
     /// In-memory cache: record_id -> TemporalRecord.
     records: RwLock<HashMap<String, TemporalRecord>>,
+    /// True only when the in-memory `embeddings` and `records` maps cover
+    /// every persisted record in `storage_dir` without partial/failed embeds.
+    index_complete: AtomicBool,
 }
 
 impl LongTermStore {
@@ -90,6 +94,7 @@ impl LongTermStore {
             embedder,
             embeddings: RwLock::new(HashMap::new()),
             records: RwLock::new(HashMap::new()),
+            index_complete: AtomicBool::new(false),
         }
     }
 
@@ -174,6 +179,19 @@ impl LongTermStore {
     /// 2. Embed each record's textual content and add it to the in-memory
     ///    vector index for semantic retrieval.
     pub async fn store(&self, records: &[TemporalRecord]) -> Result<StoreResult> {
+        let was_index_complete = self.index_complete.load(Ordering::Acquire);
+        let had_existing_json = if was_index_complete || !self.storage_dir.exists() {
+            false
+        } else {
+            match std::fs::read_dir(&self.storage_dir) {
+                Ok(mut entries) => entries.any(|entry| match entry {
+                    Ok(e) => e.path().extension().and_then(|ext| ext.to_str()) == Some("json"),
+                    Err(_) => true,
+                }),
+                Err(_) => true,
+            }
+        };
+
         tokio::fs::create_dir_all(&self.storage_dir).await?;
 
         let mut errors = Vec::new();
@@ -216,6 +234,7 @@ impl LongTermStore {
         }
 
         let stored = persisted_by_id.len();
+        let mut embed_failed = false;
 
         // Index persisted records into the in-memory vector store for retrieval.
         for id in &persisted_order {
@@ -226,15 +245,21 @@ impl LongTermStore {
             match self.embedder.embed(&text).await {
                 Ok(embedding) => {
                     let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
-                    emb_map.insert(record.id.clone(), embedding);
-
                     let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+                    emb_map.insert(record.id.clone(), embedding);
                     rec_map.insert(record.id.clone(), record.clone());
                 }
                 Err(e) => {
+                    embed_failed = true;
                     errors.push(format!("Failed to embed {}: {e}", record.id));
                 }
             }
+        }
+
+        if embed_failed || (!was_index_complete && had_existing_json) {
+            self.index_complete.store(false, Ordering::Release);
+        } else {
+            self.index_complete.store(true, Ordering::Release);
         }
 
         info!(
@@ -254,35 +279,60 @@ impl LongTermStore {
     #[cfg(test)]
     pub(crate) const MAX_INDEXED_RECORDS: usize = 256;
 
-    /// Load all stored records from disk (bounded to the 512 most recently modified files).
-    pub fn load_all(&self) -> Result<Vec<TemporalRecord>> {
+    /// Load all stored records from disk (bounded to the 512 most recently modified files),
+    /// returning explicit counts of skipped/corrupt entries and truncation status.
+    pub fn load_all_report(&self) -> Result<LoadAllReport> {
         let mut records = Vec::new();
+        let mut skipped_errors = 0usize;
+        let mut truncated = false;
 
         if !self.storage_dir.exists() {
-            return Ok(records);
+            return Ok(LoadAllReport {
+                records,
+                skipped_errors,
+                truncated,
+            });
         }
 
-        let mut json_entries: Vec<(std::path::PathBuf, std::time::SystemTime)> =
-            std::fs::read_dir(&self.storage_dir)?
-                .filter_map(|e| e.ok())
-                .filter_map(|entry| {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                        return None;
-                    }
-                    let meta = entry.metadata().ok()?;
-                    if !meta.is_file() || meta.file_type().is_symlink() {
-                        return None;
-                    }
-                    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    Some((path, mtime))
-                })
-                .collect();
+        let mut json_entries: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
+        for entry_res in std::fs::read_dir(&self.storage_dir)? {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to inspect directory entry in {}: {e}",
+                        self.storage_dir.display()
+                    );
+                    skipped_errors += 1;
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    tracing::warn!("Failed to stat {}: {e}", path.display());
+                    skipped_errors += 1;
+                    continue;
+                }
+            };
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                tracing::warn!("Skipping non-regular consolidation file {}", path.display());
+                skipped_errors += 1;
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            json_entries.push((path, mtime));
+        }
 
         if json_entries.len() > Self::MAX_LOADED_FILES {
             // Keep only the `MAX_LOADED_FILES` most recently modified records in
             // memory; never delete user long-term memory files on disk during a
             // read-only `load_all()`.
+            truncated = true;
             json_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
             json_entries.truncate(Self::MAX_LOADED_FILES);
         }
@@ -295,6 +345,7 @@ impl LongTermStore {
                 Ok(content) => content,
                 Err(e) => {
                     tracing::warn!("Failed to read {}: {e}", path.display());
+                    skipped_errors += 1;
                     continue;
                 }
             };
@@ -302,6 +353,7 @@ impl LongTermStore {
                 Ok(record) => records.push(record),
                 Err(e) => {
                     tracing::warn!("Failed to parse {}: {e}", path.display());
+                    skipped_errors += 1;
                 }
             }
         }
@@ -314,12 +366,22 @@ impl LongTermStore {
         });
 
         info!("Loaded {} consolidated records", records.len());
-        Ok(records)
+        Ok(LoadAllReport {
+            records,
+            skipped_errors,
+            truncated,
+        })
     }
 
-    /// Query records by tag.
+    /// Load all stored records from disk (bounded to the 512 most recently modified files).
+    pub fn load_all(&self) -> Result<Vec<TemporalRecord>> {
+        Ok(self.load_all_report()?.records)
+    }
+
+    /// Query records by tag across every persisted record, failing closed if any
+    /// persisted record file is unreadable or corrupt.
     pub fn query_by_tag(&self, tag: &str) -> Result<Vec<TemporalRecord>> {
-        let all = self.load_all()?;
+        let all = self.load_all_strict()?;
         Ok(all
             .into_iter()
             .filter(|r| r.tags.iter().any(|t| t == tag))
@@ -349,13 +411,27 @@ impl LongTermStore {
                     .join(format!("{}.json", disambiguated_record_stem(id))),
             ];
             for path in candidates {
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        self.index_complete.store(false, Ordering::Release);
+                        continue;
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                        self.index_complete.store(false, Ordering::Release);
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
                 let Ok(raw) = crate::tools::file::read_to_string_capped(
                     &path,
                     crate::tools::file::MAX_SOURCE_READ_SIZE,
                 ) else {
+                    self.index_complete.store(false, Ordering::Release);
                     continue;
                 };
                 let Ok(parsed) = serde_json::from_str::<TemporalRecord>(&raw) else {
+                    self.index_complete.store(false, Ordering::Release);
                     continue;
                 };
                 if &parsed.id != id {
@@ -363,6 +439,7 @@ impl LongTermStore {
                 }
                 if let Err(e) = std::fs::remove_file(&path) {
                     if e.kind() != std::io::ErrorKind::NotFound {
+                        self.index_complete.store(false, Ordering::Release);
                         tracing::warn!(
                             "Failed to remove superseded record {}: {e}",
                             path.display()
@@ -416,11 +493,13 @@ impl LongTermStore {
     /// Index all persisted records from disk into the in-memory vector index.
     ///
     /// Indexes every persisted record (never silently dropping records past 256)
-    /// and returns an error if any persisted record cannot be read, parsed, or
-    /// embedded.
+    /// and returns an error without publishing a partial index if any persisted
+    /// record cannot be read, parsed, or embedded.
     pub async fn index_existing(&self) -> Result<usize> {
+        self.index_complete.store(false, Ordering::Release);
         let records = self.load_all_strict()?;
-        let mut indexed = 0usize;
+        let mut new_embeddings = HashMap::with_capacity(records.len());
+        let mut new_records = HashMap::with_capacity(records.len());
 
         for record in &records {
             let text = record_text(record);
@@ -431,14 +510,17 @@ impl LongTermStore {
                     e
                 )
             })?;
-            {
-                let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
-                emb_map.insert(record.id.clone(), embedding);
+            new_embeddings.insert(record.id.clone(), embedding);
+            new_records.insert(record.id.clone(), record.clone());
+        }
 
-                let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
-                rec_map.insert(record.id.clone(), record.clone());
-            }
-            indexed += 1;
+        let indexed = new_embeddings.len();
+        {
+            let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
+            let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+            *emb_map = new_embeddings;
+            *rec_map = new_records;
+            self.index_complete.store(true, Ordering::Release);
         }
 
         info!("Indexed {} existing records for retrieval", indexed);
@@ -471,14 +553,10 @@ impl LongTermStore {
             return Ok(Vec::new());
         }
 
-        // If the in-memory index is empty, populate from disk. Compute
-        // emptiness in a tight scope so the read guard is released before the
-        // await (never held across it).
-        let needs_index = {
-            let emb_map = self.embeddings.read().unwrap_or_else(|e| e.into_inner());
-            emb_map.is_empty()
-        };
-        if needs_index {
+        // Rebuild the in-memory index whenever it is not known to be complete
+        // (e.g. fresh process startup, prior partial embed failure in `store` or
+        // `index_existing`, or a failed unlink in `remove_records`).
+        if !self.index_complete.load(Ordering::Acquire) {
             self.index_existing().await?;
         }
 
@@ -572,6 +650,14 @@ pub struct StoreResult {
     pub stored: usize,
     pub errors: Vec<String>,
     pub collection: String,
+}
+
+/// Detailed report from [`LongTermStore::load_all_report`].
+#[derive(Debug, Clone)]
+pub struct LoadAllReport {
+    pub records: Vec<TemporalRecord>,
+    pub skipped_errors: usize,
+    pub truncated: bool,
 }
 
 #[cfg(test)]

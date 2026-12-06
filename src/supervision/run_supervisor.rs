@@ -1145,22 +1145,24 @@ impl RunSupervisor {
         )));
         let agent_emitter = Arc::clone(&emitter);
         let agent_telemetry = Arc::clone(&telemetry);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let agent_cancel = Arc::clone(&cancel);
+        let operator_cancel = Arc::new(AtomicBool::new(false));
+        let operator_cancel_for_task = Arc::clone(&operator_cancel);
+        let child_cancel = Arc::new(AtomicBool::new(false));
+        let child_cancel_for_task = Arc::clone(&child_cancel);
         let cancel_notify = Arc::new(Notify::new());
-        let agent_cancel_notify = Arc::clone(&cancel_notify);
+        let operator_cancel_notify = Arc::clone(&cancel_notify);
         let paused = Arc::new(AtomicBool::new(false));
         let pause_notify = Arc::new(Notify::new());
         let steering_queue = Arc::new(SyncMutex::new(VecDeque::new()));
         let pause_gate = RunPauseGate {
             paused: Arc::clone(&paused),
-            cancel: Arc::clone(&cancel),
+            cancel: Arc::clone(&operator_cancel),
             pause_notify: Arc::clone(&pause_notify),
             cancel_notify: Arc::clone(&cancel_notify),
             steering_queue: Arc::clone(&steering_queue),
         };
 
-        let pre_task_control = TaskControl::new(Arc::clone(&cancel));
+        let pre_task_control = TaskControl::new(Arc::clone(&child_cancel));
         let task_control_slot = Arc::new(SyncMutex::new(Some(pre_task_control.clone())));
         let supervisor_for_agent = self.shared_clone();
         let abort_grace = CANCELLATION_GRACE
@@ -1178,7 +1180,7 @@ impl RunSupervisor {
                 task.clone(),
                 emitter,
                 telemetry,
-                cancel,
+                operator_cancel,
                 cancel_notify,
                 paused,
                 pause_notify,
@@ -1197,7 +1199,8 @@ impl RunSupervisor {
                                 Box::pin(crate::agent::Agent::new(subagent_config)).await?,
                             ))
                         } => res?,
-                        _ = wait_for_cancellation(&agent_cancel, &agent_cancel_notify) => {
+                        _ = wait_for_cancellation(&operator_cancel_for_task, &operator_cancel_notify) => {
+                            child_cancel_for_task.store(true, Ordering::Release);
                             return Err(crate::errors::AgentError::for_current_shutdown().into());
                         }
                     };
@@ -1217,6 +1220,7 @@ impl RunSupervisor {
                     );
 
                     if pause_gate.wait_if_paused().await {
+                        child_cancel_for_task.store(true, Ordering::Release);
                         return Err(crate::errors::AgentError::for_current_shutdown().into());
                     }
 
@@ -1229,8 +1233,7 @@ impl RunSupervisor {
                                 Ok(res) => res,
                                 Err(_) => {
                                     timed_out = true;
-                                    agent_cancel.store(true, Ordering::Release);
-                                    agent_cancel_notify.notify_waiters();
+                                    child_cancel_for_task.store(true, Ordering::Release);
                                     Err(anyhow::anyhow!(
                                         "subagent timed out after {}s",
                                         limit.as_secs()
@@ -1245,7 +1248,8 @@ impl RunSupervisor {
                     let result = tokio::select! {
                         result = run_future => result,
                         _ = async {
-                            wait_for_cancellation(&agent_cancel, &agent_cancel_notify).await;
+                            wait_for_cancellation(&operator_cancel_for_task, &operator_cancel_notify).await;
+                            child_cancel_for_task.store(true, Ordering::Release);
                             tokio::time::sleep(CANCELLATION_GRACE).await;
                         } => {
                             forced_cancel = true;
@@ -1272,7 +1276,7 @@ impl RunSupervisor {
                     }
 
                     let mut checkpoint_error = None;
-                    if !timed_out && agent_cancel.load(Ordering::Acquire) {
+                    if !timed_out && operator_cancel_for_task.load(Ordering::Acquire) {
                         if let Err(error) = agent.save_checkpoint(&task) {
                             agent_emitter.emit(AgentEvent::Error {
                                 message: format!("Cancellation checkpoint save failed: {error}"),

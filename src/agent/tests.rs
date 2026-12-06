@@ -3040,7 +3040,7 @@ async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_
         provider: "Local Ollama".to_string(),
         endpoint: "http://localhost:11434/v1".to_string(),
         model: "qwen2.5-coder:7b".to_string(),
-        context_length: 65536,
+        context_length: Some(65536),
         latency_ms: 4,
         profile_name: None,
     };
@@ -3060,7 +3060,7 @@ async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_
         provider: "Profile [lan]".to_string(),
         endpoint: format!("{}/v1", server.url()),
         model: "qwen3.8-27b".to_string(),
-        context_length: 524288,
+        context_length: Some(524288),
         latency_ms: 2,
         profile_name: Some("lan".to_string()),
     };

@@ -3253,6 +3253,22 @@ pub struct AutoKvSelection {
     pub reason: String,
 }
 
+/// Return measured available host RAM in MiB for automatic KV-cache or MoE
+/// residency sizing (`AGENTS.md` Rule 4).
+///
+/// Fails closed when `!hw.ram_available_measured` (never substituting
+/// `ram_total_mb / 2`, `4096`, or `8192`) and preserves a measured `0` MiB
+/// verbatim.
+pub fn measured_available_ram_mb_for_auto_kv(
+    hw: &super::hardware_probe::HardwareProfile,
+) -> Result<u64> {
+    ensure!(
+        hw.ram_available_measured,
+        "cannot auto-size native KV cache: host available RAM could not be measured (specify explicit KV precision via `--kv` and context window via `--ctx-size` / `context_length`)"
+    );
+    Ok(hw.ram_available_mb)
+}
+
 /// Resolve automatic KV-cache precision and safe context length for a native
 /// engine given measured available host RAM, weight file size, whether weights
 /// are zero-copy memory-mapped (`is_mmap`), and per-layer cache topology.
@@ -3263,6 +3279,12 @@ pub fn resolve_auto_kv_plan(
     layer_specs: &[KvLayerSpec],
     requested_ctx: usize,
 ) -> Result<AutoKvSelection> {
+    if requested_ctx > 0 {
+        ensure!(
+            available_ram_mb > 0,
+            "insufficient RAM to safely initialize KV cache: measured available host RAM is 0 MiB"
+        );
+    }
     let plan = recommend_kv_precision(available_ram_mb, weight_bytes, layer_specs, requested_ctx);
     if plan.fits_in_ram && (plan.effective_context > 0 || requested_ctx == 0) {
         let precision = match plan.recommended_precision {
@@ -3288,7 +3310,11 @@ pub fn resolve_auto_kv_plan(
     // MapViewOfFile). Budget dirty memory (fixed recurrent state + RotatedQ4_0
     // KV pages) inside half of available RAM so the OS retains page-cache
     // headroom for weight streaming.
-    let dirty_budget_mb = (available_ram_mb / 2).max(1);
+    let dirty_budget_mb = available_ram_mb / 2;
+    ensure!(
+        dirty_budget_mb > 0 || requested_ctx == 0,
+        "insufficient RAM even for demand-paged mmap streaming + RotatedQ4_0 KV: available host RAM is {available_ram_mb} MiB"
+    );
     let streaming_plan = recommend_kv_precision(dirty_budget_mb, 0, layer_specs, requested_ctx);
     ensure!(
         streaming_plan.fits_in_ram && (streaming_plan.effective_context > 0 || requested_ctx == 0),
@@ -4835,6 +4861,30 @@ mod tests {
         assert!(
             flash_elapsed < two_pass_elapsed,
             "expected O(1) RotatedQ4_0 flash_attention ({flash_elapsed:?}) < two-pass ({two_pass_elapsed:?}) at seq_len={seq_len}"
+        );
+    }
+
+    #[test]
+    fn measured_available_ram_refuses_unmeasured_and_preserves_measured_zero() {
+        let unmeasured = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":false}"#,
+        )
+        .unwrap();
+        assert!(measured_available_ram_mb_for_auto_kv(&unmeasured).is_err());
+
+        let measured_zero = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            measured_available_ram_mb_for_auto_kv(&measured_zero).unwrap(),
+            0
+        );
+
+        let specs = vec![KvLayerSpec::full_attention(0, 4, 64)];
+        assert!(
+            resolve_auto_kv_plan(0, 1024 * 1024, true, &specs, 512).is_err(),
+            "measured 0 MiB must never invent a 1 MiB dirty budget"
         );
     }
 }

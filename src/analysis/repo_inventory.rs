@@ -829,7 +829,9 @@ impl RepoInventory {
             );
             let rest = plan.plan.len() - shown - 1;
             let tail = if rest > 0 {
-                format!("\n… +{rest} more files (the per-turn review status names the next ones)")
+                format!(
+                    "\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget (the per-turn review status names the next ones)"
+                )
             } else {
                 String::new()
             };
@@ -842,7 +844,7 @@ impl RepoInventory {
         let rest = plan.plan.len() - shown;
         if rest > 0 {
             text.push_str(&format!(
-                "\n… +{rest} more files (the per-turn review status names the next ones)"
+                "\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget (the per-turn review status names the next ones)"
             ));
         }
         text

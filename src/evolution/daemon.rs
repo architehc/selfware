@@ -202,6 +202,38 @@ pub fn parse_test_summary(output: &str) -> (usize, usize) {
     (passed, passed + failed)
 }
 
+fn redacted_stderr_trimmed(stderr: &[u8]) -> String {
+    crate::safety::redact::redact_secrets(String::from_utf8_lossy(stderr).trim()).into_owned()
+}
+
+fn redacted_tail_lines(text: &str, max_lines: usize) -> String {
+    crate::safety::redact::redact_secrets(&tail_lines(text, max_lines)).into_owned()
+}
+
+/// Require a zero exit status, at least one parsed libtest `test result:`
+/// summary line, and zero failing tests (`failed == 0`).
+pub(crate) fn verified_passing_test_summary(
+    output: &std::process::Output,
+) -> Result<(usize, usize), String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    if !output.status.success() {
+        let tail = redacted_tail_lines(&combined, 50);
+        return Err(format!("cargo test exited {}:\n{tail}", output.status));
+    }
+    let Some(totals) = crate::tools::cargo::libtest_totals(&combined) else {
+        return Err("cargo test exited 0 without a `test result:` summary line".to_string());
+    };
+    if totals.failed > 0 {
+        return Err(format!(
+            "cargo test summary reported failing tests (passed={}, failed={}, ignored={})",
+            totals.passed, totals.failed, totals.ignored
+        ));
+    }
+    Ok((totals.passed, totals.passed + totals.failed))
+}
+
 fn features_arg(features: &[&str]) -> String {
     features.join(",")
 }
@@ -250,7 +282,7 @@ async fn measure_compile_test_baseline(
     if !check.status.success() {
         return Err(format!(
             "cargo check failed:\n{}",
-            String::from_utf8_lossy(&check.stderr)
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&check.stderr))
         ));
     }
 
@@ -275,10 +307,7 @@ async fn measure_compile_test_baseline(
         Err(SubprocessError::Io(e)) => return Err(format!("cargo test failed to run: {e}")),
     };
     let test_duration = test_start.elapsed();
-    let test_stdout = String::from_utf8_lossy(&test.stdout);
-    let test_stderr = String::from_utf8_lossy(&test.stderr);
-    let full_output = format!("{}\n{}", test_stdout, test_stderr);
-    let (tests_passed, tests_total) = parse_test_summary(&full_output);
+    let (tests_passed, tests_total) = verified_passing_test_summary(&test)?;
 
     let mut fmt_cmd = evolution_cargo_command();
     fmt_cmd.args(["fmt", "--", "--check"]).current_dir(dir);
@@ -328,7 +357,7 @@ async fn measure_compile_test_baseline(
     if !build.status.success() {
         return Err(format!(
             "cargo build --release failed:\n{}",
-            String::from_utf8_lossy(&build.stderr)
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&build.stderr))
         ));
     }
     let binary_path = dir.join("target/release/selfware");
@@ -373,10 +402,11 @@ async fn build_candidate_metrics(
     features: &[&str],
     config: &EvolutionConfig,
 ) -> Result<FitnessMetrics, SubprocessError> {
-    let stdout = String::from_utf8_lossy(&test_output.stdout);
-    let stderr = String::from_utf8_lossy(&test_output.stderr);
-    let combined = format!("{}\n{}", stdout, stderr);
-    let (tests_passed, tests_total) = parse_test_summary(&combined);
+    if crate::is_shutdown_requested() {
+        return Err(SubprocessError::ShutdownRequested);
+    }
+    let (tests_passed, tests_total) = verified_passing_test_summary(test_output)
+        .map_err(|reason| SubprocessError::Io(std::io::Error::other(reason)))?;
 
     let feat = features_arg(features);
     let mut build_cmd = evolution_cargo_command();
@@ -386,7 +416,7 @@ async fn build_candidate_metrics(
     }
     let build = run_cancellable_subprocess(build_cmd, std::time::Duration::from_secs(600)).await?;
     if !build.status.success() {
-        let err_tail = tail_lines(&String::from_utf8_lossy(&build.stderr), 50);
+        let err_tail = redacted_tail_lines(&String::from_utf8_lossy(&build.stderr), 50);
         return Err(SubprocessError::Io(std::io::Error::other(format!(
             "cargo build --release exited {}: {}",
             build.status, err_tail
@@ -2350,7 +2380,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
 
         if ctrl_check_failed {
             let tail = ctrl_check.ok().map(|o| {
-                tail_lines(
+                redacted_tail_lines(
                     &format!(
                         "{}\n{}",
                         String::from_utf8_lossy(&o.stdout),
@@ -2420,20 +2450,13 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             break;
         }
         let ctrl_test_passed = match &ctrl_test {
-            Ok(o) => {
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                o.status.success() && combined.lines().any(|l| l.contains("test result:"))
-            }
+            Ok(o) => verified_passing_test_summary(o).is_ok(),
             Err(_) => false,
         };
 
         if !ctrl_test_passed {
             let tail = ctrl_test.ok().map(|o| {
-                tail_lines(
+                redacted_tail_lines(
                     &format!(
                         "{}\n{}",
                         String::from_utf8_lossy(&o.stdout),
@@ -2680,7 +2703,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 let (fmt_failed, fmt_tail) = match &fmt_fix {
                     Ok(o) => (
                         !o.status.success(),
-                        Some(tail_lines(
+                        Some(redacted_tail_lines(
                             &format!(
                                 "{}\n{}",
                                 String::from_utf8_lossy(&o.stdout),
@@ -2760,7 +2783,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let (check_failed, check_tail) = match &check {
                 Ok(o) => (
                     !o.status.success(),
-                    Some(tail_lines(
+                    Some(redacted_tail_lines(
                         &format!(
                             "{}\n{}",
                             String::from_utf8_lossy(&o.stdout),
@@ -2932,14 +2955,16 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 }
             };
 
-            let test_passed = test_output.status.success();
             let test_duration = test_start.elapsed();
+            let stdout = String::from_utf8_lossy(&test_output.stdout);
+            let stderr = String::from_utf8_lossy(&test_output.stderr);
+            let combined = format!("{}\n{}", stdout, stderr);
+            let libtest = crate::tools::cargo::libtest_totals(&combined);
+            let has_test_summary = libtest.is_some();
+            let cand_failed = libtest.map_or(0, |t| t.failed);
+            let test_passed = verified_passing_test_summary(&test_output).is_ok();
 
             if !test_passed {
-                let stdout = String::from_utf8_lossy(&test_output.stdout);
-                let stderr = String::from_utf8_lossy(&test_output.stderr);
-                let combined = format!("{}\n{}", stdout, stderr);
-                let has_test_summary = combined.lines().any(|l| l.contains("test result:"));
                 // Summed over every test binary: the FIRST `test result:`
                 // line is often a passing lib binary ("ok. 10 passed") while
                 // the failure sits in a later one.
@@ -2952,44 +2977,45 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     })
                     .unwrap_or_else(|| "unknown".to_string());
                 let names = failing_test_names(&combined);
-                let tail = tail_lines(&combined, 50);
+                let tail = redacted_tail_lines(&combined, 50);
 
-                let (status, failure_class, failure_reason) = if has_test_summary {
-                    // Name the failing tests, not just the counts. The digest the
-                    // next generation sees cannot act on "2 failed": it needs to
-                    // know whether the patch broke something unrelated or missed
-                    // the target it was aiming at — the difference between a
-                    // repairable attempt and a hopeless one.
-                    let failing = if names.is_empty() {
-                        String::new()
+                let (status, failure_class, failure_reason) =
+                    if has_test_summary && (!test_output.status.success() || cand_failed > 0) {
+                        // Name the failing tests, not just the counts. The digest the
+                        // next generation sees cannot act on "2 failed": it needs to
+                        // know whether the patch broke something unrelated or missed
+                        // the target it was aiming at — the difference between a
+                        // repairable attempt and a hopeless one.
+                        let failing = if names.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; failing: {}", names.join(", "))
+                        };
+                        log_frost(
+                            generation,
+                            &format!("Tests failed: {summary}{failing} — {}", hypothesis.id),
+                        );
+                        (
+                            AttemptStatus::TestFailed,
+                            Some(FailureClass::RepairableTestFailure),
+                            Some(format!("Tests failed: {summary}{failing}")),
+                        )
                     } else {
-                        format!("; failing: {}", names.join(", "))
+                        log_warning(&format!(
+                            "Tests failed without summary (harness/environment failure): {}",
+                            hypothesis.id
+                        ));
+                        total_infrastructure_failures += 1;
+                        total_candidates_evaluated = total_candidates_evaluated.saturating_sub(1);
+                        (
+                            AttemptStatus::InternalError,
+                            Some(FailureClass::EnvironmentError),
+                            Some(
+                                "Tests failed without summary (harness/environment failure)"
+                                    .to_string(),
+                            ),
+                        )
                     };
-                    log_frost(
-                        generation,
-                        &format!("Tests failed: {summary}{failing} — {}", hypothesis.id),
-                    );
-                    (
-                        AttemptStatus::TestFailed,
-                        Some(FailureClass::RepairableTestFailure),
-                        Some(format!("Tests failed: {summary}{failing}")),
-                    )
-                } else {
-                    log_warning(&format!(
-                        "Tests failed without summary (harness/environment failure): {}",
-                        hypothesis.id
-                    ));
-                    total_infrastructure_failures += 1;
-                    total_candidates_evaluated = total_candidates_evaluated.saturating_sub(1);
-                    (
-                        AttemptStatus::InternalError,
-                        Some(FailureClass::EnvironmentError),
-                        Some(
-                            "Tests failed without summary (harness/environment failure)"
-                                .to_string(),
-                        ),
-                    )
-                };
 
                 let node = AttemptNode {
                     id: attempt_id.clone(),
@@ -3052,7 +3078,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let (clippy_failed, clippy_tail) = match &clippy {
                 Ok(o) => (
                     !o.status.success(),
-                    Some(tail_lines(
+                    Some(redacted_tail_lines(
                         &format!(
                             "{}\n{}",
                             String::from_utf8_lossy(&o.stdout),
@@ -3141,7 +3167,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         true,
                         AttemptStatus::BuildFailed,
                         "Release build failed".to_string(),
-                        Some(tail_lines(
+                        Some(redacted_tail_lines(
                             &format!(
                                 "{}\n{}",
                                 String::from_utf8_lossy(&o.stdout),
@@ -5816,7 +5842,7 @@ fn apply_tested_diff_to_repo_with_targets(
         Ok(o) => {
             log_warning(&format!(
                 "  Tested diff does not apply cleanly to the repo (worktree drift?): {}",
-                String::from_utf8_lossy(&o.stderr).trim()
+                redacted_stderr_trimmed(&o.stderr)
             ));
             false
         }
@@ -5846,7 +5872,7 @@ pub(crate) fn revert_applied_diff(repo_root: &Path, tested_diff: &str) -> Result
         Ok(o) => Err(format!(
             "git apply -R exited {:?}: {}",
             o.status.code(),
-            String::from_utf8_lossy(&o.stderr).trim()
+            redacted_stderr_trimmed(&o.stderr)
         )),
         Err(e) => Err(format!("failed to invoke git apply -R: {e}")),
     }
@@ -6124,7 +6150,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     if !read_tree.status.success() {
         return Err(format!(
             "git read-tree HEAD failed: {}",
-            String::from_utf8_lossy(&read_tree.stderr).trim()
+            redacted_stderr_trimmed(&read_tree.stderr)
         ));
     }
 
@@ -6146,7 +6172,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     if !add_out.status.success() {
         return Err(format!(
             "git add into isolated index failed: {}",
-            String::from_utf8_lossy(&add_out.stderr).trim()
+            redacted_stderr_trimmed(&add_out.stderr)
         ));
     }
 
@@ -6165,7 +6191,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     if !write_tree.status.success() {
         return Err(format!(
             "git write-tree on isolated index failed: {}",
-            String::from_utf8_lossy(&write_tree.stderr).trim()
+            redacted_stderr_trimmed(&write_tree.stderr)
         ));
     }
     let promoted_tree = String::from_utf8_lossy(&write_tree.stdout)
@@ -6209,7 +6235,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     if !head_before_out.status.success() {
         return Err(format!(
             "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&head_before_out.stderr).trim()
+            redacted_stderr_trimmed(&head_before_out.stderr)
         ));
     }
     let head_before = String::from_utf8_lossy(&head_before_out.stdout)
@@ -6267,7 +6293,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     if !add_wt.status.success() {
         return Err(format!(
             "git worktree add for staging failed: {}",
-            String::from_utf8_lossy(&add_wt.stderr).trim()
+            redacted_stderr_trimmed(&add_wt.stderr)
         ));
     }
 
@@ -6319,7 +6345,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     if !wt_add_out.status.success() {
         return Err(format!(
             "git add in staging worktree failed: {}",
-            String::from_utf8_lossy(&wt_add_out.stderr).trim()
+            redacted_stderr_trimmed(&wt_add_out.stderr)
         ));
     }
 
@@ -6337,7 +6363,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     if !wt_tree_out.status.success() {
         return Err(format!(
             "git write-tree in staging worktree failed: {}",
-            String::from_utf8_lossy(&wt_tree_out.stderr).trim()
+            redacted_stderr_trimmed(&wt_tree_out.stderr)
         ));
     }
     let wt_tree = String::from_utf8_lossy(&wt_tree_out.stdout)
@@ -6468,16 +6494,13 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
             ));
         }
         Ok(out) => {
+            let redacted = redacted_stderr_trimmed(&out.stderr);
             if our_commit_succeeded {
                 log_warning(&format!(
-                    "git commit hook exited non-zero ({}), but candidate commit succeeded in staging worktree (matching tree {promoted_tree}); continuing to publication check",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    "git commit hook exited non-zero ({redacted}), but candidate commit succeeded in staging worktree (matching tree {promoted_tree}); continuing to publication check"
                 ));
             } else {
-                return Err(format!(
-                    "git commit in staging worktree failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
+                return Err(format!("git commit in staging worktree failed: {redacted}"));
             }
         }
         Err(SubprocessError::Io(e)) => {
@@ -6512,7 +6535,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
         if !update_res.status.success() {
             return Err(format!(
                 "git update-ref {dest_branch} to {commit_sha} (CAS against {head_before}) failed: {}",
-                String::from_utf8_lossy(&update_res.stderr).trim()
+                redacted_stderr_trimmed(&update_res.stderr)
             ));
         }
     } else {
@@ -6535,7 +6558,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
         if !update_res.status.success() {
             return Err(format!(
                 "git update-ref --no-deref HEAD {commit_sha} (CAS against {head_before}) failed: {}",
-                String::from_utf8_lossy(&update_res.stderr).trim()
+                redacted_stderr_trimmed(&update_res.stderr)
             ));
         }
     }
@@ -6554,9 +6577,7 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     match reset.current_dir(repo_root).output().await {
         Ok(reset_out) if reset_out.status.success() => {}
         Ok(reset_out) => {
-            let err_msg = String::from_utf8_lossy(&reset_out.stderr)
-                .trim()
-                .to_string();
+            let err_msg = redacted_stderr_trimmed(&reset_out.stderr);
             log_warning(&format!(
                 "git reset HEAD -- <paths> after isolated commit produced warning: {err_msg}; preserving index to avoid disturbing unrelated staged files"
             ));

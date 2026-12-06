@@ -950,6 +950,8 @@ impl TaskCheckpoint {
         let pending_visual_assertion =
             pending_changed.then_some(self.pending_visual_assertion.clone());
 
+        let evidence_ledger_changed = self.evidence_ledger != base.evidence_ledger;
+
         let has_changes = status.is_some()
             || current_step.is_some()
             || current_iteration.is_some()
@@ -974,7 +976,8 @@ impl TaskCheckpoint {
             || max_wall_secs.is_some()
             || max_cost_usd.is_some()
             || git_checkpoint.is_some()
-            || pending_changed;
+            || pending_changed
+            || evidence_ledger_changed;
 
         if !has_changes {
             return None;

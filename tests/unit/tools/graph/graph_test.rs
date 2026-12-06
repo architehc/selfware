@@ -206,11 +206,27 @@ async fn context_pack_packs_seeds_and_frontier_within_budget() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(included.contains(&"crate::alpha"), "got: {included:?}");
+    assert_eq!(
+        included,
+        vec!["crate::alpha", "crate::beta"],
+        "only positive lexical seed alpha and its dependent beta belong in the pack, got: {included:?}"
+    );
     let documents = payload["documents"].as_array().unwrap();
+    let alpha_doc = documents
+        .iter()
+        .find(|d| d["id"] == "crate::alpha")
+        .expect("crate::alpha must be packed");
+    assert_eq!(alpha_doc["role"], "seed");
+    let beta_doc = documents
+        .iter()
+        .find(|d| d["id"] == "crate::beta")
+        .expect("crate::beta must be packed");
+    assert_eq!(beta_doc["role"], "dependent");
     assert!(
-        documents.iter().all(|d| d["role"] == "seed"),
-        "all selected nodes are seeds in this fixture"
+        documents
+            .iter()
+            .all(|d| d["id"] != "crate::gamma" && d["id"] != "crate::delta"),
+        "zero-hit nodes outside blast radius must not be seeded: {documents:?}"
     );
     assert!(
         documents.iter().all(
@@ -1300,4 +1316,30 @@ async fn context_pack_reports_truncated_when_positive_seed_matches_exceed_seed_c
             .as_str()
             .unwrap_or_default()
             .contains("seed cap")));
+}
+
+#[tokio::test]
+async fn test_map_matches_qualified_test_fns_and_surfaces_unparsed_fn_truncation() {
+    let temp = fixture_project_symbols();
+    std::fs::write(
+        temp.path().join("tests/alpha_test.rs"),
+        "pub(crate) unsafe fn worker_unsafe_case() {}\npub const fn worker_const_case() {}\npub fn\nworker_split_unparsed() {}\n",
+    )
+    .expect("write qualified tests");
+
+    let tool = TestMapTool::new(temp.path().to_path_buf());
+    let out = tool
+        .execute(json!({"id": "crate::alpha::worker"}))
+        .await
+        .expect("symbol test_map");
+
+    assert_eq!(out["truncated"], true, "{out}");
+    assert_eq!(out["dropped"]["unparsed_test_fn_lines"], 1, "{out}");
+    let symbol_tests = out["payload"]["symbol_tests"].as_array().unwrap();
+    let fn_names: Vec<&str> = symbol_tests
+        .iter()
+        .filter_map(|t| t["fn"].as_str())
+        .collect();
+    assert!(fn_names.contains(&"worker_unsafe_case"), "{fn_names:?}");
+    assert!(fn_names.contains(&"worker_const_case"), "{fn_names:?}");
 }

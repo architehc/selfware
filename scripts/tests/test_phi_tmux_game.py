@@ -198,12 +198,63 @@ class PhiTmuxGameTests(unittest.TestCase):
             peak_hp=boss1.max_hp,
             xp=boss1.xp,
             streak=boss1.streak,
+            prev_raw_hp=boss1.current_hp,
         )
         self.assertEqual(boss2.current_hp, 0)
         self.assertEqual(boss2.xp, 250)
         self.assertGreaterEqual(boss2.level, 3)
         self.assertGreater(boss2.streak, 1.0)
         self.assertIn("Arena Clear", boss2.boss_name)
+
+        # Repeat polls on the same Arena Clear snapshot MUST NOT ratchet XP!
+        boss3 = game.compute_debt_boss_state(
+            cleared_activity,
+            peak_hp=boss2.max_hp,
+            xp=boss2.xp,
+            streak=boss2.streak,
+            prev_raw_hp=boss2.current_hp,
+        )
+        self.assertEqual(boss3.current_hp, 0)
+        self.assertEqual(boss3.xp, 250)
+        self.assertEqual(boss3.level, boss2.level)
+        self.assertEqual(boss3.streak, boss2.streak)
+
+        # First poll on Arena Clear (no prior measured drop) MUST NOT award the 100 HP floor!
+        cold_clear = game.compute_debt_boss_state(cleared_activity, peak_hp=100, xp=0, streak=1.0)
+        self.assertEqual(cold_clear.xp, 0)
+        self.assertEqual(cold_clear.level, 1)
+
+        # Sub-floor raw HP (40 < 100 floor) MUST NOT grant 60 XP on first or repeat polls!
+        sub_floor_activity = {
+            "status": "available",
+            "reason": None,
+            "agents": [
+                {
+                    "status": "available",
+                    "phase": "running",
+                    "evidence": {
+                        "unreviewed_lines": 40,
+                        "untested_lines": 0,
+                        "outstanding": 0,
+                        "failed_runs": 0,
+                        "unknown_runs": 0,
+                        "unknown_size_obligations": 0,
+                        "unattributed_mutations": 0,
+                    },
+                }
+            ],
+        }
+        sf1 = game.compute_debt_boss_state(sub_floor_activity, peak_hp=100, xp=0, streak=1.0)
+        self.assertEqual(sf1.current_hp, 40)
+        self.assertEqual(sf1.xp, 0)
+        sf2 = game.compute_debt_boss_state(
+            sub_floor_activity,
+            peak_hp=sf1.max_hp,
+            xp=sf1.xp,
+            streak=sf1.streak,
+            prev_raw_hp=sf1.current_hp,
+        )
+        self.assertEqual(sf2.xp, 0)
 
         # Incomplete activity / possible_unrecorded_mutations must NEVER claim Arena Clear
         unrecorded_activity = {
@@ -377,6 +428,92 @@ class PhiTmuxGameTests(unittest.TestCase):
         finally:
             os.close(r_fd)
             os.close(w_fd)
+
+    def test_refresh_repeat_polls_do_not_ratchet_xp_and_null_evidence_marks_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            now_ms = int(time.time() * 1000)
+            act_dir = ws / ".selfware" / "phi" / "activity"
+            act_dir.mkdir(parents=True)
+
+            # 1. JSON null / malformed numeric fields in capture evidence MUST NOT raise TypeError/ValueError;
+            #    they mark the capture incomplete (`uncertain_evidence`) and withhold Arena Clear.
+            for field_name, bad_val in (
+                ("outstanding", None),
+                ("unreviewed_lines", None),
+                ("untested_lines", "not-an-int"),
+                ("unknown_size_obligations", True),
+                ("possible_unrecorded_mutations", -1),
+            ):
+                bad_capture = {
+                    "schema_version": 1,
+                    "workspace_root": str(ws),
+                    "session_id": "sess-null",
+                    "agent_id": "agent-null",
+                    "task_id": "task-null",
+                    "recorded_at_ms": now_ms - 500,
+                    "phase": "completed",
+                    "observation_truncated": False,
+                    "evidence": {
+                        "outstanding": 0,
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "unknown_size_obligations": 0,
+                        "unattributed": [],
+                        "possible_unrecorded_mutations": 0,
+                        "observations": [],
+                        field_name: bad_val,
+                    },
+                }
+                (act_dir / "agent1.json").write_text(json.dumps(bad_capture), encoding="utf-8")
+                act = game.read_workspace_activity(ws, now_ms=now_ms)
+                self.assertEqual(len(act["agents"]), 1)
+                self.assertEqual(act["agents"][0]["status"], "incomplete", f"field={field_name}")
+                self.assertEqual(act["agents"][0]["reason"], "uncertain_evidence", f"field={field_name}")
+                boss = game.compute_debt_boss_state(act, peak_hp=100, xp=0, streak=1.0)
+                self.assertNotIn("Arena Clear", boss.boss_name, f"field={field_name}")
+                self.assertEqual(boss.xp, 0, f"field={field_name}")
+
+            # 2. Live Arena Clear across repeated refresh / step_frame polls MUST NOT ratchet XP,
+            #    level, bosses_slain, or unlock debt_slayer_i!
+            clear_capture = {
+                "schema_version": 1,
+                "workspace_root": str(ws),
+                "session_id": "sess-clear",
+                "agent_id": "agent-clear",
+                "task_id": "task-clear",
+                "recorded_at_ms": now_ms - 200,
+                "phase": "completed",
+                "observation_truncated": False,
+                "evidence": {
+                    "outstanding": 0,
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed": [],
+                    "possible_unrecorded_mutations": 0,
+                    "observations": [],
+                },
+            }
+            (act_dir / "agent1.json").write_text(json.dumps(clear_capture), encoding="utf-8")
+            app = game.PhiTmuxArenaApp(ws)
+            for _ in range(5):
+                app.refresh(now_ms=now_ms)
+                app.last_poll = 0.0
+                app.step_frame()
+            self.assertIn("Arena Clear", app.boss.boss_name)
+            self.assertEqual(app.xp, 0)
+            self.assertEqual(app.boss.level, 1)
+            self.assertEqual(app.profile["xp"], 0)
+            self.assertEqual(app.profile["bosses_slain"], 0)
+            self.assertNotIn("debt_slayer_i", app.profile["achievements"])
+
+            # 3. Malformed arena_profile.json with null counters falls back cleanly without TypeError.
+            profile_path = ws / ".selfware" / "phi" / "arena_profile.json"
+            profile_path.write_text(json.dumps({"schema_version": 1, "xp": None, "level": None}), encoding="utf-8")
+            fallback_profile = game.load_arena_profile(ws)
+            self.assertEqual(fallback_profile["xp"], 0)
+            self.assertEqual(fallback_profile["level"], 1)
 
 
 if __name__ == "__main__":

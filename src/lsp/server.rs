@@ -465,8 +465,26 @@ impl SelfwareLspServer {
                     "Document symbol indexing is only supported for Rust (.rs) files",
                 ));
             }
-            let parsed = ProjectIntelligence::extract_rust_symbols(&path, &open_doc.text);
-            let result = parsed.iter().map(document_symbol_value).collect::<Vec<_>>();
+            let (parsed, partial) =
+                ProjectIntelligence::extract_rust_symbols_checked(&path, &open_doc.text);
+            if parsed.is_empty() && partial {
+                return Err(internal_error(
+                    "Document contains unparsed Rust item declarations; symbol outline is incomplete",
+                ));
+            }
+            let result = parsed
+                .iter()
+                .map(|symbol| {
+                    let mut val = document_symbol_value(symbol);
+                    if partial {
+                        val["data"] = serde_json::json!({
+                            "partial": true,
+                            "truncated": true,
+                        });
+                    }
+                    val
+                })
+                .collect::<Vec<_>>();
             return Ok(Value::Array(result));
         }
 
@@ -487,11 +505,31 @@ impl SelfwareLspServer {
                 "Document is not covered by the workspace symbol index",
             ));
         }
+        let partial = symbols.is_file_partial(&path);
 
         let result = symbols
             .in_file(&path)
-            .map(|items| items.iter().map(document_symbol_value).collect::<Vec<_>>())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|symbol| {
+                        let mut val = document_symbol_value(symbol);
+                        if partial {
+                            val["data"] = serde_json::json!({
+                                "partial": true,
+                                "truncated": true,
+                            });
+                        }
+                        val
+                    })
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
+        if result.is_empty() && partial {
+            return Err(internal_error(
+                "Document contains unparsed Rust item declarations; symbol outline is incomplete",
+            ));
+        }
 
         Ok(Value::Array(result))
     }
@@ -507,10 +545,20 @@ impl SelfwareLspServer {
             .unwrap_or("");
 
         let intelligence = self.load_intelligence()?;
-        let (matched, total_matches, truncated) =
+        let completeness = intelligence.completeness();
+        let (matched, total_matches, search_truncated) =
             intelligence.search_symbols_with_limit(query, WORKSPACE_SYMBOL_LIMIT, |symbol| {
                 self.is_trusted_symbol_file(&symbol.file)
             });
+        let truncated = search_truncated || completeness.is_incomplete();
+        if matched.is_empty() && truncated {
+            return Ok(serde_json::json!({
+                "items": [],
+                "truncated": true,
+                "total_matches": total_matches,
+                "incomplete_index": completeness.is_incomplete(),
+            }));
+        }
         let results = matched
             .iter()
             .map(|symbol| {
@@ -519,6 +567,7 @@ impl SelfwareLspServer {
                     val["data"] = serde_json::json!({
                         "truncated": true,
                         "total_matches": total_matches,
+                        "incomplete_index": completeness.is_incomplete(),
                     });
                 }
                 val

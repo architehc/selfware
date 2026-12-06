@@ -198,6 +198,10 @@ impl Default for SystemDriver {
     }
 }
 
+fn redacted_stderr(out: &Output) -> String {
+    crate::safety::redact::redact_secrets(String::from_utf8_lossy(&out.stderr).trim()).into_owned()
+}
+
 impl SystemDriver {
     async fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> Result<Output> {
         use crate::safety::process_env::SanitizedEnvExt;
@@ -253,7 +257,10 @@ impl SystemDriver {
             if stderr.to_ascii_lowercase().contains("no such") {
                 return Probe::Gone;
             }
-            return Probe::Unknown(format!("{runtime} inspect failed: {}", stderr.trim()));
+            return Probe::Unknown(format!(
+                "{runtime} inspect failed: {}",
+                redacted_stderr(&out)
+            ));
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let (running, label) = text.trim().split_once('|').unwrap_or((text.trim(), ""));
@@ -290,10 +297,9 @@ impl ResourceDriver for SystemDriver {
                             Probe::Running
                         }
                     }
-                    Ok(out) => Probe::Unknown(format!(
-                        "compose ps failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    )),
+                    Ok(out) => {
+                        Probe::Unknown(format!("compose ps failed: {}", redacted_stderr(&out)))
+                    }
                     Err(e) => Probe::Unknown(format!("{e:#}")),
                 }
             }
@@ -359,7 +365,7 @@ impl ResourceDriver for SystemDriver {
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !stderr.to_ascii_lowercase().contains("no such") {
-                        anyhow::bail!("stopped but not removed: {}", stderr.trim());
+                        anyhow::bail!("stopped but not removed: {}", redacted_stderr(&out));
                     }
                 }
                 Ok(())
@@ -370,7 +376,7 @@ impl ResourceDriver for SystemDriver {
                 anyhow::ensure!(
                     out.status.success(),
                     "compose down failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    redacted_stderr(&out)
                 );
                 Ok(())
             }
@@ -418,10 +424,7 @@ impl ResourceDriver for SystemDriver {
             };
             any_runtime = true;
             if !out.status.success() {
-                errors.push(format!(
-                    "{runtime} ps: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
+                errors.push(format!("{runtime} ps: {}", redacted_stderr(&out)));
                 continue;
             }
             found.extend(parse_labelled(
@@ -454,7 +457,7 @@ impl ResourceDriver for SystemDriver {
         anyhow::ensure!(
             out.status.success(),
             "{runtime} ps --filter {filter}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            redacted_stderr(&out)
         );
         Ok(String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -497,7 +500,7 @@ impl SystemDriver {
                 anyhow::ensure!(
                     out.status.success(),
                     "{runtime} kill: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    redacted_stderr(&out)
                 );
                 Ok(())
             }
@@ -509,7 +512,7 @@ impl SystemDriver {
                     out.status.success(),
                     "compose {}: {}",
                     tail[0],
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    redacted_stderr(&out)
                 );
                 Ok(())
             }

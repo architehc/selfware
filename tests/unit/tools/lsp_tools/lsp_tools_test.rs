@@ -371,11 +371,27 @@ fn test_workspace_symbols_truncated_reports_partial_and_total_matches() {
 fn test_hover_response_indexing_honesty() {
     let r = hover_response(&LspQueryOutcome::new(None, true));
     assert_eq!(r["status"], "incomplete");
+    let mut unverified = LspQueryOutcome::new(None, false);
+    unverified.unverified_open = true;
+    let r = hover_response(&unverified);
+    assert_eq!(r["status"], "incomplete", "{r}");
+    assert_eq!(r["unverified_open"], true, "{r}");
     let r = hover_response(&LspQueryOutcome::new(None, false));
     assert_eq!(r["status"], "not_found");
     let r = hover_response(&LspQueryOutcome::new(Some("fn f()".to_string()), false));
     assert_eq!(r["status"], "ok");
     assert_eq!(r["hover"], "fn f()");
+}
+
+#[test]
+fn test_list_response_all_filtered_out_returns_partial_not_ok_zero() {
+    let mut filtered_empty =
+        LspQueryOutcome::<Vec<crate::lsp::client::Location>>::new(vec![], false);
+    filtered_empty.truncated = true;
+    let r = list_response("references", &filtered_empty, None);
+    assert_eq!(r["status"], "partial", "{r}");
+    assert_eq!(r["truncated"], true, "{r}");
+    assert_eq!(r["count"], 0, "{r}");
 }
 
 #[tokio::test]

@@ -7,10 +7,270 @@ use super::*;
 /// carry the task forward).
 pub(crate) const TASK_ANCHOR_MARKER: &str = "[ORIGINAL TASK]:";
 
-/// Longest task prefix pinned verbatim across trimming/compaction (~4k
-/// tokens). Larger task payloads keep this leading prefix; the rest is
-/// ordinary history that may be trimmed.
-pub(crate) const TASK_ANCHOR_MAX_PINNED_CHARS: usize = 16_000;
+/// Coalesced boundary markers that can follow a task anchor inside a single
+/// merged user message (`Agent::coalesce_adjacent_user_turns`).
+const COALESCED_BOUNDARY_PREFIXES: &[&str] = &[
+    "\n\n[Earlier context was compressed due to length limits]",
+    "\n\n[CONTEXT SUMMARY",
+    "\n\n[CODEBASE MAP LISTING",
+    "\n\n[MICRO-COMPACT:",
+    "\n\n[AUTO-COMPACT SUMMARY",
+    "\n\n[FULL-COMPACT",
+    "\n\n[RECENT CONTEXT]:",
+    "\n\nReference source data follows.",
+    "\n\n[Auto-loaded codebase overview",
+];
+
+fn first_coalesced_boundary_offset(text: &str) -> Option<usize> {
+    COALESCED_BOUNDARY_PREFIXES
+        .iter()
+        .filter_map(|marker| text.find(marker))
+        .min()
+}
+
+fn strip_task_truncation_suffix(text: &str) -> (&str, bool) {
+    for marker in [
+        "\n...[task text truncated:",
+        "...[task text truncated:",
+        "\n...[truncated to fit context budget]",
+        "...[truncated to fit context budget]",
+    ] {
+        if let Some(pos) = text.find(marker) {
+            return (&text[..pos], true);
+        }
+    }
+    (text, false)
+}
+
+/// Extract `(clean_task_body, already_marked_truncated)` from a raw or
+/// previously wrapped task-anchor message, stripping any coalesced summary
+/// or boundary blocks that follow it.
+pub(crate) fn unwrap_task_anchor_text(task: &str) -> (String, bool) {
+    let trimmed = task.trim_start();
+    let without_coalesced = match first_coalesced_boundary_offset(trimmed) {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    let (body, mut already_truncated) = if let Some(rest) =
+        without_coalesced.strip_prefix("[Original task, preserved across compression]:\n")
+    {
+        (rest, false)
+    } else if let Some(rest) =
+        without_coalesced.strip_prefix("[Original task (truncated in an earlier pass)]:\n")
+    {
+        (rest, true)
+    } else if without_coalesced.starts_with("[Original task (task text truncated:") {
+        match without_coalesced.split_once("]:\n") {
+            Some((_, rest)) => (rest, true),
+            None => ("", true),
+        }
+    } else if let Some(rest) = without_coalesced.strip_prefix("[ORIGINAL TASK]:\n") {
+        (rest, false)
+    } else if without_coalesced == TASK_ANCHOR_MARKER {
+        ("", false)
+    } else {
+        (without_coalesced, false)
+    };
+    let (clean_body, had_trunc_footer) = strip_task_truncation_suffix(body);
+    already_truncated |= had_trunc_footer;
+    (clean_body.to_string(), already_truncated)
+}
+
+fn char_byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    offsets.push(text.len());
+    offsets
+}
+
+/// Render `[ORIGINAL TASK]:\n...` so the ENTIRE rendered string (header,
+/// pinned char-boundary prefix, and truncation note when cut) measures
+/// `<= task_room` via `crate::token_count::estimate_content_tokens`.
+/// Returns `None` when `task` is empty or `task_room` cannot hold even the
+/// 0-char truncation notice (never force-includes task text at `task_room == 0`).
+pub(crate) fn render_task_anchor_within_room(task: &str, task_room: usize) -> Option<String> {
+    use crate::token_count::estimate_content_tokens;
+    let (clean, already_truncated) = unwrap_task_anchor_text(task);
+    if clean.trim().is_empty() && !already_truncated {
+        return None;
+    }
+    if task_room == 0 {
+        return None;
+    }
+    let offsets = char_byte_offsets(&clean);
+    let total_chars = offsets.len().saturating_sub(1);
+    if !already_truncated {
+        let full = format!("{TASK_ANCHOR_MARKER}\n{clean}");
+        if estimate_content_tokens(&full) <= task_room {
+            return Some(full);
+        }
+    }
+
+    let format_cut = |pinned_chars: usize| -> String {
+        let prefix = &clean[..offsets[pinned_chars]];
+        if pinned_chars == 0 {
+            format!(
+                "{TASK_ANCHOR_MARKER}\n...[task text truncated: first 0 of {total_chars} chars pinned to fit {task_room}-token room]"
+            )
+        } else {
+            format!(
+                "{TASK_ANCHOR_MARKER}\n{prefix}\n...[task text truncated: first {pinned_chars} of {total_chars} chars pinned to fit {task_room}-token room]"
+            )
+        }
+    };
+
+    let mut lo = 1usize;
+    let mut hi = total_chars;
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if estimate_content_tokens(&format_cut(mid)) <= task_room {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best > 0 {
+        return Some(format_cut(best));
+    }
+    let zero = format_cut(0);
+    (estimate_content_tokens(&zero) <= task_room).then_some(zero)
+}
+
+/// Render the combined task-anchor + compression-boundary message for
+/// `ContextCompressor::hard_compress_with_task`, emitting
+/// `[Original task, preserved across compression]` strictly when
+/// `pinned_chars == total_chars && !already_marked_truncated && full_tokens <= task_room`,
+/// and otherwise binary-searching the largest char-boundary prefix whose
+/// entire rendered anchor + truncation note fits `<= task_room`.
+pub(crate) fn render_hard_compress_boundary(raw_task: Option<&str>, task_room: usize) -> String {
+    use crate::token_count::estimate_content_tokens;
+    const COMPRESSED_NOTE: &str = "[Earlier context was compressed due to length limits]";
+    let Some(raw) = raw_task else {
+        return COMPRESSED_NOTE.to_string();
+    };
+    let (clean, already_marked_truncated) = unwrap_task_anchor_text(raw);
+    if clean.trim().is_empty() && !already_marked_truncated {
+        return COMPRESSED_NOTE.to_string();
+    }
+    let offsets = char_byte_offsets(&clean);
+    let total_chars = offsets.len().saturating_sub(1);
+
+    let full_preserved =
+        format!("[Original task, preserved across compression]:\n{clean}\n\n{COMPRESSED_NOTE}");
+    let full_tokens = estimate_content_tokens(&full_preserved);
+    if !already_marked_truncated && full_tokens <= task_room {
+        return full_preserved;
+    }
+    if already_marked_truncated {
+        let earlier = format!(
+            "[Original task (truncated in an earlier pass)]:\n{clean}\n\n{COMPRESSED_NOTE}"
+        );
+        if estimate_content_tokens(&earlier) <= task_room {
+            return earlier;
+        }
+    }
+
+    let format_truncated = |pinned_chars: usize| -> String {
+        let prefix = &clean[..offsets[pinned_chars]];
+        if pinned_chars == 0 {
+            format!(
+                "[Original task (task text truncated: first 0 of {total_chars} chars pinned to fit {task_room}-token room)]:\n\
+                 ...[task text truncated: first 0 of {total_chars} chars pinned to fit {task_room}-token room]\n\n\
+                 {COMPRESSED_NOTE}"
+            )
+        } else {
+            format!(
+                "[Original task (task text truncated: first {pinned_chars} of {total_chars} chars pinned to fit {task_room}-token room)]:\n\
+                 {prefix}\n...[task text truncated: first {pinned_chars} of {total_chars} chars pinned to fit {task_room}-token room]\n\n\
+                 {COMPRESSED_NOTE}"
+            )
+        }
+    };
+
+    if task_room > 0 {
+        let mut lo = 1usize;
+        let mut hi = total_chars;
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if estimate_content_tokens(&format_truncated(mid)) <= task_room {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if best > 0 {
+            return format_truncated(best);
+        }
+    }
+    format_truncated(0)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TaskAnchorSpan {
+    header_start: usize,
+    block_end: usize,
+    pinned_chars: usize,
+    uses_compression_header: bool,
+}
+
+fn locate_task_anchor_span(msg_text: &str, desc: &str) -> Option<TaskAnchorSpan> {
+    if desc.trim().is_empty() {
+        return None;
+    }
+    let total_chars = desc.chars().count();
+    let zero_marker = format!("first 0 of {total_chars} chars pinned");
+
+    // 1. Explicit task-anchor header inside `msg_text`.
+    for (header_pat, is_compression) in [
+        ("[Original task, preserved across compression]:\n", true),
+        ("[Original task (truncated in an earlier pass)]:\n", true),
+        ("[Original task (task text truncated:", true),
+        ("[ORIGINAL TASK]:\n", false),
+    ] {
+        if let Some(header_start) = msg_text.find(header_pat) {
+            let after_start = &msg_text[header_start..];
+            let body_rel_offset = if header_pat == "[Original task (task text truncated:" {
+                after_start.find("]:\n").map(|p| p + 3)?
+            } else {
+                header_pat.len()
+            };
+            let block_rel_end =
+                first_coalesced_boundary_offset(after_start).unwrap_or(after_start.len());
+            if body_rel_offset > block_rel_end {
+                continue;
+            }
+            let body_with_note = &after_start[body_rel_offset..block_rel_end];
+            let (pinned_body, _) = strip_task_truncation_suffix(body_with_note);
+            if (!pinned_body.is_empty() && desc.starts_with(pinned_body))
+                || (pinned_body.is_empty() && after_start[..block_rel_end].contains(&zero_marker))
+            {
+                return Some(TaskAnchorSpan {
+                    header_start,
+                    block_end: header_start + block_rel_end,
+                    pinned_chars: pinned_body.chars().count(),
+                    uses_compression_header: is_compression,
+                });
+            }
+        }
+    }
+
+    // 2. Raw user message truncated in-place by `trim_messages` / `hard_clamp`.
+    let block_end = first_coalesced_boundary_offset(msg_text).unwrap_or(msg_text.len());
+    let head_block = &msg_text[..block_end];
+    let (pinned_body, had_trunc_marker) = strip_task_truncation_suffix(head_block);
+    if had_trunc_marker && !pinned_body.is_empty() && desc.starts_with(pinned_body) {
+        return Some(TaskAnchorSpan {
+            header_start: 0,
+            block_end,
+            pinned_chars: pinned_body.chars().count(),
+            uses_compression_header: false,
+        });
+    }
+    None
+}
 
 /// The boundary text carrying a task forward through compaction. Idempotent:
 /// a text that already opens with a task marker is not wrapped again (the
@@ -207,11 +467,18 @@ impl Agent {
             // "first user message", which after compaction is a summary or a
             // bare "[Earlier context was compressed]" boundary (e2e c40: the
             // pinned "anchor" was a boundary note and the task was lost).
-            let core = Self::task_anchor_core(desc);
-            if let Some(idx) = messages
-                .iter()
-                .rposition(|m| m.role == "user" && m.content.text().contains(core))
-            {
+            // Compaction wraps the task ("[ORIGINAL TASK]:\n<task>…") or
+            // coalesces it with a summary boundary, so the verbatim-equal copy
+            // is gone after the first compression. A user message that still
+            // CONTAINS the full task text or a recognized pinned prefix (even
+            // shorter than 16k chars on tiny windows) is the anchor — never
+            // fall through to "first user message", which after compaction is
+            // a summary or bare boundary note.
+            if let Some(idx) = messages.iter().rposition(|m| {
+                m.role == "user"
+                    && (m.content.text().contains(desc)
+                        || locate_task_anchor_span(m.content.text(), desc).is_some())
+            }) {
                 return Some(idx);
             }
         }
@@ -232,18 +499,6 @@ impl Agent {
     pub(super) fn current_task_anchor(&self) -> Option<Message> {
         self.current_task_anchor_index()
             .map(|idx| self.messages[idx].clone())
-    }
-
-    /// The part of a task description that must survive every trim /
-    /// compaction pass VERBATIM: the whole description, or — for a task
-    /// larger than [`TASK_ANCHOR_MAX_PINNED_CHARS`] — its leading prefix
-    /// (char-boundary safe). Used both to detect whether the task is still
-    /// present in a history and as the text re-inserted when it is not.
-    pub(super) fn task_anchor_core(desc: &str) -> &str {
-        match desc.char_indices().nth(TASK_ANCHOR_MAX_PINNED_CHARS) {
-            Some((byte_idx, _)) => &desc[..byte_idx],
-            None => desc,
-        }
     }
 
     /// The current task's prompt text for guards that need "the task" (Rust
@@ -278,8 +533,11 @@ impl Agent {
     /// to find — the model then asks "Need know task from initial?" and
     /// flails. This is the backstop: when no user message contains the task
     /// text (or its pinned prefix), re-insert it right after the leading
-    /// system prompt(s) under a stable marker. Returns true when it had to
-    /// restore the anchor.
+    /// system prompt(s) under a stable marker. When a truncated anchor already
+    /// exists in `messages`, update it IN PLACE (preserving coalesced summary
+    /// or map blocks and stripping stale truncation notes) only when the net
+    /// token delta fits `max_context_tokens`, never inserting a duplicate user
+    /// message.
     #[cfg(test)]
     pub(super) fn ensure_task_anchor_in(messages: &mut Vec<Message>, desc: &str) -> bool {
         Self::ensure_task_anchor_in_with_budget(messages, desc, None)
@@ -290,75 +548,151 @@ impl Agent {
         desc: &str,
         max_context_tokens: Option<usize>,
     ) -> bool {
-        let core = Self::task_anchor_core(desc);
-        if core.trim().is_empty() {
+        use crate::token_count::{estimate_message_tokens, estimate_messages_tokens};
+        if desc.trim().is_empty() {
             return false;
         }
-        // Full task already present in a user message: nothing to restore.
-        if messages
-            .iter()
-            .any(|m| m.role == "user" && m.content.text().contains(desc))
-        {
+        // Full task already present in a user message without stale truncation markers.
+        if messages.iter().any(|m| {
+            m.role == "user"
+                && m.content.text().contains(desc)
+                && !m.content.text().contains("task text truncated:")
+        }) {
             return false;
         }
 
-        let current_tokens = crate::token_count::estimate_messages_tokens(messages);
-        if let Some(existing_idx) = messages
+        let current_tokens = estimate_messages_tokens(messages);
+        if let Some((existing_idx, span)) = messages
             .iter()
-            .position(|m| m.role == "user" && m.content.text().contains(core))
+            .enumerate()
+            .filter(|(_, m)| m.role == "user")
+            .find_map(|(i, m)| locate_task_anchor_span(m.content.text(), desc).map(|s| (i, s)))
         {
-            // Only the 16k prefix is present (`desc.len() > core.len()`).
-            // Restore the full task when the measured window still holds it;
-            // otherwise ensure the truncation note is explicitly present.
-            let extra_tokens =
-                crate::token_count::estimate_content_tokens(&desc[core.len()..]).saturating_add(32);
+            let existing_text = messages[existing_idx].content.text().to_string();
+            let prefix_before = &existing_text[..span.header_start];
+            let suffix_after = &existing_text[span.block_end..];
+            let full_block = if span.uses_compression_header {
+                format!("[Original task, preserved across compression]:\n{desc}")
+            } else {
+                format!("{TASK_ANCHOR_MARKER}\n{desc}")
+            };
+            let full_new_text = format!("{prefix_before}{full_block}{suffix_after}");
+            let mut full_cand = messages[existing_idx].clone();
+            full_cand.content = crate::api::types::MessageContent::Text(full_new_text);
+
+            let old_msg_tokens = estimate_message_tokens(&messages[existing_idx]);
+            let new_msg_tokens = estimate_message_tokens(&full_cand);
+            let fits_full = match max_context_tokens {
+                None => true,
+                Some(max_ctx) => {
+                    current_tokens
+                        .saturating_sub(old_msg_tokens)
+                        .saturating_add(new_msg_tokens)
+                        <= max_ctx
+                }
+            };
+            if fits_full {
+                messages[existing_idx] = full_cand;
+                return true;
+            }
+
+            // Full task does not fit `max_ctx`: upgrade the pinned prefix in
+            // place if the current window holds strictly more chars than `span`,
+            // or ensure the truncation note is present on `messages[existing_idx]`.
             if let Some(max_ctx) = max_context_tokens {
-                if current_tokens.saturating_add(extra_tokens) <= max_ctx {
-                    let insert_at = messages
-                        .iter()
-                        .position(|m| m.role != "system")
-                        .unwrap_or(messages.len());
-                    messages.insert(
-                        insert_at,
-                        Message::user(format!("{TASK_ANCHOR_MARKER}\n{desc}")),
-                    );
-                    return true;
+                let other_tokens = current_tokens.saturating_sub(old_msg_tokens);
+                let empty_msg = {
+                    let mut m = messages[existing_idx].clone();
+                    m.content = crate::api::types::MessageContent::Text(format!(
+                        "{prefix_before}{suffix_after}"
+                    ));
+                    m
+                };
+                let task_room = max_ctx.saturating_sub(
+                    other_tokens.saturating_add(estimate_message_tokens(&empty_msg)),
+                );
+                let offsets = char_byte_offsets(desc);
+                let total_chars = offsets.len().saturating_sub(1);
+                let build_cut_msg = |k: usize| -> Message {
+                    let p = &desc[..offsets[k]];
+                    let block = if span.uses_compression_header {
+                        format!(
+                            "[Original task (task text truncated: first {k} of {total_chars} chars pinned to fit {task_room}-token room)]:\n\
+                             {p}\n...[task text truncated: first {k} of {total_chars} chars pinned to fit {task_room}-token room]"
+                        )
+                    } else {
+                        format!(
+                            "{TASK_ANCHOR_MARKER}\n{p}\n...[task text truncated: first {k} of {total_chars} chars pinned to fit {task_room}-token room]"
+                        )
+                    };
+                    let mut m = messages[existing_idx].clone();
+                    m.content = crate::api::types::MessageContent::Text(format!(
+                        "{prefix_before}{block}{suffix_after}"
+                    ));
+                    m
+                };
+                if task_room > 0 && span.pinned_chars < total_chars {
+                    let mut lo = span.pinned_chars.saturating_add(1);
+                    let mut hi = total_chars;
+                    let mut best_msg: Option<Message> = None;
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let cand = build_cut_msg(mid);
+                        if other_tokens.saturating_add(estimate_message_tokens(&cand)) <= max_ctx {
+                            best_msg = Some(cand);
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    if let Some(upgraded) = best_msg {
+                        messages[existing_idx] = upgraded;
+                        return false;
+                    }
+                }
+                if !existing_text[span.header_start..span.block_end]
+                    .contains("task text truncated:")
+                {
+                    let noted = build_cut_msg(span.pinned_chars);
+                    if other_tokens.saturating_add(estimate_message_tokens(&noted)) <= max_ctx {
+                        messages[existing_idx] = noted;
+                    }
                 }
             }
-            let existing_text = messages[existing_idx].content.text().to_string();
-            if !existing_text.contains("task text truncated:") {
-                let note = format!(
-                    "\n...[task text truncated: first {} of {} chars pinned]",
-                    core.chars().count(),
-                    desc.chars().count()
-                );
-                messages[existing_idx].content =
-                    crate::api::types::MessageContent::Text(format!("{existing_text}{note}"));
-            }
             return false;
         }
 
-        let full_fits = max_context_tokens.is_some_and(|max_ctx| {
-            current_tokens
-                .saturating_add(crate::token_count::estimate_content_tokens(desc))
-                .saturating_add(16)
-                <= max_ctx
-        });
-        let text = if core.len() < desc.len() && !full_fits {
-            format!(
-                "{TASK_ANCHOR_MARKER}\n{core}\n...[task text truncated: first {} of {} chars pinned]",
-                core.chars().count(),
-                desc.chars().count()
-            )
-        } else {
-            format!("{TASK_ANCHOR_MARKER}\n{desc}")
-        };
         let insert_at = messages
             .iter()
             .position(|m| m.role != "system")
             .unwrap_or(messages.len());
-        messages.insert(insert_at, Message::user(text));
-        true
+        let full_msg = Message::user(format!("{TASK_ANCHOR_MARKER}\n{desc}"));
+        match max_context_tokens {
+            None => {
+                messages.insert(insert_at, full_msg);
+                true
+            }
+            Some(max_ctx) => {
+                if current_tokens.saturating_add(estimate_message_tokens(&full_msg)) <= max_ctx {
+                    messages.insert(insert_at, full_msg);
+                    return true;
+                }
+                let msg_overhead = estimate_message_tokens(&Message::user(""));
+                let task_room = max_ctx
+                    .saturating_sub(current_tokens)
+                    .saturating_sub(msg_overhead);
+                let Some(pinned_text) = render_task_anchor_within_room(desc, task_room) else {
+                    return false;
+                };
+                let msg = Message::user(pinned_text);
+                if current_tokens.saturating_add(estimate_message_tokens(&msg)) <= max_ctx {
+                    messages.insert(insert_at, msg);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     /// [`Self::ensure_task_anchor_in_with_budget`] against the live history for the
@@ -461,19 +795,6 @@ impl Agent {
         out
     }
 
-    /// Per-message truncation cap for the over-budget fallback: 3/4 of the
-    /// conversation budget, bounded between 500 tokens and the budget itself.
-    /// This prevents oversized messages from exceeding small context windows
-    /// (e.g. 24k/40k) while preserving large injected context on 1M windows.
-    pub(super) fn per_message_cap(max_context_tokens: usize) -> usize {
-        let cap = max_context_tokens * 3 / 4;
-        if max_context_tokens <= 500 {
-            cap.min(max_context_tokens)
-        } else {
-            cap.clamp(500, max_context_tokens)
-        }
-    }
-
     /// Trim a list of messages so estimated tokens stay within `max_context_tokens`.
     /// Removes oldest non-system messages first, while respecting tool pair invariants
     /// and retaining the anchor prompt.
@@ -484,7 +805,7 @@ impl Agent {
         anchor_idx: Option<usize>,
         path_keys: &super::context::PathKeys,
     ) -> (usize, usize) {
-        use crate::token_count::estimate_messages_tokens;
+        use crate::token_count::{estimate_content_tokens, estimate_messages_tokens};
         let total: usize = estimate_messages_tokens(messages);
         if total <= max_context_tokens {
             return (0, 0);
@@ -594,72 +915,74 @@ impl Agent {
             idx += 1;
             k
         });
-        // Fallback: If still over budget, truncate individual oversized messages
-        // to the per-message cap (3/4 of the budget). This applies to the task
-        // anchor too — an injected multi-100K-token task payload must still
-        // fit — but the cap is far above the anchor floor and truncation keeps
-        // the leading text, so the task itself survives.
-        let max_message_tokens = Self::per_message_cap(max_context_tokens);
+        // Fallback: If still over budget, shrink individual oversized messages
+        // strictly by the measured `excess = remaining.saturating_sub(max_context_tokens)`
+        // so the history lands at `<= max_context_tokens` without an artificial
+        // 75% `per_message_cap` haircut. Keep `<｜System｜>` byte-identical
+        // across turns unless non-system messages alone cannot pay the excess.
         let mut remaining = estimate_messages_tokens(messages);
         if remaining > max_context_tokens {
-            // Keep `<｜System｜>` (including `<workspace_guidance_file>`) 100%
-            // byte-identical across turns unless the system message by itself
-            // exceeds the entire `max_context_tokens` budget.
-            let mut truncate_indices: Vec<usize> = messages
-                .iter()
-                .enumerate()
-                .filter(|(_, msg)| {
-                    let cap = if msg.role == "system" {
-                        max_context_tokens
-                    } else {
-                        max_message_tokens
-                    };
-                    estimate_message_tokens(msg) > cap
-                })
-                .map(|(i, _)| i)
-                .collect();
-
-            // Truncate non-system messages first, system messages second
-            truncate_indices.sort_by_key(|&i| if messages[i].role == "system" { 1 } else { 0 });
+            let anchor_floor = Self::task_anchor_floor_tokens(max_context_tokens);
+            let mut truncate_indices: Vec<usize> = (0..messages.len()).collect();
+            truncate_indices.sort_by_key(|&i| {
+                let is_sys = messages[i].role == "system";
+                let is_anchor = Some(i) == anchor_after;
+                let msg_tok = estimate_message_tokens(&messages[i]);
+                (is_sys, is_anchor, std::cmp::Reverse(msg_tok))
+            });
 
             for idx in truncate_indices {
                 if remaining <= max_context_tokens {
                     break;
                 }
+                let excess = remaining.saturating_sub(max_context_tokens);
                 let msg_tokens = estimate_message_tokens(&messages[idx]);
-                if msg_tokens > max_message_tokens {
-                    match Self::shrink_tool_result_message_to_tokens(
-                        messages,
-                        idx,
-                        max_message_tokens,
-                    ) {
-                        ToolResultShrink::Shrunk(shrunk) => {
-                            messages[idx].content = crate::api::types::MessageContent::Text(shrunk);
-                            remaining = estimate_messages_tokens(messages);
+                let content_tokens = estimate_content_tokens(&messages[idx].content.text_all());
+                if content_tokens == 0 {
+                    continue;
+                }
+                let min_target = if Some(idx) == anchor_after {
+                    anchor_floor.min(max_context_tokens)
+                } else {
+                    0
+                };
+                let target_content_tokens = content_tokens.saturating_sub(excess).max(min_target);
+                if target_content_tokens >= content_tokens && msg_tokens <= max_context_tokens {
+                    continue;
+                }
+                match Self::shrink_tool_result_message_to_tokens(
+                    messages,
+                    idx,
+                    target_content_tokens,
+                ) {
+                    ToolResultShrink::Shrunk(shrunk) => {
+                        messages[idx].content = crate::api::types::MessageContent::Text(shrunk);
+                        remaining = estimate_messages_tokens(messages);
+                    }
+                    ToolResultShrink::AlreadyMinimal => {
+                        // Never char-slice a tool-result body or envelope;
+                        // if still over budget after clamping, the clean
+                        // drop pass below removes it instead.
+                    }
+                    ToolResultShrink::NotToolResult => {
+                        const MARK: &str = "\n...[truncated to fit context budget]";
+                        let current_text = messages[idx].content.text().to_string();
+                        let current_chars: Vec<char> = current_text.chars().collect();
+                        let keep = Self::largest_fitting_prefix_chars(
+                            &current_chars,
+                            MARK,
+                            target_content_tokens,
+                        );
+                        if keep >= current_chars.len() {
+                            continue;
                         }
-                        ToolResultShrink::AlreadyMinimal => {
-                            // Never char-slice a tool-result body or envelope;
-                            // if still over budget after clamping, the clean
-                            // drop pass below removes it instead.
-                        }
-                        ToolResultShrink::NotToolResult => {
-                            const MARK: &str = "\n...[truncated to fit context budget]";
-                            let current_text = messages[idx].content.text().to_string();
-                            let current_chars: Vec<char> = current_text.chars().collect();
-                            let keep = Self::largest_fitting_prefix_chars(
-                                &current_chars,
-                                MARK,
-                                max_message_tokens,
-                            );
-                            let truncated = if keep == 0 {
-                                MARK.trim_start_matches('\n').to_string()
-                            } else {
-                                current_chars[..keep].iter().collect::<String>() + MARK
-                            };
-                            messages[idx].content =
-                                crate::api::types::MessageContent::Text(truncated);
-                            remaining = estimate_messages_tokens(messages);
-                        }
+                        let truncated = if keep == 0 {
+                            MARK.trim_start_matches('\n').to_string()
+                        } else {
+                            current_chars[..keep].iter().collect::<String>() + MARK
+                        };
+                        messages[idx].content = crate::api::types::MessageContent::Text(truncated);
+                        remaining = estimate_messages_tokens(messages);
                     }
                 }
             }
@@ -1018,11 +1341,11 @@ impl Agent {
             }
 
             // Find the candidate message with the highest shrinkable token count.
-            // Normal-sized `<｜System｜>` messages (<= 3/4 of budget) are ranked
+            // Normal-sized `<｜System｜>` messages (<= `max_context_tokens`) are ranked
             // strictly behind non-system messages so `<｜System｜>` stays
             // byte-identical across turns; a synthetic system message that alone
-            // exceeds 3/4 of the budget can still be clamped so total <= budget.
-            let sys_cap = Self::per_message_cap(max_context_tokens);
+            // exceeds `max_context_tokens` can still be clamped so total <= budget.
+            let sys_cap = max_context_tokens;
             let largest_idx = messages
                 .iter()
                 .enumerate()
@@ -1162,27 +1485,57 @@ impl Agent {
         use crate::token_count::estimate_messages_tokens;
 
         // The request the model sees must carry the task, whatever happened
-        // to the history it was assembled from.
-        if let Some(desc) = checkpoint
+        // to the history it was assembled from. If `request_messages` entered
+        // over budget AND is missing the task anchor altogether, reserve room
+        // for the anchor during `trim_messages` first so unpinned traffic is
+        // shed before `ensure_task_anchor_in_with_budget` measures free room.
+        let task_desc = checkpoint
             .map(|c| c.task_description.as_str())
-            .filter(|d| !d.trim().is_empty())
-        {
+            .filter(|d| !d.trim().is_empty());
+        let mut missing_anchor_reserve = 0usize;
+        if let Some(desc) = task_desc {
+            let has_anchor = request_messages.iter().any(|m| {
+                m.role == "user"
+                    && (m.content.text().contains(desc)
+                        || locate_task_anchor_span(m.content.text(), desc).is_some())
+            });
+            if !has_anchor && estimate_messages_tokens(&request_messages) > max_context_tokens {
+                let full_anchor_tokens = super::context::estimate_message_tokens(&Message::user(
+                    format!("{TASK_ANCHOR_MARKER}\n{desc}"),
+                ));
+                missing_anchor_reserve =
+                    full_anchor_tokens.min(Self::task_anchor_floor_tokens(max_context_tokens));
+            } else {
+                Self::ensure_task_anchor_in_with_budget(
+                    &mut request_messages,
+                    desc,
+                    Some(max_context_tokens),
+                );
+            }
+        }
+
+        let effective_trim_budget = max_context_tokens.saturating_sub(missing_anchor_reserve);
+        if estimate_messages_tokens(&request_messages) > effective_trim_budget {
+            let anchor_idx = if missing_anchor_reserve > 0 {
+                None
+            } else {
+                Self::find_task_anchor_index(&request_messages, checkpoint)
+            };
+            Self::trim_messages(
+                &mut request_messages,
+                effective_trim_budget,
+                anchor_idx,
+                path_keys,
+            );
+            request_messages = Self::apply_tool_call_pair_invariants(request_messages);
+        }
+
+        if let Some(desc) = task_desc {
             Self::ensure_task_anchor_in_with_budget(
                 &mut request_messages,
                 desc,
                 Some(max_context_tokens),
             );
-        }
-
-        if estimate_messages_tokens(&request_messages) > max_context_tokens {
-            let anchor_idx = Self::find_task_anchor_index(&request_messages, checkpoint);
-            Self::trim_messages(
-                &mut request_messages,
-                max_context_tokens,
-                anchor_idx,
-                path_keys,
-            );
-            request_messages = Self::apply_tool_call_pair_invariants(request_messages);
         }
 
         let measured = estimate_messages_tokens(&request_messages);
@@ -1510,6 +1863,42 @@ impl Agent {
         out
     }
 
+    fn describe_tail_section_label(section: &str) -> String {
+        for raw_line in section.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line == "<review_status>" {
+                return "review_status".to_string();
+            }
+            if let Some(rest) = line.strip_prefix("<selfware_context_note") {
+                if let Some(kind_pos) = rest.find("kind=") {
+                    let after = &rest[kind_pos + 5..];
+                    let end = after
+                        .find(|c: char| c.is_whitespace() || c == '>')
+                        .unwrap_or(after.len());
+                    let kind = after[..end].trim_matches('"');
+                    if !kind.is_empty() {
+                        return kind.to_string();
+                    }
+                }
+                continue;
+            }
+            let cleaned = line.trim_start_matches('#').trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            return if collapsed.chars().count() > 40 {
+                format!("{}…", collapsed.chars().take(40).collect::<String>())
+            } else {
+                collapsed
+            };
+        }
+        "turn_hint".to_string()
+    }
+
     /// Join the tail sections (ledger last) into one context note, truncating
     /// the hint sections — measured — so the whole stays within `cap` tokens.
     pub(super) fn build_request_tail(
@@ -1521,11 +1910,11 @@ impl Agent {
         const OPEN: &str = "<selfware_context_note kind=turn_context>";
         const CLOSE: &str = "</selfware_context_note>";
 
-        let mut hints = sections
+        let non_empty_sections: Vec<String> = sections
             .into_iter()
             .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .collect();
+        let mut hints = non_empty_sections.join("\n\n");
         if hints.is_empty() && ledger.is_none() {
             return None;
         }
@@ -1536,14 +1925,66 @@ impl Agent {
         let hint_budget = cap.saturating_sub(fixed);
         let hint_tokens = estimate_content_tokens(&hints);
         if hint_tokens > hint_budget {
-            const MARK: &str = "\n...[turn context truncated to fit budget]";
+            let mut spans: Vec<(usize, usize, String)> =
+                Vec::with_capacity(non_empty_sections.len());
+            let mut cursor = 0usize;
+            for (idx, sec) in non_empty_sections.iter().enumerate() {
+                if idx > 0 {
+                    cursor += 2; // "\n\n"
+                }
+                let len_chars = sec.chars().count();
+                spans.push((
+                    cursor,
+                    cursor + len_chars,
+                    Self::describe_tail_section_label(sec),
+                ));
+                cursor += len_chars;
+            }
+            let omitted_for_keep = |keep_chars: usize| -> String {
+                let mut labels: Vec<&str> = Vec::new();
+                for (_, end_c, label) in &spans {
+                    if *end_c > keep_chars && !labels.contains(&label.as_str()) {
+                        labels.push(label.as_str());
+                    }
+                }
+                if labels.is_empty() {
+                    if let Some((_, _, last_label)) = spans.last() {
+                        labels.push(last_label.as_str());
+                    }
+                }
+                labels.join(", ")
+            };
+
             let chars: Vec<char> = hints.chars().collect();
-            let keep = Self::largest_fitting_prefix_chars(&chars, MARK, hint_budget);
+            let mut mark = format!(
+                "\n...[turn context truncated to fit budget] (omitted: {})",
+                omitted_for_keep(chars.len().saturating_sub(1))
+            );
+            let mut keep = Self::largest_fitting_prefix_chars(&chars, &mark, hint_budget);
+            for _ in 0..2 {
+                let updated_mark = format!(
+                    "\n...[turn context truncated to fit budget] (omitted: {})",
+                    omitted_for_keep(keep)
+                );
+                if updated_mark == mark {
+                    break;
+                }
+                mark = updated_mark;
+                keep = Self::largest_fitting_prefix_chars(&chars, &mark, hint_budget);
+            }
             hints = if keep == 0 {
-                String::new()
+                let standalone = format!(
+                    "[turn context truncated to fit budget] (omitted: {})",
+                    omitted_for_keep(0)
+                );
+                if estimate_content_tokens(&standalone) <= hint_budget {
+                    standalone
+                } else {
+                    String::new()
+                }
             } else {
                 let candidate: String = chars[..keep].iter().collect();
-                format!("{candidate}{MARK}")
+                format!("{candidate}{mark}")
             };
         }
         let mut body = hints;
@@ -1591,33 +2032,61 @@ impl Agent {
         // Record progress (files read, findings, deliverables) into the work
         // ledger BEFORE anything can be dropped.
         self.compressor.observe_work(&self.messages);
-        // Every caller (turn start, post-compaction recovery) funnels through
-        // here: restore the task anchor first so the trim below pins it.
-        self.ensure_task_anchor_present();
+
+        let missing_anchor_reserve = if let Some(desc) = self.current_task_text() {
+            let has_anchor = self.messages.iter().any(|m| {
+                m.role == "user"
+                    && (m.content.text().contains(desc)
+                        || locate_task_anchor_span(m.content.text(), desc).is_some())
+            });
+            if !has_anchor && estimate_messages_tokens(&self.messages) > self.max_context_tokens {
+                let full_anchor_tokens = super::context::estimate_message_tokens(&Message::user(
+                    format!("{TASK_ANCHOR_MARKER}\n{desc}"),
+                ));
+                full_anchor_tokens.min(Self::task_anchor_floor_tokens(self.max_context_tokens))
+            } else {
+                self.ensure_task_anchor_present();
+                0
+            }
+        } else {
+            0
+        };
+
+        let effective_budget = self
+            .max_context_tokens
+            .saturating_sub(missing_anchor_reserve);
         let total: usize = estimate_messages_tokens(&self.messages);
-        if total <= self.max_context_tokens {
+        if total <= effective_budget {
+            if missing_anchor_reserve > 0 {
+                self.ensure_task_anchor_present();
+            }
             return;
         }
         // In-place result compaction first (with the ledger's findings in
         // the stubs); whole messages are dropped only if that is not enough.
         self.compact_tool_results_logged(
-            self.max_context_tokens,
+            effective_budget,
             "history over the context budget",
             false,
         );
         let total: usize = estimate_messages_tokens(&self.messages);
-        if total <= self.max_context_tokens {
+        if total <= effective_budget {
+            self.ensure_task_anchor_present();
             return;
         }
         let before_messages = self.messages.len();
 
-        let anchor_idx = self.current_task_anchor_index();
-        let max_tokens = self.max_context_tokens;
+        let anchor_idx = if missing_anchor_reserve > 0 {
+            None
+        } else {
+            self.current_task_anchor_index()
+        };
         let path_keys = self.compressor.path_keys();
         let (dropped_messages, dropped_tokens) =
-            Self::trim_messages(&mut self.messages, max_tokens, anchor_idx, &path_keys);
+            Self::trim_messages(&mut self.messages, effective_budget, anchor_idx, &path_keys);
 
         if dropped_messages > 0 {
+            self.compressor.note_budget_eviction();
             self.emit_progress(super::progress::ProgressEvent::TurnDecision {
                 decision: "context_trim".to_string(),
                 detail: format!(
@@ -1626,6 +2095,8 @@ impl Agent {
                 ),
             });
         }
+
+        self.ensure_task_anchor_present();
 
         self.rebase_summary_backoff();
         let after_messages = self.messages.len();
@@ -1724,6 +2195,7 @@ impl Agent {
             }
         }
         let report = report?;
+        self.compressor.note_budget_eviction();
         self.rebase_summary_backoff();
         let messages = self.messages.len();
         let reason = format!("{why}; {}", report.describe());
@@ -2282,55 +2754,52 @@ impl Agent {
         // the model lose the plot on long runs. Keep the full task whenever
         // the post-drop window still holds it (`AGENTS.md` Rule 4), and add
         // an explicit truncation marker if only the prefix fits.
+        self.compressor.note_budget_eviction();
+        let map_banner = format!(
+            "[CODEBASE MAP LISTING — {} earlier messages dropped (not summarized)]\n{}",
+            compressed_count, summary
+        );
+        let msg_overhead = crate::token_count::estimate_message_tokens(&Message::user(""));
         let sys_and_recent_tokens = system_msg
             .as_ref()
             .map(crate::token_count::estimate_message_tokens)
             .unwrap_or(0)
             .saturating_add(crate::token_count::estimate_messages_tokens(&recent))
-            .saturating_add(summary_tokens)
-            .saturating_add(64);
+            .saturating_add(crate::token_count::estimate_message_tokens(&Message::user(
+                &map_banner,
+            )))
+            .saturating_add(crate::token_count::estimate_message_tokens(&Message::user(
+                "[RECENT CONTEXT]:",
+            )))
+            .saturating_add(msg_overhead);
         let task_room = self
             .max_context_tokens
             .saturating_sub(sys_and_recent_tokens);
 
-        let original_task: Option<String> = if let Some(desc) = self.current_task_text() {
-            if crate::token_count::estimate_content_tokens(desc) <= task_room {
-                Some(desc.to_string())
-            } else {
-                let core = Self::task_anchor_core(desc);
-                if core.len() < desc.len() {
-                    Some(format!(
-                        "{core}\n...[task text truncated: first {} of {} chars pinned]",
-                        core.chars().count(),
-                        desc.chars().count()
-                    ))
-                } else {
-                    Some(core.to_string())
-                }
-            }
-        } else {
-            self.current_task_anchor()
-                .map(|m| m.content.text().to_string())
-        };
+        let raw_task_source: Option<String> =
+            self.current_task_text().map(str::to_string).or_else(|| {
+                self.current_task_anchor()
+                    .map(|m| m.content.text().to_string())
+            });
+        let original_task: Option<String> =
+            raw_task_source.and_then(|t| render_task_anchor_within_room(&t, task_room));
 
         self.messages.clear();
         if let Some(sys) = system_msg {
             self.messages.push(sys);
         }
-        if let Some(task) = original_task {
-            let check_probe = self.current_task_text().unwrap_or(task.as_str());
+        if let Some(pinned_anchor) = original_task {
+            let check_probe = self.current_task_text().unwrap_or(pinned_anchor.as_str());
             if !recent
                 .iter()
                 .any(|r| r.role == "user" && r.content.text().contains(check_probe))
             {
                 self.messages
-                    .push(crate::api::types::Message::user(task_anchor_text(&task)));
+                    .push(crate::api::types::Message::user(pinned_anchor));
             }
         }
-        self.messages.push(crate::api::types::Message::user(format!(
-            "[CODEBASE MAP LISTING — {} earlier messages dropped (not summarized)]\n{}",
-            compressed_count, summary
-        )));
+        self.messages
+            .push(crate::api::types::Message::user(map_banner));
         self.messages
             .push(crate::api::types::Message::user("[RECENT CONTEXT]:"));
         self.messages.extend(recent);

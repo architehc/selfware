@@ -76,7 +76,10 @@ async fn find_git_root(root: &WorkspaceRoot) -> Result<PathBuf> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Not a git repository: {}", stderr);
+        anyhow::bail!(
+            "Not a git repository: {}",
+            crate::safety::redact::redact_secrets(&stderr)
+        );
     }
 
     let root = String::from_utf8_lossy(&output.stdout);
@@ -125,9 +128,10 @@ async fn run_git_bounded(
 async fn git_common_dir(dir: &Path) -> Result<PathBuf> {
     let out = run_git_bounded(dir, &["rev-parse", "--git-common-dir"]).await?;
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!(
             "Not a git repository: {}",
-            String::from_utf8_lossy(&out.stderr)
+            crate::safety::redact::redact_secrets(&stderr)
         );
     }
     let raw = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
@@ -211,9 +215,10 @@ pub enum PruneOutcome {
 pub async fn prune_stale_selfware_worktrees(repo_dir: &Path) -> Result<PruneOutcome> {
     let out = run_git_bounded(repo_dir, &["worktree", "list", "--porcelain"]).await?;
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!(
             "git worktree list failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            crate::safety::redact::redact_secrets(&stderr)
         );
     }
     if out.stdout_truncated {
@@ -281,9 +286,10 @@ pub async fn prune_stale_selfware_worktrees(repo_dir: &Path) -> Result<PruneOutc
     }
     let out = run_git_bounded(repo_dir, &["worktree", "prune"]).await?;
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!(
             "git worktree prune failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            crate::safety::redact::redact_secrets(&stderr)
         );
     }
     info!("Pruned {} stale selfware worktree record(s)", ours.len());
@@ -536,7 +542,10 @@ impl Tool for EnterWorktreeTool {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("Failed to create worktree: {}", stderr);
+            anyhow::bail!(
+                "Failed to create worktree: {}",
+                crate::safety::redact::redact_secrets(&stderr)
+            );
         }
 
         record_created_worktree(&git_root, &worktree_path).await;
@@ -685,7 +694,10 @@ impl Tool for ExitWorktreeTool {
                     info!("Removed worktree: {}", worktree_path.display());
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!("Failed to remove worktree: {}", stderr);
+                    warn!(
+                        "Failed to remove worktree: {}",
+                        crate::safety::redact::redact_secrets(&stderr)
+                    );
                     // Don't fail - the workspace root is already restored
                 }
             }
@@ -750,7 +762,10 @@ impl Tool for ListWorktreesTool {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("Failed to list worktrees: {}", stderr);
+            anyhow::bail!(
+                "Failed to list worktrees: {}",
+                crate::safety::redact::redact_secrets(&stderr)
+            );
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);

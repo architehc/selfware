@@ -34,6 +34,14 @@ pub struct GpuUsage {
     pub power_draw: f32,
 }
 
+impl GpuUsage {
+    /// True only when NVML reported a positive GPU memory capacity (distinguishing
+    /// real GPU measurements from an absent-NVML `GpuUsage::default()`).
+    pub fn is_measured(&self) -> bool {
+        self.memory_total > 0
+    }
+}
+
 /// Quantization level for model compression
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum QuantizationLevel {
@@ -115,6 +123,11 @@ impl GpuManager {
             devices,
             throttled: AtomicU32::new(100),
         })
+    }
+
+    /// Return `true` when NVML was initialized and GPU metrics are live.
+    pub fn has_nvml(&self) -> bool {
+        self.nvml.is_some()
     }
 
     /// Get current GPU usage

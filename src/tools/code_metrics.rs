@@ -78,12 +78,19 @@ pub struct FunctionMetrics {
     pub partial: bool,
 }
 
+fn default_complexity_measurement() -> String {
+    "lexical_branch_heuristic".to_string()
+}
+
 /// Overall file metrics report
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeMetricsReport {
     /// Path to analyzed file
     pub file: String,
-    /// True when one or more functions had unresolved body spans and could not be measured
+    /// Methodology used to compute complexity scores (`"lexical_branch_heuristic"`).
+    #[serde(default = "default_complexity_measurement")]
+    pub measurement: String,
+    /// True when one or more functions had unresolved body spans or declarations failed parsing
     #[serde(default)]
     pub partial: bool,
     /// Per-function metrics
@@ -132,30 +139,98 @@ impl CodeMetricsTool {
         }
     }
 
-    /// Calculate cyclomatic complexity for a function body
+    /// Calculate lexical branch-heuristic complexity for a function body
     ///
-    /// Uses simple heuristics:
+    /// Uses token-bounded lexical heuristics on comment/string-masked code:
     /// - Base complexity: 1
-    /// - +1 for each: if, else, match, loop, for, while, &&, ||, ?
+    /// - +1 for each case-sensitive Rust control-flow keyword (`if`, `else`,
+    ///   `match`, `loop`, `for`, `while`, `return`) on identifier boundaries
+    /// - +1 for each `&&`, `||`, `?`
     fn calculate_complexity(function_body: &str) -> u32 {
         let mut complexity: u32 = 1;
         let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
             function_body,
             crate::tools::introspect::parser::Language::Rust,
         );
-        let body_lower = masked.to_lowercase();
 
-        // Count decision points
-        complexity += body_lower.matches("if ").count() as u32;
-        complexity += body_lower.matches("else").count() as u32;
-        complexity += body_lower.matches("match ").count() as u32;
-        complexity += body_lower.matches("loop").count() as u32;
-        complexity += body_lower.matches("for ").count() as u32;
-        complexity += body_lower.matches("while ").count() as u32;
-        complexity += body_lower.matches(" && ").count() as u32;
-        complexity += body_lower.matches(" || ").count() as u32;
-        complexity += body_lower.matches('?').count() as u32;
-        complexity += body_lower.matches("return ").count() as u32;
+        let is_ident_char = |ch: char| ch == '_' || ch.is_alphanumeric();
+        let mut i = 0usize;
+        while i < masked.len() {
+            // Skip raw identifiers (`r#match`, `r#loop`, ...) so they never count as keywords.
+            if masked[i..].starts_with("r#") {
+                let prev_is_ident = masked[..i].chars().next_back().is_some_and(is_ident_char);
+                if !prev_is_ident {
+                    let mut end = i + 2;
+                    while let Some(ch) = masked[end..].chars().next() {
+                        if is_ident_char(ch) {
+                            end += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if end > i + 2 {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+
+            let Some(ch) = masked[i..].chars().next() else {
+                break;
+            };
+
+            // Skip lifetimes / loop labels (`'label`).
+            if ch == '\'' {
+                let mut end = i + 1;
+                if masked[end..].starts_with("r#") {
+                    end += 2;
+                }
+                while let Some(next_ch) = masked[end..].chars().next() {
+                    if is_ident_char(next_ch) {
+                        end += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            if ch == '_' || ch.is_alphabetic() {
+                let start = i;
+                let mut end = i + ch.len_utf8();
+                while let Some(next_ch) = masked[end..].chars().next() {
+                    if is_ident_char(next_ch) {
+                        end += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let ident = &masked[start..end];
+                if matches!(
+                    ident,
+                    "if" | "else" | "match" | "loop" | "for" | "while" | "return"
+                ) {
+                    complexity = complexity.saturating_add(1);
+                }
+                i = end;
+                continue;
+            }
+
+            if masked[i..].starts_with("&&") || masked[i..].starts_with("||") {
+                complexity = complexity.saturating_add(1);
+                i += 2;
+                continue;
+            }
+
+            if ch == '?' {
+                complexity = complexity.saturating_add(1);
+                i += 1;
+                continue;
+            }
+
+            i += ch.len_utf8();
+        }
 
         complexity
     }
@@ -265,7 +340,7 @@ impl Tool for CodeMetricsTool {
         let measured_functions: Vec<&FunctionMetrics> =
             functions.iter().filter(|f| !f.partial).collect();
         let unmeasured_functions = functions.iter().filter(|f| f.partial).count();
-        let partial = unmeasured_functions > 0;
+        let partial = unmeasured_functions > 0 || parsed.partial;
         let total_functions = measured_functions.len();
         let total_complexity: u32 = measured_functions.iter().filter_map(|f| f.complexity).sum();
         let avg_complexity = if total_functions > 0 {
@@ -287,6 +362,7 @@ impl Tool for CodeMetricsTool {
 
         let report = CodeMetricsReport {
             file: file_path.to_string(),
+            measurement: default_complexity_measurement(),
             partial,
             functions,
             summary: MetricsSummary {

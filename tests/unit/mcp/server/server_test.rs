@@ -2420,3 +2420,103 @@ async fn test_project_structure_resource_appends_truncation_footer_on_depth_or_e
         "expected entry-cap truncation footer, got:\n{entry_capped}"
     );
 }
+
+#[test]
+fn test_project_structure_reports_capped_omitted_count_and_unreadable_dirs() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("cut");
+    std::fs::create_dir_all(&sub).unwrap();
+    for idx in 0..5 {
+        std::fs::write(sub.join(format!("f{idx}.rs")), "pub fn f() {}\n").unwrap();
+    }
+
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+
+    // 1. Hitting MAX_OMITTED_SCAN (10000) renders "omitted at least 10000 entries"
+    // rather than claiming an exact count of 10000.
+    let mut seeded_omitted = 9_998usize;
+    let mut capped = false;
+    let mut unreadable = 0usize;
+    server.count_omitted_tree_entries(
+        &sub,
+        10_000,
+        &mut seeded_omitted,
+        &mut capped,
+        &mut unreadable,
+    );
+    assert_eq!(seeded_omitted, 10_000);
+    assert!(capped, "reaching MAX_OMITTED_SCAN must set omitted_capped");
+    assert_eq!(unreadable, 0);
+
+    let capped_tree = server.build_directory_tree_with_scan_cap(root.path(), 0, 1, 2_000, 3);
+    assert!(
+        capped_tree.contains(
+            "... [truncated: omitted at least 3 entries (max_depth=1, max_entries=2000)]"
+        ),
+        "expected 'omitted at least' phrasing when scan cap is reached, got:\n{capped_tree}"
+    );
+
+    // Also verify the default 10000 cap phrasing directly when >= 10000 entries are omitted:
+    let mut remaining = 0usize;
+    let mut omitted_10k = 9_999usize;
+    let mut capped_10k = false;
+    let mut unreadable_10k = 0usize;
+    let _ = server.build_directory_tree_bounded(
+        &sub,
+        1,
+        1,
+        10_000,
+        &mut remaining,
+        &mut omitted_10k,
+        &mut capped_10k,
+        &mut unreadable_10k,
+    );
+    assert!(capped_10k && omitted_10k == 10_000);
+
+    // 2. Unreadable directories inside or beyond max_depth surface `unreadable_entries`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_in_depth = root.path().join("locked_in_depth");
+        let locked_beyond_depth = sub.join("locked_beyond");
+        std::fs::create_dir_all(&locked_in_depth).unwrap();
+        std::fs::create_dir_all(&locked_beyond_depth).unwrap();
+        std::fs::write(locked_in_depth.join("secret.rs"), "fn s() {}\n").unwrap();
+        std::fs::write(locked_beyond_depth.join("secret2.rs"), "fn s2() {}\n").unwrap();
+
+        let orig_in = std::fs::metadata(&locked_in_depth).unwrap().permissions();
+        let orig_beyond = std::fs::metadata(&locked_beyond_depth)
+            .unwrap()
+            .permissions();
+        let mut none_in = orig_in.clone();
+        none_in.set_mode(0o000);
+        let mut none_beyond = orig_beyond.clone();
+        none_beyond.set_mode(0o000);
+        std::fs::set_permissions(&locked_in_depth, none_in).unwrap();
+        std::fs::set_permissions(&locked_beyond_depth, none_beyond).unwrap();
+
+        let still_locked = std::fs::read_dir(&locked_in_depth).is_err();
+        let in_depth_tree = server.build_directory_tree_with_limits(root.path(), 0, 4, 2_000);
+        let beyond_depth_tree = server.build_directory_tree_with_limits(root.path(), 0, 1, 2_000);
+
+        let _ = std::fs::set_permissions(&locked_in_depth, orig_in);
+        let _ = std::fs::set_permissions(&locked_beyond_depth, orig_beyond);
+
+        if still_locked {
+            assert!(
+                in_depth_tree.contains("unreadable_entries=2"),
+                "both unreadable directories must be surfaced, got:\n{in_depth_tree}"
+            );
+            assert!(
+                beyond_depth_tree.contains("unreadable_entries=2"),
+                "unreadable directories inside omitted subtrees must also be surfaced, got:\n{beyond_depth_tree}"
+            );
+        }
+    }
+}

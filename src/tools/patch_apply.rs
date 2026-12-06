@@ -374,9 +374,10 @@ async fn git_patch_paths(patch_file: &str) -> Result<Vec<String>> {
             .await
             .map_err(|e| anyhow!("failed to run git apply --numstat: {}", e))?;
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
             anyhow::bail!(
                 "git could not parse the diff: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::safety::redact::redact_secrets(stderr.trim())
             );
         }
         if out.stdout_truncated {
@@ -584,32 +585,72 @@ impl Tool for PatchApply {
         }
         let prefixes_stripped = numbered_temp.is_some();
 
+        let mut apply_err_detail: Option<String> = None;
         let applied = match check_output {
             Ok(ref out) if out.status.success() => {
                 // Check passed — apply for real
-                let apply_out = run_git_apply_bounded(&["apply", &temp_path_str]).await;
-                matches!(apply_out, Ok(ref o) if o.status.success())
+                match run_git_apply_bounded(&["apply", &temp_path_str]).await {
+                    Ok(o) if o.status.success() => true,
+                    Ok(o) => {
+                        let raw = String::from_utf8_lossy(&o.stderr);
+                        apply_err_detail =
+                            Some(crate::safety::redact::redact_secrets(&raw).into_owned());
+                        false
+                    }
+                    Err(e) => {
+                        apply_err_detail = Some(format!("failed to run git apply: {e}"));
+                        false
+                    }
+                }
             }
             _ if prefixes_stripped => {
                 let t_path = numbered_temp
                     .as_ref()
                     .map(|t| t.path().to_string_lossy().to_string())
                     .unwrap_or_default();
-                let apply_out = run_git_apply_bounded(&["apply", &t_path]).await;
-                matches!(apply_out, Ok(ref o) if o.status.success())
+                match run_git_apply_bounded(&["apply", &t_path]).await {
+                    Ok(o) if o.status.success() => true,
+                    Ok(o) => {
+                        let raw = String::from_utf8_lossy(&o.stderr);
+                        apply_err_detail =
+                            Some(crate::safety::redact::redact_secrets(&raw).into_owned());
+                        false
+                    }
+                    Err(e) => {
+                        apply_err_detail = Some(format!("failed to run git apply: {e}"));
+                        false
+                    }
+                }
             }
             _ if allow_3way => {
                 // Try 3-way merge fallback
-                let apply3_out = run_git_apply_bounded(&["apply", "-3", &temp_path_str]).await;
-                matches!(apply3_out, Ok(ref o) if o.status.success())
+                match run_git_apply_bounded(&["apply", "-3", &temp_path_str]).await {
+                    Ok(o) if o.status.success() => true,
+                    Ok(o) => {
+                        let raw = String::from_utf8_lossy(&o.stderr);
+                        apply_err_detail =
+                            Some(crate::safety::redact::redact_secrets(&raw).into_owned());
+                        false
+                    }
+                    Err(e) => {
+                        apply_err_detail = Some(format!("failed to run git apply -3: {e}"));
+                        false
+                    }
+                }
             }
             _ => false,
         };
 
         if !applied {
-            let stderr = match check_output {
-                Ok(out) => String::from_utf8_lossy(&out.stderr).to_string(),
-                Err(e) => format!("failed to run git apply --check: {}", e),
+            let stderr = match apply_err_detail {
+                Some(detail) if !detail.trim().is_empty() => detail,
+                _ => match check_output {
+                    Ok(out) => {
+                        let raw = String::from_utf8_lossy(&out.stderr);
+                        crate::safety::redact::redact_secrets(&raw).into_owned()
+                    }
+                    Err(e) => format!("failed to run git apply --check: {}", e),
+                },
             };
             anyhow::bail!("git apply failed: {}", stderr);
         }

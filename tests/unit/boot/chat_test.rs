@@ -1283,11 +1283,37 @@ async fn diagnose_endpoint_live_classifies_all_http_and_transport_failure_modes(
     );
     server.abort();
 
-    // 9. ConnectionRefused (bind ephemeral port, drop listener immediately)
-    let closed_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // 8b. Unverified `selfware-rust-native` `/health` missing `neural_inference: true` or `model` is rejected.
+    let (addr, server) = spawn_route_server(
+        http_json(
+            "200 OK",
+            &serde_json::json!({"data": [{"id": "boot-assistant"}]}),
+        ),
+        Some(http_json(
+            "200 OK",
+            &serde_json::json!({"status": "ok", "engine": "selfware-rust-native"}),
+        )),
+    )
+    .await;
+    let diag_unverified_native =
+        diagnose_endpoint_live(&format!("http://{addr}/v1"), None, None, false, timeout).await;
+    assert_eq!(
+        diag_unverified_native.failure_class,
+        EndpointFailureClass::StubNotNeural
+    );
+    server.abort();
+
+    // 9. ConnectionRefused (deterministic closed loopback port — never bind+drop 127.0.0.1:0)
+    let closed_port = [9u16, 1u16]
+        .into_iter()
+        .find(|&p| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
+                std::time::Duration::from_millis(50),
+            )
+            .is_err()
+        })
+        .unwrap_or(9);
     let diag_refused = diagnose_endpoint_live(
         &format!("http://127.0.0.1:{closed_port}/v1"),
         None,

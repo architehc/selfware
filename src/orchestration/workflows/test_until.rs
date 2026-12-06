@@ -275,3 +275,187 @@ async fn until_is_bounded_by_the_run_wide_step_execution_ceiling() {
     let err = result.step_results["spin"].error.clone().unwrap();
     assert!(err.contains("MAX_STEP_EXECUTIONS"), "{err}");
 }
+
+#[tokio::test]
+async fn until_aborts_current_pass_when_required_body_step_fails_before_later_shell_step() {
+    let dir = tempfile::tempdir().unwrap();
+    // Pass 1: bump writes 1 line, check fails (needs 2), after_check MUST NOT run on pass 1.
+    // Pass 2: bump writes 2nd line, check succeeds, after_check runs once on pass 2.
+    let yaml = r#"
+name: abort_failing_pass
+steps:
+  - id: until_green
+    name: Fix until green
+    type: until
+    do: [bump, check, after_check]
+    until: success(after_check)
+    max_iterations: 3
+  - id: bump
+    name: Bump
+    type: shell
+    command: "echo fix >> count.txt"
+  - id: check
+    name: Check
+    type: shell
+    command: "test $(wc -l < count.txt) -ge 2"
+  - id: after_check
+    name: Side effect after check
+    type: shell
+    command: "echo ran >> after.txt"
+"#;
+    let mut executor = WorkflowExecutor::new();
+    executor.load_yaml(yaml).unwrap();
+
+    let result = executor
+        .execute(
+            "abort_failing_pass",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.is_success(), "logs: {:?}", result.logs);
+    assert_eq!(line_count(dir.path()), 2);
+    let after_runs = std::fs::read_to_string(dir.path().join("after.txt"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        after_runs, 1,
+        "later shell step in failing pass 1 must not execute"
+    );
+}
+
+#[tokio::test]
+async fn until_required_step_dependency_miss_records_failed_not_skipped_and_fails_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    // Pass 1: gate succeeds (count.txt has 1 line <= 1), req_target runs and fails (`exit 1`).
+    // Pass 2: bump makes count.txt 2 lines, gate fails (optional), req_target has unsatisfied
+    // dependency `gate`, which must remain Failed (never overwritten by Skipped) and abort pass 2.
+    let yaml = r#"
+name: dep_miss_never_erases_failure
+steps:
+  - id: until_loop
+    name: Loop
+    type: until
+    do: [bump, gate, req_target, tail_shell]
+    until: "true"
+    max_iterations: 2
+    on_exhausted: continue
+  - id: bump
+    name: Bump
+    type: shell
+    command: "echo x >> count.txt"
+  - id: gate
+    name: Optional gate
+    type: shell
+    command: "test $(wc -l < count.txt) -le 1"
+    required: false
+  - id: req_target
+    name: Required target
+    type: shell
+    command: "exit 1"
+    depends_on: [gate]
+  - id: tail_shell
+    name: Tail shell
+    type: shell
+    command: "touch should_not_exist.txt"
+"#;
+    let mut executor = WorkflowExecutor::new();
+    executor.load_yaml(yaml).unwrap();
+
+    let result = executor
+        .execute(
+            "dep_miss_never_erases_failure",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        result.step_results["req_target"].status,
+        StepStatus::Failed,
+        "required step must stay Failed on dependency miss, never Skipped"
+    );
+    assert!(!dir.path().join("should_not_exist.txt").exists());
+}
+
+#[tokio::test]
+async fn optional_condition_and_loop_record_required_child_dependency_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cond_yaml = r#"
+name: opt_cond_req_dep_fail
+steps:
+  - id: opt_dep
+    name: Optional dep
+    type: shell
+    command: "exit 1"
+    required: false
+  - id: opt_cond
+    name: Optional condition
+    type: condition
+    if: "true"
+    then: [req_child]
+    required: false
+  - id: req_child
+    name: Required child
+    type: log
+    message: "never"
+    depends_on: [opt_dep]
+"#;
+    let mut cond_exec = WorkflowExecutor::new();
+    cond_exec.load_yaml(cond_yaml).unwrap();
+    let cond_res = cond_exec
+        .execute(
+            "opt_cond_req_dep_fail",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cond_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        cond_res.step_results["req_child"].status,
+        StepStatus::Failed
+    );
+
+    let loop_yaml = r#"
+name: opt_loop_req_dep_fail
+steps:
+  - id: opt_dep
+    name: Optional dep
+    type: shell
+    command: "exit 1"
+    required: false
+  - id: opt_loop
+    name: Optional loop
+    type: loop
+    for: item
+    in: "a,b"
+    do: [req_child]
+    required: false
+  - id: req_child
+    name: Required child
+    type: log
+    message: "never"
+    depends_on: [opt_dep]
+"#;
+    let mut loop_exec = WorkflowExecutor::new();
+    loop_exec.load_yaml(loop_yaml).unwrap();
+    let loop_res = loop_exec
+        .execute(
+            "opt_loop_req_dep_fail",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(loop_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        loop_res.step_results["req_child"].status,
+        StepStatus::Failed
+    );
+}

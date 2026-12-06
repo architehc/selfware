@@ -671,7 +671,8 @@ fn describe_failure(step: &str, out: &QuarantinedOutput) -> String {
     if out.timed_out {
         return format!("{step} timed out");
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let raw_stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
     let tail: String = stderr
         .lines()
         .rev()
@@ -959,3 +960,30 @@ fn remove_tree(path: &Path) {
 #[cfg(test)]
 #[path = "../../tests/unit/evolve/multi_arm_runner_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn describe_failure_redacts_secrets_in_stderr() {
+        let out = QuarantinedOutput {
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            success: false,
+            exit_code: Some(101),
+            stdout: Vec::new(),
+            stderr: b"error: Authorization: Bearer sk-live-secret-arm-token-999999\n".to_vec(),
+            timed_out: false,
+            killed_descendants: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            wall: std::time::Duration::from_millis(10),
+        };
+        let msg = describe_failure("cargo test", &out);
+        assert!(
+            !msg.contains("sk-live-secret-arm-token-999999"),
+            "describe_failure must redact child stderr secrets: {msg}"
+        );
+    }
+}

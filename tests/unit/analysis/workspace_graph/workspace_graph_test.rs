@@ -257,3 +257,41 @@ fn focused_graph_reports_truncation_and_omitted_nodes_for_max_nodes_and_depth_ca
     assert_eq!(json_val["truncated"], true);
     assert_eq!(json_val["omitted_nodes"], g_capped.omitted_nodes);
 }
+
+#[test]
+fn unfocused_workspace_graph_propagates_partial_index_and_parses_nested_impls_and_unsafe_traits() {
+    let dir = sample_workspace();
+    fs::write(
+        dir.path().join("src/extra.rs"),
+        "pub unsafe trait SafeMarker {}\nimpl<T: AsRef<str>> SafeMarker for Widget {}\npub fn\nunparsed_split() {}\n",
+    )
+    .expect("extra");
+
+    let opts = WorkspaceGraphOptions::new(dir.path());
+    let graph = build_workspace_graph(&opts).expect("graph");
+    assert!(
+        graph.truncated,
+        "partial symbol file must mark unfocused graph truncated"
+    );
+    assert!(graph.omitted_nodes >= 1);
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|n| n.metadata.get("symbol_name").map(String::as_str) == Some("SafeMarker")),
+        "unsafe trait must be indexed: {:?}",
+        graph.nodes
+    );
+
+    let ascii = render_workspace_graph(&opts, OutputFormat::Ascii).expect("ascii");
+    assert!(
+        ascii.starts_with("Note: partial workspace graph:"),
+        "expected unfocused partial banner, got: {ascii}"
+    );
+    let json_str = render_workspace_graph(&opts, OutputFormat::Json).expect("json");
+    let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+    assert_eq!(json_val["truncated"], true);
+    assert!(json_val["note"]
+        .as_str()
+        .is_some_and(|n| n.starts_with("partial workspace graph:")));
+}

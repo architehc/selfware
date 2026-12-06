@@ -722,18 +722,17 @@ fn build_pack(
             .then_with(|| left.0.id.cmp(&right.0.id))
     });
 
-    let total_positive_seed_matches = scored
-        .iter()
+    let positive_seeds: Vec<(&crate::evolve::Node, f64)> = scored
+        .into_iter()
         .filter(|(node, _)| lexical_hits(node, &terms) > 0)
-        .count();
+        .collect();
+    let total_positive_seed_matches = positive_seeds.len();
 
     let mut selections: Vec<Selection> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut seeds_selected = 0usize;
-    for (node, _) in scored.iter().take(SEED_COUNT) {
-        if lexical_hits(node, &terms) > 0 {
-            seeds_selected += 1;
-        }
+    for (node, _) in positive_seeds.iter().take(SEED_COUNT) {
+        seeds_selected += 1;
         seen.insert(node.id.clone());
         selections.push(Selection {
             id: node.id.clone(),
@@ -744,16 +743,14 @@ fn build_pack(
         });
     }
     let mut seed_cap_drops: Vec<Value> = Vec::new();
-    for (node, _) in scored.iter().skip(SEED_COUNT) {
-        if lexical_hits(node, &terms) > 0 {
-            seed_cap_drops.push(json!({
-                "id": node.id,
-                "role": "seed",
-                "reason": format!(
-                    "seed cap ({SEED_COUNT}) reached; positive lexical match omitted from seed expansion"
-                ),
-            }));
-        }
+    for (node, _) in positive_seeds.iter().skip(SEED_COUNT) {
+        seed_cap_drops.push(json!({
+            "id": node.id,
+            "role": "seed",
+            "reason": format!(
+                "seed cap ({SEED_COUNT}) reached; positive lexical match omitted from seed expansion"
+            ),
+        }));
     }
     let seed_ids: Vec<String> = selections.iter().map(|s| s.id.clone()).collect();
     for seed in &seed_ids {
@@ -1377,19 +1374,33 @@ impl Tool for TestMapTool {
                     .chain(mirror_tests.iter())
                     .filter_map(|row| row["path"].as_str().map(String::from))
                     .collect();
-                let (symbol_tests, unreadable_files) = symbol_tests_for(&root, node, &linked_paths);
+                let (symbol_tests, unreadable_files, unparsed_fn_lines) =
+                    symbol_tests_for(&root, node, &linked_paths);
                 payload.insert("symbol_tests".into(), Value::Array(symbol_tests));
                 if unreadable_files > 0 {
                     payload.insert("unreadable_test_files".into(), json!(unreadable_files));
+                }
+                if unparsed_fn_lines > 0 {
+                    payload.insert("unparsed_test_fn_lines".into(), json!(unparsed_fn_lines));
                 }
             }
             let unreadable_test_files = payload
                 .get("unreadable_test_files")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
+            let unparsed_test_fn_lines = payload
+                .get("unparsed_test_fn_lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
             let mut dropped = Map::new();
             if unreadable_test_files > 0 {
                 dropped.insert("unreadable_test_files".into(), json!(unreadable_test_files));
+            }
+            if unparsed_test_fn_lines > 0 {
+                dropped.insert(
+                    "unparsed_test_fn_lines".into(),
+                    json!(unparsed_test_fn_lines),
+                );
             }
             payload.insert("tests".into(), Value::Array(tests));
             payload.insert("mirror_tests".into(), Value::Array(mirror_tests));
@@ -1403,7 +1414,7 @@ impl Tool for TestMapTool {
                 &root,
                 payload,
                 None,
-                unreadable_test_files > 0,
+                unreadable_test_files > 0 || unparsed_test_fn_lines > 0,
                 Value::Object(dropped),
             ))
         })
@@ -1419,10 +1430,15 @@ impl Tool for TestMapTool {
 /// `test_<name>`, `<name>_test`, or any test fn named after it. Scans only
 /// the test files already linked to the parent (bounded, honest about the
 /// name-match heuristic via `source: "name_match"`).
-fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> (Vec<Value>, usize) {
+fn symbol_tests_for(
+    root: &Path,
+    symbol: &Node,
+    linked_paths: &[String],
+) -> (Vec<Value>, usize, usize) {
     let name = symbol.id.rsplit("::").next().unwrap_or(&symbol.id);
     let mut out = Vec::new();
     let mut unreadable_files = 0usize;
+    let mut unparsed_fn_lines = 0usize;
     let mut seen = std::collections::HashSet::new();
     for rel in linked_paths {
         if !seen.insert(rel.clone()) {
@@ -1435,31 +1451,28 @@ fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> (Vec
             unreadable_files += 1;
             continue;
         };
-        for (index, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let Some(rest) = trimmed
-                .strip_prefix("fn ")
-                .or_else(|| trimmed.strip_prefix("pub fn "))
-                .or_else(|| trimmed.strip_prefix("async fn "))
-                .or_else(|| trimmed.strip_prefix("pub async fn "))
-            else {
-                continue;
-            };
-            let ident: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if ident.contains(name) {
-                out.push(json!({
-                    "fn": ident,
-                    "file": rel,
-                    "line": index + 1,
-                    "source": "name_match",
-                }));
+        let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+            &content,
+            crate::tools::introspect::parser::Language::Rust,
+        );
+        for (index, masked_line) in masked.lines().enumerate() {
+            if let Some(ident) =
+                crate::tools::introspect::parser::extract_rust_fn_decl_name(masked_line)
+            {
+                if ident.contains(name) {
+                    out.push(json!({
+                        "fn": ident,
+                        "file": rel,
+                        "line": index + 1,
+                        "source": "name_match",
+                    }));
+                }
+            } else if crate::tools::introspect::parser::line_has_unparsed_rust_fn(masked_line) {
+                unparsed_fn_lines = unparsed_fn_lines.saturating_add(1);
             }
         }
     }
-    (out, unreadable_files)
+    (out, unreadable_files, unparsed_fn_lines)
 }
 
 /// Mirror-tree test probe: the repo's `#[path]` test convention maps/// `src/a/b.rs` (or `src/a/b/mod.rs`) to `tests/unit/a/b/*` with node ids

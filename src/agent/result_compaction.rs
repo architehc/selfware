@@ -1705,11 +1705,11 @@ pub(crate) fn compact_tool_results_to_budget_opts(
     slim_pass(messages, &mut total, &mut report);
 
     // Stages 3 and 5: shrink older results, oldest first. When a single
-    // candidate holds more than `excess + stub_tokens + 128` tokens, trim
-    // ONLY the measured excess from its tail (`truncate_result`) so the
-    // model keeps everything the configured window still holds; fall back to
-    // a 200–500 token stub only when the result must lose almost all of its
-    // body anyway.
+    // candidate holds more than `excess + stub_tokens.max(MIN_TRUNCATED_RESULT_TOKENS)`
+    // tokens, trim ONLY the measured excess from its tail (`truncate_result`)
+    // so the model keeps everything the configured window still holds; fall
+    // back to a 200–500 token stub only when the result must lose almost all
+    // of its body anyway.
     let stub_range = |messages: &mut [Message],
                       total: &mut usize,
                       report: &mut ResultCompactionReport,
@@ -1741,7 +1741,7 @@ pub(crate) fn compact_tool_results_to_budget_opts(
             let old_tokens = estimate_content_tokens(&text);
             let excess = total.saturating_sub(max_tokens);
             if messages[r.idx].content.image_count() == 0
-                && old_tokens > excess.saturating_add(stub_tokens.saturating_add(128))
+                && old_tokens > excess.saturating_add(stub_tokens.max(MIN_TRUNCATED_RESULT_TOKENS))
             {
                 if let Some(new_text) = head_trim_paired_result(&text, &env, r, excess) {
                     messages[r.idx].content = MessageContent::Text(new_text);
@@ -1960,6 +1960,8 @@ pub(crate) fn repoint_orphaned_unchanged_notes(
 pub struct ContextPresence {
     whole: std::collections::HashSet<String>,
     ranges: std::collections::HashMap<String, Vec<(usize, usize)>>,
+    evicted_by_budget: std::collections::HashSet<String>,
+    had_budget_drop: bool,
 }
 
 impl ContextPresence {
@@ -1977,21 +1979,37 @@ impl ContextPresence {
         messages: &[Message],
         key: &dyn Fn(&Message, &str) -> String,
     ) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            had_budget_drop: messages.iter().any(|m| {
+                let t = m.content.text();
+                t.contains("[Earlier context was compressed due to length limits]")
+                    || t.contains("[CONTEXT SUMMARY")
+                    || t.contains("[CODEBASE MAP LISTING")
+                    || t.contains("...[truncated to fit context budget]")
+            }),
+            ..Self::default()
+        };
         for r in paired_tool_results(messages) {
             if r.name != "file_read" {
                 continue;
             }
-            // The same "what did this result deliver" rule supersession uses
-            // (failed reads, stubs and unchanged notes carry no content).
-            let Some(lines) = delivered_lines(&r, messages) else {
-                continue;
-            };
             let args_v: Value = serde_json::from_str(&r.args).unwrap_or_default();
             let Some(path) = arg_path(&args_v) else {
                 continue;
             };
             let key = key(&messages[r.idx], &path);
+            // The same "what did this result deliver" rule supersession uses
+            // (failed reads, stubs and unchanged notes carry no content).
+            let Some(lines) = delivered_lines(&r, messages) else {
+                if let Some(v) = compacted_state(&messages[r.idx], r.xml) {
+                    if v.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) == Some("stub")
+                        && v.get("superseded").is_none()
+                    {
+                        out.evicted_by_budget.insert(key);
+                    }
+                }
+                continue;
+            };
             match lines {
                 Some(range) => out.ranges.entry(key).or_default().push(range),
                 None => {
@@ -2005,6 +2023,16 @@ impl ContextPresence {
     /// Whether the whole file's content is in context.
     pub fn whole(&self, path: &str) -> bool {
         self.whole.contains(path)
+    }
+
+    /// Whether a `file_read` of `path` in `messages` was stubbed by budget compaction.
+    pub(crate) fn was_evicted_by_budget(&self, path: &str) -> bool {
+        self.evicted_by_budget.contains(path)
+    }
+
+    /// Whether `messages` shows budget-driven message drops/compression.
+    pub(crate) fn had_budget_drop(&self) -> bool {
+        self.had_budget_drop
     }
 
     /// Line ranges of the file whose content is in context (sorted, merged).

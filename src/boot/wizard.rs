@@ -205,6 +205,14 @@ pub fn interview(
     io: &mut dyn BootIo,
     detect: &dyn Fn(&RecipeCard) -> Option<DetectedModel>,
 ) -> Result<Option<WizardPlan>> {
+    interview_with_readiness(io, detect, None)
+}
+
+pub(crate) fn interview_with_readiness(
+    io: &mut dyn BootIo,
+    detect: &dyn Fn(&RecipeCard) -> Option<DetectedModel>,
+    readiness_override: Option<crate::boot::model::ModelResourceReadiness>,
+) -> Result<Option<WizardPlan>> {
     let boot_dir = crate::boot::model::boot_dir();
     let boot_env = crate::boot::chat::probe_boot_chat_environment(&boot_dir);
     let rec_card = select_best_verified_card_for_environment(&boot_env);
@@ -255,19 +263,34 @@ pub fn interview(
             (card, None, None, api_key)
         }
         "2" => {
-            let readiness = crate::boot::model::check_model_resource_readiness(
-                Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
-                None,
-                &crate::boot::model::boot_dir(),
-            );
+            let readiness = readiness_override.clone().unwrap_or_else(|| {
+                crate::boot::model::check_model_resource_readiness(
+                    Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
+                    None,
+                    &crate::boot::model::boot_dir(),
+                )
+            });
+            let ram_str = if readiness.ram_measured {
+                format!("{} MiB free RAM", readiness.available_ram_mb)
+            } else {
+                "unmeasured RAM".to_string()
+            };
+            let disk_str = if readiness.disk_measured {
+                format!("{} MiB free disk", readiness.available_disk_mb)
+            } else {
+                "unmeasured disk".to_string()
+            };
             io.say("Which local server?");
-            io.say(&format!(
-                "  Host resources: {} MiB free RAM, {} MiB free disk — recommended local fit: {} (ctx {})",
-                readiness.available_ram_mb,
-                readiness.available_disk_mb,
-                readiness.recommended_model_id,
-                readiness.recommended_context_length
-            ));
+            if readiness.is_ready() {
+                io.say(&format!(
+                    "  Host resources: {ram_str}, {disk_str} — recommended local fit: {} (ctx {})",
+                    readiness.recommended_model_id, readiness.recommended_context_length
+                ));
+            } else {
+                io.say(&format!(
+                    "  Host resources: {ram_str}, {disk_str} — local bundled fit not verified"
+                ));
+            }
             for tip in &readiness.tips {
                 io.say(&format!("  {}", tip));
             }
@@ -363,41 +386,72 @@ pub fn interview(
             let hw = crate::engine::probe_hardware();
             let boot_dir = crate::boot::model::boot_dir();
             let rec_model_id = hw.recommended_cohort_model_id();
-            let readiness = crate::boot::model::check_model_resource_readiness(
-                Some(rec_model_id),
-                None,
-                &boot_dir,
-            );
-            let local_card_name = if readiness.is_ready() {
-                match rec_model_id {
+            let readiness = readiness_override.unwrap_or_else(|| {
+                crate::boot::model::check_model_resource_readiness(
+                    Some(rec_model_id),
+                    None,
+                    &boot_dir,
+                )
+            });
+            let ram_free_str = if readiness.ram_measured {
+                format!("{} MiB free", readiness.available_ram_mb)
+            } else {
+                "unmeasured".to_string()
+            };
+            let disk_free_str = if readiness.disk_measured {
+                format!("{} MiB free disk", readiness.available_disk_mb)
+            } else {
+                "unmeasured disk".to_string()
+            };
+            let total_ram_str = if hw.ram_total_mb > 0 {
+                format!(
+                    "{:.1} GiB total RAM ({ram_free_str})",
+                    hw.ram_total_mb as f64 / 1024.0
+                )
+            } else {
+                format!("unmeasured total RAM ({ram_free_str})")
+            };
+            let local_card_name: Option<&'static str> = if readiness.is_ready() {
+                Some(match rec_model_id {
                     crate::boot::model::INKLING_2_MINI_MODEL_ID => "local-inkling-2-mini",
                     crate::boot::model::BONSAI_27B_MODEL_ID => "local-bonsai-27b",
                     "lfm3-1.7b-gsq-slq" => "local-lfm3-slq",
                     "lfm3-1.7b-gsq-1gb" => "local-lfm3-64k",
                     _ => "local-bundled",
-                }
+                })
             } else {
-                "local-bundled"
+                None
             };
             io.say("");
-            io.say(&format!(
-                "Measured hardware fit: {:.1} GiB total RAM ({} MiB free), backend {}, {} MiB free disk → recommended zero-key local card: `{}` (`{}`).",
-                hw.ram_total_mb as f64 / 1024.0,
-                readiness.available_ram_mb,
-                hw.preferred_backend().as_str(),
-                readiness.available_disk_mb,
-                local_card_name,
-                rec_model_id
-            ));
-            io.say("No server and no key yet — three quick options:");
-            io.say("  • [y] OpenRouter free tier (`openrouter-free`) — create a free key at https://openrouter.ai/keys");
-            io.say(&format!(
-                "  • [l] Zero-key local bundled engine (`{local_card_name}` on http://127.0.0.1:8787/v1)"
-            ));
-            io.say("  • [c] Selfware Cloud (`selfware-design` — https://llm.selfware.design/v1, deepseek-v4.1-flash, 1M ctx)");
-            let go = io.ask(
-                "  Set up openrouter-free [y], zero-key local [l], selfware-design [c], or cancel [N]: ",
-            )?;
+            if let Some(card_name) = local_card_name {
+                io.say(&format!(
+                    "Measured hardware fit: {total_ram_str}, backend {}, {disk_free_str} → recommended zero-key local card: `{card_name}` (`{rec_model_id}`).",
+                    hw.preferred_backend().as_str(),
+                ));
+                io.say("No server and no key yet — three quick options:");
+                io.say("  • [y] OpenRouter free tier (`openrouter-free`) — create a free key at https://openrouter.ai/keys");
+                io.say(&format!(
+                    "  • [l] Zero-key local bundled engine (`{card_name}` on http://127.0.0.1:8787/v1)"
+                ));
+                io.say("  • [c] Selfware Cloud (`selfware-design` — https://llm.selfware.design/v1, deepseek-v4.1-flash, 1M ctx)");
+            } else {
+                io.say(&format!(
+                    "Local bundled readiness check failed ({total_ram_str}, backend {}, {disk_free_str}) — zero-key local engine is not recommended; choose a remote provider.",
+                    hw.preferred_backend().as_str(),
+                ));
+                for tip in &readiness.tips {
+                    io.say(&format!("  {}", tip));
+                }
+                io.say("No server and no key yet — remote options:");
+                io.say("  • [y] OpenRouter free tier (`openrouter-free`) — create a free key at https://openrouter.ai/keys");
+                io.say("  • [c] Selfware Cloud (`selfware-design` — https://llm.selfware.design/v1, deepseek-v4.1-flash, 1M ctx)");
+            }
+            let prompt = if local_card_name.is_some() {
+                "  Set up openrouter-free [y], zero-key local [l], selfware-design [c], or cancel [N]: "
+            } else {
+                "  Set up openrouter-free [y], selfware-design [c], or cancel [N]: "
+            };
+            let go = io.ask(prompt)?;
             match go.trim().to_ascii_lowercase().as_str() {
                 "y" | "yes" | "openrouter" => {
                     let key = io.ask(
@@ -406,9 +460,12 @@ pub fn interview(
                     let api_key = (!key.is_empty()).then_some(key);
                     (find_card("openrouter-free").unwrap(), None, None, api_key)
                 }
-                "l" | "local" | "bundled" => {
-                    (find_card(local_card_name).unwrap(), None, None, None)
-                }
+                "l" | "local" | "bundled" if local_card_name.is_some() => (
+                    find_card(local_card_name.unwrap()).unwrap(),
+                    None,
+                    None,
+                    None,
+                ),
                 "c" | "cloud" | "selfware" | "selfware-design" => {
                     (find_card("selfware-design").unwrap(), None, None, None)
                 }
@@ -601,11 +658,7 @@ fn detect_model_at(endpoint: &str) -> Option<DetectedModel> {
         context_length: model
             .get("max_model_len")
             .or_else(|| model.get("context_length"))
-            .or_else(|| {
-                model
-                    .get("meta")
-                    .and_then(|m| m.get("n_ctx").or_else(|| m.get("n_ctx_train")))
-            })
+            .or_else(|| model.get("meta").and_then(|m| m.get("n_ctx")))
             .and_then(|value| value.as_u64())
             .and_then(|value| usize::try_from(value).ok())
             .filter(|value| *value > 0),

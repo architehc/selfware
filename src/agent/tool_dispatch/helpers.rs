@@ -1287,11 +1287,12 @@ pub(crate) fn cargo_clippy_applies_fixes(name: &str, args: &serde_json::Value) -
 }
 
 /// Registered tools that rewrite workspace files WITHOUT naming them:
-/// `cargo_fmt` (unless `check`), `cargo_clippy` with `fix`, and the package
-/// tools, which rewrite lockfiles/manifests and dependency trees
-/// (`npm_install`, `yarn_install`, `pip_install`) or run arbitrary
-/// package.json scripts (`npm_run` — `lint --fix`, `format`, `build`; the
-/// `test` script is treated as read-only, like shell `npm test`).
+/// `cargo_fmt` (unless `check`), `cargo_clippy` with `fix`, the package
+/// tools (`npm_install`, `yarn_install`, `pip_install`, non-test `npm_run`),
+/// and tools that run arbitrary container/background/input/browser/subagent
+/// actions capable of modifying the working tree (`container_run`,
+/// `container_exec`, `compose_up`, `process_start`, `process_restart`,
+/// `computer_keyboard`, `page_control`, and mutating `subagent` calls).
 /// Their written paths are unknown, so every consumer must treat them as
 /// "anything may have changed" (full cache invalidation, no path list).
 pub(crate) fn tool_call_is_opaque_mutation(name: &str, args: &serde_json::Value) -> bool {
@@ -1302,6 +1303,12 @@ pub(crate) fn tool_call_is_opaque_mutation(name: &str, args: &serde_json::Value)
         // Parity with the shell classifier, where `npm test` is read-only
         // and `npm run <anything else>` is not.
         "npm_run" => args.get("script").and_then(Value::as_str) != Some("test"),
+        "container_run" | "container_exec" | "compose_up" | "process_start" | "process_restart"
+        | "computer_keyboard" | "page_control" => true,
+        "subagent" => !args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| matches!(a.trim(), "list" | "status" | "logs")),
         _ => false,
     }
 }
@@ -1309,7 +1316,20 @@ pub(crate) fn tool_call_is_opaque_mutation(name: &str, args: &serde_json::Value)
 pub(crate) fn tool_call_is_mutating(name: &str, args: &serde_json::Value) -> bool {
     if matches!(
         name,
-        "cargo_fmt" | "cargo_clippy" | "npm_install" | "yarn_install" | "pip_install" | "npm_run"
+        "cargo_fmt"
+            | "cargo_clippy"
+            | "npm_install"
+            | "yarn_install"
+            | "pip_install"
+            | "npm_run"
+            | "container_run"
+            | "container_exec"
+            | "compose_up"
+            | "process_start"
+            | "process_restart"
+            | "computer_keyboard"
+            | "page_control"
+            | "subagent"
     ) {
         return tool_call_is_opaque_mutation(name, args);
     }
@@ -1472,6 +1492,41 @@ const VERIFICATION_PREFIXES: &[&str] = &[
 /// env-prefixed `cargo check` fell through to "a verification prefix in
 /// command position" and earned TestExecution credit — compilation
 /// discharging test obligations (review finding #1).
+fn next_shell_word_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let ch = match s[i..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        match ch {
+            '\\' if !in_single => {
+                i += 1;
+                if let Some(next_ch) = s[i..].chars().next() {
+                    i += next_ch.len_utf8();
+                }
+                continue;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+            }
+            c if !in_single && !in_double && c.is_whitespace() => break,
+            c => {
+                i += c.len_utf8();
+            }
+        }
+    }
+    i
+}
+
 fn strip_leading_wrappers(segment: &str) -> &str {
     let mut rest = segment.trim_start();
     // `sudo` / `env` words and `NAME=value` assignments, in any order:
@@ -1479,7 +1534,10 @@ fn strip_leading_wrappers(segment: &str) -> &str {
     // command. An assignment's NAME must be a bare identifier (`find = x`
     // and `echo foo=bar` are commands, not assignments).
     loop {
-        let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if rest.is_empty() {
+            break;
+        }
+        let word_end = next_shell_word_end(rest);
         let word = &rest[..word_end];
         let basename = word.rsplit('/').next().unwrap_or(word);
         let is_assignment = word
@@ -1499,7 +1557,7 @@ fn strip_leading_wrappers(segment: &str) -> &str {
     }
     // A path prefix on the first word: `/usr/bin/cargo check` and
     // `~/.cargo/bin/cargo check` key off `cargo`, not the full path.
-    let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let word_end = next_shell_word_end(rest);
     let word = &rest[..word_end];
     if let Some((_, prog)) = word.rsplit_once('/') {
         if !prog.is_empty() {
@@ -1524,13 +1582,8 @@ pub(crate) fn shell_command_verification_kind(command: &str) -> Option<Verificat
     // a compound command to TestExecution on its own).
     let mut kind = VerificationKind::CompileOrLint;
     let mut saw_any = false;
-    let segments: Vec<&str> = normalized
-        .split("&&")
-        .flat_map(|s| s.split("||"))
-        .flat_map(|s| s.split(';'))
-        .flat_map(|s| s.split('|'))
-        .collect();
-    for segment in segments {
+    let segments = split_shell_segments(&normalized);
+    for segment in &segments {
         let segment = segment.trim();
         if segment.is_empty() || !shell_command_is_verification(segment) {
             continue;
@@ -1914,9 +1967,10 @@ fn strip_ansi_escapes(text: &str) -> String {
     out
 }
 
-fn kv_tally_positive(lower: &str, key_prefix: &str) -> bool {
+fn kv_tallies_after(lower: &str, key_prefix: &str) -> Vec<u64> {
     let bytes = lower.as_bytes();
     let mut from = 0usize;
+    let mut counts = Vec::new();
     while let Some(rel) = lower[from..].find(key_prefix) {
         let abs = from + rel;
         let boundary_ok = abs == 0
@@ -1930,17 +1984,20 @@ fn kv_tally_positive(lower: &str, key_prefix: &str) -> bool {
             while val_end < bytes.len() && bytes[val_end].is_ascii_digit() {
                 val_end += 1;
             }
-            if val_end > val_start
-                && lower[val_start..val_end]
-                    .parse::<u64>()
-                    .is_ok_and(|n| n > 0)
+            if let Some(n) = (val_end > val_start)
+                .then(|| lower[val_start..val_end].parse::<u64>().ok())
+                .flatten()
             {
-                return true;
+                counts.push(n);
             }
         }
         from = abs + 1;
     }
-    false
+    counts
+}
+
+fn kv_tally_positive(lower: &str, key_prefix: &str) -> bool {
+    kv_tallies_after(lower, key_prefix).iter().any(|&n| n > 0)
 }
 
 /// The runner's captured output inside a tool result: the `stdout`,
@@ -2166,6 +2223,7 @@ pub(crate) fn runner_output_proves_no_tests_ran(output: &str) -> bool {
 
     let executed = positive_tally("passed")
         || positive_tally("passing")
+        || kv_tally_positive(&lower, "passed=")
         || lines
             .iter()
             .any(|line| unittest_ran_count(line).is_some_and(|n| n > 0))
@@ -2196,6 +2254,8 @@ pub(crate) fn runner_output_proves_no_tests_ran(output: &str) -> bool {
         || lower.contains("no test files found")
         || lower.contains("couldn't find any files to test")
         || zero_tally("passing")
+        || kv_tallies_after(&lower, "passed=").contains(&0)
+        || kv_tallies_after(&lower, "tests=").contains(&0)
         || lines.iter().any(|line| tap_count(line, "tests") == Some(0))
 }
 
@@ -2711,14 +2771,15 @@ fn shell_segments_with_operators(command: &str) -> Vec<(String, String)> {
 }
 
 /// First shell word of a pipeline segment, skipping leading `sudo`, `env`,
-/// and `VAR=value` environment assignments.
+/// and `VAR=value` environment assignments (including quoted values).
 pub(crate) fn first_shell_word(segment: &str) -> Option<&str> {
-    let mut words = segment.split_whitespace();
-    let mut word = words.next()?;
-    loop {
+    let mut rest = segment.trim_start();
+    while !rest.is_empty() {
+        let end = next_shell_word_end(rest);
+        let word = &rest[..end];
         let basename = word.rsplit('/').next().unwrap_or(word);
         if matches!(basename, "sudo" | "env") {
-            word = words.next()?;
+            rest = rest[end..].trim_start();
             continue;
         }
         if let Some((name, _)) = word.split_once('=') {
@@ -2726,12 +2787,14 @@ pub(crate) fn first_shell_word(segment: &str) -> Option<&str> {
                 && !name.starts_with('-')
                 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
             {
-                word = words.next()?;
+                rest = rest[end..].trim_start();
                 continue;
             }
         }
-        return Some(word);
+        let unquoted = word.trim_matches(|c| c == '"' || c == '\'');
+        return (!unquoted.is_empty()).then_some(unquoted);
     }
+    None
 }
 
 /// Does this pipeline segment invoke a recognized verification runner as its

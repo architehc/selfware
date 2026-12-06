@@ -109,6 +109,8 @@ pub struct App {
     pub animation_speed: f64,
     /// Verbose output mode (toggled by /verbose and /compact)
     pub verbose: bool,
+    /// Set to `true` when the user confirms exiting via `Esc -> Enter`
+    pub should_quit: bool,
     /// Garden view for codebase visualization
     pub garden_view: super::GardenView,
     /// Intelligent status line
@@ -244,6 +246,7 @@ impl App {
             selected: 0,
             animation_speed: ANIMATION_SPEED_DEFAULT,
             verbose: false,
+            should_quit: false,
             garden_view: super::GardenView::new(),
             status_line: StatusLine::with_session(model),
             skill_registry: None,
@@ -925,6 +928,11 @@ impl App {
     pub fn on_enter(&mut self) -> Option<String> {
         if matches!(self.state, AppState::Confirming(_)) {
             self.state = AppState::Chatting;
+            if self.input.is_empty() {
+                self.should_quit = true;
+                self.status = "Shutting down...".into();
+                return None;
+            }
             self.status = "Ready".into();
         }
         if self.state == AppState::Palette {

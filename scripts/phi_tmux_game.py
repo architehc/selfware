@@ -99,6 +99,45 @@ class DebtBossState:
     status_label: str
     trust_state: str
     quests: List[str] = field(default_factory=list)
+    raw_hp: int = 0
+    obs_complete: bool = False
+    failed_runs: int = 0
+
+
+_MISSING = object()
+
+
+def _coerce_nonneg_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
+    """Coerce a JSON counter to a non-negative integer without raising TypeError/ValueError.
+
+    Returns `default` when `value is _MISSING` (key omitted), and `None` when present
+    as JSON `null`, boolean, float, negative integer, or non-numeric string/container.
+    """
+    if value is _MISSING:
+        return default
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdigit():
+            return int(s)
+        return None
+    return None
+
+
+def _coerce_positive_streak(value: Any, default: float = 1.0) -> Optional[float]:
+    if value is _MISSING:
+        return default
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        if math.isfinite(fval) and fval >= 1.0:
+            return fval
+        return None
+    return None
 
 
 def word_to_viseme(word: str) -> str:
@@ -273,7 +312,7 @@ def read_workspace_activity(workspace_root: Path, now_ms: Optional[int] = None) 
             continue
         agents.append(_summarize_capture(capture, now))
 
-    agents.sort(key=lambda row: int(row.get("recorded_at_ms", 0)), reverse=True)
+    agents.sort(key=lambda row: _coerce_nonneg_int(row.get("recorded_at_ms", _MISSING)) or 0, reverse=True)
     seen_agents = set()
     deduped = []
     for row in agents:
@@ -306,12 +345,15 @@ def read_workspace_activity(workspace_root: Path, now_ms: Optional[int] = None) 
 
 
 def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
-    recorded_at = int(capture.get("recorded_at_ms", 0))
-    age = max(0, now_ms - recorded_at)
-    phase = str(capture.get("phase", "running")).lower()
+    rec_ts = _coerce_nonneg_int(capture.get("recorded_at_ms", _MISSING))
+    recorded_at = rec_ts if rec_ts is not None else 0
+    age = max(0, now_ms - recorded_at) if rec_ts is not None else 0
+    phase_raw = capture.get("phase", "running")
+    phase = phase_raw.lower() if isinstance(phase_raw, str) else "incomplete"
     if phase not in ("running", "completed", "failed", "partial", "abandoned"):
         phase = "incomplete"
-    obs_truncated = bool(capture.get("observation_truncated", False))
+    obs_raw = capture.get("observation_truncated", False)
+    obs_truncated = obs_raw if isinstance(obs_raw, bool) else True
     ev = capture.get("evidence")
     status = "available"
     reason: Optional[str] = None
@@ -319,21 +361,50 @@ def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
     outstanding = unreviewed = untested = unknown_obl = passed = failed = 0
 
     if isinstance(ev, dict):
-        obs = ev.get("observations") if isinstance(ev.get("observations"), list) else []
+        malformed_evidence = not isinstance(obs_raw, bool)
+        if "observations" in ev and not isinstance(ev.get("observations"), list):
+            malformed_evidence = True
+            obs: List[Any] = []
+        else:
+            obs = ev.get("observations") if isinstance(ev.get("observations"), list) else []
         runs = [r for r in obs if isinstance(r, dict) and r.get("kind") in ("run_finished", "opaque_run")]
         passed = sum(1 for r in runs if r.get("outcome") == "Passed")
         failed = sum(1 for r in runs if r.get("outcome") == "Failed")
-        outstanding = int(ev.get("outstanding", 0))
-        unreviewed = int(ev.get("unreviewed_lines", 0))
-        untested = int(ev.get("untested_lines", 0))
-        unknown_obl = int(ev.get("unknown_size_obligations", 0))
-        unattributed = len(ev.get("unattributed", [])) if isinstance(ev.get("unattributed"), list) else 0
-        unrecorded = int(ev.get("possible_unrecorded_mutations", 0))
-        if unknown_obl > 0 or unattributed > 0 or unrecorded > 0 or obs_truncated or len(runs) != passed + failed:
+
+        raw_outstanding = _coerce_nonneg_int(ev.get("outstanding", _MISSING))
+        raw_unreviewed = _coerce_nonneg_int(ev.get("unreviewed_lines", _MISSING))
+        raw_untested = _coerce_nonneg_int(ev.get("untested_lines", _MISSING))
+        raw_unknown_obl = _coerce_nonneg_int(ev.get("unknown_size_obligations", _MISSING))
+        raw_unrecorded = _coerce_nonneg_int(ev.get("possible_unrecorded_mutations", _MISSING))
+        if any(
+            v is None
+            for v in (raw_outstanding, raw_unreviewed, raw_untested, raw_unknown_obl, raw_unrecorded)
+        ):
+            malformed_evidence = True
+        outstanding = raw_outstanding or 0
+        unreviewed = raw_unreviewed or 0
+        untested = raw_untested or 0
+        unknown_obl = raw_unknown_obl or 0
+        unrecorded = raw_unrecorded or 0
+
+        if "unattributed" in ev and not isinstance(ev.get("unattributed"), list):
+            malformed_evidence = True
+            unattributed = 0
+        else:
+            unattributed = len(ev.get("unattributed", [])) if isinstance(ev.get("unattributed"), list) else 0
+
+        if (
+            malformed_evidence
+            or unknown_obl > 0
+            or unattributed > 0
+            or unrecorded > 0
+            or obs_truncated
+            or len(runs) != passed + failed
+        ):
             status = "incomplete"
             reason = "uncertain_evidence"
         latest_run = None
-        if not obs_truncated and runs:
+        if not obs_truncated and not malformed_evidence and runs:
             last_out = runs[-1].get("outcome")
             if last_out == "Passed":
                 latest_run = "passed"
@@ -356,10 +427,13 @@ def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
         status = "incomplete"
         reason = "evidence_unavailable"
 
-    if age > STALE_MS:
+    if rec_ts is None:
+        status = "incomplete"
+        reason = "uncertain_evidence"
+    elif age > STALE_MS:
         status = "stale"
         reason = "capture_expired"
-    if recorded_at > now_ms + 5000:
+    elif recorded_at > now_ms + 5000:
         status = "incomplete"
         reason = "capture_in_future"
 
@@ -427,8 +501,12 @@ def compute_debt_boss_state(
     peak_hp: int = 0,
     xp: int = 0,
     streak: float = 1.0,
+    prev_raw_hp: Optional[int] = None,
 ) -> DebtBossState:
     """Compute gamified Debt Boss HP & quests from real workspace activity."""
+    safe_peak_hp = _coerce_nonneg_int(peak_hp) or 0
+    safe_xp = _coerce_nonneg_int(xp) or 0
+    safe_streak = _coerce_positive_streak(streak) or 1.0
     status = activity.get("status", "unavailable")
     agents = [a for a in activity.get("agents", []) if isinstance(a, dict) and a.get("status") != "stale"]
 
@@ -438,11 +516,11 @@ def compute_debt_boss_state(
         return DebtBossState(
             boss_name="Dormant Fog (No Live Agent Captures)",
             current_hp=0,
-            max_hp=max(100, peak_hp),
+            max_hp=max(100, safe_peak_hp),
             debt_ratio=0.0,
-            level=max(1, 1 + xp // 100),
-            xp=xp,
-            streak=streak,
+            level=max(1, 1 + safe_xp // 100),
+            xp=safe_xp,
+            streak=safe_streak,
             status_label=f"{prefix} ({reason}) — NOT VERIFIED",
             trust_state="observed_signals",
             quests=[
@@ -450,6 +528,9 @@ def compute_debt_boss_state(
                 "Press [h] to launch a Debt Slayer training drill",
                 "Press [c] to chat with Phi Fox Bot",
             ],
+            raw_hp=0,
+            obs_complete=False,
+            failed_runs=0,
         )
 
     obs_complete = status == "available"
@@ -469,20 +550,44 @@ def compute_debt_boss_state(
             obs_complete = False
         ev = agent.get("evidence")
         if isinstance(ev, dict):
-            unreviewed += int(ev.get("unreviewed_lines", 0))
-            untested += int(ev.get("untested_lines", 0))
-            outstanding += int(ev.get("outstanding", 0))
-            failed_runs += int(ev.get("failed_runs", 0))
-            agent_unknown_runs = int(ev.get("unknown_runs", 0))
-            unrecorded = int(ev.get("possible_unrecorded_mutations", 0))
+            ev_unrev = _coerce_nonneg_int(ev.get("unreviewed_lines", _MISSING))
+            ev_untest = _coerce_nonneg_int(ev.get("untested_lines", _MISSING))
+            ev_outst = _coerce_nonneg_int(ev.get("outstanding", _MISSING))
+            ev_failed = _coerce_nonneg_int(ev.get("failed_runs", _MISSING))
+            ev_unk_runs = _coerce_nonneg_int(ev.get("unknown_runs", _MISSING))
+            ev_unrec = _coerce_nonneg_int(ev.get("possible_unrecorded_mutations", _MISSING))
+            ev_unk_size = _coerce_nonneg_int(ev.get("unknown_size_obligations", _MISSING))
+            ev_unattr = _coerce_nonneg_int(ev.get("unattributed_mutations", _MISSING))
+            ev_obs_runs = _coerce_nonneg_int(ev.get("observed_runs", _MISSING))
+            ev_pass_runs = _coerce_nonneg_int(ev.get("passed_runs", _MISSING))
+            ev_malformed = any(
+                v is None
+                for v in (
+                    ev_unrev,
+                    ev_untest,
+                    ev_outst,
+                    ev_failed,
+                    ev_unk_runs,
+                    ev_unrec,
+                    ev_unk_size,
+                    ev_unattr,
+                    ev_obs_runs,
+                    ev_pass_runs,
+                )
+            )
+            if ev_malformed:
+                obs_complete = False
+
+            unreviewed += ev_unrev or 0
+            untested += ev_untest or 0
+            outstanding += ev_outst or 0
+            failed_runs += ev_failed or 0
+            agent_unknown_runs = ev_unk_runs or 0
+            unrecorded = ev_unrec or 0
             if unrecorded > 0:
                 obs_complete = False
-            agent_unknown_obl = (
-                int(ev.get("unknown_size_obligations", 0))
-                + int(ev.get("unattributed_mutations", 0))
-                + unrecorded
-            )
-            if agent_status != "available" and agent_unknown_obl == 0 and agent_unknown_runs == 0:
+            agent_unknown_obl = (ev_unk_size or 0) + (ev_unattr or 0) + unrecorded
+            if (agent_status != "available" or ev_malformed) and agent_unknown_obl == 0 and agent_unknown_runs == 0:
                 agent_unknown_obl = 1
             unknown_runs += agent_unknown_runs
             unknown_obl += agent_unknown_obl
@@ -501,13 +606,14 @@ def compute_debt_boss_state(
         + unknown_runs * 20
         + unknown_obl * 40
     )
-    max_hp = max(100, peak_hp, raw_hp)
-    cleared = max(0, max_hp - raw_hp) if obs_complete else 0
-    new_xp = xp + cleared
+    max_hp = max(100, safe_peak_hp, raw_hp)
+    coerced_prev_raw = _coerce_nonneg_int(prev_raw_hp, default=None) if prev_raw_hp is not None else None
+    cleared = max(0, coerced_prev_raw - raw_hp) if (obs_complete and coerced_prev_raw is not None) else 0
+    new_xp = safe_xp + cleared
     new_streak = (
-        round(min(3.0, 1.0 + (cleared / 100.0) * 0.25), 2)
-        if (obs_complete and raw_hp < max_hp)
-        else streak
+        round(min(3.0, max(safe_streak, 1.0 + (cleared / 100.0) * 0.25)), 2)
+        if cleared > 0
+        else safe_streak
     )
 
     quests: List[str] = []
@@ -547,6 +653,9 @@ def compute_debt_boss_state(
         status_label=status_label,
         trust_state="observed_signals",
         quests=quests,
+        raw_hp=raw_hp,
+        obs_complete=obs_complete,
+        failed_runs=failed_runs,
     )
 
 
@@ -631,23 +740,36 @@ def recompute_profile_achievements(
     drained_hp: int = 0,
     cleared_failing_run: bool = False,
 ) -> Dict[str, Any]:
-    profile["best_streak"] = round(max(float(profile.get("best_streak", 1.0)), current_streak), 2)
-    profile["level"] = max(1, 1 + int(profile.get("xp", 0)) // 100)
-    unlocked: List[str] = list(profile.get("achievements") or [])
+    prev_best = _coerce_positive_streak(profile.get("best_streak", _MISSING)) or 1.0
+    safe_curr_streak = _coerce_positive_streak(current_streak) or 1.0
+    xp_val = _coerce_nonneg_int(profile.get("xp", _MISSING)) or 0
+    citations_val = _coerce_nonneg_int(profile.get("citations_inspected", _MISSING)) or 0
+    drills_val = _coerce_nonneg_int(profile.get("drills_completed", _MISSING)) or 0
+    bosses_val = _coerce_nonneg_int(profile.get("bosses_slain", _MISSING)) or 0
+    safe_drained = _coerce_nonneg_int(drained_hp) or 0
+
+    profile["xp"] = xp_val
+    profile["citations_inspected"] = citations_val
+    profile["drills_completed"] = drills_val
+    profile["bosses_slain"] = bosses_val
+    profile["best_streak"] = round(max(prev_best, safe_curr_streak), 2)
+    profile["level"] = max(1, 1 + xp_val // 100)
+    raw_ach = profile.get("achievements")
+    unlocked: List[str] = [a for a in raw_ach if isinstance(a, str)] if isinstance(raw_ach, list) else []
 
     def _unlock(ach_id: str) -> None:
         if ach_id not in unlocked:
             unlocked.append(ach_id)
 
-    if int(profile.get("citations_inspected", 0)) >= 1:
+    if citations_val >= 1:
         _unlock("first_laser_lock")
-    if drained_hp >= 100 or int(profile.get("xp", 0)) >= 100:
+    if safe_drained >= 100 or xp_val >= 100:
         _unlock("debt_slayer_i")
     if cleared_failing_run:
         _unlock("hydra_hunter")
-    if float(profile.get("best_streak", 1.0)) >= 1.61:
+    if float(profile["best_streak"]) >= 1.61:
         _unlock("golden_spiral")
-    if int(profile.get("drills_completed", 0)) >= 3:
+    if drills_val >= 3:
         _unlock("drill_master")
 
     profile["achievements"] = unlocked
@@ -688,7 +810,21 @@ def load_arena_profile(workspace_root: Path) -> Dict[str, Any]:
         if not isinstance(parsed, dict) or parsed.get("schema_version") != 1:
             return default_arena_profile()
         base = default_arena_profile()
-        base.update(parsed)
+        for int_key in ("xp", "level", "bosses_slain", "drills_completed", "citations_inspected"):
+            coerced = _coerce_nonneg_int(parsed.get(int_key, _MISSING), default=base[int_key])
+            if coerced is None:
+                return default_arena_profile()
+            base[int_key] = coerced
+        streak_val = _coerce_positive_streak(parsed.get("best_streak", _MISSING), default=1.0)
+        if streak_val is None:
+            return default_arena_profile()
+        base["best_streak"] = round(streak_val, 2)
+        if "achievements" in parsed:
+            ach = parsed.get("achievements")
+            if not isinstance(ach, list) or any(not isinstance(item, str) for item in ach):
+                return default_arena_profile()
+            base["achievements"] = list(ach)
+        base["level"] = max(1, 1 + base["xp"] // 100)
         return base
     except Exception:
         return default_arena_profile()
@@ -1250,11 +1386,13 @@ class PhiTmuxArenaApp:
         self.code_preview: Optional[str] = None
         self.profile = load_arena_profile(workspace_root)
         self.peak_hp = 100
+        self.prev_raw_hp: Optional[int] = None
+        self.prev_failed_runs: int = 0
         self.drill_damage = 0
         self.drill_seed = 0
         self.active_drill: Optional[Dict[str, Any]] = None
-        self.xp = int(self.profile.get("xp", 0))
-        self.streak = float(self.profile.get("best_streak", 1.0))
+        self.xp = _coerce_nonneg_int(self.profile.get("xp", _MISSING)) or 0
+        self.streak = _coerce_positive_streak(self.profile.get("best_streak", _MISSING)) or 1.0
         self.chat_turns: List[Dict[str, str]] = []
         self.viseme_queue: List[Tuple[str, str]] = []
         self.input_buffer: Optional[str] = None
@@ -1266,39 +1404,48 @@ class PhiTmuxArenaApp:
         self.last_poll = 0.0
 
     def refresh(self, now_ms: Optional[int] = None) -> None:
-        prev_hp = self.boss.current_hp
+        prev_raw = self.prev_raw_hp
+        prev_failed = self.prev_failed_runs
         self.activity = read_workspace_activity(self.workspace_root, now_ms=now_ms)
         self.boss = compute_debt_boss_state(
             self.activity,
             peak_hp=self.peak_hp,
             xp=self.xp,
             streak=self.streak,
+            prev_raw_hp=prev_raw,
         )
         if self.drill_damage > 0 and self.boss.current_hp > 0:
             self.boss.current_hp = max(0, self.boss.current_hp - self.drill_damage)
             self.boss.debt_ratio = min(1.0, self.boss.current_hp / float(max(1, self.boss.max_hp)))
 
-        self.peak_hp = max(self.peak_hp, self.boss.current_hp)
+        self.peak_hp = max(self.peak_hp, self.boss.raw_hp)
         self.xp = max(self.xp, self.boss.xp)
         self.streak = max(self.streak, self.boss.streak)
         self.boss.xp = self.xp
         self.boss.level = max(1, 1 + self.xp // 100)
         self.boss.streak = self.streak
 
-        if (
-            self.activity.get("status") == "available"
-            and all(
-                isinstance(a, dict) and a.get("status") in ("available", "stale")
-                for a in self.activity.get("agents", [])
-            )
-            and prev_hp > self.boss.current_hp
-        ):
-            drained = prev_hp - self.boss.current_hp
-            self.profile["xp"] = self.xp
-            if self.boss.current_hp == 0:
-                self.profile["bosses_slain"] = int(self.profile.get("bosses_slain", 0)) + 1
-            recompute_profile_achievements(self.profile, self.streak, drained_hp=drained)
-            save_arena_profile(self.workspace_root, self.profile)
+        if self.boss.obs_complete:
+            if prev_raw is not None and prev_raw > self.boss.raw_hp:
+                drained = prev_raw - self.boss.raw_hp
+                self.profile["xp"] = self.xp
+                if self.boss.raw_hp == 0:
+                    self.profile["bosses_slain"] = (
+                        _coerce_nonneg_int(self.profile.get("bosses_slain", _MISSING)) or 0
+                    ) + 1
+                cleared_failing = prev_failed > 0 and self.boss.failed_runs == 0
+                recompute_profile_achievements(
+                    self.profile,
+                    self.streak,
+                    drained_hp=drained,
+                    cleared_failing_run=cleared_failing,
+                )
+                save_arena_profile(self.workspace_root, self.profile)
+            self.prev_raw_hp = self.boss.raw_hp
+            self.prev_failed_runs = self.boss.failed_runs
+        else:
+            self.prev_raw_hp = None
+            self.prev_failed_runs = 0
 
         agents = [a for a in self.activity.get("agents", []) if isinstance(a, dict) and a.get("status") != "stale"]
         if agents:
@@ -1312,7 +1459,9 @@ class PhiTmuxArenaApp:
         if citation:
             self.laser_target = citation
             self.code_preview = inspect_citation_preview(self.workspace_root, citation)
-            self.profile["citations_inspected"] = int(self.profile.get("citations_inspected", 0)) + 1
+            self.profile["citations_inspected"] = (
+                _coerce_nonneg_int(self.profile.get("citations_inspected", _MISSING)) or 0
+            ) + 1
             recompute_profile_achievements(self.profile, self.streak)
             save_arena_profile(self.workspace_root, self.profile)
         self.viseme_queue = text_to_viseme_frames(reply, max_frames=20)
@@ -1336,8 +1485,10 @@ class PhiTmuxArenaApp:
             self.xp += 35
             self.streak = round(min(3.0, self.streak + 0.25), 2)
             self.profile["xp"] = self.xp
-            self.profile["drills_completed"] = int(self.profile.get("drills_completed", 0)) + 1
-            recompute_profile_achievements(self.profile, self.streak, drained_hp=50)
+            self.profile["drills_completed"] = (
+                _coerce_nonneg_int(self.profile.get("drills_completed", _MISSING)) or 0
+            ) + 1
+            recompute_profile_achievements(self.profile, self.streak, drained_hp=0)
             save_arena_profile(self.workspace_root, self.profile)
             self.refresh()
             msg = (

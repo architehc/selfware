@@ -68,8 +68,8 @@ use super::k_quants::{
     Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
-    KvPrefixCheckpoint, PagedKvLayer, ShortConvState,
+    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
+    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint, PagedKvLayer, ShortConvState,
 };
 use super::moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
@@ -2482,17 +2482,10 @@ impl NativeInkling2Engine {
         }
 
         let hw = probe_hardware();
-        let avail_mb = if hw.ram_available_measured && hw.ram_available_mb > 0 {
-            hw.ram_available_mb
-        } else if hw.ram_total_mb > 0 {
-            hw.ram_total_mb / 2
-        } else {
-            4096
-        };
-
         let (chosen_precision, effective_context) = match kv_precision {
             Some(explicit) => (explicit, config.max_context),
             None => {
+                let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
                 let weight_bytes = gguf.file_len() as u64;
                 let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
@@ -2511,11 +2504,13 @@ impl NativeInkling2Engine {
         config.max_context = effective_context;
         let kv_cache = KvCache::new(layer_specs, config.max_context, chosen_precision)?;
 
-        // Initialize honest CPU-only MoE residency tracker (vram_budget = 0).
+        // Initialize honest CPU-only MoE residency tracker (vram_budget = 0; never
+        // feed an unmeasured or invented RAM budget into MoE residency).
         let total_expert_units = (config.n_phys * config.n_expert).max(1) as u64;
         let avg_expert_bytes = (total_moe_expert_bytes / total_expert_units).max(1);
         let non_moe_bytes = (gguf.file_len() as u64).saturating_sub(total_moe_expert_bytes);
-        let avail_bytes = avail_mb.saturating_mul(1024 * 1024);
+        let residency_avail_mb = measured_available_ram_mb_for_auto_kv(&hw).unwrap_or(0);
+        let avail_bytes = residency_avail_mb.saturating_mul(1024 * 1024);
         let ram_budget_bytes = avail_bytes
             .saturating_sub(non_moe_bytes)
             .saturating_sub(512 * 1024 * 1024);

@@ -2256,4 +2256,77 @@ async fn e2e_slice10_workflow_guardrails_fail_closed_and_block_violations() {
         .assert()
         .failure();
     empty_changelog_server.stop().await;
+
+    // 7. S10-6/8/14:
+    //    - `SECURITY_SIGNOFF: APPROVED WITH CONDITIONS` blocks whole-line signoff gate.
+    //    - `documentation_update.swl` blocks placeholder `TODO:` (`no_placeholder_content`).
+    //    - `security_audit.swl` blocks leaked `api_key:` (`no_secrets_in_output`).
+    //    - `bug_investigation.swl` `full_investigation` blocks `fix_developer` when `reproduction_specialist` returns empty.
+    let cond_signoff_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            "Clean scan.\nSECURITY_SIGNOFF: APPROVED WITH CONDITIONS".into(),
+        ))
+        .build()
+        .await;
+    let cs_ep = format!("{}/v1", cond_signoff_server.url());
+    let cs_cfg = write_mock_toml(dir.path(), &cs_ep);
+    cli_cmd(&cs_cfg, dir.path(), &cs_ep)
+        .args(["workflow", "run", "-w", "deployment_gate"])
+        .arg(workflow_file("security_audit.swl"))
+        .assert()
+        .failure();
+    cond_signoff_server.stop().await;
+
+    let todo_docs_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("TODO: finish writing guide".into()))
+        .build()
+        .await;
+    let td_ep = format!("{}/v1", todo_docs_server.url());
+    let td_cfg = write_mock_toml(dir.path(), &td_ep);
+    cli_cmd(&td_cfg, dir.path(), &td_ep)
+        .args(["workflow", "run", "-w", "quick_fix", "-i", "issues=typo"])
+        .arg(workflow_file("documentation_update.swl"))
+        .assert()
+        .failure();
+    todo_docs_server.stop().await;
+
+    let secret_audit_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            "Leaked api_key: sk-12345\nSECURITY_SIGNOFF: APPROVED".into(),
+        ))
+        .build()
+        .await;
+    let sa_ep = format!("{}/v1", secret_audit_server.url());
+    let sa_cfg = write_mock_toml(dir.path(), &sa_ep);
+    cli_cmd(&sa_cfg, dir.path(), &sa_ep)
+        .args(["workflow", "run", "-w", "quick_scan"])
+        .arg(workflow_file("security_audit.swl"))
+        .assert()
+        .failure();
+    secret_audit_server.stop().await;
+
+    let empty_repro_server = MockLlmServer::builder()
+        .with_route(
+            "SWL agent: reproduction_specialist",
+            vec![MockResponse::Text(String::new())],
+            MockResponse::Text(String::new()),
+        )
+        .with_default_response(MockResponse::Text("ok\nREGRESSION_TEST: ADDED".into()))
+        .build()
+        .await;
+    let er_ep = format!("{}/v1", empty_repro_server.url());
+    let er_cfg = write_mock_toml(dir.path(), &er_ep);
+    cli_cmd(&er_cfg, dir.path(), &er_ep)
+        .args([
+            "workflow",
+            "run",
+            "-i",
+            "bug_report=crash",
+            "-i",
+            "fix_verified=true",
+        ])
+        .arg(workflow_file("bug_investigation.swl"))
+        .assert()
+        .failure();
+    empty_repro_server.stop().await;
 }

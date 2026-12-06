@@ -95,7 +95,6 @@ fn strip_wrappers(words: &[String]) -> &[String] {
         let Some(first) = rest.first() else {
             return rest;
         };
-        let base = first.rsplit('/').next().unwrap_or(first);
         let is_assignment = first.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
         });
@@ -103,8 +102,41 @@ fn strip_wrappers(words: &[String]) -> &[String] {
             rest = &rest[1..];
             continue;
         }
+        let base_norm = crate::safety::checker::validation::normalized_command_basename(first);
+        let base = base_norm.as_str();
         match base {
             "time" | "command" | "nohup" | "exec" | "builtin" => rest = &rest[1..],
+            "sudo" | "doas" => {
+                rest = &rest[1..];
+                while let Some(w) = rest.first() {
+                    if w.as_str() == "--" {
+                        rest = &rest[1..];
+                        break;
+                    }
+                    if !w.starts_with('-') || w.as_str() == "-" {
+                        break;
+                    }
+                    let takes_value = matches!(
+                        w.as_str(),
+                        "-u" | "--user"
+                            | "-g"
+                            | "--group"
+                            | "-h"
+                            | "--host"
+                            | "-p"
+                            | "--prompt"
+                            | "-C"
+                            | "-D"
+                            | "--chdir"
+                            | "-R"
+                            | "-U"
+                    );
+                    rest = &rest[1..];
+                    if takes_value && !rest.is_empty() {
+                        rest = &rest[1..];
+                    }
+                }
+            }
             "env" | "nice" | "stdbuf" | "ionice" => {
                 rest = &rest[1..];
                 // Options (and `-n 10`-style values) before the command.
@@ -314,7 +346,7 @@ fn git_grep_operands(args: &[String]) -> Vec<String> {
 fn plan_for(words: &[String], piped_xargs: bool, assignments: &[String]) -> Option<Plan> {
     let words = strip_wrappers(words);
     let (prog, args) = words.split_first()?;
-    let prog = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
+    let prog = crate::safety::checker::validation::normalized_command_basename(prog);
     let plan = |walk, follow, roots, default_dot| {
         Some(Plan {
             program: prog.clone(),
@@ -1103,9 +1135,9 @@ pub fn recursive_read_violation(
     denied: &[String],
 ) -> Option<String> {
     let piped_xargs = commands.iter().any(|c| {
-        strip_wrappers(&c.words)
-            .first()
-            .is_some_and(|p| p.rsplit('/').next() == Some("xargs"))
+        strip_wrappers(&c.words).first().is_some_and(|p| {
+            crate::safety::checker::validation::normalized_command_basename(p) == "xargs"
+        })
     });
     let mut base = base.to_path_buf();
     for cmd in commands {
@@ -1116,15 +1148,15 @@ pub fn recursive_read_violation(
         }
         let words = strip_wrappers(&cmd.words);
         if let Some((prog, args)) = words.split_first() {
-            if prog == "cd" {
+            let prog_norm = crate::safety::checker::validation::normalized_command_basename(prog);
+            if prog_norm == "cd" {
                 if let Some(dir) = args.first() {
                     base = base.join(dir);
                 }
                 continue;
             }
             // `sh -c '…'`, `bash -lc '…'`: vet the inner command too.
-            let shell = prog.rsplit('/').next().unwrap_or(prog);
-            if matches!(shell, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+            if matches!(prog_norm.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
                 if let Some(pos) = args
                     .iter()
                     .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))

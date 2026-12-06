@@ -3853,11 +3853,6 @@ impl Agent {
         self.push_tool_result_message(use_native_fc, &call_id, &name, &args_str, success, &result)
             .await;
 
-        // Persist the checkpoint AFTER `push_tool_result_message` so that
-        // `checkpoint.messages` always contains the `<tool_result>` matching
-        // the `checkpoint.tool_calls` entry logged during execution.
-        self.persist_checkpoint_after_mutation();
-
         // Reset no-action counter - the model attempted to use a tool
         // (even if it failed, this counts as taking action)
         self.reset_no_action_prompt_state();
@@ -3866,7 +3861,9 @@ impl Agent {
         let post_ctx = HookContext::post_tool(&name, &args_str, success, &result);
         self.fire_hooks_attributed(&post_ctx).await;
 
-        // Shadow-mode evidence ledger. Observational only.
+        // Shadow-mode evidence ledger: MUST run BEFORE `persist_checkpoint_after_mutation`
+        // (matching `execute_parallel_tools`) so obligations and discharges from
+        // this sequential call are recorded in `checkpoint.evidence_ledger`.
         self.observe_tool_call(
             &name,
             &args_str,
@@ -3875,6 +3872,11 @@ impl Agent {
             observed_call_id.as_deref(),
             &result,
         );
+
+        // Persist the checkpoint AFTER `push_tool_result_message`, PostToolUse
+        // hooks, and `observe_tool_call` so `checkpoint.messages` and
+        // `checkpoint.evidence_ledger` both reflect the completed call.
+        self.persist_checkpoint_after_mutation();
 
         // Audit: log tool execution
         if let Some(ref logger) = self.audit_logger {

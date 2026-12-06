@@ -21,7 +21,7 @@ use crate::swl::types::schema::StateSchema;
 use crate::tools::ToolRegistry;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn, Span};
@@ -265,6 +265,9 @@ pub struct SwlRuntime {
     pub(crate) workflow_tool_tracker: Arc<ToolGuardTracker>,
     /// Run-scoped measured token counter for `workflow.budget.max_tokens`.
     pub(crate) budget_tokens_used: Arc<AtomicU64>,
+    /// Latched when `budget_max_tokens` is set and an LLM call fails, times out,
+    /// or omits provider token usage.
+    pub(crate) budget_unmetered_tokens: Arc<AtomicBool>,
     /// Optional token budget limit for the active workflow.
     pub(crate) budget_max_tokens: Option<u64>,
     /// Optional wall-clock deadline for the active workflow.
@@ -393,6 +396,7 @@ impl SwlRuntime {
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             budget_max_tokens: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
@@ -416,6 +420,7 @@ impl SwlRuntime {
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             budget_max_tokens: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
@@ -445,6 +450,7 @@ impl SwlRuntime {
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             budget_max_tokens: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
@@ -478,6 +484,7 @@ impl SwlRuntime {
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             budget_max_tokens: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
@@ -493,6 +500,7 @@ impl SwlRuntime {
     /// Configure run-scoped wall-clock and token budgets from `workflow.budget`.
     pub(crate) fn configure_workflow_budget(&mut self, budget: &crate::workflows::WorkflowBudget) {
         self.budget_tokens_used = Arc::new(AtomicU64::new(0));
+        self.budget_unmetered_tokens = Arc::new(AtomicBool::new(false));
         self.budget_max_tokens = budget.max_tokens;
         self.budget_max_wall_secs = budget.max_wall_secs;
         self.budget_deadline = budget
@@ -538,6 +546,12 @@ impl SwlRuntime {
             }
         }
         if let Some(max_tokens) = self.budget_max_tokens {
+            if self.budget_unmetered_tokens.load(Ordering::Relaxed) {
+                return Err(crate::errors::SelfwareError::Internal(format!(
+                    "SWL workflow cannot continue under max_tokens budget ({}): prior LLM call failed, timed out, or did not report token usage",
+                    max_tokens
+                )));
+            }
             let used = self.budget_tokens_used.load(Ordering::Relaxed);
             if used >= max_tokens {
                 return Err(crate::errors::SelfwareError::Internal(format!(
@@ -1920,7 +1934,25 @@ impl SwlRuntime {
                 Some(self.build_tool_definitions(&available_tools))
             };
 
-            // Call LLM (respect configured thinking mode without mutating byte-0 system prompt)
+            // Call LLM (respect configured thinking mode without mutating byte-0 system prompt).
+            // Arm an RAII guard so any error, wall-budget timeout cancellation, or empty-choice
+            // return latches `budget_unmetered_tokens` when `budget_max_tokens` is active.
+            struct InFlightSwlTokenGuard<'a> {
+                latch_on_drop: bool,
+                unmetered: &'a AtomicBool,
+            }
+            impl Drop for InFlightSwlTokenGuard<'_> {
+                fn drop(&mut self) {
+                    if self.latch_on_drop {
+                        self.unmetered.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            let mut inflight_guard = InFlightSwlTokenGuard {
+                latch_on_drop: self.budget_max_tokens.is_some(),
+                unmetered: &self.budget_unmetered_tokens,
+            };
+
             let response = step_client
                 .chat(messages.clone(), tool_definitions, ThinkingMode::Enabled)
                 .await?;
@@ -1931,6 +1963,14 @@ impl SwlRuntime {
 
             // Calculate inference latency
             let duration_ms = inference_start.elapsed().as_millis() as u64;
+
+            let provider_reported_usage = response.usage.total_tokens > 0
+                || response.usage.prompt_tokens > 0
+                || response.usage.completion_tokens > 0;
+            if self.budget_max_tokens.is_some() && !provider_reported_usage {
+                self.budget_unmetered_tokens.store(true, Ordering::Relaxed);
+            }
+            inflight_guard.latch_on_drop = false;
 
             // Record telemetry (fall back to measured token accounting when
             // provider usage is zero — AGENTS.md Rule 4).
@@ -1948,7 +1988,8 @@ impl SwlRuntime {
                 crate::token_count::estimate_content_tokens(&choice.message.content.text_all())
                     as u32
             };
-            let total_tokens = (tokens_in + tokens_out) as u64;
+            let total_tokens =
+                (response.usage.total_tokens as u64).max((tokens_in + tokens_out) as u64);
             self.budget_tokens_used
                 .fetch_add(total_tokens, Ordering::Relaxed);
 
@@ -2265,7 +2306,8 @@ Wait for tool results before proceeding. When done, respond with plain text only
             .build_step_guard_context(agent_name, None)
             .await
             .with_current_tool(&tool_call.function.name)
-            .with_tool_input(&tool_call.function.arguments);
+            .with_tool_input(&tool_call.function.arguments)
+            .with_git_branch(crate::swl::guardrails::resolve_current_git_branch());
 
         if let Some(enforcer_arc) = &self.enforcer {
             let summary = {
@@ -2562,6 +2604,7 @@ impl Clone for SwlRuntime {
             workflow_tool_guards: Arc::clone(&self.workflow_tool_guards),
             workflow_tool_tracker: Arc::clone(&self.workflow_tool_tracker),
             budget_tokens_used: Arc::clone(&self.budget_tokens_used),
+            budget_unmetered_tokens: Arc::clone(&self.budget_unmetered_tokens),
             budget_max_tokens: self.budget_max_tokens,
             budget_deadline: self.budget_deadline,
             budget_max_wall_secs: self.budget_max_wall_secs,

@@ -21,16 +21,17 @@ use walkdir::WalkDir;
 fn def_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait|type)\s+([A-Z][A-Za-z0-9_]*)")
-            .expect("valid def regex")
+        Regex::new(
+            r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*(struct|enum|trait|type)\s+([A-Z][A-Za-z0-9_]*)",
+        )
+        .expect("valid def regex")
     })
 }
 
-fn impl_re() -> &'static Regex {
+fn impl_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\s*impl(?:<[^>]*>)?\s+(?:([A-Z][A-Za-z0-9_]*)(?:<[^>]*>)?\s+for\s+)?([A-Z][A-Za-z0-9_]*)")
-            .expect("valid impl regex")
+        Regex::new(r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\s+|<)").expect("valid impl header regex")
     })
 }
 
@@ -148,8 +149,19 @@ impl ConceptIndex {
                 };
                 let path = p.to_string_lossy().replace('\\', "/");
                 let module = module_of(&path);
-                for (i, line) in text.lines().enumerate() {
-                    if let Some(c) = def_re().captures(line) {
+                let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+                    &text,
+                    crate::tools::introspect::parser::Language::Rust,
+                );
+                let mut line_starts = vec![0usize];
+                for (idx, b) in masked.bytes().enumerate() {
+                    if b == b'\n' {
+                        line_starts.push(idx + 1);
+                    }
+                }
+                for (i, masked_line) in masked.lines().enumerate() {
+                    let line_offset = line_starts.get(i).copied().unwrap_or(0);
+                    if let Some(c) = def_re().captures(masked_line) {
                         defs.entry(c[2].to_string())
                             .or_default()
                             .push(DefinitionSite {
@@ -158,9 +170,19 @@ impl ConceptIndex {
                                 line: i + 1,
                             });
                     }
-                    if let Some(c) = impl_re().captures(line) {
-                        let tr = c.get(1).map(|m| m.as_str().to_string());
-                        impls.push((tr, c[2].to_string()));
+                    if impl_header_re().is_match(masked_line) {
+                        if let Some((tr, target)) =
+                            crate::tools::introspect::parser::parse_rust_impl_targets(
+                                &masked,
+                                line_offset,
+                            )
+                        {
+                            if target.starts_with(|c: char| c.is_ascii_uppercase()) {
+                                let tr =
+                                    tr.filter(|t| t.starts_with(|c: char| c.is_ascii_uppercase()));
+                                impls.push((tr, target));
+                            }
+                        }
                     }
                 }
                 let mut ident_counts: HashMap<String, usize> = HashMap::new();

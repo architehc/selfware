@@ -595,11 +595,19 @@ impl CodeIntrospect {
             packings.swap_remove(idx)
         };
 
+        let any_partial_parse = candidates.iter().any(|c| c.parsed.partial);
         let mut packed = packed;
         packed.coverage.dirs_not_walked = dirs_not_walked;
         packed.coverage.gitignore_applied = walked.gitignore_applied;
-        let truncated = packed.coverage.is_partial();
-        let suggestions = self.generate_suggestions(&packed.coverage, &depth, args.query.is_some());
+        let truncated = packed.coverage.is_partial() || any_partial_parse;
+        let mut suggestions =
+            self.generate_suggestions(&packed.coverage, &depth, args.query.is_some());
+        if any_partial_parse {
+            suggestions.push(
+                "One or more source files had declarations that could not be fully parsed; symbol outline is partial."
+                    .to_string(),
+            );
+        }
 
         Ok(IntrospectResult {
             content: packed.content,
@@ -937,13 +945,25 @@ impl Tool for CodeQuery {
             }
         }
 
+        let mut partial_parse_files = 0usize;
+        for path in files {
+            if let Some(content) = query::read_query_source(path, !exact_file).await {
+                let language = Language::detect(path, None);
+                if parser::parse(&content, language).partial {
+                    partial_parse_files = partial_parse_files.saturating_add(1);
+                }
+            }
+        }
+
         // `tokens_used` is measured on the results actually returned (after
         // `max_results`), not on the packed set before it was cut.
         let returned_files = results.results.len().min(args.max_results);
         let tokens_used = estimate_content_tokens(&serde_json::to_string(&output)?);
         let files_unreadable = results.files_unreadable.saturating_add(body_read_failures);
-        let incomplete_corpus =
-            walked.dirs_not_walked > 0 || files_unreadable > 0 || walked.gitignore_error.is_some();
+        let incomplete_corpus = walked.dirs_not_walked > 0
+            || files_unreadable > 0
+            || walked.gitignore_error.is_some()
+            || partial_parse_files > 0;
         let truncated = results.total_matches > returned_files
             || results.budget_dropped_files > 0
             || incomplete_corpus
@@ -957,6 +977,7 @@ impl Tool for CodeQuery {
             "tokens_used": tokens_used,
             "truncated": truncated,
             "partial_bodies": partial_bodies,
+            "partial_parse_files": partial_parse_files,
             "incomplete_corpus": incomplete_corpus,
             "budget_dropped_files": results.budget_dropped_files,
             "files_unreadable": files_unreadable,

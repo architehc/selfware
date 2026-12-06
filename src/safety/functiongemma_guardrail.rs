@@ -4811,39 +4811,16 @@ fn is_windows_command_path(token_lower: &str) -> bool {
 }
 
 fn normalize_command_basename(token_lower: &str) -> std::borrow::Cow<'_, str> {
-    if !token_lower.contains('\\') {
-        let base = token_lower.rsplit('/').next().unwrap_or(token_lower);
-        return std::borrow::Cow::Borrowed(
-            base.strip_suffix(".exe")
-                .or_else(|| base.strip_suffix(".cmd"))
-                .or_else(|| base.strip_suffix(".bat"))
-                .unwrap_or(base),
-        );
-    }
-    if is_windows_command_path(token_lower) {
-        let base = token_lower
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(token_lower);
-        return std::borrow::Cow::Borrowed(
-            base.strip_suffix(".exe")
-                .or_else(|| base.strip_suffix(".cmd"))
-                .or_else(|| base.strip_suffix(".bat"))
-                .unwrap_or(base),
+    if !token_lower.contains('\\') || is_windows_command_path(token_lower) {
+        return std::borrow::Cow::Owned(
+            crate::safety::checker::validation::normalized_command_basename(token_lower),
         );
     }
     let after_slash = token_lower.rsplit('/').next().unwrap_or(token_lower);
     let stripped: String = after_slash.chars().filter(|&c| c != '\\').collect();
-    let base = stripped
-        .strip_suffix(".exe")
-        .or_else(|| stripped.strip_suffix(".cmd"))
-        .or_else(|| stripped.strip_suffix(".bat"))
-        .unwrap_or(&stripped);
-    if base.len() == stripped.len() {
-        std::borrow::Cow::Owned(stripped)
-    } else {
-        std::borrow::Cow::Owned(base.to_string())
-    }
+    std::borrow::Cow::Owned(
+        crate::safety::checker::validation::normalized_command_basename(&stripped),
+    )
 }
 
 fn is_env_assignment_token(tok: &GuardrailToken) -> bool {

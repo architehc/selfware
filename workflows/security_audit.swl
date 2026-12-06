@@ -82,12 +82,13 @@ agents:
       3. Threat Ranking
          - DREAD score (Damage, Reproducibility, Exploitability, Affected users, Discoverability)
          - 0-10 scale for each dimension
+         - Prefix every identified threat with `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, or `[LOW]` (never emit `[CRITICAL]` or `[HIGH]` when zero threats of that severity exist; if clean, write `THREAT_MODEL_CLEAN: No critical or high threats`)
       
       4. Mitigation Mapping
          - Specific countermeasures for each high-risk threat
          - Defense in depth strategy
       
-      Output: THREAT_MODEL.md with DFDs and ranked threat list
+      Output: THREAT_MODEL.md with DFDs and ranked `[CRITICAL|HIGH|MEDIUM|LOW]` threat list
     tools:
       - file_read
       - file_write
@@ -437,7 +438,7 @@ guardrails:
           !args.state.code_security_review.is_empty() &&
           !args.state.owasp_findings.contains("[CRITICAL]") &&
           !args.state.code_security_review.contains("[CRITICAL]") &&
-          args.state.security_signoff.contains("SECURITY_SIGNOFF: APPROVED") &&
+          args.state.security_signoff.matches("(?m)^\\s*SECURITY_SIGNOFF:\\s*APPROVED\\s*$") &&
           !args.state.security_signoff.contains("NOT APPROVED") &&
           !args.state.security_signoff.contains("UNAPPROVED") &&
           !args.state.security_signoff.contains("REJECTED")
@@ -448,7 +449,7 @@ guardrails:
           !args.state.owasp_findings.contains("[HIGH]") &&
           !args.state.code_security_review.contains("[CRITICAL]") &&
           !args.state.code_security_review.contains("[HIGH]") &&
-          args.state.security_signoff.contains("SECURITY_SIGNOFF: APPROVED") &&
+          args.state.security_signoff.matches("(?m)^\\s*SECURITY_SIGNOFF:\\s*APPROVED\\s*$") &&
           !args.state.security_signoff.contains("NOT APPROVED") &&
           !args.state.security_signoff.contains("UNAPPROVED") &&
           !args.state.security_signoff.contains("REJECTED")
@@ -474,4 +475,4 @@ guardrails:
         !output.contains("password:") &&
         !output.contains("api_key:") &&
         !output.contains("secret:")
-    on_violation: warn
+    on_violation: block

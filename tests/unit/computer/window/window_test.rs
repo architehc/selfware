@@ -143,15 +143,19 @@ fn window_policy_defaults_to_unrestricted() {
     assert!(wm.policy().is_none());
     assert!(WindowManager::new().policy().is_none());
 
-    // An empty [computer.window_policy] block restricts nothing and scales
-    // nothing.
+    // An empty [computer.window_policy] block restricts nothing, scales
+    // nothing, and verifies post-move/resize geometry by default.
     let cfg: crate::config::ComputerConfig = toml::from_str("[window_policy]\n").unwrap();
     let p = cfg.window_policy.unwrap();
     assert_eq!(p, WindowPolicy::default());
     assert_eq!(p.request_scale, 1);
     assert!(p.owned_title_prefix.is_none());
     assert!(p.visible_region.is_none());
-    assert!(!p.verify_after_move);
+    assert!(p.verify_after_move);
+
+    let opt_out: crate::config::ComputerConfig =
+        toml::from_str("[window_policy]\nverify_after_move = false\n").unwrap();
+    assert!(!opt_out.window_policy.unwrap().verify_after_move);
 }
 
 #[test]
@@ -339,10 +343,28 @@ fn test_display_server_equality() {
 #[tokio::test]
 async fn test_list_windows_does_not_panic() {
     let wm = WindowManager::new();
-    // Should not panic regardless of platform; unsupported platforms return Err honestly.
+    // Should not panic regardless of platform; unsupported/headless platforms return Err honestly.
     let result = wm.list_windows().await;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     assert!(result.is_ok());
+    #[cfg(target_os = "linux")]
+    {
+        if wm.display_server() == DisplayServer::Unknown {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown display server"),
+                "headless Linux without DISPLAY/WAYLAND_DISPLAY must fail closed"
+            );
+        } else if let Err(err) = result {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("wmctrl") || msg.contains("xdotool") || msg.contains("Wayland"),
+                "Linux tool failure must name failed backend: {msg}"
+            );
+        }
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(result
         .unwrap_err()
@@ -401,10 +423,27 @@ async fn test_is_available_does_not_panic() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_linux_list_windows_graceful() {
-    // Unit test for graceful degradation - should always succeed
+    // Headless Unknown display server must fail closed with an honest error, never silent Ok(vec![]).
+    let headless_wm = WindowManager {
+        display_server: DisplayServer::Unknown,
+        policy: None,
+    };
+    let headless_err = headless_wm
+        .list_windows()
+        .await
+        .expect_err("unknown display server must fail closed")
+        .to_string();
+    assert!(
+        headless_err.contains("unknown display server"),
+        "{headless_err}"
+    );
+
+    // Host detection must not panic; if headless or missing tools, errors honestly.
     let wm = WindowManager::new();
     let result = wm.list_windows().await;
-    assert!(result.is_ok());
+    if wm.display_server() == DisplayServer::Unknown {
+        assert!(result.is_err());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -922,4 +961,124 @@ async fn linux_move_and_resize_reject_stale_unchanged_geometry_and_roll_back() {
             .map(String::as_str),
         Some("0,960,400,1200,800")
     );
+}
+
+#[test]
+fn resolve_linux_window_listing_fails_closed_on_backend_or_display_errors_and_allows_empty_desktop()
+{
+    let x11_err = resolve_linux_window_listing(
+        DisplayServer::X11,
+        Some(Err(anyhow::anyhow!("wmctrl missing"))),
+        Some(Err(anyhow::anyhow!("xdotool missing"))),
+    )
+    .expect_err("X11 with both wmctrl and xdotool failing must fail closed")
+    .to_string();
+    assert!(
+        x11_err.contains("wmctrl") && x11_err.contains("xdotool"),
+        "{x11_err}"
+    );
+
+    let x11_fallback_empty = resolve_linux_window_listing(
+        DisplayServer::X11,
+        Some(Err(anyhow::anyhow!("wmctrl missing"))),
+        Some(Ok(Vec::new())),
+    )
+    .expect("real empty X11 desktop reported by xdotool must return Ok(empty)");
+    assert!(x11_fallback_empty.is_empty());
+
+    let wayland_err = resolve_linux_window_listing(
+        DisplayServer::Wayland,
+        Some(Err(anyhow::anyhow!("Cannot open display"))),
+        None,
+    )
+    .expect_err("Wayland wmctrl failure must fail closed")
+    .to_string();
+    assert!(
+        wayland_err.contains("Wayland") && wayland_err.contains("wmctrl"),
+        "{wayland_err}"
+    );
+
+    let unknown_err = resolve_linux_window_listing(DisplayServer::Unknown, None, None)
+        .expect_err("Unknown display server must fail closed")
+        .to_string();
+    assert!(
+        unknown_err.contains("unknown display server"),
+        "{unknown_err}"
+    );
+}
+
+#[tokio::test]
+async fn linux_move_waits_past_repeated_stale_maximized_polls_after_clear_maximized() {
+    let policy = rule6_policy();
+    // First two polls after `clear_maximized` still report the maximized 7680x2160 frame
+    // 25ms apart; polls 2..=3 report the restored 1600x1000 frame; post-move settles at (1920, 768).
+    let queue = std::collections::VecDeque::from([
+        (0, 768, 7680, 2160),
+        (0, 768, 7680, 2160),
+        (400, 800, 1600, 1000),
+        (400, 800, 1600, 1000),
+        (1920, 768, 1600, 1000),
+    ]);
+    let ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x91),
+            title: "sw-unmax-slow".to_string(),
+            app_name: "kitty".to_string(),
+            x: 0,
+            y: 768,
+            width: 7680,
+            height: 2160,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(true),
+        unmaximized_geom: (1920, 768, 1600, 1000),
+        verify_queue: std::sync::Mutex::new(queue),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    linux_move_window_with_ops(Some(&policy), &ops, &WindowId(0x91), 1920, 768)
+        .await
+        .expect("two stale maximized polls must not be treated as restored size");
+    assert_eq!(
+        ops.restore_maximized_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn default_window_policy_and_none_policy_verify_move_and_resize_by_default() {
+    for policy_opt in [Some(WindowPolicy::default()), None] {
+        let mut stale_polls = std::collections::VecDeque::new();
+        for _ in 0..8 {
+            stale_polls.push_back((100, 100, 1200, 800));
+        }
+        let ops = MockLinuxOps {
+            windows: std::sync::Mutex::new(vec![WindowInfo {
+                id: WindowId(0x92),
+                title: "any-window".to_string(),
+                app_name: "xterm".to_string(),
+                x: 100,
+                y: 100,
+                width: 1200,
+                height: 800,
+                is_focused: true,
+                is_minimized: false,
+            }]),
+            maximized: std::sync::atomic::AtomicBool::new(false),
+            unmaximized_geom: (100, 100, 1200, 800),
+            verify_queue: std::sync::Mutex::new(stale_polls),
+            wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+            restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let res =
+            linux_move_window_with_ops(policy_opt.as_ref(), &ops, &WindowId(0x92), 900, 500).await;
+        assert!(
+            res.is_err(),
+            "stale move must fail under default verification (policy={policy_opt:?})"
+        );
+    }
 }

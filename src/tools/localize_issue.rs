@@ -46,7 +46,8 @@ pub(crate) const MAX_LOCALIZE_QUERY_UNIQUE_TERMS: usize = 1024;
 /// Recent-history output is only a ranking hint, so discard it rather than
 /// allowing an adversarial git history to allocate without bound.
 const MAX_RECENT_GIT_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_RECENT_GIT_COMMITS: &str = "1000";
+const MAX_RECENT_GIT_COMMITS: usize = 1000;
+const GIT_COMMIT_SENTINEL: &str = "\x01__SELFWARE_COMMIT_SENTINEL__\x01";
 /// Default maximum candidates returned by [`localize_issue_sync`] and
 /// [`localize_issue_with_census_sync`].
 pub(crate) const DEFAULT_LOCALIZE_CANDIDATES: usize = 10;
@@ -276,19 +277,54 @@ fn is_source_file(path: &Path) -> bool {
     )
 }
 
+fn parse_recent_git_nul_output(bytes: &[u8]) -> (HashSet<String>, bool) {
+    let mut files = HashSet::new();
+    let mut commit_count = 0usize;
+    let mut hit_commit_cap = false;
+    let mut after_sentinel = false;
+
+    for chunk in String::from_utf8_lossy(bytes).split('\0') {
+        if chunk == GIT_COMMIT_SENTINEL {
+            commit_count = commit_count.saturating_add(1);
+            if commit_count > MAX_RECENT_GIT_COMMITS {
+                hit_commit_cap = true;
+                break;
+            }
+            after_sentinel = true;
+            continue;
+        }
+        if chunk.is_empty() || chunk == "\n" {
+            continue;
+        }
+        let path = if after_sentinel {
+            after_sentinel = false;
+            chunk.strip_prefix('\n').unwrap_or(chunk)
+        } else {
+            chunk
+        };
+        if !path.is_empty() {
+            files.insert(path.to_string());
+        }
+    }
+
+    (files, hit_commit_cap)
+}
+
 /// Collect files recently modified in git (last 30 days), returning `(files, truncated)`.
 fn recent_git_files_checked(repo_path: &str) -> (HashSet<String>, bool) {
+    let max_count_probe = (MAX_RECENT_GIT_COMMITS + 1).to_string();
+    let pretty_arg = format!("--pretty=tformat:%x00{GIT_COMMIT_SENTINEL}%x00");
     let child = std::process::Command::new("git")
         .sanitized_git(repo_path, GitScope::Internal)
         .args([
             "log",
             "-z",
             "--relative",
-            "--pretty=format:",
+            &pretty_arg,
             "--name-only",
             "--since=30 days ago",
             "--max-count",
-            MAX_RECENT_GIT_COMMITS,
+            &max_count_probe,
             "--diff-filter=AM",
         ])
         .current_dir(repo_path)
@@ -297,12 +333,12 @@ fn recent_git_files_checked(repo_path: &str) -> (HashSet<String>, bool) {
         .spawn();
 
     let Ok(mut child) = child else {
-        return (HashSet::new(), false);
+        return (HashSet::new(), true);
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return (HashSet::new(), false);
+        return (HashSet::new(), true);
     };
     let mut bounded = Vec::new();
     let read_result = stdout
@@ -322,26 +358,17 @@ fn recent_git_files_checked(repo_path: &str) -> (HashSet<String>, bool) {
             Some(last_nul) => &capped[..last_nul],
             None => &[][..],
         };
-        let files = String::from_utf8_lossy(complete)
-            .split('\0')
-            .filter(|chunk| !chunk.is_empty())
-            .map(|chunk| chunk.to_string())
-            .collect();
+        let (files, _) = parse_recent_git_nul_output(complete);
         return (files, true);
     }
     let Ok(status) = child.wait() else {
-        return (HashSet::new(), false);
+        return (HashSet::new(), true);
     };
     if !status.success() {
-        return (HashSet::new(), false);
+        return (HashSet::new(), true);
     }
 
-    let files = String::from_utf8_lossy(&bounded)
-        .split('\0')
-        .filter(|chunk| !chunk.is_empty())
-        .map(|chunk| chunk.to_string())
-        .collect();
-    (files, false)
+    parse_recent_git_nul_output(&bounded)
 }
 
 #[cfg(test)]
@@ -351,8 +378,12 @@ fn recent_git_files(repo_path: &str) -> HashSet<String> {
 
 /// Find the most relevant function name in a file for the given query terms.
 fn best_function_in_file(content: &str, query_terms: &[String]) -> String {
-    static FN_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)").unwrap());
+    static FN_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r##"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"##,
+        )
+        .unwrap()
+    });
     static DEF_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:def|function|func)\s+(\w+)").unwrap()
     });
@@ -586,17 +617,23 @@ fn localize_issue_with_limits_and_candidates(
             continue;
         }
         let path = entry.path();
-        let path_str = path.to_string_lossy();
 
-        // Skip common noise directories.
-        if path_str.contains("/target/")
-            || path_str.contains("/.git/")
-            || path_str.contains("/node_modules/")
-            || path_str.contains("/.venv/")
-            || path_str.contains("/__pycache__/")
-            || path_str.contains("/dist/")
-            || path_str.contains("/build/")
-        {
+        // Skip common noise directories strictly relative to `canonical_repo_root`
+        // so an ancestor directory named `/target/`, `/build/`, or `/dist/`
+        // never silently drops the entire repository.
+        if has_relative_noise_dir(
+            &canonical_repo_root,
+            path,
+            &[
+                "target",
+                ".git",
+                "node_modules",
+                ".venv",
+                "__pycache__",
+                "dist",
+                "build",
+            ],
+        ) {
             continue;
         }
 
@@ -605,6 +642,7 @@ fn localize_issue_with_limits_and_candidates(
         }
 
         let Some(relative_path) = normalized_relative_path(&canonical_repo_root, path) else {
+            read_errors = read_errors.saturating_add(1);
             continue;
         };
 
@@ -956,6 +994,23 @@ fn validate_repository_root(repo_root: &Path) -> Result<PathBuf> {
 
 fn contains_private_root_component(path: &Path) -> bool {
     crate::safety::source_context::path_contains_private_discovery_state(path)
+}
+
+fn has_relative_noise_dir(repo_root: &Path, candidate: &Path, noise_dirs: &[&str]) -> bool {
+    let Ok(relative) = candidate.strip_prefix(repo_root) else {
+        return false;
+    };
+    relative
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .any(|comp| {
+            matches!(
+                comp,
+                std::path::Component::Normal(name)
+                    if name.to_str().is_some_and(|s| noise_dirs.contains(&s))
+            )
+        })
 }
 
 fn normalized_relative_path(repo_root: &Path, path: &Path) -> Option<String> {

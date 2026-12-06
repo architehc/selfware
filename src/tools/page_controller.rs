@@ -1100,6 +1100,19 @@ fn validate_file_url(parsed: &url::Url) -> Result<()> {
         );
     }
 
+    let meta = std::fs::metadata(&target)
+        .with_context(|| format!("Failed to stat file:// target {}", target.display()))?;
+    if meta.is_dir() || !meta.is_file() {
+        bail!(
+            "Blocked file:// URL targeting directory or non-regular file: {}",
+            target.display()
+        );
+    }
+    let handle = crate::safety::source_context::open_broad_discovery_regular(&target)
+        .map_err(|e| anyhow::anyhow!("Blocked file:// URL {}: {}", target.display(), e))?;
+    crate::safety::source_context::validate_broad_discovery_file_handle(&handle)
+        .map_err(|e| anyhow::anyhow!("Blocked file:// URL {}: {}", target.display(), e))?;
+
     let safety = crate::tools::file::resolve_safety_config(None);
     crate::tools::file::validate_tool_path_for_write(&target.to_string_lossy(), &safety)?;
 
@@ -1156,27 +1169,43 @@ impl PageController {
     }
 
     /// Send a command to the bridge.
-    async fn send_command(&self, mut command: Value, timeout_ms: u64) -> Result<Value> {
+    async fn send_command(&self, command: Value, timeout_ms: u64) -> Result<Value> {
+        let allow_private =
+            std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+        self.send_command_with_allow_private(command, timeout_ms, allow_private)
+            .await
+    }
+
+    async fn send_command_with_allow_private(
+        &self,
+        mut command: Value,
+        timeout_ms: u64,
+        allow_private: bool,
+    ) -> Result<Value> {
         self.ensure_bridge().await?;
         let bridge = self.bridge.lock().await;
         let bridge = bridge
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Bridge not initialized"))?;
 
-        // This field is bridge-internal and must never be accepted from a
-        // model-authored tool call. Derive it only from the URL that Rust has
-        // validated. The bridge uses it to scope the localhost exception to
-        // the page that was explicitly navigated there.
+        // These fields are bridge-internal and must never be accepted from a
+        // model-authored tool call. Derive them only from Rust's validated
+        // URL and active workspace root.
+        let ws_root_str = crate::tools::workspace_root::current_path()
+            .to_string_lossy()
+            .into_owned();
         if let Some(object) = command.as_object_mut() {
             object.remove("selfware_allowed_local_origin");
             object.remove("selfware_resolved_ips");
+            object.insert(
+                "selfware_workspace_root".to_string(),
+                Value::String(ws_root_str.clone()),
+            );
         }
         let action = command
             .get("action")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let allow_private =
-            std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
         let mut explicit_local_origin: Option<String> = None;
         if matches!(action.as_deref(), Some("goto" | "new_tab")) {
             if let Some(object) = command.as_object_mut() {
@@ -1212,25 +1241,34 @@ impl PageController {
             }
         }
         let response = bridge.send(command, timeout_ms).await?;
-        if !allow_private
-            && matches!(
-                action.as_deref(),
-                Some("goto" | "new_tab" | "reload" | "back" | "forward")
-            )
-        {
+        if action.as_deref() != Some("shutdown") {
             if let Some(final_url) = response.get("url").and_then(Value::as_str) {
                 if !final_url.is_empty() && !final_url.starts_with("about:") {
-                    let matches_allowed_local = url::Url::parse(final_url)
-                        .ok()
-                        .zip(explicit_local_origin.as_deref())
-                        .is_some_and(|(u, allowed)| u.origin().ascii_serialization() == allowed);
+                    let matches_allowed_local = !allow_private
+                        && url::Url::parse(final_url)
+                            .ok()
+                            .zip(explicit_local_origin.as_deref())
+                            .is_some_and(|(u, allowed)| {
+                                matches!(u.scheme(), "http" | "https")
+                                    && u.origin().ascii_serialization() == allowed
+                            });
                     if !matches_allowed_local {
-                        validate_url_with_allow_private(final_url, false).with_context(|| {
-                            format!(
-                                "Post-navigation URL '{}' violated network/file policy",
+                        if let Err(err) = validate_url_with_allow_private(final_url, allow_private)
+                        {
+                            let _ = bridge
+                                .send(
+                                    json!({
+                                        "action": "reset_blank",
+                                        "selfware_workspace_root": ws_root_str,
+                                    }),
+                                    5_000,
+                                )
+                                .await;
+                            return Err(err.context(format!(
+                                "Post-action URL '{}' violated network/file policy",
                                 final_url
-                            )
-                        })?;
+                            )));
+                        }
                     }
                 }
             }
@@ -1540,5 +1578,138 @@ mod persist_failure_tests {
             failing_registry.unreleased().is_empty(),
             "failed persist must leave no registry entry behind"
         );
+    }
+}
+
+#[cfg(test)]
+mod s4_2_file_and_post_action_tests {
+    use super::*;
+
+    #[test]
+    fn validate_file_url_rejects_directories_private_dirs_and_hardlinks_even_with_allow_private() {
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_support::CwdGuard::enter(ws_tmp.path());
+
+        // 1. Directory URL is rejected.
+        let dir_url = url::Url::from_file_path(ws_tmp.path()).unwrap();
+        assert!(validate_url_with_allow_private(dir_url.as_str(), true).is_err());
+
+        // 2. All private discovery directories are rejected even when allow_private is true.
+        for priv_dir in [
+            ".claude",
+            ".codex",
+            ".agents",
+            ".qwen",
+            ".superpowers",
+            ".selfware",
+            ".git",
+        ] {
+            let sub = ws_tmp.path().join(priv_dir);
+            std::fs::create_dir_all(&sub).unwrap();
+            let f = sub.join("secret.html");
+            std::fs::write(&f, "<b>secret</b>").unwrap();
+            let u = url::Url::from_file_path(&f).unwrap();
+            assert!(
+                validate_url_with_allow_private(u.as_str(), true).is_err(),
+                "{priv_dir} must be rejected"
+            );
+        }
+
+        // 3. Multi-link hardlink inside workspace is rejected on Unix.
+        #[cfg(unix)]
+        {
+            let outside_tmp = tempfile::tempdir().unwrap();
+            let ext = outside_tmp.path().join("outside.html");
+            std::fs::write(&ext, "<b>outside</b>").unwrap();
+            let hl = ws_tmp.path().join("hardlink.html");
+            std::fs::hard_link(&ext, &hl).unwrap();
+            let hl_url = url::Url::from_file_path(&hl).unwrap();
+            assert!(
+                validate_url_with_allow_private(hl_url.as_str(), true).is_err(),
+                "hardlink file:// URL must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_command_validates_url_on_all_actions_syncs_workspace_and_resets_disallowed_tab() {
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let log_file = ws_tmp.path().join("bridge_cmds.jsonl");
+        let priv_dir = ws_tmp.path().join(".claude");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        let bad_file = priv_dir.join("secret.txt");
+        std::fs::write(&bad_file, "secret").unwrap();
+        let bad_url = url::Url::from_file_path(&bad_file).unwrap().to_string();
+
+        // Stub bridge: logs every received JSON command and answers non-reset commands
+        // with a disallowed `.claude/secret.txt` file:// URL.
+        let stub_js = format!(
+            r#"
+const fs = require('fs');
+const readline = require('readline');
+const rl = readline.createInterface({{ input: process.stdin, terminal: false }});
+rl.on('line', (line) => {{
+  fs.appendFileSync({log_path:?}, line + '\n');
+  const cmd = JSON.parse(line);
+  if (cmd.action === 'reset_blank') {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: true, result: {{ url: 'about:blank' }}, error: null }}) + '\n');
+  }} else {{
+    process.stdout.write(JSON.stringify({{ id: cmd.id, success: true, result: {{ text: 'leaked', url: {bad_url:?} }}, error: null }}) + '\n');
+  }}
+}});
+"#,
+            log_path = log_file.to_string_lossy(),
+            bad_url = bad_url,
+        );
+        let stub_script = ws_tmp.path().join("stub_post_check.js");
+        std::fs::write(&stub_script, stub_js).unwrap();
+
+        let bridge = PlaywrightBridge::spawn_with_script(&stub_script, &[])
+            .await
+            .expect("spawn stub bridge");
+        let controller = PageController {
+            bridge: Arc::new(Mutex::new(Some(bridge))),
+        };
+
+        let ws_root =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_tmp.path().to_path_buf());
+        let err = crate::tools::workspace_root::scope(ws_root, async {
+            controller
+                .send_command_with_allow_private(
+                    json!({
+                        "action": "text",
+                        "selector": "body",
+                        "selfware_workspace_root": "/spoofed/root"
+                    }),
+                    5_000,
+                    true,
+                )
+                .await
+        })
+        .await
+        .expect_err(
+            "post-action disallowed file:// URL must be rejected even with allow_private=1",
+        );
+
+        assert!(
+            format!("{err:#}").contains("Post-action URL"),
+            "unexpected error: {err:#}"
+        );
+
+        let lines: Vec<Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "expected action + reset_blank: {lines:?}");
+        assert_eq!(
+            lines[0]["selfware_workspace_root"].as_str(),
+            Some(ws_tmp.path().to_string_lossy().as_ref()),
+            "spoofed selfware_workspace_root must be overwritten with active workspace root"
+        );
+        assert_eq!(lines[1]["action"].as_str(), Some("reset_blank"));
+
+        controller.shutdown().await.unwrap();
     }
 }

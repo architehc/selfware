@@ -1871,4 +1871,26 @@ async fn spawn_server_records_live_props_n_ctx_and_rejects_explicit_undercut() {
         "unexpected error: {err}"
     );
     srv2.abort();
+
+    // 3. Missing `/props` `n_ctx` (`0` / absent) fails closed instead of falling back to requested `-c`.
+    let (port3, srv3) = spawn_mock_llama_http(0).await;
+    let missing_props_err = match super::spawn_server_with_args_and_provenance(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        port3,
+        32_768,
+        false,
+        &sleep_args,
+        &[],
+    )
+    .await
+    {
+        Ok(_) => panic!("missing /props n_ctx must fail spawn_server"),
+        Err(err) => err,
+    };
+    assert!(
+        missing_props_err.to_string().contains("/props"),
+        "unexpected error: {missing_props_err}"
+    );
+    srv3.abort();
 }

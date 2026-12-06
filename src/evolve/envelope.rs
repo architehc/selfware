@@ -40,6 +40,20 @@ pub struct ContextEnvelope {
     pub documents: Vec<ProjectedDocument>,
     pub total_tokens: usize,
     pub content_hash: String,
+    /// Count of requested `included` node ids that produced no projected document
+    /// (unknown id, disallowed layer, missing path, or unreadable source).
+    pub omitted_nodes: usize,
+    /// True when one or more included nodes (or Map-tier code nodes) lacked a
+    /// readable source path/content on disk.
+    pub had_unreadable_nodes: bool,
+}
+
+impl ContextEnvelope {
+    /// True when every requested node produced a measured projected document and
+    /// no underlying source read failed.
+    pub fn is_complete(&self) -> bool {
+        self.omitted_nodes == 0 && !self.had_unreadable_nodes
+    }
 }
 
 /// Build the envelope for a mode + included set, rooted at the current
@@ -85,8 +99,11 @@ pub fn build_envelope_with_root(
     };
 
     let mut documents = Vec::new();
+    let mut omitted_nodes = 0usize;
+    let mut had_unreadable_nodes = map_cards.as_ref().is_some_and(|m| m.had_unreadable_nodes);
     for id in included {
         let Some(node) = graph.nodes.iter().find(|n| &n.id == id) else {
+            omitted_nodes = omitted_nodes.saturating_add(1);
             continue;
         };
         let layer_allowed = match mode {
@@ -101,9 +118,12 @@ pub fn build_envelope_with_root(
             _ => node.layer == NodeLayer::Code,
         };
         if !layer_allowed {
+            omitted_nodes = omitted_nodes.saturating_add(1);
             continue;
         }
         let Some(rel) = node.path.as_deref() else {
+            omitted_nodes = omitted_nodes.saturating_add(1);
+            had_unreadable_nodes = true;
             continue;
         };
         let content = match mode {
@@ -129,6 +149,8 @@ pub fn build_envelope_with_root(
             _ => read_source(rel),
         };
         let Some(content) = content else {
+            omitted_nodes = omitted_nodes.saturating_add(1);
+            had_unreadable_nodes = true;
             continue;
         };
         documents.push(ProjectedDocument {
@@ -166,6 +188,8 @@ pub fn build_envelope_with_root(
         documents,
         total_tokens,
         content_hash,
+        omitted_nodes,
+        had_unreadable_nodes,
     }
 }
 

@@ -853,7 +853,13 @@ pub async fn run() -> Result<()> {
                     };
                 }
                 args::TaskCommands::Edit { id, description } => {
-                    let (records, _) = log.read_all();
+                    let (records, _, read_errors) = log.read_all_detailed();
+                    if !read_errors.is_empty() {
+                        anyhow::bail!(
+                            "Failed to read lifecycle event log: {}",
+                            read_errors.join("; ")
+                        );
+                    }
                     let description_of = |task_id: &str| {
                         Agent::task_status(task_id).ok().map(|c| c.task_description)
                     };
@@ -874,7 +880,13 @@ pub async fn run() -> Result<()> {
                 args::TaskCommands::Resume { id } => (id, task_cmd::ControlVerb::Resume),
                 args::TaskCommands::Cancel { id } => (id, task_cmd::ControlVerb::Cancel),
             };
-            let (records, _) = log.read_all();
+            let (records, _, read_errors) = log.read_all_detailed();
+            if !read_errors.is_empty() {
+                anyhow::bail!(
+                    "Failed to read lifecycle event log: {}",
+                    read_errors.join("; ")
+                );
+            }
             return match task_cmd::control_output(&records, &log, verb.0, verb.1, &alive) {
                 Ok(out) => {
                     print!("{out}");
@@ -2715,8 +2727,11 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                                 state.model = target_model.to_string();
                                                 state.connected = true;
                                             }
+                                            let ctx_display = ctx_len
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_else(|| "unknown".to_string());
                                             let summary = format!(
-                                                "✅ Upgraded local neural engine to `{target_model}` on `{url}` (ctx {ctx_len} · verified `/v1/models` in {latency_ms}ms)"
+                                                "✅ Upgraded local neural engine to `{target_model}` on `{url}` (ctx {ctx_display} · verified `/v1/models` in {latency_ms}ms)"
                                             );
                                             let _ = bridge_event_tx.send(
                                                 crate::ui::tui::TuiEvent::RunOutcome { summary },
@@ -2758,7 +2773,7 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                                         provider: "User Endpoint".to_string(),
                                         endpoint: target_url.to_string(),
                                         model: agent.config().model.clone(),
-                                        context_length: agent.config().context_length,
+                                        context_length: Some(agent.config().context_length),
                                         latency_ms: 0,
                                         profile_name: None,
                                     },
@@ -3803,7 +3818,13 @@ async fn handle_command(
             let fork_parent = match fork_of.as_deref() {
                 Some(query) => {
                     let log = crate::lifecycle::EventLog::default_location();
-                    let (records, _) = log.read_all();
+                    let (records, _, read_errors) = log.read_all_detailed();
+                    if !read_errors.is_empty() {
+                        anyhow::bail!(
+                            "--fork-of: failed to read lifecycle event log: {}",
+                            read_errors.join("; ")
+                        );
+                    }
                     Some(
                         task_cmd::fork_parent(&records, &log, query)
                             .map_err(|m| anyhow::anyhow!("--fork-of: {m}"))?,

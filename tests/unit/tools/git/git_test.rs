@@ -1124,3 +1124,169 @@ async fn git_diff_rejects_private_discovery_single_file_and_directory_diff() {
         .await
         .is_err());
 }
+
+#[test]
+fn vet_name_only_diff_output_fails_closed_on_nonzero_and_truncation_and_redacts_stderr() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+
+    let fail_status = std::process::ExitStatus::from_raw(if cfg!(unix) { 1 << 8 } else { 1 });
+    let ok_status = std::process::ExitStatus::from_raw(0);
+
+    let failed_out = crate::tools::process_guard::BoundedCommandOutput {
+        status: fail_status,
+        stdout: b".claude/secret.txt\0".to_vec(),
+        stderr: b"fatal: https://user:ghp_1234567890abcdefghijklmnop@github.com/org/repo.git\n"
+            .to_vec(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_total_bytes: 19,
+        stderr_total_bytes: 75,
+        killed_descendants: false,
+    };
+    let err = vet_name_only_diff_output(
+        &failed_out,
+        "git diff failed",
+        "Safety error: git diff would print private discovery path",
+    )
+    .expect_err("non-zero name-only vet must fail closed");
+    let msg = err.to_string();
+    assert!(msg.contains("git diff failed"), "{msg}");
+    assert!(
+        !msg.contains("ghp_1234567890"),
+        "stderr must be redacted: {msg}"
+    );
+
+    let truncated_out = crate::tools::process_guard::BoundedCommandOutput {
+        status: ok_status,
+        stdout: b"src/lib.rs\0".to_vec(),
+        stderr: Vec::new(),
+        stdout_truncated: true,
+        stderr_truncated: false,
+        stdout_total_bytes: 300_000,
+        stderr_total_bytes: 0,
+        killed_descendants: false,
+    };
+    let trunc_err = vet_name_only_diff_output(
+        &truncated_out,
+        "git diff failed",
+        "Safety error: git diff would print private discovery path",
+    )
+    .expect_err("truncated name-only vet must fail closed");
+    assert!(
+        trunc_err.to_string().contains("exceeded vetting cap"),
+        "{trunc_err}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn git_diff_directory_vet_nonzero_aborts_before_user_diff_and_passes_hardened_flags() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_cwd_guard, repo_dir) = isolated_git_repo();
+    let real_git = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|d| std::path::Path::new(d).join("git"))
+        .find(|p| p.is_file())
+        .expect("real git binary");
+
+    let stub_dir = tempfile::TempDir::new().unwrap();
+    let log_file = stub_dir.path().join("git_calls.log");
+    // Fail ONLY `--name-only` diff calls; forward everything else (`config`, `ls-files`, etc.)
+    // to real git, and record every `diff` invocation so we can assert the printed diff never ran.
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in\n  *\" diff \"*)\n    printf '%s\\n' \"$*\" >> '{}'\n    case \" $* \" in\n      *\" --name-only \"*)\n        echo 'simulated name-only failure https://u:ghp_secretTokenValue1234567890@example.com' >&2\n        exit 128\n        ;;\n    esac\n    ;;\nesac\nexec '{}' \"$@\"\n",
+        log_file.display(),
+        real_git.display()
+    );
+    let stub_git = stub_dir.path().join("git");
+    std::fs::write(&stub_git, script).unwrap();
+    std::fs::set_permissions(&stub_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut diff_tool = GitDiff::new();
+    diff_tool.git_program_override = Some(stub_git);
+    let err = diff_tool
+        .execute(serde_json::json!({ "path": repo_dir.path().to_string_lossy() }))
+        .await
+        .expect_err("non-zero --name-only vet must abort directory git_diff");
+    let msg = err.to_string();
+    assert!(msg.contains("git diff failed"), "{msg}");
+    assert!(
+        !msg.contains("ghp_secretTokenValue1234567890"),
+        "stderr secret must be redacted: {msg}"
+    );
+
+    let logged = std::fs::read_to_string(&log_file).unwrap();
+    let diff_lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        diff_lines.len(),
+        1,
+        "printed diff must not execute after --name-only failure; calls:\n{logged}"
+    );
+    assert!(diff_lines[0].contains("--no-ext-diff"), "{}", diff_lines[0]);
+    assert!(diff_lines[0].contains("--no-textconv"), "{}", diff_lines[0]);
+    assert!(diff_lines[0].contains("--no-renames"), "{}", diff_lines[0]);
+}
+
+#[tokio::test]
+async fn git_commit_and_checkpoint_refuse_tracked_modifications_in_private_discovery_dirs() {
+    for priv_dir in [
+        ".claude",
+        ".codex",
+        ".agents",
+        ".qwen",
+        ".superpowers",
+        ".selfware",
+    ] {
+        let (_guard, dir) = isolated_git_repo();
+        let sub = dir.path().join(priv_dir);
+        std::fs::create_dir_all(&sub).unwrap();
+        let tracked_secret = sub.join("note.txt");
+        std::fs::write(&tracked_secret, "v1\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["add", "-f", &format!("{priv_dir}/note.txt")])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["commit", "-qm", "seed tracked private file"])
+            .status()
+            .unwrap()
+            .success());
+
+        // Modify the tracked private file in the working tree (`git add -u` would stage it).
+        std::fs::write(&tracked_secret, "v2-secret\n").unwrap();
+        std::fs::write(dir.path().join("f.txt"), "public edit\n").unwrap();
+
+        let commit_err = GitCommit::new()
+            .execute(serde_json::json!({ "message": "should fail", "files": [] }))
+            .await
+            .expect_err(&format!(
+                "git_commit must refuse tracked edit in {priv_dir}"
+            ));
+        assert!(
+            commit_err.to_string().contains("private discovery path"),
+            "{priv_dir}: {commit_err}"
+        );
+
+        let cp_err = GitCheckpoint::new()
+            .execute(serde_json::json!({
+                "message": "checkpoint should fail",
+                "auto_branch": false
+            }))
+            .await
+            .expect_err(&format!(
+                "git_checkpoint must refuse tracked edit in {priv_dir}"
+            ));
+        assert!(
+            cp_err.to_string().contains("private discovery path"),
+            "{priv_dir}: {cp_err}"
+        );
+    }
+}

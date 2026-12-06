@@ -111,7 +111,8 @@ pub(crate) fn bound_cargo_fmt_output(
     max_chars: usize,
 ) -> crate::tools::TruncatedOutput {
     let stdout = String::from_utf8_lossy(stdout_bytes);
-    let stderr = String::from_utf8_lossy(stderr_bytes);
+    let raw_stderr = String::from_utf8_lossy(stderr_bytes);
+    let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
     let combined = match (stdout.is_empty(), stderr.is_empty()) {
         (false, false) => format!("{stdout}\n{stderr}"),
         (false, true) => stdout.into_owned(),
@@ -380,7 +381,9 @@ impl Tool for CargoTest {
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         // Parse test results from output
         let (tests, failures) = parse_test_output(&stdout, &stderr);
@@ -535,7 +538,9 @@ impl Tool for CargoCheck {
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         // Parse JSON messages from stdout
         let (mut errors, warnings) = parse_cargo_json_messages(&stdout);
@@ -676,7 +681,9 @@ impl Tool for CargoClippy {
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         // Parse clippy lints from JSON output
         let lints = parse_clippy_json_messages(&stdout);

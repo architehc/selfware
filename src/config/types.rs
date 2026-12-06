@@ -431,6 +431,10 @@ fn default_request_scale() -> u32 {
     1
 }
 
+fn default_verify_after_move() -> bool {
+    true
+}
+
 /// Window-placement policy for `computer::WindowManager`
 /// (`[computer.window_policy]`). Every rule is optional; only the rules
 /// that are configured are enforced.
@@ -451,8 +455,8 @@ pub struct WindowPolicy {
     pub request_scale: u32,
     /// Re-read the window geometry with `wmctrl -lG` after a move or resize,
     /// correct once if it landed outside `visible_region`, and fail loudly if
-    /// it still does or cannot be verified.
-    #[serde(default)]
+    /// it still does or cannot be verified. Defaults to `true`.
+    #[serde(default = "default_verify_after_move")]
     pub verify_after_move: bool,
 }
 
@@ -462,7 +466,7 @@ impl Default for WindowPolicy {
             owned_title_prefix: None,
             visible_region: None,
             request_scale: default_request_scale(),
-            verify_after_move: false,
+            verify_after_move: default_verify_after_move(),
         }
     }
 }

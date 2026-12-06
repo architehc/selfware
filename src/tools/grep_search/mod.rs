@@ -336,7 +336,8 @@ fn run_ripgrep(
 
     // Exit code 1 means "no matches" — not an error for us.
     if !output.status.success() && output.status.code() != Some(1) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
         anyhow::bail!("ripgrep failed: {}", stderr);
     }
 
@@ -662,6 +663,22 @@ fn record_grep_file_read_error(
     *unreadable_files = unreadable_files.saturating_add(1);
 }
 
+fn has_relative_noise_component(root: &Path, candidate: &Path, dirs: &[&str]) -> bool {
+    let Ok(rel) = candidate.strip_prefix(root) else {
+        return false;
+    };
+    rel.parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .any(|comp| {
+            matches!(
+                comp,
+                std::path::Component::Normal(name)
+                    if name.to_str().is_some_and(|s| dirs.contains(&s))
+            )
+        })
+}
+
 fn scan_grep_corpus_skips(
     path: &Path,
     recursive: bool,
@@ -725,10 +742,7 @@ fn scan_grep_corpus_skips(
             continue;
         }
         let path_str = entry_path.to_string_lossy();
-        if path_str.contains("/target/")
-            || path_str.contains("/.git/")
-            || path_str.contains("/node_modules/")
-        {
+        if has_relative_noise_component(path, entry_path, &["target", ".git", "node_modules"]) {
             continue;
         }
         let rel_str = entry_path
@@ -1017,67 +1031,64 @@ fn run_builtin_grep(
     let mut walk_errors = 0usize;
     let mut first_walk_error: Option<String> = None;
 
-    let files: Vec<_> =
-        if exact_file {
-            vec![path.to_path_buf()]
+    let files: Vec<_> = if exact_file {
+        vec![path.to_path_buf()]
+    } else {
+        let walker = if recursive {
+            WalkDir::new(path)
         } else {
-            let walker = if recursive {
-                WalkDir::new(path)
-            } else {
-                WalkDir::new(path).max_depth(1)
-            };
-
-            let mut collected = Vec::new();
-            for entry_res in walker.follow_links(false).into_iter().filter_entry(|e| {
-                retain_grep_entry_with_tool_results(e, explicit_tool_results_root)
-            }) {
-                let e = match entry_res {
-                    Ok(e) => e,
-                    Err(err) => {
-                        walk_errors = walk_errors.saturating_add(1);
-                        if first_walk_error.is_none() {
-                            first_walk_error = Some(err.to_string());
-                        }
-                        continue;
-                    }
-                };
-                if !e.file_type().is_file() || e.path_is_symlink() {
-                    continue;
-                }
-                let file_name = e.file_name().to_string_lossy();
-                if file_name.starts_with('.') {
-                    continue;
-                }
-                let path_str = e.path().to_string_lossy();
-                if path_str.contains("/target/")
-                    || path_str.contains("/.git/")
-                    || path_str.contains("/node_modules/")
-                {
-                    continue;
-                }
-                let rel_str = e
-                    .path()
-                    .strip_prefix(path)
-                    .ok()
-                    .map(|r| r.to_string_lossy());
-                if let Some(ref glob) = include_glob {
-                    let matches_name = glob.matches(&file_name);
-                    let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
-                    if !matches_name && !matches_rel {
-                        continue;
-                    }
-                }
-                if let Some(ref glob) = exclude_glob {
-                    let matches_name = glob.matches(&file_name);
-                    let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
-                    if matches_name || matches_rel {
-                        continue;
-                    }
-                }
-                collected.push(e.path().to_path_buf());
-            }
-            collected
+            WalkDir::new(path).max_depth(1)
         };
+
+        let mut collected = Vec::new();
+        for entry_res in walker
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| retain_grep_entry_with_tool_results(e, explicit_tool_results_root))
+        {
+            let e = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    walk_errors = walk_errors.saturating_add(1);
+                    if first_walk_error.is_none() {
+                        first_walk_error = Some(err.to_string());
+                    }
+                    continue;
+                }
+            };
+            if !e.file_type().is_file() || e.path_is_symlink() {
+                continue;
+            }
+            let file_name = e.file_name().to_string_lossy();
+            if file_name.starts_with('.') {
+                continue;
+            }
+            if has_relative_noise_component(path, e.path(), &["target", ".git", "node_modules"]) {
+                continue;
+            }
+            let rel_str = e
+                .path()
+                .strip_prefix(path)
+                .ok()
+                .map(|r| r.to_string_lossy());
+            if let Some(ref glob) = include_glob {
+                let matches_name = glob.matches(&file_name);
+                let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+                if !matches_name && !matches_rel {
+                    continue;
+                }
+            }
+            if let Some(ref glob) = exclude_glob {
+                let matches_name = glob.matches(&file_name);
+                let matches_rel = rel_str.as_deref().is_some_and(|r| glob.matches(r));
+                if matches_name || matches_rel {
+                    continue;
+                }
+            }
+            collected.push(e.path().to_path_buf());
+        }
+        collected
+    };
 
     // Enforce the per-file path policy on every discovered file: a denied
     // subdirectory inside an allowed root must not be searched or read (the
