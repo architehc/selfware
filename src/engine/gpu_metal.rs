@@ -55,7 +55,7 @@ use super::k_quants::row_byte_size;
 /// [`MetalLifecycleGuard::pause_gpu_for_background`] for in-flight Metal
 /// command buffers to complete before returning control to iOS background
 /// lifecycle callbacks.
-const MAX_BACKGROUND_DRAIN_WAIT: Duration = Duration::from_millis(150);
+const MAX_BACKGROUND_DRAIN_WAIT: Duration = Duration::from_millis(500);
 
 /// Typed error returned when Metal GPU command submission is blocked by the
 /// application lifecycle guard (for example, while an iOS app is transitioning

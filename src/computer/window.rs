@@ -213,7 +213,7 @@ fn window_geometry_from_wmctrl_lgp(stdout: &[u8], id: u64) -> Option<(i32, i32, 
 
 /// Extract (x, y, width, height) for `id` from `wmctrl -l -G -p` or `wmctrl -l -G`
 /// output — the post-placement sanity check's data source.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn window_geometry_from_wmctrl_lg(stdout: &[u8], id: u64) -> Option<(i32, i32, u32, u32)> {
     for line in String::from_utf8_lossy(stdout).lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();

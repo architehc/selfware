@@ -748,13 +748,9 @@ pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) 
             let window_end = if k == 0 { pos + 1 } else { pos + 4 };
             let found =
                 (pos..window_end.min(norm.len())).find(|&j| norm[j].1.contains(ql.as_str()));
-            match found {
-                Some(j) => {
-                    last_matched = j;
-                    pos = j + 1;
-                }
-                None => return None,
-            }
+            let j = found?;
+            last_matched = j;
+            pos = j + 1;
         }
         Some((norm[idx].0, norm[last_matched].0))
     };

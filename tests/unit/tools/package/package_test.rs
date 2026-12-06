@@ -407,7 +407,11 @@ async fn pip_freeze_output_file_follows_the_active_workspace() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn pip_list_does_not_import_the_workspace_pip_package() {
+    // Hold the shared PATH mutex so concurrent stub-python tests (`pip_list_rejects_*`,
+    // `pip_freeze_refuses_*`) do not prepend a fake `python3` to process-global PATH.
+    let _env = path_env_guard();
     // `python -m pip` resolved `pip` against the cwd first, so a checkout
     // shipping `pip/__init__.py` ran as the operator from the read-only,
     // unprompted `pip_list`. Only python3 is needed: whether or not the real

@@ -538,7 +538,7 @@ jobs:
     # tarpaulin: no ptrace, so it is faster and free of tarpaulin's flaky
     # child-reaping (which was cancelling the run at the 30m mark). A warm
     # Swatinem/rust-cache keeps this well under the budget after the first run.
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only

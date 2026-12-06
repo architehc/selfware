@@ -166,8 +166,112 @@ fn open_child(parent: &File, name: &std::ffi::OsStr, directory: bool) -> std::io
 }
 
 #[cfg(not(unix))]
-fn read_activity(_root: &Path, now: u64) -> Value {
-    empty(now, "safe_capture_reader_unavailable")
+fn read_activity(root: &Path, now: u64) -> Value {
+    let Ok(root) = root.canonicalize() else {
+        return empty(now, "workspace_unavailable");
+    };
+    let mut path = root.clone();
+    for part in [".selfware", "phi", "activity"] {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => return empty(now, "unsafe_capture"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return empty(now, "no_capture")
+            }
+            Err(_) => return empty(now, "unsafe_capture"),
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&path) else {
+        return empty(now, "capture_read_failed");
+    };
+    let mut json_files = Vec::new();
+    let mut truncated = false;
+    let mut rejected = false;
+    let now_time = std::time::SystemTime::now();
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            rejected = true;
+            continue;
+        };
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if name_str.starts_with(".tmp-") {
+            continue;
+        }
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .filter(|m| !m.file_type().is_symlink())
+            .and_then(|m| m.modified().ok());
+        json_files.push((mtime, file_name));
+    }
+
+    if json_files.len() > MAX_SCAN {
+        truncated = true;
+    }
+    json_files.sort_by_key(|b| std::cmp::Reverse(b.0));
+    if json_files.len() > MAX_SCAN {
+        json_files.truncate(MAX_SCAN);
+    }
+
+    const RETENTION_SECS: u64 = 24 * 60 * 60;
+    json_files.retain(|(mtime, _file_name)| {
+        if let Some(mt) = mtime {
+            if let Ok(age) = now_time.duration_since(*mt) {
+                if age.as_secs() > RETENTION_SECS {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    let mut candidates = Vec::new();
+    for (_, file_name) in json_files.into_iter().take(MAX_SCAN) {
+        let candidate_path = path.join(&file_name);
+        let Ok(sym_meta) = std::fs::symlink_metadata(&candidate_path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() || sym_meta.len() > MAX_FILE {
+            rejected = true;
+            continue;
+        }
+        #[cfg(target_os = "windows")]
+        let open_res = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&candidate_path)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let open_res = File::open(&candidate_path);
+
+        let file = match open_res {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                rejected = true;
+                continue;
+            }
+        };
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_FILE {
+            rejected = true;
+            continue;
+        }
+        candidates.push((metadata.modified().ok(), file));
+    }
+
+    assemble_activity_response(&root, candidates, truncated, rejected, now)
 }
 
 #[cfg(unix)]
@@ -272,6 +376,24 @@ fn read_activity(root: &Path, now: u64) -> Value {
         }
         candidates.push((metadata.modified().ok(), file));
     }
+    assemble_activity_response(&root, candidates, truncated, rejected, now)
+}
+
+fn workspace_root_matches_canonical(raw_ws: &str, canonical_root: &Path) -> bool {
+    let p = Path::new(raw_ws);
+    if p == canonical_root {
+        return true;
+    }
+    p.canonicalize().ok().as_deref() == Some(canonical_root)
+}
+
+fn assemble_activity_response(
+    root: &Path,
+    candidates: Vec<(Option<std::time::SystemTime>, File)>,
+    mut truncated: bool,
+    mut rejected: bool,
+    now: u64,
+) -> Value {
     let mut agents = Vec::new();
     let mut total = 0;
     for (_, file) in candidates {
@@ -296,7 +418,7 @@ fn read_activity(root: &Path, now: u64) -> Value {
             continue;
         };
         if capture.schema_version != 1
-            || Path::new(&capture.workspace_root) != root
+            || !workspace_root_matches_canonical(&capture.workspace_root, root)
             || [&capture.agent_id, &capture.task_id, &capture.session_id]
                 .iter()
                 .any(|id| id.is_empty() || id.len() > 128)

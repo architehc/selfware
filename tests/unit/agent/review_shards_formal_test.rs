@@ -479,13 +479,9 @@ fn reference_verdict(lines: &[(usize, String)], cited: usize, quote: &[String]) 
         let mut last = idx;
         for (k, ql) in q.iter().enumerate() {
             let end = if k == 0 { pos + 1 } else { pos + 4 };
-            match (pos..end.min(n)).find(|&j| norm[j].1.contains(ql.as_str())) {
-                Some(j) => {
-                    last = j;
-                    pos = j + 1;
-                }
-                None => return None,
-            }
+            let j = (pos..end.min(n)).find(|&j| norm[j].1.contains(ql.as_str()))?;
+            last = j;
+            pos = j + 1;
         }
         Some((norm[idx].0, norm[last].0))
     };

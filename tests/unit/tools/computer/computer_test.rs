@@ -403,9 +403,23 @@ async fn test_window_tool_unknown_action() {
 #[tokio::test]
 async fn test_window_tool_list() {
     let tool = ComputerWindowTool::default();
-    let result = tool.execute(json!({"action": "list"})).await.unwrap();
-    assert_eq!(result["status"], "ok");
-    assert!(result["windows"].is_array());
+    let result = tool.execute(json!({"action": "list"})).await;
+    if cfg!(target_os = "linux")
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        let err = result
+            .expect_err("headless Linux without DISPLAY/WAYLAND_DISPLAY must fail honestly")
+            .to_string();
+        assert!(
+            err.contains("unknown display server"),
+            "unexpected error on headless Linux: {err}"
+        );
+    } else {
+        let out = result.unwrap();
+        assert_eq!(out["status"], "ok");
+        assert!(out["windows"].is_array());
+    }
 }
 
 #[tokio::test]
