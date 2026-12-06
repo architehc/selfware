@@ -9,6 +9,7 @@ pub(crate) mod headless;
 #[cfg(feature = "self-improvement")]
 mod improve_cmd;
 pub(crate) mod init_wizard;
+pub(crate) mod mobile_cmd;
 pub mod orchestrate_cmd;
 pub mod subagent_cmd;
 mod subcommands;
@@ -228,6 +229,7 @@ fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
                 | Commands::Trust { .. }
                 | Commands::Engine { .. }
                 | Commands::Models { .. }
+                | Commands::Mobile { .. }
         )
     );
     if is_diagnostic {
@@ -995,6 +997,9 @@ pub async fn run() -> Result<()> {
     }
     if let Some(Commands::Models { command }) = &cli.command {
         return engine_cmd::run_models_command(command);
+    }
+    if let Some(Commands::Mobile { command }) = &cli.command {
+        return mobile_cmd::run_mobile_command(command).await;
     }
 
     // Recovery must remain reachable even when the selected configuration
@@ -5126,8 +5131,8 @@ max_recovery_attempts = 3
         Commands::Tasks { .. } | Commands::Task { .. } | Commands::Agents { .. } => {
             unreachable!("lifecycle views are handled before Config::load");
         }
-        Commands::Engine { .. } | Commands::Models { .. } => {
-            unreachable!("engine and models commands are handled before Config::load");
+        Commands::Engine { .. } | Commands::Models { .. } | Commands::Mobile { .. } => {
+            unreachable!("engine, models, and mobile commands are handled before Config::load");
         }
 
         Commands::Skill { command } => {

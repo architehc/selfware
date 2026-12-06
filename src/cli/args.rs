@@ -865,6 +865,13 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ModelsCommands,
     },
+
+    /// Map Solana Seeker & BrowserStack phone capabilities, run ADB tunnels, and build mobile agent prompts
+    #[command(display_order = 34)]
+    Mobile {
+        #[command(subcommand)]
+        command: MobileCommands,
+    },
 }
 
 /// KV-cache precision mode for `selfware engine run --kv` and `selfware engine serve --kv`.
@@ -1543,4 +1550,69 @@ pub(crate) enum StateOutputFormat {
     Json,
     /// Table format
     Table,
+}
+
+/// Subcommands of `selfware mobile`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum MobileCommands {
+    /// List canonical Solana Seeker + BrowserStack iPhone/Android hardware & peripheral capabilities
+    Fleet {
+        /// Filter by device slug (repeatable, e.g. `--device solana_seeker --device iphone_16_pro`)
+        #[arg(long = "device")]
+        devices: Vec<String>,
+        /// Output wire-compatible `DevicePeripheralInventory` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Passively probe an attached Android / Solana Seeker via read-only `adb`
+    ProbeAdb {
+        /// Optional ADB device serial
+        #[arg(long)]
+        serial: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure zero-slack USB `adb reverse` tunnels to `selfware engine serve` and `/phi/`
+    Tunnel {
+        /// Optional ADB device serial
+        #[arg(long)]
+        serial: Option<String>,
+        /// Host/device loopback TCP port for `selfware engine serve --prefix-cache`
+        #[arg(long, default_value_t = 8787)]
+        engine_port: u16,
+        /// Host/device loopback TCP port for `selfware self-evolve` (`/phi/`)
+        #[arg(long, default_value_t = 7777)]
+        phi_port: u16,
+        /// Print the `adb reverse` and host alignment commands without invoking `adb`
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit BrowserStack App Automate (`appium` 2.19.0 / Espresso / XCUITest) + Mobile Web capability plan
+    BrowserstackPlan {
+        /// BrowserStack project name
+        #[arg(long, default_value = "Selfware-Phi-Mobile-Capability-Matrix")]
+        project: String,
+    },
+    /// Construct the token-measured mobile tool, 12-interface HAL, and phone capability prompt
+    Prompt {
+        /// Filter target phones by slug (repeatable; defaults to full 10-phone fleet)
+        #[arg(long = "device")]
+        devices: Vec<String>,
+        /// Optional hard token ceiling (measured via `estimate_content_tokens`; fails closed if exceeded)
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Merge live read-only `adb` telemetry from an attached Solana Seeker / Android phone
+        #[arg(long)]
+        include_live_adb: bool,
+        /// Optional ADB device serial when `--include-live-adb` is set
+        #[arg(long)]
+        serial: Option<String>,
+        /// Output JSON envelope with `measured_tokens`, `fits`, and `prompt`
+        #[arg(long)]
+        json: bool,
+    },
 }
