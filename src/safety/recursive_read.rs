@@ -763,6 +763,7 @@ fn vet_root(
     // resolved, so a followed link is judged by where it really leads.
     let workspace = std::fs::canonicalize(crate::tools::workspace_root::current_path()).ok();
     let walk = walkdir::WalkDir::new(&root_path)
+        .sort_by_file_name()
         .follow_links(plan.follow)
         .into_iter()
         // Depth 0 is the explicit root, already refused when private.

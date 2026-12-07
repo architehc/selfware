@@ -78,6 +78,11 @@ impl Drop for EnvRestore {
 
 #[tokio::test]
 async fn run_supervisor_panic_transitions_to_failed_and_unblocks_wait_for_terminal() {
+    // Pre-warm std's `RUST_BACKTRACE=1` symbolication cache before starting the
+    // latency stopwatch so one-time Mach-O/DWARF table loading on CI runners is
+    // not charged to `RunSupervisor`'s Notify wakeup path.
+    let _ = std::panic::catch_unwind(|| panic!("prewarm backtrace symbol cache"));
+
     let sup = RunSupervisor::new();
     let (release, ready) = tokio::sync::oneshot::channel::<()>();
 
